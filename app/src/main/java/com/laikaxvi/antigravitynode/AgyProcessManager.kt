@@ -225,7 +225,8 @@ class AgyProcessManager(private val context: Context) {
             var resultError = ""
 
             while (true) {
-                val rawLine = r.readLine() ?: run {
+                val rawLine = r.readLine()
+                if (rawLine == null) {
                     closeProcess()
                     break
                 }
