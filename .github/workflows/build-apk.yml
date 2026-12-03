@@ -1,0 +1,83 @@
+name: Build & Release Android Node APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Fetch official Android ARM64 Bionic agy binary
+        id: agy
+        run: |
+          set -euo pipefail
+          MANIFEST=$(curl -fsSL "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/android_arm64.json")
+          VERSION=$(echo "$MANIFEST" | jq -r '.version')
+          URL=$(echo "$MANIFEST" | jq -r '.url')
+          SHA512=$(echo "$MANIFEST" | jq -r '.sha512')
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Downloading agy android_arm64 v$VERSION from $URL"
+
+          mkdir -p /tmp/agy-stage app/src/main/jniLibs/arm64-v8a
+          curl -fsSL "$URL" -o /tmp/agy-stage/payload
+          echo "${SHA512}  /tmp/agy-stage/payload" | sha512sum -c -
+
+          if [[ "$URL" == *.tar.gz* ]]; then
+            tar -xzf /tmp/agy-stage/payload -C /tmp/agy-stage
+            BIN=$(find /tmp/agy-stage -maxdepth 2 -type f \( -name "antigravity" -o -name "agy" \) | head -n 1)
+            cp "$BIN" app/src/main/jniLibs/arm64-v8a/libagy.so
+          else
+            cp /tmp/agy-stage/payload app/src/main/jniLibs/arm64-v8a/libagy.so
+          fi
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libagy.so
+          file app/src/main/jniLibs/arm64-v8a/libagy.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libagy.so
+
+      - name: Build Android APK
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk antigravity-android-node.apk
+          ls -lh antigravity-android-node.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-android-node-apk
+          path: antigravity-android-node.apk
+
+      - name: Publish rolling 'latest' APK release on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Antigravity Android Node (Latest — agy v${{ steps.agy.outputs.version }})"
+          body: |
+            Native ARM64 Android Server Node APK bundling Google's official Android Bionic `agy` v${{ steps.agy.outputs.version }}.
+
+            Sideload `antigravity-android-node.apk` onto any ARM64 Android device (locked bootloader OK), sign in to Google AI Ultra inside the app, and connect your Antigravity Slide-Out browser extension to `http://<phone-ip>:8766/chat` (or over Tailscale).
+          make_latest: true
+          files: |
+            antigravity-android-node.apk
