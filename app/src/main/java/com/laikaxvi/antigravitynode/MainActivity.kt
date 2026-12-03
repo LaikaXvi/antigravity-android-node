@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -129,6 +130,33 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val authInputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8, 0, 8)
+        }
+
+        val authCodeInput = EditText(this).apply {
+            hint = "Optional: paste auth code / press Send"
+            setTextColor(Color.parseColor("#E6E8EC"))
+            setHintTextColor(Color.parseColor("#6E7685"))
+            setBackgroundColor(Color.parseColor("#161920"))
+            setPadding(20, 14, 20, 14)
+            textSize = 12.5f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val sendCodeBtn = Button(this).apply {
+            text = "Send"
+            setOnClickListener {
+                val value = authCodeInput.text.toString().trim()
+                agyManager.sendAuthInput(value)
+                authCodeInput.setText("")
+            }
+        }
+
+        authInputRow.addView(authCodeInput)
+        authInputRow.addView(sendCodeBtn)
+
         logText = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
@@ -156,6 +184,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(toggleBtn)
         root.addView(copyTokenBtn)
         root.addView(authBtn)
+        root.addView(authInputRow)
         root.addView(logScroll)
         setContentView(root)
 

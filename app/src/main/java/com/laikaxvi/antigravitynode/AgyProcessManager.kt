@@ -148,9 +148,13 @@ class AgyProcessManager(private val context: Context) {
         return result
     }
 
+    private var authProcess: Process? = null
+    private var authWriter: BufferedWriter? = null
+
     /**
-     * Runs an interactive auth check so the user can sign into Google AI Ultra
-     * via the printed OAuth URL in the phone's browser.
+     * Launches `libagy.so` with NO arguments so it enters the Google Sign-In OAuth flow,
+     * opens the printed auth URL in Android's browser, and keeps the process alive so
+     * either the localhost OAuth callback or a pasted code completes sign-in.
      */
     fun triggerAuthFlow(onUrl: (String) -> Unit, onDone: (String) -> Unit) {
         stderrExecutor.submit {
@@ -159,23 +163,79 @@ class AgyProcessManager(private val context: Context) {
                     onDone("libagy.so missing from APK")
                     return@submit
                 }
-                val pb = ProcessBuilder(binaryFile.absolutePath, "usage")
+                try { authProcess?.destroyForcibly() } catch (_: Exception) {}
+
+                val pb = ProcessBuilder(binaryFile.absolutePath)
                 pb.directory(workspaceDir)
                 pb.redirectErrorStream(true)
                 buildEnv(pb)
+                pb.environment()["BROWSER"] = "echo"
                 val p = pb.start()
-                val urlRegex = Regex("https://\\S+")
+                authProcess = p
+                authWriter = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
+
+                val ansiRegex = Regex("\u001B\\[[;\\d]*[ -/]*[@-~]")
+                val urlRegex = Regex("https://[^\\s\"'<>]+")
+                var openedUrl = false
+
                 BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8)).use { r ->
+                    val buf = CharArray(1024)
+                    val lineAcc = StringBuilder()
                     while (true) {
-                        val line = r.readLine() ?: break
-                        NodeLog.add("[auth] $line")
-                        urlRegex.find(line)?.value?.let { onUrl(it) }
+                        val n = r.read(buf)
+                        if (n <= 0) break
+                        val chunk = ansiRegex.replace(String(buf, 0, n), "")
+                        lineAcc.append(chunk)
+
+                        // Emit complete lines to log and scan for OAuth URLs immediately
+                        var nl = lineAcc.indexOf('\n')
+                        while (nl >= 0) {
+                            val line = lineAcc.substring(0, nl).trim()
+                            lineAcc.delete(0, nl + 1)
+                            if (line.isNotBlank()) NodeLog.add("[auth] $line")
+                            if (!openedUrl) {
+                                urlRegex.find(line)?.value?.let { url ->
+                                    if (url.contains("google.com") || url.contains("oauth") || url.contains("auth")) {
+                                        openedUrl = true
+                                        onUrl(url)
+                                    }
+                                }
+                            }
+                            nl = lineAcc.indexOf('\n')
+                        }
+                        if (!openedUrl) {
+                            val partial = lineAcc.toString()
+                            urlRegex.find(partial)?.value?.let { url ->
+                                if (url.contains("accounts.google.com")) {
+                                    openedUrl = true
+                                    NodeLog.add("[auth] Opening login URL…")
+                                    onUrl(url)
+                                }
+                            }
+                        }
                     }
                 }
                 val code = p.waitFor()
-                onDone(if (code == 0) "Signed in and ready." else "Auth exited ($code) — see log.")
+                authProcess = null
+                authWriter = null
+                onDone(if (code == 0) "Auth session finished." else "Auth exited ($code).")
             } catch (e: Exception) {
                 onDone("Auth error: ${e.message}")
+            }
+        }
+    }
+
+    fun sendAuthInput(text: String) {
+        stderrExecutor.submit {
+            try {
+                authWriter?.let { w ->
+                    w.write(text)
+                    w.newLine()
+                    w.flush()
+                    NodeLog.add("[auth] Sent input to agy.")
+                } ?: NodeLog.add("[auth] No active auth process.")
+            } catch (e: Exception) {
+                NodeLog.add("[auth] Send failed: ${e.message}")
             }
         }
     }
