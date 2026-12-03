@@ -165,51 +165,38 @@ class AgyProcessManager(private val context: Context) {
                 }
                 try { authProcess?.destroyForcibly() } catch (_: Exception) {}
 
-                val pb = ProcessBuilder(binaryFile.absolutePath)
+                val authLog = File(tmpDir, "agy-auth.log")
+                val pb = ProcessBuilder(binaryFile.absolutePath, "--log-file", authLog.absolutePath)
                 pb.directory(workspaceDir)
                 pb.redirectErrorStream(true)
                 buildEnv(pb)
                 pb.environment()["BROWSER"] = "echo"
+                pb.environment()["NO_COLOR"] = "1"
                 val p = pb.start()
                 authProcess = p
                 authWriter = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
 
-                val ansiRegex = Regex("\u001B\\[[;\\d]*[ -/]*[@-~]")
+                val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]")
                 val urlRegex = Regex("https://[^\\s\"'<>]+")
                 var openedUrl = false
 
                 BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8)).use { r ->
-                    val buf = CharArray(1024)
-                    val lineAcc = StringBuilder()
+                    val buf = CharArray(2048)
                     while (true) {
                         val n = r.read(buf)
                         if (n <= 0) break
-                        val chunk = ansiRegex.replace(String(buf, 0, n), "")
-                        lineAcc.append(chunk)
-
-                        // Emit complete lines to log and scan for OAuth URLs immediately
-                        var nl = lineAcc.indexOf('\n')
-                        while (nl >= 0) {
-                            val line = lineAcc.substring(0, nl).trim()
-                            lineAcc.delete(0, nl + 1)
+                        val clean = ansiRegex.replace(String(buf, 0, n), "")
+                            .replace("\r", "\n")
+                        for (rawLine in clean.split("\n")) {
+                            val line = rawLine.trim()
                             if (line.isNotBlank()) NodeLog.add("[auth] $line")
                             if (!openedUrl) {
                                 urlRegex.find(line)?.value?.let { url ->
                                     if (url.contains("google.com") || url.contains("oauth") || url.contains("auth")) {
                                         openedUrl = true
+                                        NodeLog.add("[auth] Opening login URL…")
                                         onUrl(url)
                                     }
-                                }
-                            }
-                            nl = lineAcc.indexOf('\n')
-                        }
-                        if (!openedUrl) {
-                            val partial = lineAcc.toString()
-                            urlRegex.find(partial)?.value?.let { url ->
-                                if (url.contains("accounts.google.com")) {
-                                    openedUrl = true
-                                    NodeLog.add("[auth] Opening login URL…")
-                                    onUrl(url)
                                 }
                             }
                         }
@@ -218,6 +205,10 @@ class AgyProcessManager(private val context: Context) {
                 val code = p.waitFor()
                 authProcess = null
                 authWriter = null
+                if (authLog.exists()) {
+                    val tail = authLog.readLines().takeLast(8)
+                    for (l in tail) NodeLog.add("[log] $l")
+                }
                 onDone(if (code == 0) "Auth session finished." else "Auth exited ($code).")
             } catch (e: Exception) {
                 onDone("Auth error: ${e.message}")
