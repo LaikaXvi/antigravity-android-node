@@ -148,13 +148,12 @@ class AgyProcessManager(private val context: Context) {
         return result
     }
 
-    private var authProcess: Process? = null
+    private var authPty: PtyProcess? = null
     private var authWriter: BufferedWriter? = null
 
     /**
-     * Launches `libagy.so` with NO arguments so it enters the Google Sign-In OAuth flow,
-     * opens the printed auth URL in Android's browser, and keeps the process alive so
-     * either the localhost OAuth callback or a pasted code completes sign-in.
+     * Launches `libagy.so` inside a real Android PTY (/dev/ptmx) with NO arguments so its
+     * interactive TUI renders the Google Sign-In OAuth URL and opens Chrome on the phone.
      */
     fun triggerAuthFlow(onUrl: (String) -> Unit, onDone: (String) -> Unit) {
         stderrExecutor.submit {
@@ -163,27 +162,39 @@ class AgyProcessManager(private val context: Context) {
                     onDone("libagy.so missing from APK")
                     return@submit
                 }
-                try { authProcess?.destroyForcibly() } catch (_: Exception) {}
+                try { authPty?.destroy() } catch (_: Exception) {}
+
+                val envMap = HashMap(System.getenv())
+                envMap["HOME"] = homeDir.absolutePath
+                envMap["XDG_CONFIG_HOME"] = File(homeDir, ".config").apply { mkdirs() }.absolutePath
+                envMap["XDG_CACHE_HOME"] = File(homeDir, ".cache").apply { mkdirs() }.absolutePath
+                envMap["XDG_DATA_HOME"] = File(homeDir, ".local/share").apply { mkdirs() }.absolutePath
+                envMap["TMPDIR"] = tmpDir.absolutePath
+                envMap["TERM"] = "xterm-256color"
+                envMap["BROWSER"] = "echo"
+                envMap["NO_COLOR"] = "1"
+                val envp = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
 
                 val authLog = File(tmpDir, "agy-auth.log")
-                val pb = ProcessBuilder(binaryFile.absolutePath, "--log-file", authLog.absolutePath)
-                pb.directory(workspaceDir)
-                pb.redirectErrorStream(true)
-                buildEnv(pb)
-                pb.environment()["BROWSER"] = "echo"
-                pb.environment()["NO_COLOR"] = "1"
-                val p = pb.start()
-                authProcess = p
-                authWriter = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
+                val argv = arrayOf(binaryFile.absolutePath, "--log-file", authLog.absolutePath)
+                val pty = PtyProcess.spawn(binaryFile.absolutePath, argv, envp, workspaceDir.absolutePath)
+                    ?: run {
+                        onDone("Failed to allocate PTY (/dev/ptmx).")
+                        return@submit
+                    }
 
-                val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]")
+                authPty = pty
+                authWriter = BufferedWriter(OutputStreamWriter(pty.outputStream, Charsets.UTF_8))
+                NodeLog.add("[auth] PTY started (pid=${pty.pid}).")
+
+                val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]|\u001B\\][^\u0007]*\u0007")
                 val urlRegex = Regex("https://[^\\s\"'<>]+")
                 var openedUrl = false
 
-                BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8)).use { r ->
+                BufferedReader(InputStreamReader(pty.inputStream, Charsets.UTF_8)).use { r ->
                     val buf = CharArray(2048)
                     while (true) {
-                        val n = r.read(buf)
+                        val n = try { r.read(buf) } catch (_: Exception) { -1 }
                         if (n <= 0) break
                         val clean = ansiRegex.replace(String(buf, 0, n), "")
                             .replace("\r", "\n")
@@ -202,13 +213,9 @@ class AgyProcessManager(private val context: Context) {
                         }
                     }
                 }
-                val code = p.waitFor()
-                authProcess = null
+                val code = pty.waitFor()
+                authPty = null
                 authWriter = null
-                if (authLog.exists()) {
-                    val tail = authLog.readLines().takeLast(8)
-                    for (l in tail) NodeLog.add("[log] $l")
-                }
                 onDone(if (code == 0) "Auth session finished." else "Auth exited ($code).")
             } catch (e: Exception) {
                 onDone("Auth error: ${e.message}")
@@ -221,10 +228,10 @@ class AgyProcessManager(private val context: Context) {
             try {
                 authWriter?.let { w ->
                     w.write(text)
-                    w.newLine()
+                    w.write("\r")
                     w.flush()
-                    NodeLog.add("[auth] Sent input to agy.")
-                } ?: NodeLog.add("[auth] No active auth process.")
+                    NodeLog.add("[auth] Sent input to PTY.")
+                } ?: NodeLog.add("[auth] No active auth PTY.")
             } catch (e: Exception) {
                 NodeLog.add("[auth] Send failed: ${e.message}")
             }
