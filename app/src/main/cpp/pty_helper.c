@@ -55,7 +55,7 @@ Java_com_laikaxvi_antigravitynode_PtyProcess_nativeSpawnPty(
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
     ws.ws_row = 30;
-    ws.ws_col = 100;
+    ws.ws_col = 4096;
     ioctl(master_fd, TIOCSWINSZ, &ws);
 
     const char *c_cmd = (*env)->GetStringUTFChars(env, cmdPath, NULL);

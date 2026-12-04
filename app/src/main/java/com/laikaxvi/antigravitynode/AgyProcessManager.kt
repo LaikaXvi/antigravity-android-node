@@ -188,28 +188,39 @@ class AgyProcessManager(private val context: Context) {
                 NodeLog.add("[auth] PTY started (pid=${pty.pid}).")
 
                 val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]|\u001B\\][^\u0007]*\u0007")
-                val urlRegex = Regex("https://[^\\s\"'<>]+")
+                val urlRegex = Regex("https://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+")
                 var openedUrl = false
 
                 BufferedReader(InputStreamReader(pty.inputStream, Charsets.UTF_8)).use { r ->
-                    val buf = CharArray(2048)
+                    val buf = CharArray(4096)
+                    val pending = StringBuilder()
                     while (true) {
                         val n = try { r.read(buf) } catch (_: Exception) { -1 }
                         if (n <= 0) break
                         val clean = ansiRegex.replace(String(buf, 0, n), "")
                             .replace("\r", "\n")
-                        for (rawLine in clean.split("\n")) {
-                            val line = rawLine.trim()
+                        pending.append(clean)
+
+                        var nl = pending.indexOf('\n')
+                        while (nl >= 0) {
+                            val line = pending.substring(0, nl).trim()
+                            pending.delete(0, nl + 1)
                             if (line.isNotBlank()) NodeLog.add("[auth] $line")
                             if (!openedUrl) {
                                 urlRegex.find(line)?.value?.let { url ->
-                                    if (url.contains("google.com") || url.contains("oauth") || url.contains("auth")) {
+                                    if (url.contains("accounts.google.com") && url.contains("client_id=")) {
                                         openedUrl = true
-                                        NodeLog.add("[auth] Opening login URL…")
+                                        NodeLog.add("[auth] Opening full OAuth URL (${url.length} chars)…")
                                         onUrl(url)
                                     }
                                 }
                             }
+                            nl = pending.indexOf('\n')
+                        }
+                        if (pending.isNotEmpty() && !pending.contains("https://")) {
+                            val partial = pending.toString().trim()
+                            if (partial.isNotBlank()) NodeLog.add("[auth] $partial")
+                            pending.setLength(0)
                         }
                     }
                 }
