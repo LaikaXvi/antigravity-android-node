@@ -353,12 +353,52 @@
         display: block;
       }
 
-      /* Tool cards & Shimmering status */
-      .tool-list { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; }
+      /* Tool groups & Shimmering status */
+      .tool-group {
+        border: 1px solid var(--border);
+        border-radius: 11px;
+        background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+        margin-bottom: 10px;
+        overflow: hidden;
+      }
+      .tool-group > summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 11px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--muted);
+        list-style: none;
+        user-select: none;
+      }
+      .tool-group > summary::-webkit-details-marker { display: none; }
+      .tg-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+      .tg-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 500; }
+      .tg-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+      .tg-badge {
+        font-size: 10.5px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: var(--surface-2);
+        color: var(--ok);
+      }
+      .tg-badge.running { color: var(--accent); }
+      .tg-chev { transition: transform 0.18s ease; opacity: 0.7; }
+      .tool-group[open] .tg-chev { transform: rotate(90deg); }
+      .tool-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        padding: 0 8px 8px;
+        border-top: 1px solid var(--border);
+        padding-top: 7px;
+      }
       .tool-card {
         border: 1px solid var(--border);
         border-radius: 8px;
-        background: var(--surface);
+        background: var(--bg);
         padding: 5px 9px;
         font-size: 11.5px;
       }
@@ -377,6 +417,7 @@
         background: var(--surface-2);
         color: var(--ok);
       }
+      .tool-state.running { color: var(--accent); }
       .tool-args {
         margin-top: 6px;
         padding-top: 6px;
@@ -1561,22 +1602,102 @@
             html += `<div class="code-wrap"><div class="code-bar"><span>${esc(lang)}</span><button class="code-copy" type="button">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
             continue;
           }
-          for (const block of p.trim().split(/\n{2,}/)) {
-            if (!block.trim()) continue;
-            const lines = block.split("\n");
-            const h = lines[0].trim().match(/^(#{1,3})\s+(.+)$/);
-            if (h && lines.length === 1) {
-              html += `<h${h[1].length}>${inlineMd(h[2])}</h${h[1].length}>`;
-            } else if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
-              html += `<ul>${lines.map((l) => `<li>${inlineMd(l.replace(/^\s*[-*]\s+/, ""))}</li>`).join("")}</ul>`;
-            } else if (lines.every((l) => l.trim().startsWith(">"))) {
-              html += `<blockquote>${lines.map((l) => inlineMd(l.trim().replace(/^>\s?/, ""))).join("<br>")}</blockquote>`;
-            } else {
-              html += `<p>${lines.map(inlineMd).join("<br>")}</p>`;
+          const lines = p.split("\n");
+          let i = 0;
+          while (i < lines.length) {
+            const line = lines[i];
+            const trimmed = line.trim();
+            if (!trimmed) { i++; continue; }
+
+            const h = trimmed.match(/^(#{1,4})\s+(.+)$/);
+            if (h) {
+              const lvl = Math.min(3, h[1].length);
+              html += `<h${lvl}>${inlineMd(h[2])}</h${lvl}>`;
+              i++;
+              continue;
             }
+            if (/^[-*_]{3,}$/.test(trimmed)) {
+              html += `<hr style="border:none;border-top:1px solid var(--border);margin:8px 0" />`;
+              i++;
+              continue;
+            }
+            if (/^\s*[-*•]\s+/.test(line)) {
+              const items = [];
+              while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+                items.push(`<li>${inlineMd(lines[i].replace(/^\s*[-*•]\s+/, ""))}</li>`);
+                i++;
+              }
+              html += `<ul>${items.join("")}</ul>`;
+              continue;
+            }
+            if (/^\s*\d+\.\s+/.test(line)) {
+              const items = [];
+              while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+                items.push(`<li>${inlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+                i++;
+              }
+              html += `<ol>${items.join("")}</ol>`;
+              continue;
+            }
+            if (trimmed.startsWith(">")) {
+              const qLines = [];
+              while (i < lines.length && lines[i].trim().startsWith(">")) {
+                qLines.push(inlineMd(lines[i].trim().replace(/^>\s?/, "")));
+                i++;
+              }
+              html += `<blockquote>${qLines.join("<br>")}</blockquote>`;
+              continue;
+            }
+            const pLines = [];
+            while (
+              i < lines.length &&
+              lines[i].trim() &&
+              !/^(#{1,4})\s+/.test(lines[i].trim()) &&
+              !/^\s*[-*•]\s+/.test(lines[i]) &&
+              !/^\s*\d+\.\s+/.test(lines[i]) &&
+              !lines[i].trim().startsWith(">")
+            ) {
+              pLines.push(inlineMd(lines[i]));
+              i++;
+            }
+            if (pLines.length) html += `<p>${pLines.join("<br>")}</p>`;
           }
         }
         return html || "<p></p>";
+      }
+
+      function summarizeToolGroup(tools) {
+        const running = tools.find((t) => t.status === "running");
+        if (running) {
+          return {
+            title: running.label || running.name || "Running tool…",
+            badge: `${tools.length} ${tools.length === 1 ? "step" : "steps"}`,
+            isRunning: true,
+          };
+        }
+        let cmds = 0, reads = 0, edits = 0, searches = 0, other = 0;
+        for (const t of tools) {
+          const n = String(t.name || t.label || "").toLowerCase();
+          if (n.includes("command")) cmds++;
+          else if (n.includes("read") || n.includes("view")) reads++;
+          else if (n.includes("edit") || n.includes("write")) edits++;
+          else if (n.includes("search") || n.includes("find") || n.includes("list")) searches++;
+          else other++;
+        }
+        const parts = [];
+        if (cmds) parts.push(`${cmds} ${cmds === 1 ? "command" : "commands"}`);
+        if (reads) parts.push(`${reads} ${reads === 1 ? "file read" : "files read"}`);
+        if (edits) parts.push(`${edits} ${edits === 1 ? "edit" : "edits"}`);
+        if (searches) parts.push(`${searches} ${searches === 1 ? "search" : "searches"}`);
+        if (other) parts.push(`${other} ${other === 1 ? "tool" : "tools"}`);
+        const title = tools.length === 1
+          ? (tools[0].label || tools[0].name || "Used 1 tool")
+          : (parts.length ? `Ran ${parts.join(", ")}` : `Used ${tools.length} tools`);
+        return {
+          title,
+          badge: `${tools.length} ${tools.length === 1 ? "step" : "steps"}`,
+          isRunning: false,
+        };
       }
 
       function renderChat() {
@@ -1609,9 +1730,16 @@
           } else {
             let toolsHtml = "";
             if (m.tools && m.tools.length) {
-              toolsHtml = `<div class="tool-list">${m.tools.map((t) =>
-                `<details class="tool-card"><summary><span>${esc(t.label || t.name)}</span><span class="tool-state">${esc(t.status || "done")}</span></summary><div class="tool-args">${esc(JSON.stringify(t.args || {}, null, 2))}</div></details>`
-              ).join("")}</div>`;
+              const summary = summarizeToolGroup(m.tools);
+              const dotOrIcon = summary.isRunning
+                ? `<span class="live-dot"></span>`
+                : `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--ok);flex:0 0 auto"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+              const cards = m.tools.map((t) => {
+                const stCls = t.status === "running" ? " running" : "";
+                const argsText = t.args && Object.keys(t.args).length ? JSON.stringify(t.args, null, 2) : "(no arguments)";
+                return `<details class="tool-card"><summary><span>${esc(t.label || t.name)}</span><span class="tool-state${stCls}">${esc(t.status || "done")}</span></summary><div class="tool-args">${esc(argsText)}</div></details>`;
+              }).join("");
+              toolsHtml = `<details class="tool-group"><summary><span class="tg-left">${dotOrIcon}<span class="tg-title">${esc(summary.title)}</span></span><span class="tg-right"><span class="tg-badge${summary.isRunning ? " running" : ""}">${esc(summary.badge)}</span><svg class="tg-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span></summary><div class="tool-list">${cards}</div></details>`;
             }
             const body = m.content === "…" ? "" : renderMd(m.content);
             const status = m.status
