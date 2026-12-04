@@ -288,10 +288,13 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
-    private fun ensureProcess(requestedModel: String?): Process {
+    private fun ensureProcess(requestedModel: String?, requestedConversationId: String? = null): Process {
         val target = requestedModel?.takeIf { it.isNotBlank() && it != "default" }
+        val wantCid = requestedConversationId?.takeIf { it.isNotBlank() }
         val current = proc
-        if (current != null && current.isAlive && activeModel == target) {
+        if (current != null && current.isAlive && activeModel == target &&
+            (wantCid == null || wantCid == conversationId)
+        ) {
             return current
         }
 
@@ -314,6 +317,10 @@ class AgyProcessManager(private val context: Context) {
         if (target != null) {
             cmd.add("--model")
             cmd.add(target)
+        }
+        if (wantCid != null) {
+            cmd.add("--conversation")
+            cmd.add(wantCid)
         }
 
         val pb = ProcessBuilder(cmd)
@@ -540,11 +547,12 @@ class AgyProcessManager(private val context: Context) {
     fun runTurn(
         prompt: String,
         model: String?,
+        requestedConversationId: String? = null,
         onEvent: (JSONObject) -> Unit
     ): JSONObject {
         synchronized(lock) {
             val beforeFp = configFingerprint()
-            ensureProcess(model)
+            ensureProcess(model, requestedConversationId)
             val w = writer ?: throw IllegalStateException("agy stdin unavailable")
             val r = reader ?: throw IllegalStateException("agy stdout unavailable")
 

@@ -52,8 +52,93 @@
         gap: 8px;
         font-weight: 600;
         font-size: 14.5px;
+        border: none;
+        background: transparent;
+        color: var(--text);
+        padding: 5px 8px 5px 4px;
+        border-radius: 8px;
+        min-width: 0;
+        max-width: 58%;
       }
-      .brand-icon { color: var(--accent); display: inline-flex; }
+      .brand:active { background: var(--surface-2); }
+      .brand-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .brand-icon { color: var(--accent); display: inline-flex; flex: 0 0 auto; }
+
+      /* Left-side Conversations Drawer */
+      #drawerBackdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 80;
+        background: rgba(0, 0, 0, 0.55);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s ease;
+      }
+      #drawerBackdrop.open { opacity: 1; pointer-events: auto; }
+      #convDrawer {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: 280px;
+        max-width: 82vw;
+        z-index: 90;
+        background: var(--surface);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        transform: translateX(-100%);
+        visibility: hidden;
+        transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.22s;
+      }
+      #convDrawer.open { transform: translateX(0); visibility: visible; }
+      .drawer-head {
+        flex: 0 0 50px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 12px 0 14px;
+        border-bottom: 1px solid var(--border);
+      }
+      .drawer-head span { font-weight: 600; font-size: 14px; }
+      #convList {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .conv-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 10px;
+        border-radius: 9px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--text);
+        text-align: left;
+      }
+      .conv-item.active {
+        background: var(--surface-2);
+        border-color: var(--border-strong);
+      }
+      .conv-meta { min-width: 0; flex: 1 1 auto; }
+      .conv-title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .conv-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+      .conv-del {
+        flex: 0 0 auto;
+        width: 24px;
+        height: 24px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 15px;
+      }
+      .conv-del:active { background: rgba(242, 139, 130, 0.16); color: var(--danger); }
       .top-actions { display: flex; align-items: center; gap: 6px; }
       .icon-btn {
         width: 32px;
@@ -503,15 +588,15 @@
   </head>
   <body>
     <header class="topbar">
-      <div class="brand">
+      <button class="brand" id="openDrawerBtn" aria-label="Conversations">
         <span class="brand-icon">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="5 17 12 5 19 17"></polyline>
             <circle cx="12" cy="15.5" r="1.4" fill="currentColor" stroke="none"></circle>
           </svg>
         </span>
-        <span>Antigravity</span>
-      </div>
+        <span class="brand-title" id="topConvTitle">Antigravity</span>
+      </button>
       <div class="top-actions">
         <button class="icon-btn" id="newChatBtn" title="New chat" aria-label="New chat">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -542,6 +627,16 @@
         </div>
       </div>
     </footer>
+
+    <!-- Left-side Conversations Drawer -->
+    <div id="drawerBackdrop"></div>
+    <aside id="convDrawer" aria-hidden="true">
+      <div class="drawer-head">
+        <span>Conversations</span>
+        <button class="btn btn-primary" style="flex:0 0 auto;padding:5px 10px;font-size:12px" id="drawerNewBtn">+ New</button>
+      </div>
+      <div id="convList"></div>
+    </aside>
 
     <!-- Slide-up Setup & Control Sheet -->
     <section id="setupSheet" aria-hidden="true">
@@ -664,13 +759,141 @@
     </div>
 
     <script>
+      const CHATS_KEY = "agNodeChats_v1";
+      const ACTIVE_CHAT_KEY = "agNodeActiveChat_v1";
+
       let localPort = 8766;
       let localToken = "";
       let targetMode = "local";
       let remoteEndpoint = "";
       let remoteToken = "";
+      let conversations = [];
+      let activeChatId = null;
       let messages = [];
+      let activeConversationId = null;
       let abortCtrl = null;
+
+      function loadPersistedChats() {
+        try {
+          const raw = localStorage.getItem(CHATS_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) conversations = parsed;
+          }
+          activeChatId = localStorage.getItem(ACTIVE_CHAT_KEY) || null;
+        } catch {}
+        const found = conversations.find((c) => c.id === activeChatId) || conversations[0];
+        if (found) {
+          activeChatId = found.id;
+          messages = Array.isArray(found.messages) ? found.messages : [];
+          activeConversationId = found.conversationId || null;
+        }
+      }
+
+      function savePersistedChats() {
+        if (messages.length > 0) {
+          const firstUser = messages.find((m) => m.role === "user")?.content || "New Conversation";
+          const title = firstUser.replace(/\s+/g, " ").trim().slice(0, 42) || "New Conversation";
+          let existing = conversations.find((c) => c.id === activeChatId);
+          if (!existing) {
+            activeChatId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            existing = { id: activeChatId, title, messages: [], conversationId: activeConversationId, updatedAt: Date.now() };
+            conversations.unshift(existing);
+          }
+          existing.title = title;
+          existing.messages = messages.slice(-60);
+          existing.conversationId = activeConversationId;
+          existing.updatedAt = Date.now();
+          conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          conversations = conversations.slice(0, 40);
+        }
+        try {
+          localStorage.setItem(CHATS_KEY, JSON.stringify(conversations));
+          if (activeChatId) localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
+          else localStorage.removeItem(ACTIVE_CHAT_KEY);
+        } catch {}
+        renderDrawer();
+      }
+
+      function toggleDrawer(open) {
+        const drawer = document.getElementById("convDrawer");
+        const back = document.getElementById("drawerBackdrop");
+        const show = typeof open === "boolean" ? open : !drawer.classList.contains("open");
+        drawer.classList.toggle("open", show);
+        back.classList.toggle("open", show);
+        drawer.setAttribute("aria-hidden", String(!show));
+        if (show) renderDrawer();
+      }
+
+      function renderDrawer() {
+        const listEl = document.getElementById("convList");
+        const topTitle = document.getElementById("topConvTitle");
+        const active = conversations.find((c) => c.id === activeChatId);
+        topTitle.textContent = active?.title || "Antigravity";
+
+        if (!conversations.length) {
+          listEl.innerHTML = `<div style="padding:14px;color:var(--muted);font-size:12.5px">No saved conversations yet.</div>`;
+          return;
+        }
+        listEl.innerHTML = conversations.map((c) => {
+          const isCur = c.id === activeChatId;
+          const count = Array.isArray(c.messages) ? c.messages.length : 0;
+          const dt = c.updatedAt ? new Date(c.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+          return `<div class="conv-item${isCur ? " active" : ""}" data-chat-id="${esc(c.id)}">
+            <div class="conv-meta">
+              <div class="conv-title">${esc(c.title || "Untitled")}</div>
+              <div class="conv-sub">${count} msgs${dt ? " · " + esc(dt) : ""}</div>
+            </div>
+            <button class="conv-del" data-del-id="${esc(c.id)}" aria-label="Delete">&times;</button>
+          </div>`;
+        }).join("");
+      }
+
+      function startNewConversation() {
+        if (abortCtrl) abortCtrl.abort();
+        savePersistedChats();
+        activeChatId = null;
+        activeConversationId = null;
+        messages = [];
+        try { localStorage.removeItem(ACTIVE_CHAT_KEY); } catch {}
+        renderChat();
+        renderDrawer();
+        toggleDrawer(false);
+        fetch(`${activeBaseUrl()}/reset`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${activeToken()}` },
+        }).catch(() => {});
+      }
+
+      function openConversation(chatId) {
+        if (abortCtrl) abortCtrl.abort();
+        savePersistedChats();
+        const found = conversations.find((c) => c.id === chatId);
+        if (!found) return;
+        activeChatId = found.id;
+        messages = Array.isArray(found.messages) ? found.messages.map((m) => ({ ...m })) : [];
+        activeConversationId = found.conversationId || null;
+        try { localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId); } catch {}
+        renderChat();
+        renderDrawer();
+        toggleDrawer(false);
+      }
+
+      function deleteConversation(chatId) {
+        conversations = conversations.filter((c) => c.id !== chatId);
+        if (activeChatId === chatId) {
+          activeChatId = null;
+          activeConversationId = null;
+          messages = [];
+          renderChat();
+        }
+        try {
+          localStorage.setItem(CHATS_KEY, JSON.stringify(conversations));
+          if (activeChatId) localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
+          else localStorage.removeItem(ACTIVE_CHAT_KEY);
+        } catch {}
+        renderDrawer();
+      }
 
       function activeChatUrl() {
         if (targetMode === "remote" && remoteEndpoint) return remoteEndpoint;
@@ -809,6 +1032,7 @@
             },
             body: JSON.stringify({
               model: modelSelect.value === "default" ? undefined : modelSelect.value,
+              conversationId: activeConversationId || undefined,
               messages: messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
             }),
             signal: abortCtrl.signal,
@@ -840,6 +1064,7 @@
                   aMsg.content += ev.delta;
                 }
                 if (ev.reply) finalReply = ev.reply;
+                if (ev.conversationId) activeConversationId = ev.conversationId;
                 renderChat();
               } catch {}
             }
@@ -857,6 +1082,7 @@
           abortCtrl = null;
           chatSendBtn.classList.remove("stop");
           renderChat();
+          savePersistedChats();
         }
       }
 
@@ -978,15 +1204,21 @@
         };
       });
 
-      document.getElementById("newChatBtn").onclick = () => {
-        if (abortCtrl) abortCtrl.abort();
-        messages = [];
-        renderChat();
-        fetch(`${activeBaseUrl()}/reset`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${activeToken()}` },
-        }).catch(() => {});
-      };
+      document.getElementById("openDrawerBtn").onclick = () => toggleDrawer();
+      document.getElementById("drawerBackdrop").onclick = () => toggleDrawer(false);
+      document.getElementById("drawerNewBtn").onclick = startNewConversation;
+      document.getElementById("convList").addEventListener("click", (e) => {
+        const del = e.target.closest(".conv-del");
+        if (del) {
+          e.stopPropagation();
+          deleteConversation(del.dataset.delId);
+          return;
+        }
+        const item = e.target.closest(".conv-item");
+        if (item) openConversation(item.dataset.chatId);
+      });
+
+      document.getElementById("newChatBtn").onclick = startNewConversation;
 
       chatSendBtn.onclick = () => { if (abortCtrl) abortCtrl.abort(); else sendChat(); };
       chatInput.addEventListener("input", () => {
@@ -1050,7 +1282,9 @@
         if (a && a.href) { e.preventDefault(); window.AndroidNode?.openUrl(a.href); }
       });
 
+      loadPersistedChats();
       renderChat();
+      renderDrawer();
     </script>
   </body>
 </html>

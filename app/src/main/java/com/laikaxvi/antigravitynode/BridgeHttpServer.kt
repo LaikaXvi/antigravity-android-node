@@ -309,20 +309,24 @@ class BridgeHttpServer(
             lastUser
         }
         val model = body.optString("model").takeIf { it.isNotBlank() }
+        val reqCid = body.optString("conversationId").takeIf { it.isNotBlank() }
         val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
 
         if (wantsSse) {
             writeSseHeaders(out)
-            val result = agy.runTurn(prompt, model) { ev ->
+            val result = agy.runTurn(prompt, model, reqCid) { ev ->
                 val chunk = "data: ${ev}\n\n"
                 out.write(chunk.toByteArray(Charsets.UTF_8))
                 out.flush()
             }
-            val doneChunk = "data: ${JSONObject().put("reply", result.optString("reply"))}\n\ndata: [DONE]\n\n"
+            val doneObj = JSONObject()
+                .put("reply", result.optString("reply"))
+                .put("conversationId", result.optString("conversationId"))
+            val doneChunk = "data: ${doneObj}\n\ndata: [DONE]\n\n"
             out.write(doneChunk.toByteArray(Charsets.UTF_8))
             out.flush()
         } else {
-            val result = agy.runTurn(prompt, model) {}
+            val result = agy.runTurn(prompt, model, reqCid) {}
             writeJson(out, 200, result)
         }
     }
