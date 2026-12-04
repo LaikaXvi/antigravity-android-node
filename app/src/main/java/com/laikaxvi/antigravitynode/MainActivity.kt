@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -22,6 +23,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -43,6 +45,58 @@ class MainActivity : AppCompatActivity() {
     private val consoleExec = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var webReady = false
+
+    private val qrImagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) decodeQrFromUri(uri)
+    }
+
+    private fun decodeQrFromUri(uri: Uri) {
+        consoleExec.submit {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                var sample = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDim / sample > 1600) sample *= 2
+
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                    ?: throw IllegalStateException("Could not decode image")
+                val decoded = try {
+                    PairingHelper.decodeQrBitmap(bmp)
+                } finally {
+                    bmp.recycle()
+                }
+
+                if (decoded.isNullOrBlank()) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "No QR code found in image", Toast.LENGTH_LONG).show()
+                    }
+                    return@submit
+                }
+                applyPairedCode(decoded)
+            } catch (e: Exception) {
+                NodeLog.add("QR image import failed: ${e.message}")
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "QR import failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun applyPairedCode(raw: String) {
+        val parsed = PairingHelper.parsePairingString(raw)
+        runOnUiThread {
+            if (parsed == null) {
+                Toast.makeText(this@MainActivity, "Invalid pairing QR or code", Toast.LENGTH_SHORT).show()
+                return@runOnUiThread
+            }
+            NodeForegroundService.saveRemoteNode(this@MainActivity, parsed.first, parsed.second)
+            NodeLog.add("Paired to remote node: ${parsed.first}")
+            Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
+            pushNativeState()
+        }
+    }
 
     private val consoleListener: (AgyConsoleHandler.Line) -> Unit = { line ->
         runOnUiThread {
@@ -472,18 +526,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun pairFromCode(raw: String) {
-            val parsed = PairingHelper.parsePairingString(raw)
+        fun uploadNodeQr() {
             runOnUiThread {
-                if (parsed == null) {
-                    Toast.makeText(this@MainActivity, "Invalid pairing QR or code", Toast.LENGTH_SHORT).show()
-                    return@runOnUiThread
+                try {
+                    qrImagePicker.launch("image/*")
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
-                NodeForegroundService.saveRemoteNode(this@MainActivity, parsed.first, parsed.second)
-                NodeLog.add("Paired to remote node: ${parsed.first}")
-                Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
-                pushNativeState()
             }
+        }
+
+        @JavascriptInterface
+        fun pairFromCode(raw: String) {
+            applyPairedCode(raw)
         }
 
         @JavascriptInterface

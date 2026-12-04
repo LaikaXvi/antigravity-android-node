@@ -4,7 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Base64
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.qrcode.QRCodeWriter
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -97,5 +103,30 @@ object PairingHelper {
         val bytes = generateQrPngBytes(content, sizePx, margin = 2)
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         return "data:image/png;base64,$b64"
+    }
+
+    fun decodeQrBitmap(bmp: Bitmap): String? {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return null
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        val source = RGBLuminanceSource(w, h, pixels)
+        val hints = mapOf(DecodeHintType.TRY_HARDER to true)
+        val reader = QRCodeReader()
+
+        val candidates = listOf(
+            BinaryBitmap(HybridBinarizer(source)),
+            BinaryBitmap(GlobalHistogramBinarizer(source)),
+            BinaryBitmap(HybridBinarizer(source.invert()))
+        )
+        for (bin in candidates) {
+            try {
+                reader.reset()
+                val text = reader.decode(bin, hints).text
+                if (!text.isNullOrBlank()) return text
+            } catch (_: Exception) {}
+        }
+        return null
     }
 }
