@@ -766,16 +766,101 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
+    private fun extractToolPath(args: JSONObject?): String {
+        if (args == null) return ""
+        return args.optString("AbsolutePath").ifBlank { null }
+            ?: args.optString("Path").ifBlank { null }
+            ?: args.optString("TargetFile").ifBlank { null }
+            ?: args.optString("DirectoryPath").ifBlank { null }
+            ?: args.optString("path").ifBlank { null }
+            ?: args.optString("file_path").ifBlank { null }
+            ?: ""
+    }
+
+    private fun toWorkspaceRelPath(rawPath: String): String {
+        if (rawPath.isBlank()) return ""
+        val norm = rawPath.replace('\\', '/')
+        val ws = workspaceDir.absolutePath.replace('\\', '/').trimEnd('/') + "/"
+        return if (norm.startsWith(ws)) norm.removePrefix(ws) else norm.trimStart('/')
+    }
+
+    private fun computeLineDiff(oldText: String, newText: String): Triple<Int, Int, String> {
+        val oldLines = if (oldText.isEmpty()) emptyList() else oldText.replace("\r\n", "\n").split("\n")
+        val newLines = if (newText.isEmpty()) emptyList() else newText.replace("\r\n", "\n").split("\n")
+        var pre = 0
+        while (pre < oldLines.size && pre < newLines.size && oldLines[pre] == newLines[pre]) pre++
+        var suf = 0
+        while (suf < oldLines.size - pre && suf < newLines.size - pre &&
+            oldLines[oldLines.size - 1 - suf] == newLines[newLines.size - 1 - suf]
+        ) suf++
+        val remSlice = oldLines.subList(pre, oldLines.size - suf)
+        val addSlice = newLines.subList(pre, newLines.size - suf)
+        val sb = StringBuilder()
+        if (pre > 0) sb.append("  ").append(oldLines[pre - 1]).append('\n')
+        for (l in remSlice) sb.append("- ").append(l).append('\n')
+        for (l in addSlice) sb.append("+ ").append(l).append('\n')
+        if (suf > 0) sb.append("  ").append(oldLines[oldLines.size - suf]).append('\n')
+        return Triple(addSlice.size, remSlice.size, sb.toString().trimEnd().take(6000))
+    }
+
+    private fun extractEditMeta(name: String, args: JSONObject): JSONObject? {
+        val n = name.lowercase()
+        val rawPath = extractToolPath(args)
+        if (rawPath.isBlank()) return null
+        val isWrite = n == "write_file" || n == "write_to_file"
+        val isEdit = n == "edit_file" || n == "replace_file_content" || n == "multi_replace_file_content"
+        if (!isWrite && !isEdit) return null
+
+        var added = 0
+        var removed = 0
+        val diffSb = StringBuilder()
+        when {
+            isWrite -> {
+                val content = args.optString("Content").ifEmpty { args.optString("CodeContent") }
+                val (a, r, d) = computeLineDiff("", content)
+                added = a
+                removed = r
+                diffSb.append(d)
+            }
+            n == "multi_replace_file_content" -> {
+                val chunks = args.optJSONArray("ReplacementChunks")
+                if (chunks != null) {
+                    for (i in 0 until chunks.length()) {
+                        val c = chunks.optJSONObject(i) ?: continue
+                        val (a, r, d) = computeLineDiff(c.optString("TargetContent"), c.optString("ReplacementContent"))
+                        added += a
+                        removed += r
+                        if (d.isNotEmpty()) {
+                            if (diffSb.isNotEmpty()) diffSb.append("\n@@\n")
+                            diffSb.append(d)
+                        }
+                    }
+                }
+            }
+            else -> {
+                val oldTxt = args.optString("Target").ifEmpty { args.optString("TargetContent") }
+                val newTxt = args.optString("Replacement").ifEmpty { args.optString("ReplacementContent") }
+                val (a, r, d) = computeLineDiff(oldTxt, newTxt)
+                added = a
+                removed = r
+                diffSb.append(d)
+            }
+        }
+        return JSONObject().apply {
+            put("isEdit", true)
+            put("filePath", rawPath)
+            put("relPath", toWorkspaceRelPath(rawPath))
+            put("added", added)
+            put("removed", removed)
+            put("diff", diffSb.toString().take(6000))
+        }
+    }
+
     fun formatAction(name: String, args: JSONObject?): String {
         val customAction = args?.optString("toolAction")?.trim()?.ifBlank { null }
         if (customAction != null) return if (customAction.endsWith("…") || customAction.endsWith("...")) customAction else "$customAction…"
         val n = name.lowercase()
-        val rawPath = args?.optString("AbsolutePath")?.ifBlank { null }
-            ?: args?.optString("Path")?.ifBlank { null }
-            ?: args?.optString("TargetFile")?.ifBlank { null }
-            ?: args?.optString("DirectoryPath")?.ifBlank { null }
-            ?: args?.optString("path")?.ifBlank { null }
-            ?: ""
+        val rawPath = extractToolPath(args)
         val base = rawPath.substringAfterLast('/').substringAfterLast('\\')
         return when (n) {
             "view_file", "read_file", "read_resource" -> if (base.isNotEmpty()) "Reading $base…" else "Reading file…"
@@ -1026,12 +1111,24 @@ class AgyProcessManager(private val context: Context) {
                                         }
                                         "DONE" -> {
                                             val tOut = (tinfo?.optString("output") ?: "").take(2000)
+                                            val editMeta = extractEditMeta(tname, targs)
                                             val toolObj = JSONObject().apply {
                                                 put("name", tname)
                                                 put("label", label)
                                                 put("args", targs)
                                                 put("output", tOut)
                                                 put("status", "done")
+                                                val fp = extractToolPath(targs)
+                                                if (fp.isNotEmpty()) {
+                                                    put("filePath", fp)
+                                                    put("relPath", toWorkspaceRelPath(fp))
+                                                }
+                                                if (editMeta != null) {
+                                                    put("isEdit", true)
+                                                    put("added", editMeta.optInt("added"))
+                                                    put("removed", editMeta.optInt("removed"))
+                                                    put("diff", editMeta.optString("diff"))
+                                                }
                                             }
                                             toolsArr.put(toolObj)
                                             safeEmit(JSONObject().put("tool", toolObj))

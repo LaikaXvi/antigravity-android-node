@@ -991,6 +991,177 @@
         border: 1px solid rgba(255, 255, 255, 0.22);
       }
 
+      /* Antigravity IDE Parity: Filetype pills, Diff stats, Files Edited card & Review modal */
+      .ft-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px 1px 4px;
+        border-radius: 6px;
+        background: color-mix(in srgb, var(--ft-color, var(--accent)) 13%, var(--surface-2));
+        border: 1px solid color-mix(in srgb, var(--ft-color, var(--accent)) 28%, transparent);
+        color: var(--ft-color, var(--accent));
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11.5px;
+        font-weight: 600;
+        vertical-align: baseline;
+        text-decoration: none;
+        line-height: 1.35;
+      }
+      .ft-glyph {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 16px;
+        height: 15px;
+        padding: 0 3px;
+        border-radius: 4px;
+        background: color-mix(in srgb, var(--ft-color, var(--accent)) 22%, transparent);
+        color: var(--ft-color, var(--accent));
+        font-size: 9px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        flex: 0 0 auto;
+      }
+      .diff-stat {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 700;
+        flex: 0 0 auto;
+      }
+      .diff-add { color: #4ade80; }
+      .diff-del { color: #f87171; }
+      .edits-card {
+        margin-top: 10px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: color-mix(in srgb, var(--surface-2) 60%, var(--bg));
+        overflow: hidden;
+      }
+      .edits-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 11px;
+        border-bottom: 1px solid var(--border);
+      }
+      .edits-head-left { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; }
+      .review-btn {
+        padding: 4px 11px;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+        background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+        color: var(--accent);
+        font-size: 11.5px;
+        font-weight: 700;
+      }
+      .review-btn:active { background: var(--accent); color: var(--accent-fg); }
+      .edits-list { display: flex; flex-direction: column; }
+      .edit-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 11px;
+        border: none;
+        border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+        background: transparent;
+        color: var(--text);
+        text-align: left;
+        width: 100%;
+      }
+      .edit-row:first-child { border-top: none; }
+      .edit-row:active { background: var(--surface-2); }
+      .edit-row-name { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+      .edit-row-path {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* File Review Modal */
+      #reviewModal {
+        position: fixed;
+        inset: 0;
+        z-index: 160;
+        background: var(--bg);
+        display: flex;
+        flex-direction: column;
+        transform: translateY(100%);
+        transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      #reviewModal.open { transform: translateY(0); }
+      .review-tabs {
+        flex: 0 0 auto;
+        display: flex;
+        gap: 6px;
+        padding: 8px 12px;
+        overflow-x: auto;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+      .review-tab {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .review-tab.active {
+        border-color: var(--accent);
+        color: var(--text);
+        background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+      }
+      .review-bar {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 12px;
+        background: var(--bg);
+        border-bottom: 1px solid var(--border);
+      }
+      .review-path {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11.5px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #reviewBody {
+        flex: 1 1 auto;
+        overflow: auto;
+        padding: 10px 0;
+        background: var(--code-bg);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .diff-line {
+        padding: 1px 12px;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+      .diff-line.add { background: rgba(74, 222, 128, 0.14); color: #86efac; }
+      .diff-line.del { background: rgba(248, 113, 113, 0.14); color: #fca5a5; }
+      .diff-line.hunk { background: rgba(138, 180, 248, 0.12); color: var(--accent); font-weight: 700; }
+      .diff-line.ctx { color: var(--muted); }
+
       /* Lightbox */
       #lightbox {
         position: fixed;
@@ -1369,6 +1540,25 @@
     <div id="lightbox" onclick="this.classList.remove('open')">
       <img id="lightboxImg" alt="Preview" />
     </div>
+
+    <!-- Antigravity IDE File Review Modal -->
+    <section id="reviewModal" aria-hidden="true">
+      <div class="sheet-header">
+        <div class="sheet-head-left">
+          <span class="sheet-title" id="reviewTitle">Review Changes</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn" style="flex:0 0 auto;padding:5px 10px;font-size:12px" id="reviewModeBtn">Full File</button>
+          <button class="btn" style="flex:0 0 auto;padding:5px 12px;font-size:12px" id="closeReviewBtn">Done</button>
+        </div>
+      </div>
+      <div class="review-tabs" id="reviewTabs"></div>
+      <div class="review-bar">
+        <span class="review-path" id="reviewPath"></span>
+        <span class="diff-stat" id="reviewDiffStat"></span>
+      </div>
+      <div id="reviewBody"></div>
+    </section>
 
     <script>
       const CHATS_KEY = "agNodeChats_v1";
@@ -1751,10 +1941,142 @@
         return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
       }
 
+      const FILE_TYPE_MAP = {
+        py:   { glyph: "Py",  color: "#4da3ff" },
+        js:   { glyph: "JS",  color: "#f7df1e" },
+        mjs:  { glyph: "JS",  color: "#f7df1e" },
+        cjs:  { glyph: "JS",  color: "#f7df1e" },
+        ts:   { glyph: "TS",  color: "#3b9eff" },
+        tsx:  { glyph: "TSX", color: "#38bdf8" },
+        jsx:  { glyph: "JSX", color: "#61dafb" },
+        kt:   { glyph: "Kt",  color: "#b48eff" },
+        kts:  { glyph: "Kt",  color: "#b48eff" },
+        java: { glyph: "Jv",  color: "#f59e0b" },
+        html: { glyph: "<>",  color: "#fb7185" },
+        htm:  { glyph: "<>",  color: "#fb7185" },
+        css:  { glyph: "#",   color: "#38bdf8" },
+        scss: { glyph: "#",   color: "#f472b6" },
+        json: { glyph: "{}",  color: "#fbbf24" },
+        md:   { glyph: "M↓",  color: "#60a5fa" },
+        sh:   { glyph: ">_",  color: "#4ade80" },
+        bash: { glyph: ">_",  color: "#4ade80" },
+        ps1:  { glyph: "PS",  color: "#60a5fa" },
+        xml:  { glyph: "</>", color: "#fb923c" },
+        yml:  { glyph: "⚙",   color: "#e879f9" },
+        yaml: { glyph: "⚙",   color: "#e879f9" },
+        toml: { glyph: "⚙",   color: "#c084fc" },
+        c:    { glyph: "C",   color: "#60a5fa" },
+        cpp:  { glyph: "C+",  color: "#60a5fa" },
+        h:    { glyph: "H",   color: "#a78bfa" },
+        go:   { glyph: "Go",  color: "#22d3ee" },
+        rs:   { glyph: "Rs",  color: "#fb923c" },
+        sql:  { glyph: "DB",  color: "#34d399" },
+        png:  { glyph: "IMG", color: "#f472b6" },
+        jpg:  { glyph: "IMG", color: "#f472b6" },
+        jpeg: { glyph: "IMG", color: "#f472b6" },
+        webp: { glyph: "IMG", color: "#f472b6" },
+        svg:  { glyph: "SVG", color: "#fbbf24" },
+        txt:  { glyph: "TXT", color: "#94a3b8" },
+        log:  { glyph: "LOG", color: "#94a3b8" },
+      };
+
+      function fileTypeMeta(name) {
+        const base = String(name || "").split(/[\\/]/).pop() || "";
+        const ext = base.includes(".") ? base.split(".").pop().toLowerCase() : "";
+        return FILE_TYPE_MAP[ext] || { glyph: "📄", color: "#93c5fd" };
+      }
+
+      function looksLikeFile(str) {
+        const s = String(str || "").trim();
+        if (!s || s.length > 140 || /\s/.test(s) || /^https?:\/\//i.test(s)) return false;
+        const base = s.split(/[\\/]/).pop() || "";
+        if (!base.includes(".")) return false;
+        const ext = base.split(".").pop().toLowerCase();
+        return Boolean(FILE_TYPE_MAP[ext]);
+      }
+
+      function renderFilePill(pathOrName, labelOverride) {
+        const base = labelOverride || String(pathOrName || "").split(/[\\/]/).pop() || pathOrName;
+        const meta = fileTypeMeta(base);
+        return `<span class="ft-pill" style="--ft-color:${meta.color}" data-open-file="${esc(pathOrName)}"><span class="ft-glyph">${esc(meta.glyph)}</span><span>${esc(base)}</span></span>`;
+      }
+
+      function computeClientDiff(oldText, newText) {
+        const o = oldText ? String(oldText).replace(/\r\n/g, "\n").split("\n") : [];
+        const n = newText ? String(newText).replace(/\r\n/g, "\n").split("\n") : [];
+        let pre = 0;
+        while (pre < o.length && pre < n.length && o[pre] === n[pre]) pre++;
+        let suf = 0;
+        while (suf < o.length - pre && suf < n.length - pre && o[o.length - 1 - suf] === n[n.length - 1 - suf]) suf++;
+        const rem = o.slice(pre, o.length - suf);
+        const add = n.slice(pre, n.length - suf);
+        const lines = [];
+        if (pre > 0) lines.push("  " + o[pre - 1]);
+        rem.forEach((l) => lines.push("- " + l));
+        add.forEach((l) => lines.push("+ " + l));
+        if (suf > 0) lines.push("  " + o[o.length - suf]);
+        return { added: add.length, removed: rem.length, diff: lines.join("\n") };
+      }
+
+      function normalizeToolEdit(t) {
+        const n = String(t.name || "").toLowerCase();
+        const args = t.args || {};
+        const rawPath = t.filePath || args.AbsolutePath || args.Path || args.TargetFile || args.path || "";
+        const relPath = t.relPath || rawPath.split(/[\\/]/).pop() || "";
+        const isEditTool = t.isEdit || ["write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"].includes(n);
+        if (!isEditTool || !rawPath) return null;
+        if (typeof t.added === "number" || typeof t.removed === "number") {
+          return { filePath: rawPath, relPath, added: t.added || 0, removed: t.removed || 0, diff: t.diff || "" };
+        }
+        if (n === "write_file" || n === "write_to_file") {
+          const d = computeClientDiff("", args.Content || args.CodeContent || "");
+          return { filePath: rawPath, relPath, ...d };
+        }
+        if (n === "multi_replace_file_content" && Array.isArray(args.ReplacementChunks)) {
+          let added = 0, removed = 0, chunks = [];
+          for (const c of args.ReplacementChunks) {
+            const d = computeClientDiff(c.TargetContent || "", c.ReplacementContent || "");
+            added += d.added; removed += d.removed;
+            if (d.diff) chunks.push(d.diff);
+          }
+          return { filePath: rawPath, relPath, added, removed, diff: chunks.join("\n@@\n") };
+        }
+        const d = computeClientDiff(args.Target || args.TargetContent || "", args.Replacement || args.ReplacementContent || "");
+        return { filePath: rawPath, relPath, ...d };
+      }
+
+      function collectEditedFiles(tools) {
+        const map = new Map();
+        for (const t of tools || []) {
+          const ed = normalizeToolEdit(t);
+          if (!ed) continue;
+          const prev = map.get(ed.filePath);
+          if (prev) {
+            prev.added += ed.added;
+            prev.removed += ed.removed;
+            if (ed.diff) prev.diff = prev.diff ? prev.diff + "\n@@\n" + ed.diff : ed.diff;
+          } else {
+            map.set(ed.filePath, { ...ed });
+          }
+        }
+        return Array.from(map.values());
+      }
+
+      const messageEditsRegistry = new Map();
+
       function inlineMd(line) {
         const spans = [];
-        let out = esc(line).replace(/`([^`]+)`/g, (_, c) => {
-          spans.push(`<code>${c}</code>`);
+        let raw = String(line || "").replace(/\[([^\]]+)\]\(file:\/\/\/([^)\s]+)\)/g, (_, lbl, fp) => {
+          const decoded = decodeURIComponent(fp).replace(/#L\d+(?:-L?\d+)?$/, "");
+          spans.push(renderFilePill(decoded, lbl));
+          return `\u0000C${spans.length - 1}\u0000`;
+        });
+        let out = esc(raw).replace(/`([^`]+)`/g, (_, c) => {
+          if (looksLikeFile(c)) {
+            spans.push(renderFilePill(c));
+          } else {
+            spans.push(`<code>${c}</code>`);
+          }
           return `\u0000C${spans.length - 1}\u0000`;
         });
         out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
@@ -1989,6 +2311,14 @@
           const isErr = t.status === "error" || t.status === "denied";
           const mark = isRunning ? "•" : (isErr ? "✕" : "✓");
           const labelCls = isRunning ? "work-step-label work-shimmer" : "work-step-label";
+          const ed = normalizeToolEdit(t);
+          const fp = t.filePath || (t.args && (t.args.AbsolutePath || t.args.Path || t.args.TargetFile || t.args.path)) || "";
+          const labelContent = fp && looksLikeFile(fp)
+            ? `${esc(label.split(" ")[0])} ${renderFilePill(fp)}`
+            : esc(label);
+          const diffSpan = ed
+            ? `<span class="diff-stat"><span class="diff-add">+${ed.added}</span><span class="diff-del">-${ed.removed}</span></span>`
+            : "";
           const stepDur = isRunning && t.startedAt
             ? `<span class="work-step-dur" data-work-start="${t.startedAt}">${esc(formatElapsed(Date.now() - t.startedAt))}</span>`
             : (typeof t.durationMs === "number"
@@ -1997,7 +2327,7 @@
           const hasArgs = t.args && Object.keys(t.args).length > 0;
           const hasOut = Boolean(t.output || t.result);
           if (!hasArgs && !hasOut) {
-            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span>${stepDur}</div></div>`;
+            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${labelContent}</span>${diffSpan}${stepDur}</div></div>`;
           }
           const detailParts = [];
           if (hasArgs) detailParts.push(JSON.stringify(t.args, null, 2));
@@ -2005,7 +2335,7 @@
             const outVal = t.output || t.result;
             detailParts.push(typeof outVal === "string" ? outVal : JSON.stringify(outVal, null, 2));
           }
-          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span>${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
+          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
         }).join("");
 
         const openAttr = m._workOpen ? " open" : "";
@@ -2078,6 +2408,7 @@
             </div>`;
           return;
         }
+        messageEditsRegistry.clear();
         chatEl.innerHTML = "";
         for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
           const m = messages[msgIdx];
@@ -2100,7 +2431,35 @@
           } else {
             const workHtml = renderWorkBlock(m, msgIdx);
             const body = m.content === "…" ? "" : renderMd(m.content);
-            b.innerHTML = workHtml + body;
+            const edits = collectEditedFiles(m.tools);
+            let editsHtml = "";
+            if (edits.length) {
+              messageEditsRegistry.set(String(msgIdx), edits);
+              const totalAdd = edits.reduce((s, e) => s + (e.added || 0), 0);
+              const totalDel = edits.reduce((s, e) => s + (e.removed || 0), 0);
+              const rows = edits.map((e, eIdx) => {
+                const base = e.filePath.split(/[\\/]/).pop() || e.filePath;
+                const meta = fileTypeMeta(base);
+                return `<button class="edit-row" type="button" data-review-msg="${msgIdx}" data-review-idx="${eIdx}">
+                  <span class="edit-row-name">
+                    <span class="ft-glyph" style="--ft-color:${meta.color}">${esc(meta.glyph)}</span>
+                    <span class="edit-row-path" style="color:${meta.color}">${esc(base)}</span>
+                  </span>
+                  <span class="diff-stat"><span class="diff-add">+${e.added}</span><span class="diff-del">-${e.removed}</span></span>
+                </button>`;
+              }).join("");
+              editsHtml = `<div class="edits-card">
+                <div class="edits-head">
+                  <span class="edits-head-left">
+                    <span>Edited ${edits.length} ${edits.length === 1 ? "file" : "files"}</span>
+                    <span class="diff-stat"><span class="diff-add">+${totalAdd}</span><span class="diff-del">-${totalDel}</span></span>
+                  </span>
+                  <button class="review-btn" type="button" data-review-msg="${msgIdx}" data-review-idx="0">Review</button>
+                </div>
+                <div class="edits-list">${rows}</div>
+              </div>`;
+            }
+            b.innerHTML = workHtml + body + editsHtml;
           }
           row.appendChild(b);
           const msgTs = m.completedAt || m.createdAt || 0;
@@ -2645,7 +3004,7 @@
       let swipeStartX = 0, swipeStartY = 0, swipeTracking = false;
       document.addEventListener("touchstart", (e) => {
         if (e.touches.length !== 1) { swipeTracking = false; return; }
-        if (sheet.classList.contains("open")) { swipeTracking = false; return; }
+        if (sheet.classList.contains("open") || reviewModal.classList.contains("open")) { swipeTracking = false; return; }
         if (e.target.closest("pre, code, input, textarea, select")) { swipeTracking = false; return; }
         swipeStartX = e.touches[0].clientX;
         swipeStartY = e.touches[0].clientY;
@@ -2699,7 +3058,107 @@
       chatInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
       });
+      // File Review Modal (Antigravity IDE Diff / Full File viewer)
+      const reviewModal = document.getElementById("reviewModal");
+      const reviewTabs = document.getElementById("reviewTabs");
+      const reviewPathEl = document.getElementById("reviewPath");
+      const reviewDiffStatEl = document.getElementById("reviewDiffStat");
+      const reviewBodyEl = document.getElementById("reviewBody");
+      const reviewModeBtn = document.getElementById("reviewModeBtn");
+      let reviewState = { edits: [], idx: 0, mode: "diff" };
+
+      function renderDiffLines(diffText) {
+        if (!diffText || !diffText.trim()) {
+          return `<div class="diff-line ctx">(No inline diff captured — tap "Full File" to inspect the live file.)</div>`;
+        }
+        return diffText.split("\n").map((l) => {
+          let cls = "ctx";
+          if (l.startsWith("+ ") || l === "+") cls = "add";
+          else if (l.startsWith("- ") || l === "-") cls = "del";
+          else if (l.startsWith("@@")) cls = "hunk";
+          return `<div class="diff-line ${cls}">${esc(l)}</div>`;
+        }).join("");
+      }
+
+      async function renderReviewBody() {
+        const cur = reviewState.edits[reviewState.idx];
+        if (!cur) return;
+        reviewPathEl.textContent = cur.relPath || cur.filePath;
+        reviewDiffStatEl.innerHTML = (cur.added || cur.removed)
+          ? `<span class="diff-add">+${cur.added || 0}</span><span class="diff-del">-${cur.removed || 0}</span>`
+          : "";
+        reviewModeBtn.textContent = reviewState.mode === "diff" ? "Full File" : "Diff";
+
+        reviewTabs.innerHTML = reviewState.edits.map((e, i) => {
+          const base = (e.filePath || e.relPath || "file").split(/[\\/]/).pop();
+          const meta = fileTypeMeta(base);
+          return `<button class="review-tab${i === reviewState.idx ? " active" : ""}" data-rtab="${i}">
+            <span class="ft-glyph" style="--ft-color:${meta.color}">${esc(meta.glyph)}</span>
+            <span style="color:${meta.color}">${esc(base)}</span>
+          </button>`;
+        }).join("");
+
+        if (reviewState.mode === "diff" && cur.diff) {
+          reviewBodyEl.innerHTML = renderDiffLines(cur.diff);
+          return;
+        }
+        reviewBodyEl.innerHTML = `<div class="diff-line ctx">Loading ${esc(cur.relPath || cur.filePath)}…</div>`;
+        try {
+          const rel = (cur.relPath || cur.filePath || "").replace(/^\/+/, "");
+          const url = `${activeBaseUrl()}/files/${encodeURIComponent(rel)}?token=${encodeURIComponent(activeToken())}`;
+          const res = await fetch(url, { headers: { Authorization: `Bearer ${activeToken()}` } });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          reviewBodyEl.innerHTML = text.split("\n").map((l, idx) =>
+            `<div class="diff-line ctx"><span style="opacity:.45;display:inline-block;width:36px;user-select:none">${idx + 1}</span>${esc(l)}</div>`
+          ).join("");
+        } catch (err) {
+          reviewBodyEl.innerHTML = `<div class="diff-line del">Could not load full file (${esc(err.message)}).</div>` +
+            (cur.diff ? renderDiffLines(cur.diff) : "");
+        }
+      }
+
+      function openReviewModal(edits, idx = 0, initialMode = "diff") {
+        if (!edits || !edits.length) return;
+        reviewState = { edits, idx: Math.max(0, Math.min(idx, edits.length - 1)), mode: initialMode };
+        reviewModal.classList.add("open");
+        reviewModal.setAttribute("aria-hidden", "false");
+        renderReviewBody();
+      }
+
+      document.getElementById("closeReviewBtn").onclick = () => {
+        reviewModal.classList.remove("open");
+        reviewModal.setAttribute("aria-hidden", "true");
+      };
+      reviewModeBtn.onclick = () => {
+        reviewState.mode = reviewState.mode === "diff" ? "full" : "diff";
+        renderReviewBody();
+      };
+      reviewTabs.addEventListener("click", (e) => {
+        const tab = e.target.closest("[data-rtab]");
+        if (!tab) return;
+        reviewState.idx = Number(tab.dataset.rtab) || 0;
+        renderReviewBody();
+      });
+
       chatEl.addEventListener("click", (e) => {
+        const rev = e.target.closest("[data-review-msg]");
+        if (rev) {
+          const edits = messageEditsRegistry.get(rev.dataset.reviewMsg);
+          if (edits && edits.length) {
+            openReviewModal(edits, Number(rev.dataset.reviewIdx) || 0, "diff");
+          }
+          return;
+        }
+        const fp = e.target.closest("[data-open-file]");
+        if (fp) {
+          e.preventDefault();
+          const path = fp.dataset.openFile || "";
+          if (path) {
+            openReviewModal([{ filePath: path, relPath: path.split(/[\\/]/).pop(), added: 0, removed: 0, diff: "" }], 0, "full");
+          }
+          return;
+        }
         const chip = e.target.closest(".chip");
         if (chip) { chatInput.value = chip.dataset.p || ""; sendChat(); return; }
         const cp = e.target.closest(".code-copy");
