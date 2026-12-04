@@ -133,7 +133,36 @@
       }
       .conv-meta { min-width: 0; flex: 1 1 auto; }
       .conv-title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .conv-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+      .conv-sub { font-size: 11px; color: var(--muted); margin-top: 2px; display: flex; align-items: center; gap: 5px; }
+      .conv-section {
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
+        padding: 10px 8px 4px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .conv-section:first-child { padding-top: 2px; }
+      .conv-live-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--ok) 18%, transparent);
+        color: var(--ok);
+        font-size: 10px;
+        font-weight: 700;
+      }
+      .conv-live-dot {
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--ok);
+      }
       .conv-del {
         flex: 0 0 auto;
         width: 24px;
@@ -1836,6 +1865,90 @@
         renderDrawer();
       }
 
+      let nodeConversations = [];
+      let nodeActiveConversationId = null;
+      let nodeConvSourceName = "";
+
+      async function syncNodeConversations() {
+        try {
+          const base = activeBaseUrl();
+          const tok = activeToken();
+          if (!base) return;
+          const res = await fetch(`${base}/conversations`, {
+            headers: { Authorization: `Bearer ${tok}` },
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data && data.ok && Array.isArray(data.conversations)) {
+            nodeConversations = data.conversations;
+            nodeActiveConversationId = data.activeConversationId || null;
+            nodeConvSourceName = data.nodeName || (targetMode === "remote" ? "Remote Node" : "Local Node");
+            renderDrawer();
+          }
+        } catch {}
+      }
+
+      async function openNodeConversation(cid) {
+        if (!cid) return;
+        if (abortCtrl) abortCtrl.abort();
+        savePersistedChats();
+        try {
+          const res = await fetch(`${activeBaseUrl()}/conversations/${encodeURIComponent(cid)}`, {
+            headers: { Authorization: `Bearer ${activeToken()}` },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          const conv = data && data.conversation;
+          if (!conv) return;
+
+          const resolvedCid = conv.conversationId || conv.id || cid;
+          const loadedMsgs = Array.isArray(conv.messages) ? conv.messages.map((m) => ({ ...m })) : [];
+          let localMatch = conversations.find((c) => c.conversationId === resolvedCid || c.id === resolvedCid);
+          if (!localMatch) {
+            localMatch = {
+              id: resolvedCid,
+              conversationId: resolvedCid,
+              title: conv.title || "Resumed conversation",
+              messages: loadedMsgs,
+              updatedAt: conv.updatedAt || Date.now(),
+            };
+            conversations.unshift(localMatch);
+          } else {
+            localMatch.title = conv.title || localMatch.title;
+            localMatch.messages = loadedMsgs.length >= (localMatch.messages?.length || 0) ? loadedMsgs : localMatch.messages;
+            localMatch.conversationId = resolvedCid;
+            localMatch.updatedAt = Math.max(localMatch.updatedAt || 0, conv.updatedAt || Date.now());
+          }
+          activeChatId = localMatch.id;
+          activeConversationId = resolvedCid;
+          messages = localMatch.messages.map((m) => ({ ...m }));
+          try {
+            localStorage.setItem(CHATS_KEY, JSON.stringify(conversations.slice(0, 40)));
+            localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
+          } catch {}
+          renderChat();
+          renderDrawer();
+          toggleDrawer(false);
+        } catch {
+          // Fallback to local copy if node is temporarily unreachable
+          const localMatch = conversations.find((c) => c.conversationId === cid || c.id === cid);
+          if (localMatch) openConversation(localMatch.id);
+        }
+      }
+
+      async function deleteNodeConversation(cid) {
+        nodeConversations = nodeConversations.filter((c) => (c.conversationId || c.id) !== cid);
+        const localMatch = conversations.find((c) => c.conversationId === cid || c.id === cid);
+        if (localMatch) deleteConversation(localMatch.id);
+        else renderDrawer();
+        try {
+          await fetch(`${activeBaseUrl()}/conversations/${encodeURIComponent(cid)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${activeToken()}` },
+          });
+        } catch {}
+      }
+
       function toggleDrawer(open) {
         const drawer = document.getElementById("convDrawer");
         const back = document.getElementById("drawerBackdrop");
@@ -1843,31 +1956,71 @@
         drawer.classList.toggle("open", show);
         back.classList.toggle("open", show);
         drawer.setAttribute("aria-hidden", String(!show));
-        if (show) renderDrawer();
+        if (show) {
+          renderDrawer();
+          syncNodeConversations();
+        }
       }
 
       function renderDrawer() {
         const listEl = document.getElementById("convList");
         const topTitle = document.getElementById("topConvTitle");
-        const active = conversations.find((c) => c.id === activeChatId);
+        const active = conversations.find((c) => c.id === activeChatId)
+          || nodeConversations.find((c) => (c.conversationId || c.id) === activeConversationId);
         topTitle.textContent = active?.title || "Antigravity";
 
-        if (!conversations.length) {
+        const nodeCids = new Set(nodeConversations.map((c) => c.conversationId || c.id));
+        const localOnly = conversations.filter((c) => !c.conversationId || !nodeCids.has(c.conversationId));
+
+        if (!nodeConversations.length && !localOnly.length) {
           listEl.innerHTML = `<div style="padding:14px;color:var(--muted);font-size:12.5px">No saved conversations yet.</div>`;
           return;
         }
-        listEl.innerHTML = conversations.map((c) => {
-          const isCur = c.id === activeChatId;
-          const count = Array.isArray(c.messages) ? c.messages.length : 0;
-          const dt = c.updatedAt ? new Date(c.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
-          return `<div class="conv-item${isCur ? " active" : ""}" data-chat-id="${esc(c.id)}">
-            <div class="conv-meta">
-              <div class="conv-title">${esc(c.title || "Untitled")}</div>
-              <div class="conv-sub">${count} msgs${dt ? " · " + esc(dt) : ""}</div>
-            </div>
-            <button class="conv-del" data-del-id="${esc(c.id)}" aria-label="Delete">&times;</button>
-          </div>`;
-        }).join("");
+
+        let html = "";
+        if (nodeConversations.length) {
+          const secLabel = targetMode === "remote"
+            ? `Active on ${nodeConvSourceName || "Remote Node"}`
+            : "Active on This Node";
+          html += `<div class="conv-section"><span>${esc(secLabel)}</span><span>${nodeConversations.length}</span></div>`;
+          html += nodeConversations.map((c) => {
+            const cid = c.conversationId || c.id;
+            const isCur = activeConversationId === cid || activeChatId === cid;
+            const isLive = Boolean(c.isLive) || (nodeActiveConversationId && nodeActiveConversationId === cid);
+            const count = Number(c.messageCount || 0);
+            const dt = c.updatedAt ? formatMessageAge(c.updatedAt) : "";
+            const liveBadge = isLive
+              ? `<span class="conv-live-pill"><span class="conv-live-dot"></span>Live</span>`
+              : "";
+            return `<div class="conv-item${isCur ? " active" : ""}" data-node-cid="${esc(cid)}">
+              <div class="conv-meta">
+                <div class="conv-title">${esc(c.title || "Conversation")}</div>
+                <div class="conv-sub">${liveBadge}<span>${count} msgs${dt ? " · " + esc(dt) : ""}</span></div>
+              </div>
+              <button class="conv-del" data-del-node-cid="${esc(cid)}" aria-label="Delete">&times;</button>
+            </div>`;
+          }).join("");
+        }
+
+        if (localOnly.length) {
+          if (nodeConversations.length) {
+            html += `<div class="conv-section"><span>Saved on This Device</span><span>${localOnly.length}</span></div>`;
+          }
+          html += localOnly.map((c) => {
+            const isCur = c.id === activeChatId;
+            const count = Array.isArray(c.messages) ? c.messages.length : 0;
+            const dt = c.updatedAt ? new Date(c.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+            return `<div class="conv-item${isCur ? " active" : ""}" data-chat-id="${esc(c.id)}">
+              <div class="conv-meta">
+                <div class="conv-title">${esc(c.title || "Untitled")}</div>
+                <div class="conv-sub"><span>${count} msgs${dt ? " · " + esc(dt) : ""}</span></div>
+              </div>
+              <button class="conv-del" data-del-id="${esc(c.id)}" aria-label="Delete">&times;</button>
+            </div>`;
+          }).join("");
+        }
+
+        listEl.innerHTML = html;
       }
 
       function startNewConversation() {
@@ -2946,10 +3099,13 @@
           document.getElementById("cfTokenInput").value = state.cfToken || "";
         }
         if (targetChanged) {
+          nodeConversations = [];
+          nodeActiveConversationId = null;
           ensureRemoteHealthLoop();
         }
         if ((isRemote || state.running) && (modelSelect.options.length <= 1 || targetChanged)) {
           loadModels();
+          syncNodeConversations();
         }
         if (state.materialYou) {
           const nextJson = JSON.stringify(state.materialYou);
@@ -3028,10 +3184,21 @@
       document.getElementById("drawerBackdrop").onclick = () => toggleDrawer(false);
       document.getElementById("drawerNewBtn").onclick = startNewConversation;
       document.getElementById("convList").addEventListener("click", (e) => {
+        const delNode = e.target.closest("[data-del-node-cid]");
+        if (delNode) {
+          e.stopPropagation();
+          deleteNodeConversation(delNode.dataset.delNodeCid);
+          return;
+        }
         const del = e.target.closest(".conv-del");
         if (del) {
           e.stopPropagation();
           deleteConversation(del.dataset.delId);
+          return;
+        }
+        const nodeItem = e.target.closest("[data-node-cid]");
+        if (nodeItem) {
+          openNodeConversation(nodeItem.dataset.nodeCid);
           return;
         }
         const item = e.target.closest(".conv-item");

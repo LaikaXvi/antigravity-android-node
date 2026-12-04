@@ -41,6 +41,7 @@ class BridgeHttpServer(
     private val bindLock = Any()
     private val pairTickets = ConcurrentHashMap<String, PairTicket>()
     private val ticketRandom = SecureRandom()
+    private val convStore = NodeConversationStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -383,6 +384,31 @@ class BridgeHttpServer(
                         val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
                         serveWorkspaceFile(out, rel)
                     }
+                    path == "/conversations" && method == "GET" -> {
+                        val activeCid = agy.conversationId
+                        val json = JSONObject().apply {
+                            put("ok", true)
+                            put("activeConversationId", activeCid ?: JSONObject.NULL)
+                            put("busy", agy.isBusy)
+                            put("nodeName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                            put("conversations", convStore.listSummaries(activeCid))
+                        }
+                        writeJson(out, 200, json)
+                    }
+                    path.startsWith("/conversations/") && method == "GET" -> {
+                        val cid = URLDecoder.decode(path.removePrefix("/conversations/"), "UTF-8").trim()
+                        val conv = convStore.getConversation(cid)
+                        if (conv == null) {
+                            writeJson(out, 404, JSONObject().put("ok", false).put("error", "Conversation not found"))
+                        } else {
+                            writeJson(out, 200, JSONObject().put("ok", true).put("conversation", conv))
+                        }
+                    }
+                    path.startsWith("/conversations/") && method == "DELETE" -> {
+                        val cid = URLDecoder.decode(path.removePrefix("/conversations/"), "UTF-8").trim()
+                        val deleted = convStore.deleteConversation(cid)
+                        writeJson(out, 200, JSONObject().put("ok", true).put("deleted", deleted))
+                    }
                     path == "/agy" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val argsArr = body.optJSONArray("args")
@@ -634,6 +660,14 @@ class BridgeHttpServer(
                 onEvent = { ev -> writeSseRaw("data: $ev\n\n") }
             )
 
+            convStore.recordTurn(
+                conversationId = result.optString("conversationId").ifBlank { reqCid },
+                userText = lastUser,
+                reply = result.optString("reply"),
+                tools = result.optJSONArray("tools"),
+                priorMessages = priorMessages
+            )
+
             if (!disconnected.get()) {
                 val doneObj = JSONObject()
                     .put("reply", result.optString("reply"))
@@ -650,6 +684,13 @@ class BridgeHttpServer(
                 onHeartbeat = {},
                 onEvent = {}
             )
+            convStore.recordTurn(
+                conversationId = result.optString("conversationId").ifBlank { reqCid },
+                userText = lastUser,
+                reply = result.optString("reply"),
+                tools = result.optJSONArray("tools"),
+                priorMessages = priorMessages
+            )
             writeJson(out, 200, result)
         }
     }
@@ -663,7 +704,7 @@ class BridgeHttpServer(
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
         out.flush()
@@ -690,7 +731,7 @@ class BridgeHttpServer(
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
         if (body.isNotEmpty()) out.write(body)
