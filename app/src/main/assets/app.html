@@ -11,16 +11,22 @@
         --surface-2: #1f242e;
         --composer: #171a21;
         --user-bg: #1c2029;
+        --user-bg-2: #2b3347;
+        --user-fg: #e6e8ec;
         --border: #252a35;
         --border-strong: #353c4b;
         --text: #e6e8ec;
         --muted: #8e96a4;
         --accent: #8ab4f8;
+        --accent-2: #c58af9;
         --accent-fg: #0f1115;
         --ok: #81c995;
         --warn: #fdd663;
         --danger: #f28b82;
         --code-bg: #0a0c10;
+        --bubble-radius: 18px;
+        --chat-gap: 15px;
+        --msg-pad: 10px 14px;
       }
       * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
       html, body {
@@ -181,8 +187,16 @@
         padding: 16px 14px 12px;
         display: flex;
         flex-direction: column;
-        gap: 16px;
+        gap: var(--chat-gap);
+        background: var(--bg);
       }
+      body.chat-bg-ambient #chat {
+        background:
+          radial-gradient(circle at 12% 16%, color-mix(in srgb, var(--accent) 16%, transparent) 0%, transparent 48%),
+          radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--accent-2) 15%, transparent) 0%, transparent 50%),
+          var(--bg);
+      }
+      body.chat-bg-oled #chat { background: #000000; }
       .empty {
         margin: auto;
         text-align: center;
@@ -219,15 +233,52 @@
       .msg { display: flex; flex-direction: column; gap: 6px; width: 100%; }
       .msg-user .bubble {
         align-self: flex-end;
-        max-width: 90%;
-        padding: 9px 13px;
-        border-radius: 14px;
-        background: var(--user-bg);
-        border: 1px solid var(--border);
+        max-width: 86%;
+        padding: var(--msg-pad);
+        border-radius: var(--bubble-radius);
+        border-bottom-right-radius: 5px;
+        background: linear-gradient(135deg, var(--user-bg), var(--user-bg-2));
+        color: var(--user-fg);
+        border: 1px solid transparent;
         white-space: pre-wrap;
         word-break: break-word;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
       }
       .msg-assistant .bubble { width: 100%; word-break: break-word; }
+      body.chat-style-gradient .msg-assistant .bubble,
+      body.chat-style-solid .msg-assistant .bubble {
+        max-width: 94%;
+        padding: var(--msg-pad);
+        border-radius: var(--bubble-radius);
+        border-bottom-left-radius: 5px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+      body.chat-style-solid .msg-user .bubble {
+        background: var(--user-bg);
+        box-shadow: none;
+      }
+      body.chat-style-minimal .msg-user .bubble {
+        background: var(--surface-2);
+        color: var(--text);
+        border: 1px solid var(--border);
+        box-shadow: none;
+      }
+      body.chat-style-glass .msg-user .bubble {
+        background: linear-gradient(135deg, color-mix(in srgb, var(--user-bg) 42%, transparent), color-mix(in srgb, var(--user-bg-2) 42%, transparent));
+        color: var(--text);
+        border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+        backdrop-filter: blur(10px);
+      }
+      body.chat-style-glass .msg-assistant .bubble {
+        max-width: 94%;
+        padding: var(--msg-pad);
+        border-radius: var(--bubble-radius);
+        border-bottom-left-radius: 5px;
+        background: color-mix(in srgb, var(--surface) 65%, transparent);
+        border: 1px solid color-mix(in srgb, var(--border-strong) 65%, transparent);
+        backdrop-filter: blur(10px);
+      }
       .msg-error .bubble {
         padding: 10px 12px;
         border-radius: 10px;
@@ -643,6 +694,86 @@
         color: #fdf6e3;
       }
 
+      /* Theme Tab */
+      .preset-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+      }
+      .preset-card {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 9px 10px;
+        border-radius: 11px;
+        border: 1.5px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        text-align: left;
+      }
+      .preset-card.active {
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+      }
+      .preset-swatch {
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        flex: 0 0 auto;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+      }
+      .preset-name { font-size: 12.5px; font-weight: 600; line-height: 1.2; }
+      .preset-sub { font-size: 10.5px; color: var(--muted); }
+      .seg-row { display: flex; gap: 6px; flex-wrap: wrap; }
+      .seg-btn {
+        flex: 1 1 0;
+        min-width: 66px;
+        padding: 7px 8px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+        text-align: center;
+      }
+      .seg-btn.active {
+        background: var(--accent);
+        color: var(--accent-fg);
+        border-color: transparent;
+      }
+      .color-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+      }
+      .color-pick {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        font-size: 12px;
+      }
+      .color-pick input[type="color"] {
+        width: 28px;
+        height: 24px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        padding: 0;
+      }
+      .my-swatches { display: flex; gap: 6px; align-items: center; }
+      .my-dot {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+      }
+
       /* Lightbox */
       #lightbox {
         position: fixed;
@@ -719,6 +850,7 @@
       <nav class="tabs">
         <button class="tab active" data-tab="node">Node</button>
         <button class="tab" data-tab="tunnel">Tunnel</button>
+        <button class="tab" data-tab="theme">Theme</button>
         <button class="tab" data-tab="files">Files</button>
         <button class="tab" data-tab="console">Console</button>
       </nav>
@@ -808,6 +940,79 @@
         <div id="fileList" style="display:flex;flex-direction:column;gap:6px"></div>
       </div>
 
+      <!-- Tab 3: Material You, ColorBlendr & Instagram-Style Chat Themes -->
+      <div class="tab-body" id="tab-theme">
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="card-title">Material You &amp; ColorBlendr</div>
+            <div class="my-swatches" id="mySwatches"></div>
+          </div>
+          <p style="font-size:12px;color:var(--muted)" id="myStatusText">
+            Reads live Android Dynamic Color &amp; ColorBlendr overlays automatically.
+          </p>
+          <div class="seg-row" data-theme-group="myMode">
+            <button class="seg-btn" data-val="auto">Auto</button>
+            <button class="seg-btn" data-val="dark">Dark</button>
+            <button class="seg-btn" data-val="light">Light</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Color Presets</div>
+          <div class="preset-grid" id="presetGrid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Chat Style</div>
+          <div class="field">
+            <label>Bubble Style</label>
+            <div class="seg-row" data-theme-group="bubbleStyle">
+              <button class="seg-btn" data-val="gradient">Gradient</button>
+              <button class="seg-btn" data-val="solid">Solid</button>
+              <button class="seg-btn" data-val="minimal">Minimal</button>
+              <button class="seg-btn" data-val="glass">Glass</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Bubble Shape</label>
+            <div class="seg-row" data-theme-group="shape">
+              <button class="seg-btn" data-val="pill">Pill</button>
+              <button class="seg-btn" data-val="rounded">Rounded</button>
+              <button class="seg-btn" data-val="sharp">Sharp</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Chat Backdrop</label>
+            <div class="seg-row" data-theme-group="backdrop">
+              <button class="seg-btn" data-val="clean">Clean</button>
+              <button class="seg-btn" data-val="ambient">Ambient</button>
+              <button class="seg-btn" data-val="oled">OLED</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Spacing</label>
+            <div class="seg-row" data-theme-group="density">
+              <button class="seg-btn" data-val="compact">Compact</button>
+              <button class="seg-btn" data-val="cozy">Cozy</button>
+              <button class="seg-btn" data-val="spacious">Spacious</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Custom Color Scheme</div>
+          <div class="color-grid">
+            <label class="color-pick"><span>Accent 1</span><input type="color" id="pickAccent" /></label>
+            <label class="color-pick"><span>Accent 2</span><input type="color" id="pickAccent2" /></label>
+            <label class="color-pick"><span>Background</span><input type="color" id="pickBg" /></label>
+            <label class="color-pick"><span>Surface</span><input type="color" id="pickSurface" /></label>
+            <label class="color-pick"><span>Bubble Text</span><input type="color" id="pickUserFg" /></label>
+            <label class="color-pick"><span>Main Text</span><input type="color" id="pickText" /></label>
+          </div>
+          <button class="btn" id="resetThemeBtn">Reset to Material You</button>
+        </div>
+      </div>
+
       <!-- Tab 4: Interactive AGY Console -->
       <div class="tab-body" id="tab-console">
         <div id="consoleOut"></div>
@@ -833,6 +1038,215 @@
     <script>
       const CHATS_KEY = "agNodeChats_v1";
       const ACTIVE_CHAT_KEY = "agNodeActiveChat_v1";
+      const THEME_KEY = "agNodeTheme_v1";
+
+      const THEME_PRESETS = [
+        {
+          id: "material-you", name: "Material You", sub: "System / ColorBlendr",
+          swatch: "linear-gradient(135deg, #8ab4f8, #c58af9)",
+          isDynamic: true,
+        },
+        {
+          id: "antigravity", name: "Antigravity", sub: "Classic dark blue",
+          swatch: "linear-gradient(135deg, #3b6fd8, #8ab4f8)",
+          isLight: false,
+          colors: { bg: "#0f1115", surface: "#161920", surface2: "#1f242e", border: "#252a35", text: "#e6e8ec", muted: "#8e96a4", accent: "#8ab4f8", accent2: "#c58af9", accentFg: "#0f1115", userBg: "#2855a8", userBg2: "#5a46b8", userFg: "#ffffff" },
+        },
+        {
+          id: "ig-love", name: "Love", sub: "Instagram rose",
+          swatch: "linear-gradient(135deg, #ff2e93, #ff6b6b)",
+          isLight: false,
+          colors: { bg: "#140b12", surface: "#1f121c", surface2: "#2c1a27", border: "#3d2336", text: "#fceef5", muted: "#b890a8", accent: "#ff4d9e", accent2: "#ff7a6b", accentFg: "#ffffff", userBg: "#e11d74", userBg2: "#ff5c77", userFg: "#ffffff" },
+        },
+        {
+          id: "sunset", name: "Sunset", sub: "Warm coral glow",
+          swatch: "linear-gradient(135deg, #ff512f, #dd2476)",
+          isLight: false,
+          colors: { bg: "#140e0c", surface: "#1f1613", surface2: "#2d1f1b", border: "#402c25", text: "#fbf0ea", muted: "#bda094", accent: "#ff7849", accent2: "#e83e8c", accentFg: "#ffffff", userBg: "#f9532c", userBg2: "#d62976", userFg: "#ffffff" },
+        },
+        {
+          id: "ocean", name: "Ocean", sub: "Cyan to royal",
+          swatch: "linear-gradient(135deg, #00c6ff, #0072ff)",
+          isLight: false,
+          colors: { bg: "#08121c", surface: "#0f1d2b", surface2: "#172b3e", border: "#223d56", text: "#eaf4fc", muted: "#8aa8c2", accent: "#2cc6ff", accent2: "#3b82f6", accentFg: "#061522", userBg: "#0284c7", userBg2: "#2563eb", userFg: "#ffffff" },
+        },
+        {
+          id: "aurora", name: "Aurora", sub: "Emerald & violet",
+          swatch: "linear-gradient(135deg, #10b981, #7c3aed)",
+          isLight: false,
+          colors: { bg: "#091311", surface: "#101e1c", surface2: "#182c29", border: "#24403c", text: "#e9f7f3", muted: "#88aba2", accent: "#34d399", accent2: "#a78bfa", accentFg: "#062018", userBg: "#059669", userBg2: "#6d28d9", userFg: "#ffffff" },
+        },
+        {
+          id: "berry", name: "Berry", sub: "Deep IG gradient",
+          swatch: "linear-gradient(135deg, #833ab4, #fd1d1d, #fcb045)",
+          isLight: false,
+          colors: { bg: "#110c18", surface: "#1a1324", surface2: "#261c34", border: "#37294a", text: "#f3ecfc", muted: "#a593bd", accent: "#c084fc", accent2: "#f43f5e", accentFg: "#14091f", userBg: "#7c3aed", userBg2: "#db2777", userFg: "#ffffff" },
+        },
+        {
+          id: "solarized", name: "Solarized", sub: "Solarized Dark",
+          swatch: "linear-gradient(135deg, #268bd2, #2aa198)",
+          isLight: false,
+          colors: { bg: "#002b36", surface: "#073642", surface2: "#0d4352", border: "#165261", text: "#93a1a1", muted: "#657b83", accent: "#268bd2", accent2: "#2aa198", accentFg: "#fdf6e3", userBg: "#268bd2", userBg2: "#2aa198", userFg: "#fdf6e3" },
+        },
+        {
+          id: "monochrome", name: "Monochrome", sub: "Pure OLED contrast",
+          swatch: "linear-gradient(135deg, #f5f5f5, #737373)",
+          isLight: false,
+          colors: { bg: "#000000", surface: "#111111", surface2: "#1c1c1c", border: "#2a2a2a", text: "#f5f5f5", muted: "#8e8e8e", accent: "#ffffff", accent2: "#a3a3a3", accentFg: "#000000", userBg: "#e5e5e5", userBg2: "#ffffff", userFg: "#000000" },
+        },
+        {
+          id: "cotton-candy", name: "Cotton Candy", sub: "Soft pastel light",
+          swatch: "linear-gradient(135deg, #ec4899, #60a5fa)",
+          isLight: true,
+          colors: { bg: "#faf7fc", surface: "#ffffff", surface2: "#f2ecf7", border: "#e2d8eb", text: "#1e1626", muted: "#6f637a", accent: "#db2777", accent2: "#3b82f6", accentFg: "#ffffff", userBg: "#ec4899", userBg2: "#6366f1", userFg: "#ffffff" },
+        },
+      ];
+
+      let materialYouData = null;
+      let themeCfg = {
+        preset: "material-you",
+        myMode: "auto",
+        bubbleStyle: "gradient",
+        shape: "pill",
+        backdrop: "ambient",
+        density: "cozy",
+        custom: null,
+      };
+
+      function loadThemeConfig() {
+        try {
+          const raw = JSON.parse(localStorage.getItem(THEME_KEY) || "null");
+          if (raw && typeof raw === "object") themeCfg = Object.assign({}, themeCfg, raw);
+        } catch {}
+      }
+
+      function saveThemeConfig() {
+        try { localStorage.setItem(THEME_KEY, JSON.stringify(themeCfg)); } catch {}
+      }
+
+      function hexIsLight(hex) {
+        if (!hex || !hex.startsWith("#") || hex.length < 7) return false;
+        const r = parseInt(hex.slice(1, 3), 16);
+        const g = parseInt(hex.slice(3, 5), 16);
+        const b = parseInt(hex.slice(5, 7), 16);
+        return (r * 299 + g * 587 + b * 114) / 1000 > 145;
+      }
+
+      function resolveActiveColors() {
+        if (themeCfg.preset === "custom" && themeCfg.custom) {
+          const c = themeCfg.custom;
+          const isLight = hexIsLight(c.bg);
+          return {
+            isLight,
+            colors: {
+              bg: c.bg,
+              surface: c.surface,
+              surface2: c.surface,
+              border: isLight ? "rgba(0,0,0,0.12)" : "rgba(255,255,255,0.12)",
+              text: c.text,
+              muted: isLight ? "#5f6368" : "#9aa0a6",
+              accent: c.accent,
+              accent2: c.accent2,
+              accentFg: hexIsLight(c.accent) ? "#111111" : "#ffffff",
+              userBg: c.accent,
+              userBg2: c.accent2,
+              userFg: c.userFg,
+            },
+          };
+        }
+        if (themeCfg.preset === "material-you" && materialYouData && materialYouData.supported) {
+          const useDark = themeCfg.myMode === "dark" ||
+            (themeCfg.myMode === "auto" && materialYouData.isSystemDark !== false);
+          const pal = useDark ? materialYouData.dark : materialYouData.light;
+          if (pal) return { isLight: !useDark, colors: pal };
+        }
+        const preset = THEME_PRESETS.find((p) => p.id === themeCfg.preset) || THEME_PRESETS[1];
+        return { isLight: !!preset.isLight, colors: preset.colors || THEME_PRESETS[1].colors };
+      }
+
+      function applyTheme() {
+        const { isLight, colors } = resolveActiveColors();
+        const r = document.documentElement.style;
+        r.setProperty("--bg", colors.bg);
+        r.setProperty("--surface", colors.surface);
+        r.setProperty("--surface-2", colors.surface2 || colors.surface);
+        r.setProperty("--composer", colors.surface);
+        r.setProperty("--border", colors.border);
+        r.setProperty("--border-strong", colors.border);
+        r.setProperty("--text", colors.text);
+        r.setProperty("--muted", colors.muted);
+        r.setProperty("--accent", colors.accent);
+        r.setProperty("--accent-2", colors.accent2 || colors.accent);
+        r.setProperty("--accent-fg", colors.accentFg || "#ffffff");
+        r.setProperty("--user-bg", colors.userBg || colors.accent);
+        r.setProperty("--user-bg-2", colors.userBg2 || colors.accent2 || colors.accent);
+        r.setProperty("--user-fg", colors.userFg || "#ffffff");
+        r.setProperty("--code-bg", isLight ? "#eef1f6" : "#0a0c10");
+
+        const radiusMap = { pill: "22px", rounded: "14px", sharp: "6px" };
+        const gapMap = { compact: "9px", cozy: "15px", spacious: "22px" };
+        const padMap = { compact: "7px 11px", cozy: "10px 14px", spacious: "13px 16px" };
+        r.setProperty("--bubble-radius", radiusMap[themeCfg.shape] || "18px");
+        r.setProperty("--chat-gap", gapMap[themeCfg.density] || "15px");
+        r.setProperty("--msg-pad", padMap[themeCfg.density] || "10px 14px");
+
+        document.body.classList.remove(
+          "chat-style-gradient", "chat-style-solid", "chat-style-minimal", "chat-style-glass",
+          "chat-bg-clean", "chat-bg-ambient", "chat-bg-oled"
+        );
+        document.body.classList.add("chat-style-" + (themeCfg.bubbleStyle || "gradient"));
+        document.body.classList.add("chat-bg-" + (themeCfg.backdrop || "ambient"));
+
+        const barBg = themeCfg.backdrop === "oled" ? "#000000" : colors.bg;
+        window.AndroidNode?.setSystemBars(barBg, themeCfg.backdrop === "oled" ? false : isLight);
+
+        syncThemeControls(colors);
+      }
+
+      function syncThemeControls(colors) {
+        const grid = document.getElementById("presetGrid");
+        if (grid) {
+          grid.innerHTML = THEME_PRESETS.map((p) => {
+            let sw = p.swatch;
+            if (p.isDynamic && materialYouData && materialYouData.supported && materialYouData.dark) {
+              sw = `linear-gradient(135deg, ${materialYouData.dark.accent}, ${materialYouData.dark.accent2})`;
+            }
+            const active = themeCfg.preset === p.id ? " active" : "";
+            return `<button class="preset-card${active}" data-preset="${p.id}">` +
+              `<span class="preset-swatch" style="background:${sw}"></span>` +
+              `<span><div class="preset-name">${esc(p.name)}</div><div class="preset-sub">${esc(p.sub)}</div></span>` +
+              `</button>`;
+          }).join("");
+        }
+
+        document.querySelectorAll("[data-theme-group]").forEach((row) => {
+          const key = row.dataset.themeGroup;
+          row.querySelectorAll(".seg-btn").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.val === themeCfg[key]);
+          });
+        });
+
+        const swWrap = document.getElementById("mySwatches");
+        const stEl = document.getElementById("myStatusText");
+        if (swWrap && stEl) {
+          if (materialYouData && materialYouData.supported && Array.isArray(materialYouData.swatches)) {
+            swWrap.innerHTML = materialYouData.swatches
+              .map((c) => `<span class="my-dot" style="background:${c}"></span>`).join("");
+            stEl.textContent = "Android 12+ Dynamic Color active (ColorBlendr compatible).";
+          } else {
+            swWrap.innerHTML = "";
+            stEl.textContent = "Using preset palette (Android 12+ required for Material You / ColorBlendr).";
+          }
+        }
+
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el && v && v.startsWith("#")) el.value = v.slice(0, 7); };
+        setVal("pickAccent", colors.userBg || colors.accent);
+        setVal("pickAccent2", colors.userBg2 || colors.accent2);
+        setVal("pickBg", colors.bg);
+        setVal("pickSurface", colors.surface);
+        setVal("pickUserFg", colors.userFg);
+        setVal("pickText", colors.text);
+      }
 
       let localPort = 8766;
       let localToken = "";
@@ -1254,6 +1668,13 @@
         if ((isRemote || state.running) && (modelSelect.options.length <= 1 || prevTarget !== (targetMode + "|" + remoteEndpoint))) {
           loadModels();
         }
+        if (state.materialYou) {
+          const nextJson = JSON.stringify(state.materialYou);
+          if (nextJson !== JSON.stringify(materialYouData)) {
+            materialYouData = state.materialYou;
+            applyTheme();
+          }
+        }
       };
 
       function consoleSend(val) { window.AndroidNode?.onConsoleInput(val); }
@@ -1354,6 +1775,49 @@
         if (a && a.href) { e.preventDefault(); window.AndroidNode?.openUrl(a.href); }
       });
 
+      document.getElementById("presetGrid").addEventListener("click", (e) => {
+        const card = e.target.closest(".preset-card");
+        if (!card) return;
+        themeCfg.preset = card.dataset.preset;
+        saveThemeConfig();
+        applyTheme();
+      });
+
+      document.querySelectorAll("[data-theme-group]").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          const btn = e.target.closest(".seg-btn");
+          if (!btn) return;
+          themeCfg[row.dataset.themeGroup] = btn.dataset.val;
+          if (row.dataset.themeGroup === "myMode") themeCfg.preset = "material-you";
+          saveThemeConfig();
+          applyTheme();
+        });
+      });
+
+      function onCustomColorPick() {
+        themeCfg.preset = "custom";
+        themeCfg.custom = {
+          accent: document.getElementById("pickAccent").value,
+          accent2: document.getElementById("pickAccent2").value,
+          bg: document.getElementById("pickBg").value,
+          surface: document.getElementById("pickSurface").value,
+          userFg: document.getElementById("pickUserFg").value,
+          text: document.getElementById("pickText").value,
+        };
+        saveThemeConfig();
+        applyTheme();
+      }
+      ["pickAccent", "pickAccent2", "pickBg", "pickSurface", "pickUserFg", "pickText"].forEach((id) => {
+        document.getElementById(id).addEventListener("input", onCustomColorPick);
+      });
+      document.getElementById("resetThemeBtn").onclick = () => {
+        themeCfg = { preset: "material-you", myMode: "auto", bubbleStyle: "gradient", shape: "pill", backdrop: "ambient", density: "cozy", custom: null };
+        saveThemeConfig();
+        applyTheme();
+      };
+
+      loadThemeConfig();
+      applyTheme();
       loadPersistedChats();
       renderChat();
       renderDrawer();

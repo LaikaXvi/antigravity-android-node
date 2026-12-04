@@ -14,7 +14,7 @@
         android:allowBackup="true"
         android:label="Antigravity Node"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
+        android:theme="@style/Theme.Material3.DynamicColors.DayNight.NoActionBar"
         android:usesCleartextTraffic="true">
 
         <activity

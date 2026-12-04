@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -21,6 +22,8 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.color.DynamicColors
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -51,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DynamicColors.applyToActivityIfAvailable(this)
         window.statusBarColor = Color.parseColor("#0F1115")
         window.navigationBarColor = Color.parseColor("#0F1115")
 
@@ -98,10 +102,71 @@ class MainActivity : AppCompatActivity() {
         mainHandler.post(periodicRefresh)
     }
 
+    override fun onResume() {
+        super.onResume()
+        pushNativeState()
+    }
+
     override fun onStop() {
         mainHandler.removeCallbacks(periodicRefresh)
         AgyConsoleHandler.unsubscribe(consoleListener)
         super.onStop()
+    }
+
+    private fun hexColor(resId: Int, fallback: String): String {
+        return try {
+            val c = ContextCompat.getColor(this, resId)
+            String.format("#%06X", 0xFFFFFF and c)
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    private fun readMaterialYouPalette(): JSONObject {
+        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val out = JSONObject()
+        out.put("supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+        out.put("isSystemDark", isDark)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val dark = JSONObject().apply {
+                put("bg", hexColor(android.R.color.system_neutral1_900, "#131314"))
+                put("surface", hexColor(android.R.color.system_neutral1_800, "#1E1F20"))
+                put("surface2", hexColor(android.R.color.system_neutral2_800, "#282A2C"))
+                put("border", hexColor(android.R.color.system_neutral2_700, "#33363B"))
+                put("text", hexColor(android.R.color.system_neutral1_50, "#E3E3E3"))
+                put("muted", hexColor(android.R.color.system_neutral2_300, "#9AA0A6"))
+                put("accent", hexColor(android.R.color.system_accent1_200, "#8AB4F8"))
+                put("accent2", hexColor(android.R.color.system_accent3_200, "#C58AF9"))
+                put("accentFg", hexColor(android.R.color.system_accent1_900, "#0B192C"))
+                put("userBg", hexColor(android.R.color.system_accent1_700, "#284B7A"))
+                put("userBg2", hexColor(android.R.color.system_accent3_700, "#4B3B7A"))
+                put("userFg", hexColor(android.R.color.system_accent1_50, "#F1F3F4"))
+            }
+            val light = JSONObject().apply {
+                put("bg", hexColor(android.R.color.system_neutral1_10, "#FAF9FC"))
+                put("surface", hexColor(android.R.color.system_neutral1_50, "#F0EFF4"))
+                put("surface2", hexColor(android.R.color.system_neutral2_100, "#E4E2EC"))
+                put("border", hexColor(android.R.color.system_neutral2_200, "#D0CEDB"))
+                put("text", hexColor(android.R.color.system_neutral1_900, "#1B1B1F"))
+                put("muted", hexColor(android.R.color.system_neutral2_600, "#5F6368"))
+                put("accent", hexColor(android.R.color.system_accent1_600, "#1A73E8"))
+                put("accent2", hexColor(android.R.color.system_accent3_600, "#7B4BA8"))
+                put("accentFg", hexColor(android.R.color.system_neutral1_0, "#FFFFFF"))
+                put("userBg", hexColor(android.R.color.system_accent1_600, "#1A73E8"))
+                put("userBg2", hexColor(android.R.color.system_accent3_500, "#8A56C2"))
+                put("userFg", hexColor(android.R.color.system_neutral1_0, "#FFFFFF"))
+            }
+            out.put("dark", dark)
+            out.put("light", light)
+            out.put("swatches", org.json.JSONArray().apply {
+                put(hexColor(android.R.color.system_accent1_400, "#8AB4F8"))
+                put(hexColor(android.R.color.system_accent2_400, "#78D9EC"))
+                put(hexColor(android.R.color.system_accent3_400, "#C58AF9"))
+                put(hexColor(android.R.color.system_neutral1_800, "#1E1F20"))
+            })
+        }
+        return out
     }
 
     private fun pushConsoleLine(line: AgyConsoleHandler.Line) {
@@ -140,10 +205,26 @@ class MainActivity : AppCompatActivity() {
         tel.put("targetMode", NodeForegroundService.getTargetMode(this))
         tel.put("remoteEndpoint", NodeForegroundService.getRemoteEndpoint(this))
         tel.put("remoteToken", NodeForegroundService.getRemoteToken(this))
+        tel.put("materialYou", readMaterialYouPalette())
         webView.evaluateJavascript("window.applyNativeState(${tel});", null)
     }
 
     inner class AndroidNodeBridge {
+        @JavascriptInterface
+        fun setSystemBars(bgHex: String, isLight: Boolean) {
+            runOnUiThread {
+                try {
+                    val color = Color.parseColor(bgHex)
+                    window.statusBarColor = color
+                    window.navigationBarColor = color
+                    webView.setBackgroundColor(color)
+                    val ctrl = WindowInsetsControllerCompat(window, window.decorView)
+                    ctrl.isAppearanceLightStatusBars = isLight
+                    ctrl.isAppearanceLightNavigationBars = isLight
+                } catch (_: Exception) {}
+            }
+        }
+
         @JavascriptInterface
         fun requestStateRefresh() {
             runOnUiThread { pushNativeState() }
