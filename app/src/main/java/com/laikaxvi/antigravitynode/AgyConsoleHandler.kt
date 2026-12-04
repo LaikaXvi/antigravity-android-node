@@ -93,9 +93,19 @@ object AgyConsoleHandler {
     }
 
     @Synchronized
+    fun emitLink(label: String, url: String) {
+        val html = "<a href=\"${escapeHtml(url)}\">${escapeHtml(label)}</a>"
+        push(Line(html, "line-in"))
+    }
+
+    @Synchronized
     fun emitUserEcho(text: String) {
-        val shown = if (text.isEmpty()) "↵ (Enter)" else text
-        push(Line("&gt; ${escapeHtml(shown)}", "line-in"))
+        val shown = when {
+            text.isEmpty() -> "↵"
+            (text.startsWith("4/0A") || text.startsWith("4%2F0A")) && text.length > 20 -> "(OAuth code submitted)"
+            else -> text
+        }
+        push(Line("<span class=\"sol-prompt\">agy@node:~$</span> ${escapeHtml(shown)}", "line-in"))
     }
 
     @Synchronized

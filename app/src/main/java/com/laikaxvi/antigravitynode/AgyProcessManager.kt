@@ -493,7 +493,7 @@ class AgyProcessManager(private val context: Context) {
                             if (url.contains("accounts.google.com") && url.contains("client_id=")) {
                                 openedUrl = true
                                 NodeLog.add("[auth] Opening Google Sign-In in browser…")
-                                NodeLog.add("[auth] $url")
+                                AgyConsoleHandler.emitLink("[auth] Tap here if browser didn't open: Google Sign-In ↗", url)
                                 onUrl(url)
                                 return
                             }
@@ -503,12 +503,23 @@ class AgyProcessManager(private val context: Context) {
                     val line = cleanAuthLine(rawLine)
                     if (line.isEmpty()) return
 
-                    if (!autoAcceptedTheme && line.contains("Choose your color scheme", ignoreCase = true)) {
+                    val lower = line.lowercase()
+                    if (!autoAcceptedTheme && (
+                        lower.contains("choose your color scheme") ||
+                        lower.contains("welcome to antigravity") ||
+                        lower == "[next]" ||
+                        lower.contains("> terminal")
+                    )) {
                         autoAcceptedTheme = true
-                        NodeLog.add("[auth] Signed in! Accepting default theme…")
+                        NodeLog.add("[auth] Signed in! Finishing first-run setup…")
                         stderrExecutor.submit {
                             try {
-                                Thread.sleep(350)
+                                Thread.sleep(450)
+                                authWriter?.let { w ->
+                                    w.write("\r")
+                                    w.flush()
+                                }
+                                Thread.sleep(450)
                                 authWriter?.let { w ->
                                     w.write("\r")
                                     w.flush()
@@ -519,23 +530,28 @@ class AgyProcessManager(private val context: Context) {
                         return
                     }
 
-                    // Suppress noisy theme-picker preview lines after auto-accept
-                    if (autoAcceptedTheme && (
-                        line.contains("solarized", ignoreCase = true) ||
-                        line.contains("colorblind", ignoreCase = true) ||
-                        line.contains("import \"fmt\"") ||
-                        line.contains("greeting function") ||
-                        line.startsWith("terminal") ||
-                        line.startsWith("light") ||
-                        line.startsWith("dark")
-                    )) return
+                    // Always suppress AGY TUI color-scheme picker / code preview lines
+                    if (lower.contains("solarized") ||
+                        lower.contains("colorblind") ||
+                        lower.contains("here's the change") ||
+                        lower.contains("import \"fmt\"") ||
+                        lower.contains("func main()") ||
+                        lower.contains("func greet(") ||
+                        lower.contains("greeting function") ||
+                        lower == "[next]" ||
+                        lower.startsWith("> terminal") ||
+                        lower.startsWith("terminal|") ||
+                        lower.startsWith("light|") ||
+                        lower.startsWith("dark|") ||
+                        lower.contains("||")
+                    ) return
 
                     // Suppress single-keystroke PTY echo right after pasting an auth code
                     if (System.currentTimeMillis() < suppressEchoUntilMs &&
-                        !line.contains("Signing in", ignoreCase = true) &&
-                        !line.contains("Welcome", ignoreCase = true) &&
-                        !line.contains("error", ignoreCase = true) &&
-                        !line.contains("failed", ignoreCase = true)
+                        !lower.contains("signing in") &&
+                        !lower.contains("welcome") &&
+                        !lower.contains("error") &&
+                        !lower.contains("failed")
                     ) return
 
                     if (line == lastLoggedLine) return

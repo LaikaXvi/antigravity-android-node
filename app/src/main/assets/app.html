@@ -654,44 +654,48 @@
       .ansi-cyan { color: var(--sol-cyan); }
       .ansi-muted { color: var(--sol-base01); }
       .qbar {
+        flex: 0 0 auto;
         display: flex;
+        align-items: center;
         gap: 6px;
-        padding: 7px 10px;
+        padding: 8px 10px;
         background: var(--sol-base02);
         border-top: 1px solid #0f4452;
         overflow-x: auto;
       }
       .qbtn {
-        padding: 4px 10px;
+        flex: 0 0 auto;
+        white-space: nowrap;
+        padding: 5px 10px;
         border-radius: 6px;
         border: 1px solid #164f5e;
         background: var(--sol-base03);
         color: var(--sol-cyan);
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 11.5px;
+        line-height: 1.2;
       }
-      .cin-bar {
+      .qbtn:active { background: #0c3d4b; }
+      .sol-prompt { color: var(--sol-green); font-weight: 700; white-space: nowrap; }
+      .term-prompt-row {
         display: flex;
-        gap: 6px;
-        padding: 8px 10px;
-        background: var(--sol-base02);
-        border-top: 1px solid #0f4452;
+        align-items: center;
+        gap: 7px;
+        margin-top: 4px;
+        padding-bottom: 18px;
       }
-      .cin-bar input {
+      #consoleInput {
         flex: 1 1 auto;
-        padding: 8px 10px;
-        border-radius: 8px;
-        border: 1px solid #164f5e;
-        background: var(--sol-base03);
+        min-width: 60px;
+        border: none;
+        outline: none;
+        background: transparent;
         color: var(--sol-base1);
+        caret-color: var(--sol-cyan);
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 12.5px;
-        outline: none;
-      }
-      .cin-bar input::placeholder { color: var(--sol-base01); }
-      #tab-console .btn-primary {
-        background: var(--sol-blue);
-        color: #fdf6e3;
+        line-height: 1.48;
+        padding: 0;
       }
 
       /* Theme Tab */
@@ -1015,18 +1019,19 @@
 
       <!-- Tab 4: Interactive AGY Console -->
       <div class="tab-body" id="tab-console">
-        <div id="consoleOut"></div>
+        <div id="consoleOut">
+          <div id="consoleLines"></div>
+          <div class="term-prompt-row" id="termPromptRow">
+            <span class="sol-prompt">agy@node:~$</span>
+            <input id="consoleInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" />
+          </div>
+        </div>
         <div class="qbar">
-          <button class="qbtn" onclick="consoleSend('')">Enter</button>
-          <button class="qbtn" onclick="consoleSend('1')">1</button>
+          <button class="qbtn" onclick="consoleSend('')">↵ Enter</button>
           <button class="qbtn" onclick="consoleCtrlC()">Ctrl+C</button>
           <button class="qbtn" onclick="consoleSend('/models')">/models</button>
           <button class="qbtn" onclick="consoleSend('/reload')">/reload</button>
-          <button class="qbtn" onclick="document.getElementById('consoleOut').innerHTML=''">Clear</button>
-        </div>
-        <div class="cin-bar">
-          <input id="consoleInput" type="text" placeholder="Type into AGY PTY or /models…" autocomplete="off" />
-          <button class="btn btn-primary" style="flex:0 0 auto;padding:8px 14px" id="consoleSendBtn">Send</button>
+          <button class="qbtn" onclick="document.getElementById('consoleLines').innerHTML=''">Clear</button>
         </div>
       </div>
     </section>
@@ -1617,11 +1622,12 @@
       };
 
       window.appendConsoleLine = function (html, cls) {
+        const linesEl = document.getElementById("consoleLines") || consoleOut;
         const div = document.createElement("div");
         div.className = "cline" + (cls ? " " + cls : "");
         div.innerHTML = html;
-        consoleOut.appendChild(div);
-        while (consoleOut.childNodes.length > 300) consoleOut.removeChild(consoleOut.firstChild);
+        linesEl.appendChild(div);
+        while (linesEl.childNodes.length > 300) linesEl.removeChild(linesEl.firstChild);
         consoleOut.scrollTop = consoleOut.scrollHeight;
       };
 
@@ -1694,6 +1700,7 @@
           btn.classList.add("active");
           document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
           if (btn.dataset.tab === "files") loadFiles();
+          if (btn.dataset.tab === "console") setTimeout(() => { consoleOut.scrollTop = consoleOut.scrollHeight; cin.focus(); }, 60);
         };
       });
 
@@ -1768,11 +1775,31 @@
       };
 
       const cin = document.getElementById("consoleInput");
-      document.getElementById("consoleSendBtn").onclick = () => { consoleSend(cin.value); cin.value = ""; };
-      cin.addEventListener("keydown", (e) => { if (e.key === "Enter") { consoleSend(cin.value); cin.value = ""; } });
+      const termHistory = [];
+      let termHistIdx = -1;
+      cin.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const val = cin.value;
+          if (val.trim()) termHistory.push(val);
+          termHistIdx = termHistory.length;
+          consoleSend(val);
+          cin.value = "";
+          consoleOut.scrollTop = consoleOut.scrollHeight;
+        } else if (e.key === "ArrowUp" && termHistory.length) {
+          e.preventDefault();
+          termHistIdx = Math.max(0, termHistIdx - 1);
+          cin.value = termHistory[termHistIdx] || "";
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          termHistIdx = Math.min(termHistory.length, termHistIdx + 1);
+          cin.value = termHistory[termHistIdx] || "";
+        }
+      });
       consoleOut.addEventListener("click", (e) => {
         const a = e.target.closest("a");
-        if (a && a.href) { e.preventDefault(); window.AndroidNode?.openUrl(a.href); }
+        if (a && a.href) { e.preventDefault(); window.AndroidNode?.openUrl(a.href); return; }
+        cin.focus();
       });
 
       document.getElementById("presetGrid").addEventListener("click", (e) => {
