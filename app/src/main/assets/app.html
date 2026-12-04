@@ -1868,6 +1868,72 @@
       let nodeConversations = [];
       let nodeActiveConversationId = null;
       let nodeConvSourceName = "";
+      let liveFollowTimer = null;
+      let liveFollowCid = null;
+
+      function stopLiveFollow() {
+        if (liveFollowTimer) {
+          clearInterval(liveFollowTimer);
+          liveFollowTimer = null;
+        }
+        liveFollowCid = null;
+      }
+
+      function applyServerConversation(conv, cidFallback) {
+        const resolvedCid = conv.conversationId || conv.id || cidFallback;
+        const loadedMsgs = Array.isArray(conv.messages) ? conv.messages.map((m) => ({ ...m })) : [];
+        let localMatch = conversations.find((c) => c.conversationId === resolvedCid || c.id === resolvedCid);
+        if (!localMatch) {
+          localMatch = {
+            id: resolvedCid,
+            conversationId: resolvedCid,
+            title: conv.title || "Resumed conversation",
+            messages: loadedMsgs,
+            updatedAt: conv.updatedAt || Date.now(),
+          };
+          conversations.unshift(localMatch);
+        } else {
+          localMatch.title = conv.title || localMatch.title;
+          if (loadedMsgs.length) localMatch.messages = loadedMsgs;
+          localMatch.conversationId = resolvedCid;
+          localMatch.updatedAt = Math.max(localMatch.updatedAt || 0, conv.updatedAt || Date.now());
+        }
+        activeChatId = localMatch.id;
+        activeConversationId = resolvedCid;
+        messages = localMatch.messages.map((m) => ({ ...m }));
+        try {
+          localStorage.setItem(CHATS_KEY, JSON.stringify(conversations.slice(0, 40)));
+          localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
+        } catch {}
+        renderChat();
+        renderDrawer();
+        return resolvedCid;
+      }
+
+      function startLiveFollow(cid) {
+        stopLiveFollow();
+        liveFollowCid = cid;
+        liveFollowTimer = setInterval(async () => {
+          if (abortCtrl || !liveFollowCid || (activeConversationId !== liveFollowCid && activeChatId !== liveFollowCid)) {
+            stopLiveFollow();
+            return;
+          }
+          try {
+            const res = await fetch(`${activeBaseUrl()}/conversations/${encodeURIComponent(liveFollowCid)}`, {
+              headers: { Authorization: `Bearer ${activeToken()}` },
+            });
+            if (!res.ok) return;
+            const data = await res.json();
+            const conv = data && data.conversation;
+            if (!conv) return;
+            applyServerConversation(conv, liveFollowCid);
+            if (!conv.inProgress) {
+              stopLiveFollow();
+              syncNodeConversations();
+            }
+          } catch {}
+        }, 1200);
+      }
 
       async function syncNodeConversations() {
         try {
@@ -1890,6 +1956,7 @@
 
       async function openNodeConversation(cid) {
         if (!cid) return;
+        stopLiveFollow();
         if (abortCtrl) abortCtrl.abort();
         savePersistedChats();
         try {
@@ -1901,36 +1968,12 @@
           const conv = data && data.conversation;
           if (!conv) return;
 
-          const resolvedCid = conv.conversationId || conv.id || cid;
-          const loadedMsgs = Array.isArray(conv.messages) ? conv.messages.map((m) => ({ ...m })) : [];
-          let localMatch = conversations.find((c) => c.conversationId === resolvedCid || c.id === resolvedCid);
-          if (!localMatch) {
-            localMatch = {
-              id: resolvedCid,
-              conversationId: resolvedCid,
-              title: conv.title || "Resumed conversation",
-              messages: loadedMsgs,
-              updatedAt: conv.updatedAt || Date.now(),
-            };
-            conversations.unshift(localMatch);
-          } else {
-            localMatch.title = conv.title || localMatch.title;
-            localMatch.messages = loadedMsgs.length >= (localMatch.messages?.length || 0) ? loadedMsgs : localMatch.messages;
-            localMatch.conversationId = resolvedCid;
-            localMatch.updatedAt = Math.max(localMatch.updatedAt || 0, conv.updatedAt || Date.now());
-          }
-          activeChatId = localMatch.id;
-          activeConversationId = resolvedCid;
-          messages = localMatch.messages.map((m) => ({ ...m }));
-          try {
-            localStorage.setItem(CHATS_KEY, JSON.stringify(conversations.slice(0, 40)));
-            localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
-          } catch {}
-          renderChat();
-          renderDrawer();
+          const resolvedCid = applyServerConversation(conv, cid);
           toggleDrawer(false);
+          if (conv.inProgress) {
+            startLiveFollow(resolvedCid);
+          }
         } catch {
-          // Fallback to local copy if node is temporarily unreachable
           const localMatch = conversations.find((c) => c.conversationId === cid || c.id === cid);
           if (localMatch) openConversation(localMatch.id);
         }
@@ -1989,9 +2032,11 @@
             const isLive = Boolean(c.isLive) || (nodeActiveConversationId && nodeActiveConversationId === cid);
             const count = Number(c.messageCount || 0);
             const dt = c.updatedAt ? formatMessageAge(c.updatedAt) : "";
-            const liveBadge = isLive
-              ? `<span class="conv-live-pill"><span class="conv-live-dot"></span>Live</span>`
-              : "";
+            const liveBadge = c.inProgress
+              ? `<span class="conv-live-pill"><span class="conv-live-dot"></span>Working…</span>`
+              : (isLive
+                  ? `<span class="conv-live-pill"><span class="conv-live-dot"></span>Live</span>`
+                  : "");
             return `<div class="conv-item${isCur ? " active" : ""}" data-node-cid="${esc(cid)}">
               <div class="conv-meta">
                 <div class="conv-title">${esc(c.title || "Conversation")}</div>

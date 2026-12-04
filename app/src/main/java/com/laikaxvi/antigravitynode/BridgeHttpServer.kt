@@ -627,6 +627,7 @@ class BridgeHttpServer(
         val model = body.optString("model").takeIf { it.isNotBlank() }
         val reqCid = body.optString("conversationId").takeIf { it.isNotBlank() }
         val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
+        val turnKey = convStore.startTurn(reqCid, lastUser, priorMessages)
 
         if (wantsSse) {
             headersSent.set(true)
@@ -657,11 +658,15 @@ class BridgeHttpServer(
                 priorMessages = priorMessages,
                 isCancelled = { disconnected.get() },
                 onHeartbeat = { writeSseRaw(": keepalive\n\n") },
-                onEvent = { ev -> writeSseRaw("data: $ev\n\n") }
+                onEvent = { ev ->
+                    convStore.updateLiveTurn(turnKey, ev)
+                    writeSseRaw("data: $ev\n\n")
+                }
             )
 
-            convStore.recordTurn(
-                conversationId = result.optString("conversationId").ifBlank { reqCid },
+            convStore.finishTurn(
+                turnKey = turnKey,
+                finalConversationId = result.optString("conversationId").ifBlank { reqCid },
                 userText = lastUser,
                 reply = result.optString("reply"),
                 tools = result.optJSONArray("tools"),
@@ -682,10 +687,11 @@ class BridgeHttpServer(
                 priorMessages = priorMessages,
                 isCancelled = { false },
                 onHeartbeat = {},
-                onEvent = {}
+                onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
             )
-            convStore.recordTurn(
-                conversationId = result.optString("conversationId").ifBlank { reqCid },
+            convStore.finishTurn(
+                turnKey = turnKey,
+                finalConversationId = result.optString("conversationId").ifBlank { reqCid },
                 userText = lastUser,
                 reply = result.optString("reply"),
                 tools = result.optJSONArray("tools"),
