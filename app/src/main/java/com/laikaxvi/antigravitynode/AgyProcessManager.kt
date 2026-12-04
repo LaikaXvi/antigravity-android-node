@@ -260,6 +260,38 @@ class AgyProcessManager(private val context: Context) {
         private set
 
     private var cachedModels: List<Pair<String, String>>? = null
+    private val stderrLock = Any()
+    private val recentStderr = ArrayDeque<String>()
+
+    private fun clearRecentStderr() {
+        synchronized(stderrLock) { recentStderr.clear() }
+    }
+
+    private fun recordStderrLine(line: String) {
+        val clean = line.trim()
+        if (clean.isEmpty() || clean.contains("logging before google.Init")) return
+        synchronized(stderrLock) {
+            if (recentStderr.size >= 12) recentStderr.removeFirst()
+            recentStderr.addLast(clean)
+        }
+    }
+
+    private fun recentStderrSummary(): String {
+        synchronized(stderrLock) {
+            return recentStderr.joinToString("\n").trim()
+        }
+    }
+
+    private fun resolveValidModel(requestedModel: String?): String? {
+        val candidate = requestedModel?.trim()?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+            ?: return null
+        val known = cachedModels ?: try { listModels(force = false) } catch (_: Exception) { emptyList() }
+        if (known.isNotEmpty() && known.none { it.first == candidate }) {
+            NodeLog.add("[agy] Ignoring unknown model '$candidate' (not in agy models); using default model")
+            return null
+        }
+        return candidate
+    }
 
     fun isWarm(): Boolean = proc?.isAlive == true
 
@@ -323,6 +355,7 @@ class AgyProcessManager(private val context: Context) {
         if (!binaryFile.exists()) {
             throw IllegalStateException("Native libagy.so not found at ${binaryFile.absolutePath}")
         }
+        clearRecentStderr()
 
         val cmd = mutableListOf(
             binaryFile.absolutePath,
@@ -379,7 +412,10 @@ class AgyProcessManager(private val context: Context) {
                 BufferedReader(InputStreamReader(started.errorStream, Charsets.UTF_8)).use { err ->
                     while (true) {
                         val line = err.readLine() ?: break
-                        if (line.isNotBlank()) NodeLog.add("[agy] $line")
+                        if (line.isNotBlank()) {
+                            NodeLog.add("[agy] $line")
+                            recordStderrLine(line)
+                        }
                     }
                 }
             } catch (_: Exception) {}
@@ -407,7 +443,7 @@ class AgyProcessManager(private val context: Context) {
     }
 
     private fun ensureProcessLocked(requestedModel: String?, requestedConversationId: String? = null): Process {
-        val target = requestedModel?.takeIf { it.isNotBlank() && it != "default" }
+        val target = resolveValidModel(requestedModel)
         val wantCid = requestedConversationId?.takeIf { it.isNotBlank() }
         val current = proc
         if (current != null && current.isAlive && activeModel == target &&
@@ -429,8 +465,21 @@ class AgyProcessManager(private val context: Context) {
         }
 
         if (!spawnAgyLocked(target, null)) {
+            val errDetail = recentStderrSummary()
             closeProcessLocked(preserveConversation = false)
-            throw IllegalStateException("libagy.so failed to start")
+            if (target != null) {
+                NodeLog.add("[agy] Spawn with model '$target' failed; retrying with default model")
+                if (spawnAgyLocked(null, null)) {
+                    sessionIsFresh = true
+                    return proc!!
+                }
+                closeProcessLocked(preserveConversation = false)
+            }
+            val finalErr = recentStderrSummary().ifBlank { errDetail }
+            throw IllegalStateException(
+                if (finalErr.isNotBlank()) "libagy.so failed to start: $finalErr"
+                else "libagy.so failed to start (check Google Sign-In on the host phone)"
+            )
         }
         sessionIsFresh = true
         return proc!!
@@ -799,7 +848,9 @@ class AgyProcessManager(private val context: Context) {
                         closeProcessLocked(preserveConversation = true)
                     }
 
-                    ensureProcessLocked(model, requestedConversationId)
+                    val turnModel = if (attempt == 0) model else null
+                    ensureProcessLocked(turnModel, requestedConversationId)
+                    clearRecentStderr()
                     val w = writer ?: throw IllegalStateException("agy stdin unavailable")
                     val q = stdoutQueue ?: throw IllegalStateException("agy stdout queue unavailable")
 
@@ -866,7 +917,8 @@ class AgyProcessManager(private val context: Context) {
                                 if (!receivedAnyEvent && attempt == 0) {
                                     hitImmediateEof = true
                                 } else {
-                                    resultError = "agy process exited unexpectedly."
+                                    val stderrNote = recentStderrSummary()
+                                    resultError = if (stderrNote.isNotBlank()) stderrNote else "agy process exited unexpectedly."
                                 }
                                 break
                             }
@@ -880,9 +932,13 @@ class AgyProcessManager(private val context: Context) {
                         }
 
                         if (rawLine == EOF_SENTINEL) {
+                            try { Thread.sleep(150) } catch (_: InterruptedException) {}
+                            val stderrNote = recentStderrSummary()
                             closeProcessLocked(preserveConversation = true)
                             if (!receivedAnyEvent && attempt == 0) {
                                 hitImmediateEof = true
+                            } else if (resultError.isBlank() && stderrNote.isNotBlank()) {
+                                resultError = stderrNote
                             }
                             break
                         }
@@ -941,9 +997,16 @@ class AgyProcessManager(private val context: Context) {
                                 val res = ev.optJSONObject("result")
                                 if (res != null) {
                                     res.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
-                                    finalResponse = res.optString("response").trim()
-                                    resultError = res.optString("error").trim()
+                                    finalResponse = res.optString("response").ifBlank { res.optString("text") }.trim()
+                                    resultError = res.optString("error").ifBlank { ev.optString("error") }.trim()
                                 }
+                                break
+                            }
+                            "error" -> {
+                                val errObj = ev.optJSONObject("error")
+                                val msg = errObj?.optString("message")?.ifBlank { errObj.toString() }
+                                    ?: ev.optString("message").ifBlank { ev.optString("error") }
+                                if (msg.isNotBlank()) resultError = msg.trim()
                                 break
                             }
                         }
@@ -952,11 +1015,39 @@ class AgyProcessManager(private val context: Context) {
                     if (!hitImmediateEof) break
                 }
 
+                if (resultError.isBlank()) {
+                    val stderrFallback = recentStderrSummary()
+                    if (stderrFallback.isNotBlank()) resultError = stderrFallback
+                }
+
+                val toolSummary = if (finalResponse.isEmpty() && deltas.isEmpty() && toolsArr.length() > 0) {
+                    buildString {
+                        append("Completed tool calls:\n")
+                        for (i in 0 until toolsArr.length()) {
+                            val t = toolsArr.optJSONObject(i) ?: continue
+                            val name = t.optString("name", "tool")
+                            val outTail = t.optString("output").trim().lines().lastOrNull()?.take(140) ?: ""
+                            append("- `$name`")
+                            if (outTail.isNotEmpty()) append(": $outTail")
+                            append("\n")
+                        }
+                    }.trim()
+                } else ""
+
                 val reply = when {
                     finalResponse.isNotEmpty() -> finalResponse
                     deltas.isNotEmpty() -> deltas.toString().trim()
-                    resultError.isNotEmpty() -> "Error: $resultError"
-                    else -> "(No text response returned.)"
+                    resultError.isNotEmpty() -> {
+                        val needsAuth = Regex("auth|login|sign.?in|credential|unauthenticated|oauth|token", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(resultError)
+                        if (needsAuth) {
+                            "Error: Host Android Node needs Google Sign-In (open Node & Pairing → Google Sign-In on the host phone).\n\nDetails: $resultError"
+                        } else {
+                            "Error: $resultError"
+                        }
+                    }
+                    toolSummary.isNotEmpty() -> toolSummary
+                    else -> "(No text response returned — check AGY Console on the host phone for auth/model status.)"
                 }
 
                 val afterFp = configFingerprint()
