@@ -16,6 +16,7 @@ object NodeLog {
         val entry = "[${fmt.format(Date())}] $msg"
         if (lines.size >= MAX_LINES) lines.removeFirst()
         lines.addLast(entry)
+        AgyConsoleHandler.emitRaw(entry)
         listeners.forEach { it() }
     }
 

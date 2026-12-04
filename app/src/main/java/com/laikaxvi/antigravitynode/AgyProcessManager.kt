@@ -351,6 +351,22 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
+    fun hasActiveAuthPty(): Boolean = authPty != null && authWriter != null
+
+    fun sendAuthCtrlC() {
+        stderrExecutor.submit {
+            try {
+                authWriter?.let { w ->
+                    w.write("\u0003")
+                    w.flush()
+                    NodeLog.add("[auth] Sent Ctrl+C to PTY.")
+                }
+            } catch (e: Exception) {
+                NodeLog.add("[auth] Ctrl+C failed: ${e.message}")
+            }
+        }
+    }
+
     fun sendAuthInput(text: String) {
         stderrExecutor.submit {
             try {

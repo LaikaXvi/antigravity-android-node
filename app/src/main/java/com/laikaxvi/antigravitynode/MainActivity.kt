@@ -1,6 +1,7 @@
 package com.laikaxvi.antigravitynode
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -11,33 +12,39 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var endpointText: TextView
     private lateinit var tokenText: TextView
-    private lateinit var logText: TextView
     private lateinit var toggleBtn: Button
+    private lateinit var terminalWebView: WebView
     private lateinit var agyManager: AgyProcessManager
+    private val consoleExec = Executors.newSingleThreadExecutor()
+    @Volatile private var webReady = false
 
-    private val logListener: () -> Unit = {
+    private val consoleListener: (AgyConsoleHandler.Line) -> Unit = { line ->
         runOnUiThread {
-            logText.text = NodeLog.dump()
+            pushLineToWebView(line)
             refreshStatus()
         }
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         agyManager = AgyProcessManager(this)
@@ -50,44 +57,47 @@ class MainActivity : AppCompatActivity() {
         }
 
         val token = NodeForegroundService.getOrCreateToken(this)
-        val endpoint = "http://${NodeForegroundService.getLanIp()}:${NodeForegroundService.PORT}/chat"
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0F1115"))
-            setPadding(40, 56, 40, 40)
+            setPadding(28, 44, 28, 24)
         }
 
         val title = TextView(this).apply {
             text = "Antigravity Android Node"
-            textSize = 20f
+            textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#E6E8EC"))
         }
 
         statusText = TextView(this).apply {
-            textSize = 13f
+            textSize = 12.5f
             setTextColor(Color.parseColor("#8AB4F8"))
-            setPadding(0, 8, 0, 20)
+            setPadding(0, 4, 0, 10)
         }
 
         endpointText = TextView(this).apply {
-            text = "Endpoint: $endpoint"
-            textSize = 13f
+            textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E6E8EC"))
-            setPadding(0, 4, 0, 8)
+            setPadding(0, 2, 0, 4)
         }
 
         tokenText = TextView(this).apply {
-            text = "Bearer Token: $token"
-            textSize = 12f
+            text = "Token: $token"
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8E96A4"))
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 10)
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
         }
 
         toggleBtn = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
                 if (NodeForegroundService.isRunning) {
                     startService(Intent(this@MainActivity, NodeForegroundService::class.java).apply {
@@ -104,7 +114,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val copyTokenBtn = Button(this).apply {
-            text = "Copy Endpoint + Token"
+            text = "Copy"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f)
             setOnClickListener {
                 val ep = NodeForegroundService.currentEndpoint()
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -114,9 +125,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val authBtn = Button(this).apply {
-            text = "Sign in to Google AI Ultra (agy)"
+            text = "Sign In"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f)
             setOnClickListener {
-                NodeLog.add("Starting Google AI Ultra auth check…")
+                NodeLog.add("Starting Google AI Ultra auth flow…")
                 agyManager.triggerAuthFlow(
                     onUrl = { url ->
                         runOnUiThread {
@@ -132,75 +144,56 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnRow.addView(toggleBtn)
+        btnRow.addView(copyTokenBtn)
+        btnRow.addView(authBtn)
+
         val skipPermsCheck = CheckBox(this).apply {
             text = "Auto-approve tools (unattended self-extension)"
-            setTextColor(Color.parseColor("#E6E8EC"))
+            textSize = 12f
+            setTextColor(Color.parseColor("#C4CBD6"))
             isChecked = NodeForegroundService.getSkipPermissions(this@MainActivity)
-            setPadding(0, 10, 0, 10)
             setOnCheckedChangeListener { _, checked ->
                 NodeForegroundService.setSkipPermissions(this@MainActivity, checked)
-                NodeLog.add("Auto-approve tools: $checked (reloading on next turn)")
+                NodeLog.add("Auto-approve tools: $checked")
                 agyManager.closeProcess()
             }
         }
 
-        val authInputRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 8, 0, 8)
-        }
-
-        val authCodeInput = EditText(this).apply {
-            hint = "Optional: paste auth code / press Send"
-            setTextColor(Color.parseColor("#E6E8EC"))
-            setHintTextColor(Color.parseColor("#6E7685"))
-            setBackgroundColor(Color.parseColor("#161920"))
-            setPadding(20, 14, 20, 14)
-            textSize = 12.5f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val sendCodeBtn = Button(this).apply {
-            text = "Send"
-            setOnClickListener {
-                val value = authCodeInput.text.toString().trim()
-                agyManager.sendAuthInput(value)
-                authCodeInput.setText("")
+        terminalWebView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D1016"))
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            addJavascriptInterface(ConsoleJsBridge(), "AndroidConsole")
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    webReady = true
+                    val existing = AgyConsoleHandler.snapshot()
+                    if (existing.isEmpty()) {
+                        AgyConsoleHandler.emitRaw(
+                            "AGY Console ready. libagy.so=${agyManager.binaryFile.exists()}, libpy3.so=${agyManager.pythonRuntime.pythonBin.exists()}",
+                            "line-sys"
+                        )
+                    } else {
+                        for (l in existing) pushLineToWebView(l)
+                    }
+                }
             }
-        }
-
-        authInputRow.addView(authCodeInput)
-        authInputRow.addView(sendCodeBtn)
-
-        logText = TextView(this).apply {
-            textSize = 11.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#A8B0BE"))
-            setPadding(20, 20, 20, 20)
-            setBackgroundColor(Color.parseColor("#161920"))
-            text = NodeLog.dump().ifEmpty {
-                "Binary present: ${agyManager.binaryFile.exists()}\nTap Start Node to begin."
-            }
-        }
-
-        val logScroll = ScrollView(this).apply {
-            addView(logText)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            ).apply { topMargin = 20 }
+            ).apply { topMargin = 8 }
+            loadUrl("file:///android_asset/terminal.html")
         }
 
         root.addView(title)
         root.addView(statusText)
         root.addView(endpointText)
         root.addView(tokenText)
-        root.addView(toggleBtn)
-        root.addView(copyTokenBtn)
-        root.addView(authBtn)
+        root.addView(btnRow)
         root.addView(skipPermsCheck)
-        root.addView(authInputRow)
-        root.addView(logScroll)
+        root.addView(terminalWebView)
         setContentView(root)
 
         refreshStatus()
@@ -208,13 +201,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        NodeLog.subscribe(logListener)
+        AgyConsoleHandler.subscribe(consoleListener)
         refreshStatus()
     }
 
     override fun onStop() {
-        NodeLog.unsubscribe(logListener)
+        AgyConsoleHandler.unsubscribe(consoleListener)
         super.onStop()
+    }
+
+    private fun pushLineToWebView(line: AgyConsoleHandler.Line) {
+        if (!webReady) return
+        val jsHtml = JSONObject.quote(line.html)
+        val jsCls = JSONObject.quote(line.cssClass)
+        terminalWebView.evaluateJavascript("window.appendHtmlLine($jsHtml, $jsCls);", null)
     }
 
     private fun refreshStatus() {
@@ -222,10 +222,79 @@ class MainActivity : AppCompatActivity() {
         val binOk = agyManager.binaryFile.exists()
         statusText.text = buildString {
             append(if (running) "● Running" else "○ Stopped")
-            append("  •  libagy.so: ")
-            append(if (binOk) "installed" else "missing")
+            append("  •  agy: ")
+            append(if (binOk) "ok" else "missing")
+            append("  •  py3: ")
+            append(if (agyManager.pythonRuntime.pythonBin.exists()) "ok" else "missing")
         }
-        toggleBtn.text = if (running) "Stop Node" else "Start Node"
+        toggleBtn.text = if (running) "Stop" else "Start"
         endpointText.text = "Endpoint: ${NodeForegroundService.currentEndpoint()}"
+    }
+
+    inner class ConsoleJsBridge {
+        @JavascriptInterface
+        fun onUserInput(rawText: String) {
+            val text = rawText.trim()
+            AgyConsoleHandler.emitUserEcho(text)
+
+            // Route directly to active auth PTY if signing in
+            if (agyManager.hasActiveAuthPty()) {
+                agyManager.sendAuthInput(text)
+                return
+            }
+
+            if (text.isEmpty()) return
+            consoleExec.submit {
+                try {
+                    when (text.lowercase()) {
+                        "/models" -> {
+                            val models = agyManager.listModels(force = true)
+                            if (models.isEmpty()) {
+                                AgyConsoleHandler.emitRaw("No models returned (sign in first).", "line-err")
+                            } else {
+                                for ((id, label) in models) {
+                                    AgyConsoleHandler.emitRaw("  • $label ($id)")
+                                }
+                            }
+                        }
+                        "/reload", "/reset" -> {
+                            agyManager.closeProcess()
+                            AgyConsoleHandler.emitRaw("Reloaded warm agy session.", "line-ok")
+                        }
+                        else -> {
+                            val res = agyManager.runTurn(text, null) { ev ->
+                                val status = ev.optString("status")
+                                if (status.isNotBlank()) AgyConsoleHandler.emitRaw("… $status", "line-sys")
+                            }
+                            AgyConsoleHandler.emitRaw(res.optString("reply"))
+                        }
+                    }
+                } catch (e: Exception) {
+                    AgyConsoleHandler.emitRaw("Error: ${e.message}", "line-err")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onCtrlC() {
+            AgyConsoleHandler.emitUserEcho("^C")
+            if (agyManager.hasActiveAuthPty()) {
+                agyManager.sendAuthCtrlC()
+            } else {
+                agyManager.closeProcess()
+                AgyConsoleHandler.emitRaw("Stopped active agy process.", "line-sys")
+            }
+        }
+
+        @JavascriptInterface
+        fun openUrl(url: String) {
+            runOnUiThread {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (_: Exception) {
+                    Toast.makeText(this@MainActivity, "Cannot open URL", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 }
