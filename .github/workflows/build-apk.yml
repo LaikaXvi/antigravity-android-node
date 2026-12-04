@@ -66,6 +66,16 @@ jobs:
           file app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           ls -lh app/src/main/jniLibs/arm64-v8a/libcloudflared.so
 
+      - name: Restore persistent debug keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p ~/.android
+            printf "%s" "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            echo "Restored persistent debug.keystore for seamless in-place APK upgrades."
+          fi
+
       - name: Build Android APK
         run: |
           gradle assembleDebug --no-daemon
