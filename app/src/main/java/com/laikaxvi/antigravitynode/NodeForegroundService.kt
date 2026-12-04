@@ -30,6 +30,14 @@ class NodeForegroundService : Service() {
         @Volatile var isRunning = false
             private set
 
+        @Volatile var currentTunnelUrl: String? = null
+            private set
+
+        fun currentEndpoint(): String {
+            val tunnel = currentTunnelUrl
+            return if (!tunnel.isNullOrBlank()) "$tunnel/chat" else "http://${getLanIp()}:$PORT/chat"
+        }
+
         fun getOrCreateToken(context: Context): String {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val existing = prefs.getString(KEY_TOKEN, null)
@@ -64,10 +72,12 @@ class NodeForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var server: BridgeHttpServer? = null
     private lateinit var agyManager: AgyProcessManager
+    private lateinit var tunnelManager: CloudflareTunnelManager
 
     override fun onCreate() {
         super.onCreate()
         agyManager = AgyProcessManager(this)
+        tunnelManager = CloudflareTunnelManager(this)
         createNotificationChannel()
     }
 
@@ -84,13 +94,20 @@ class NodeForegroundService : Service() {
             val token = getOrCreateToken(this)
             server = BridgeHttpServer(PORT, token, agyManager).also { it.start() }
             isRunning = true
-            NodeLog.add("Node active at http://${getLanIp()}:$PORT/chat")
+            NodeLog.add("Local bridge listening on 127.0.0.1:$PORT")
+            tunnelManager.start(PORT) { url ->
+                currentTunnelUrl = url
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIFICATION_ID, buildNotification())
+            }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
+        currentTunnelUrl = null
+        tunnelManager.stop()
         server?.stop()
         server = null
         releaseLocks()
@@ -144,7 +161,7 @@ class NodeForegroundService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Antigravity Node Running")
-            .setContentText("http://${getLanIp()}:$PORT/chat")
+            .setContentText(currentEndpoint())
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
             .setContentIntent(openIntent)

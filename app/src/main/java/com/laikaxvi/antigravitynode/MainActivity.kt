@@ -105,9 +105,10 @@ class MainActivity : AppCompatActivity() {
         val copyTokenBtn = Button(this).apply {
             text = "Copy Endpoint + Token"
             setOnClickListener {
+                val ep = NodeForegroundService.currentEndpoint()
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Antigravity Node", "$endpoint\nToken: $token"))
-                Toast.makeText(this@MainActivity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                cm.setPrimaryClip(ClipData.newPlainText("Antigravity Node", "$ep\nToken: $token"))
+                Toast.makeText(this@MainActivity, "Copied $ep", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -211,6 +212,6 @@ class MainActivity : AppCompatActivity() {
             append(if (binOk) "installed" else "missing")
         }
         toggleBtn.text = if (running) "Stop Node" else "Start Node"
-        endpointText.text = "Endpoint: http://${NodeForegroundService.getLanIp()}:${NodeForegroundService.PORT}/chat"
+        endpointText.text = "Endpoint: ${NodeForegroundService.currentEndpoint()}"
     }
 }
