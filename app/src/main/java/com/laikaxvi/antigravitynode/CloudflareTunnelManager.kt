@@ -42,16 +42,16 @@ class CloudflareTunnelManager(private val context: Context) {
                 val started = pb.start()
                 proc = started
 
-                val urlRegex = Regex("https://[a-z0-9-]+\\.trycloudflare\\.com")
+                val urlRegex = Regex("https://[a-z0-9]+-[a-z0-9-]+\\.trycloudflare\\.com")
                 BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { r ->
                     while (true) {
                         val line = r.readLine() ?: break
                         val match = urlRegex.find(line)?.value
-                        if (match != null && publicUrl == null) {
+                        if (match != null && !match.contains("://api.") && publicUrl == null) {
                             publicUrl = match
                             NodeLog.add("[tunnel] Live: $match/chat")
                             onUrlReady(match)
-                        } else if (line.contains("ERR ") || line.contains("Registered tunnel connection")) {
+                        } else if (line.contains("ERR ") || line.contains("Registered tunnel connection") || line.contains("trycloudflare.com")) {
                             NodeLog.add("[tunnel] $line")
                         }
                     }
