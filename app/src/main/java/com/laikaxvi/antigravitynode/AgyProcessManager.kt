@@ -410,6 +410,17 @@ class AgyProcessManager(private val context: Context) {
 
     private var authPty: PtyProcess? = null
     private var authWriter: BufferedWriter? = null
+    @Volatile private var suppressEchoUntilMs: Long = 0L
+
+    private val tuiNoiseLineRegex = Regex("^[\\u2500-\\u257F\\u2800-\\u28FF_\\-=|*·•/\\\\<>~\\s]+$")
+    private val braillePrefixRegex = Regex("^[\\u2800-\\u28FF]+\\s*")
+
+    private fun cleanAuthLine(raw: String): String {
+        val trimmed = braillePrefixRegex.replace(raw.trim(), "").trim()
+        if (trimmed.length <= 2) return ""
+        if (tuiNoiseLineRegex.matches(trimmed)) return ""
+        return trimmed
+    }
 
     /**
      * Launches `libagy.so` inside a real Android PTY (/dev/ptmx) with NO arguments so its
@@ -445,11 +456,69 @@ class AgyProcessManager(private val context: Context) {
 
                 authPty = pty
                 authWriter = BufferedWriter(OutputStreamWriter(pty.outputStream, Charsets.UTF_8))
-                NodeLog.add("[auth] PTY started (pid=${pty.pid}).")
+                NodeLog.add("[auth] Sign-in session started…")
 
-                val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]|\u001B\\][^\u0007]*\u0007")
+                val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]|\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)|\u001B[@-Z\\\\-_]")
                 val urlRegex = Regex("https://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+")
                 var openedUrl = false
+                var autoAcceptedTheme = false
+                var lastLoggedLine = ""
+
+                fun emitAuthLine(rawLine: String) {
+                    if (!openedUrl) {
+                        urlRegex.find(rawLine)?.value?.let { url ->
+                            if (url.contains("accounts.google.com") && url.contains("client_id=")) {
+                                openedUrl = true
+                                NodeLog.add("[auth] Opening Google Sign-In in browser…")
+                                NodeLog.add("[auth] $url")
+                                onUrl(url)
+                                return
+                            }
+                        }
+                    }
+
+                    val line = cleanAuthLine(rawLine)
+                    if (line.isEmpty()) return
+
+                    if (!autoAcceptedTheme && line.contains("Choose your color scheme", ignoreCase = true)) {
+                        autoAcceptedTheme = true
+                        NodeLog.add("[auth] Signed in! Accepting default theme…")
+                        stderrExecutor.submit {
+                            try {
+                                Thread.sleep(350)
+                                authWriter?.let { w ->
+                                    w.write("\r")
+                                    w.flush()
+                                }
+                                NodeLog.add("[auth] Ready! Tap Done to start chatting.")
+                            } catch (_: Exception) {}
+                        }
+                        return
+                    }
+
+                    // Suppress noisy theme-picker preview lines after auto-accept
+                    if (autoAcceptedTheme && (
+                        line.contains("solarized", ignoreCase = true) ||
+                        line.contains("colorblind", ignoreCase = true) ||
+                        line.contains("import \"fmt\"") ||
+                        line.contains("greeting function") ||
+                        line.startsWith("terminal") ||
+                        line.startsWith("light") ||
+                        line.startsWith("dark")
+                    )) return
+
+                    // Suppress single-keystroke PTY echo right after pasting an auth code
+                    if (System.currentTimeMillis() < suppressEchoUntilMs &&
+                        !line.contains("Signing in", ignoreCase = true) &&
+                        !line.contains("Welcome", ignoreCase = true) &&
+                        !line.contains("error", ignoreCase = true) &&
+                        !line.contains("failed", ignoreCase = true)
+                    ) return
+
+                    if (line == lastLoggedLine) return
+                    lastLoggedLine = line
+                    NodeLog.add("[auth] $line")
+                }
 
                 BufferedReader(InputStreamReader(pty.inputStream, Charsets.UTF_8)).use { r ->
                     val buf = CharArray(4096)
@@ -463,25 +532,18 @@ class AgyProcessManager(private val context: Context) {
 
                         var nl = pending.indexOf('\n')
                         while (nl >= 0) {
-                            val line = pending.substring(0, nl).trim()
+                            val rawLine = pending.substring(0, nl)
                             pending.delete(0, nl + 1)
-                            if (line.isNotBlank()) NodeLog.add("[auth] $line")
-                            if (!openedUrl) {
-                                urlRegex.find(line)?.value?.let { url ->
-                                    if (url.contains("accounts.google.com") && url.contains("client_id=")) {
-                                        openedUrl = true
-                                        NodeLog.add("[auth] Opening full OAuth URL (${url.length} chars)…")
-                                        onUrl(url)
-                                    }
-                                }
-                            }
+                            emitAuthLine(rawLine)
                             nl = pending.indexOf('\n')
                         }
-                        if (pending.isNotEmpty() && !pending.contains("https://")) {
-                            val partial = pending.toString().trim()
-                            if (partial.isNotBlank()) NodeLog.add("[auth] $partial")
+                        if (pending.length > 8192) {
+                            emitAuthLine(pending.toString())
                             pending.setLength(0)
                         }
+                    }
+                    if (pending.isNotEmpty()) {
+                        emitAuthLine(pending.toString())
                     }
                 }
                 val code = pty.waitFor()
@@ -514,10 +576,13 @@ class AgyProcessManager(private val context: Context) {
         stderrExecutor.submit {
             try {
                 authWriter?.let { w ->
+                    if (text.isNotEmpty()) {
+                        suppressEchoUntilMs = System.currentTimeMillis() + 3500L
+                    }
                     w.write(text)
                     w.write("\r")
                     w.flush()
-                    NodeLog.add("[auth] Sent input to PTY.")
+                    NodeLog.add(if (text.isEmpty()) "[auth] Sent Enter to PTY." else "[auth] Sent input to PTY.")
                 } ?: NodeLog.add("[auth] No active auth PTY.")
             } catch (e: Exception) {
                 NodeLog.add("[auth] Send failed: ${e.message}")
