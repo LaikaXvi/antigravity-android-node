@@ -430,6 +430,25 @@
       .work-step-label {
         color: var(--muted);
         word-break: break-word;
+        flex: 1 1 auto;
+      }
+      .work-dur {
+        flex: 0 0 auto;
+        font-size: 11px;
+        font-weight: 400;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted);
+        opacity: 0.72;
+        margin-left: 2px;
+      }
+      .work-step-dur {
+        flex: 0 0 auto;
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted);
+        opacity: 0.62;
+        margin-left: auto;
+        padding-left: 8px;
       }
       .work-step-detail {
         margin: 4px 0 4px 14px;
@@ -448,11 +467,28 @@
       .work-status-only {
         display: inline-flex;
         align-items: center;
+        gap: 5px;
         padding: 2px 0;
         margin-bottom: 4px;
         font-size: 13px;
         font-weight: 500;
         line-height: 1.4;
+        color: var(--muted);
+        user-select: none;
+      }
+      .msg-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 3px;
+        padding: 0 2px;
+      }
+      .msg-user .msg-meta { justify-content: flex-end; }
+      .msg-time {
+        font-size: 10.5px;
+        color: var(--muted);
+        opacity: 0.68;
+        font-variant-numeric: tabular-nums;
         user-select: none;
       }
       @keyframes shimmer { 0% { background-position: 120% 0; } 100% { background-position: -120% 0; } }
@@ -1859,19 +1895,92 @@
         };
       }
 
+      function formatMessageAge(ts) {
+        if (!ts) return "";
+        const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (diffSec < 10) return "Just now";
+        if (diffSec < 60) return `${diffSec}s ago`;
+        const diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) return `${diffMin}m ago`;
+        const diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) return `${diffHr}h ago`;
+        const diffDay = Math.floor(diffHr / 24);
+        if (diffDay < 7) return `${diffDay}d ago`;
+        try {
+          return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+        } catch {
+          return "";
+        }
+      }
+
+      function formatAbsoluteTime(ts) {
+        if (!ts) return "";
+        try { return new Date(ts).toLocaleString(); } catch { return ""; }
+      }
+
+      function formatElapsed(ms) {
+        const safe = Math.max(0, Number(ms) || 0);
+        const totalSec = Math.floor(safe / 1000);
+        if (totalSec < 60) return `${totalSec}s`;
+        const min = Math.floor(totalSec / 60);
+        const sec = totalSec % 60;
+        return `${min}m ${sec}s`;
+      }
+
+      function formatStepElapsed(ms) {
+        const safe = Math.max(0, Number(ms) || 0);
+        if (safe < 100) return "<0.1s";
+        if (safe < 10000) return `${(safe / 1000).toFixed(1)}s`;
+        return formatElapsed(safe);
+      }
+
+      let liveClockTick = 0;
+      setInterval(() => {
+        if (!chatEl) return;
+        liveClockTick++;
+        const now = Date.now();
+        const workEls = chatEl.querySelectorAll("[data-work-start]");
+        for (const el of workEls) {
+          const start = Number(el.dataset.workStart);
+          if (start > 0) el.textContent = formatElapsed(now - start);
+        }
+        if (liveClockTick % 15 === 0) {
+          const tsEls = chatEl.querySelectorAll("[data-msg-ts]");
+          for (const el of tsEls) {
+            const ts = Number(el.dataset.msgTs);
+            if (ts > 0) el.textContent = formatMessageAge(ts);
+          }
+        }
+      }, 1000);
+
       function renderWorkBlock(m, msgIdx) {
         const tools = Array.isArray(m.tools) ? m.tools : [];
         const hasTools = tools.length > 0;
         const summary = hasTools ? summarizeToolGroup(tools) : null;
         const isWorking = Boolean(m.status) || Boolean(summary?.isRunning);
-        if (!isWorking && !hasTools) return "";
+        const durMs = typeof m.durationMs === "number"
+          ? m.durationMs
+          : (m.startedAt ? Math.max(0, Date.now() - m.startedAt) : 0);
+
+        if (!isWorking && !hasTools) {
+          if (durMs >= 1000 && !m.isError && m.content && m.content !== "…") {
+            return `<div class="work-status-only"><span class="work-summary-text">Thought for ${esc(formatElapsed(durMs))}</span></div>`;
+          }
+          return "";
+        }
 
         const headingText = isWorking
           ? (summary?.isRunning ? summary.title : (m.status || "Working…"))
           : summary.title;
 
+        const durSpan = isWorking && m.startedAt
+          ? `<span class="work-dur" data-work-start="${m.startedAt}">${esc(formatElapsed(Date.now() - m.startedAt))}</span>`
+          : (!isWorking && durMs >= 500
+              ? `<span class="work-dur">${esc(formatElapsed(durMs))}</span>`
+              : "");
+
         if (!hasTools) {
-          return `<div class="work-status-only"><span class="work-shimmer">${esc(headingText)}</span></div>`;
+          return `<div class="work-status-only"><span class="work-shimmer">${esc(headingText)}</span>${durSpan}</div>`;
         }
 
         const stepsHtml = tools.map((t) => {
@@ -1880,10 +1989,15 @@
           const isErr = t.status === "error" || t.status === "denied";
           const mark = isRunning ? "•" : (isErr ? "✕" : "✓");
           const labelCls = isRunning ? "work-step-label work-shimmer" : "work-step-label";
+          const stepDur = isRunning && t.startedAt
+            ? `<span class="work-step-dur" data-work-start="${t.startedAt}">${esc(formatElapsed(Date.now() - t.startedAt))}</span>`
+            : (typeof t.durationMs === "number"
+                ? `<span class="work-step-dur">${esc(formatStepElapsed(t.durationMs))}</span>`
+                : "");
           const hasArgs = t.args && Object.keys(t.args).length > 0;
           const hasOut = Boolean(t.output || t.result);
           if (!hasArgs && !hasOut) {
-            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span></div></div>`;
+            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span>${stepDur}</div></div>`;
           }
           const detailParts = [];
           if (hasArgs) detailParts.push(JSON.stringify(t.args, null, 2));
@@ -1891,12 +2005,12 @@
             const outVal = t.output || t.result;
             detailParts.push(typeof outVal === "string" ? outVal : JSON.stringify(outVal, null, 2));
           }
-          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span></summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
+          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span>${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
         }).join("");
 
         const openAttr = m._workOpen ? " open" : "";
         const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
-        return `<details class="work-group" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}">${esc(headingText)}</span><svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
+        return `<details class="work-group" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}">${esc(headingText)}</span>${durSpan}<svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
       }
 
       let pendingFiles = [];
@@ -1989,6 +2103,13 @@
             b.innerHTML = workHtml + body;
           }
           row.appendChild(b);
+          const msgTs = m.completedAt || m.createdAt || 0;
+          if (msgTs) {
+            const meta = document.createElement("div");
+            meta.className = "msg-meta";
+            meta.innerHTML = `<span class="msg-time" data-msg-ts="${msgTs}" title="${esc(formatAbsoluteTime(msgTs))}">${esc(formatMessageAge(msgTs))}</span>`;
+            row.appendChild(meta);
+          }
           chatEl.appendChild(row);
         }
         chatEl.scrollTop = chatEl.scrollHeight;
@@ -2013,8 +2134,16 @@
           ? `Attached ${outboundAttachments[0].name}`
           : `Attached ${outboundAttachments.length} files`);
 
-        messages.push({ role: "user", content: text, attachments: displayMeta.length ? displayMeta : undefined });
-        const aMsg = { role: "assistant", content: "…", tools: [], status: text.startsWith("/agy") ? "Running agy CLI…" : "Thinking…" };
+        const nowMs = Date.now();
+        messages.push({ role: "user", content: text, createdAt: nowMs, attachments: displayMeta.length ? displayMeta : undefined });
+        const aMsg = {
+          role: "assistant",
+          content: "…",
+          tools: [],
+          status: text.startsWith("/agy") ? "Running agy CLI…" : "Thinking…",
+          createdAt: nowMs,
+          startedAt: nowMs,
+        };
         messages.push(aMsg);
         renderChat();
 
@@ -2085,9 +2214,18 @@
                     const ev = JSON.parse(raw);
                     if (ev.status) aMsg.status = ev.status;
                     if (ev.tool) {
+                      const tNow = Date.now();
                       const idx = aMsg.tools.findIndex((t) => t.name === ev.tool.name && t.status === "running");
-                      if (idx !== -1 && ev.tool.status !== "running") aMsg.tools[idx] = ev.tool;
-                      else aMsg.tools.push(ev.tool);
+                      if (idx !== -1 && ev.tool.status !== "running") {
+                        const prevStart = aMsg.tools[idx].startedAt || tNow;
+                        aMsg.tools[idx] = { ...ev.tool, startedAt: prevStart, durationMs: Math.max(0, tNow - prevStart) };
+                      } else {
+                        aMsg.tools.push({
+                          ...ev.tool,
+                          startedAt: ev.tool.startedAt || tNow,
+                          durationMs: ev.tool.status === "running" ? undefined : (ev.tool.durationMs ?? 0),
+                        });
+                      }
                     }
                     if (ev.delta) {
                       if (!started) { aMsg.content = ""; started = true; }
@@ -2126,7 +2264,18 @@
             aMsg.isError = true;
           }
         } finally {
+          const endMs = Date.now();
           aMsg.status = "";
+          aMsg.completedAt = endMs;
+          aMsg.durationMs = Math.max(0, endMs - (aMsg.startedAt || endMs));
+          for (const t of aMsg.tools) {
+            if (t.status === "running") {
+              t.status = "done";
+              if (t.startedAt && typeof t.durationMs !== "number") {
+                t.durationMs = Math.max(0, endMs - t.startedAt);
+              }
+            }
+          }
           abortCtrl = null;
           chatSendBtn.classList.remove("stop");
           renderChat();
