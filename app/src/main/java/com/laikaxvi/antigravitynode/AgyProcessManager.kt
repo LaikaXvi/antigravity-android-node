@@ -23,8 +23,10 @@ class AgyProcessManager(private val context: Context) {
     val tmpDir: File = File(context.filesDir, "tmp").apply { mkdirs() }
     val workspaceDir: File = File(context.filesDir, "workspace").apply { mkdirs() }
     val mcpDir: File = File(workspaceDir, "tools/mcp").apply { mkdirs() }
+    val pythonRuntime = PythonRuntimeManager(context)
 
     init {
+        pythonRuntime.ensureExtracted()
         ensureWorkspaceSkills()
     }
 
@@ -37,41 +39,42 @@ class AgyProcessManager(private val context: Context) {
                 ---
                 name: self-extend
                 description: >-
-                  Install external MCP tool servers, Antigravity plugins, skills, and
-                  HTTP/CLI integrations directly on this Android Node so the agent gains
-                  new tools without switching dev environments.
+                  Install Python SDKs via bundled pip, scaffold local Python MCP tool
+                  servers, install Antigravity plugins/skills, and auto-reload directly
+                  on this Android Node without switching dev environments.
                 ---
 
-                # Self-Extending Android Node Agent
+                # Self-Extending Android Node Agent (Native Bionic Python 3.14 + agy)
 
-                You are running natively on an ARM64 Android device via `libagy.so`.
+                You are running natively on an ARM64 Android device with bundled `libagy.so`
+                and native Python 3.14 + `pip` (`libpy3.so`).
 
-                ## Key Environment Paths
-                - `AGY_BIN`: Path to the `agy` CLI binary (`${binaryFile.absolutePath}`)
-                - `AGY_WORKSPACE`: Persistent writable workspace (`${workspaceDir.absolutePath}`)
-                - `HOME`: Persistent user home (`${homeDir.absolutePath}`)
-                - `AGY_BRIDGE_URL`: Local bridge URL (`http://127.0.0.1:${NodeForegroundService.PORT}`)
+                ## Key Environment Variables
+                - `AGY_BIN`: Path to `agy` CLI (`${binaryFile.absolutePath}`)
+                - `PYTHON_BIN`: Path to native Python 3.14 (`${pythonRuntime.pythonBin.absolutePath}`)
+                - `PYTHON_SITE` / `PIP_TARGET`: Writable site-packages (`${pythonRuntime.sitePackages.absolutePath}`)
+                - `AGY_WORKSPACE`: Persistent workspace (`${workspaceDir.absolutePath}`)
+                - `AGY_BRIDGE_URL`: Local bridge (`http://127.0.0.1:${NodeForegroundService.PORT}`)
                 - `AGY_BRIDGE_TOKEN`: Bearer token for local bridge control endpoints
 
-                ## Adding New Tools & Integrations
-                1. **Register remote/HTTP or stdio MCP servers:**
+                ## Installing SDKs & Building New MCP Tools
+                1. **Install pure-Python SDKs with bundled pip:**
                    ```sh
-                   "${'$'}AGY_BIN" mcp add <name> <url-or-command>
+                   "${'$'}PYTHON_BIN" -m pip install --target "${'$'}PYTHON_SITE" <package>
+                   ```
+                   *(Use `--only-binary=:none:` or pure-Python packages; native desktop C wheels
+                   compiled for glibc cannot load on Android Bionic.)*
+                2. **Scaffold a Python MCP server** under `"${'$'}AGY_WORKSPACE/tools/mcp/<name>/server.py"`:
+                   You can implement lightweight JSON-RPC stdio MCP servers using Python stdlib
+                   (`sys.stdin`/`sys.stdout`, `json`, `urllib.request`) or installed pure-Python SDKs.
+                3. **Register the MCP server with `agy`:**
+                   ```sh
+                   "${'$'}AGY_BIN" mcp add <name> -- "${'$'}PYTHON_BIN" "${'$'}AGY_WORKSPACE/tools/mcp/<name>/server.py"
                    "${'$'}AGY_BIN" mcp list
                    ```
-                2. **Install Antigravity plugins or skills:**
-                   ```sh
-                   "${'$'}AGY_BIN" plugin install <plugin-ref>
-                   ```
-                   Or create reusable workspace skills under `"${'$'}AGY_WORKSPACE/.agents/skills/<name>/SKILL.md"`.
-                3. **Scaffold local scripts & tool configs** under `"${'$'}AGY_WORKSPACE/tools/mcp/<name>/"`.
-                   Note: On unrooted Android, SELinux blocks direct `execve` of newly written ELF
-                   binaries inside app data (`filesDir`); use remote HTTP MCP servers, `/system/bin/sh`
-                   scripts, or installed runtimes.
-                4. **Auto-Reload:** Whenever you modify MCP configs, plugins, or `settings.json`,
+                4. **Auto-Reload:** Whenever you modify MCP configs, plugins, or skills,
                    the Android Node automatically reloads the warm `agy` process after your turn
-                   (or you can trigger it immediately via `POST ${'$'}AGY_BRIDGE_URL/reload` with
-                   `Authorization: Bearer ${'$'}AGY_BRIDGE_TOKEN`).
+                   so the new tool is active on the very next message!
                 """.trimIndent() + "\n"
             )
         } catch (e: Exception) {
@@ -117,6 +120,7 @@ class AgyProcessManager(private val context: Context) {
         env["AGY_WORKSPACE"] = workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(context)
+        pythonRuntime.applyEnv(env)
     }
 
     fun closeProcess() {

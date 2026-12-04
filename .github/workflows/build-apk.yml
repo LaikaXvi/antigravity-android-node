@@ -80,6 +80,41 @@ jobs:
           file app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           ls -lh app/src/main/jniLibs/arm64-v8a/libcloudflared.so
 
+      - name: Bundle official Android ARM64 Python 3.14 + pip + CA certs
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/py-android /tmp/py-stage/lib app/src/main/jniLibs/arm64-v8a app/src/main/assets
+          curl -fsSL "https://www.python.org/ftp/python/3.14.2/python-3.14.2-aarch64-linux-android.tar.gz" \
+            -o /tmp/py-android/python.tar.gz
+          tar -xzf /tmp/py-android/python.tar.gz -C /tmp/py-android
+
+          # Copy all native shared libraries (libpython3.14.so, openssl, ffi, sqlite, dynloads) into jniLibs
+          find /tmp/py-android/prefix/lib -maxdepth 1 -name "*.so*" -type f -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \;
+          if [ -d /tmp/py-android/prefix/lib/python3.14/lib-dynload ]; then
+            find /tmp/py-android/prefix/lib/python3.14/lib-dynload -name "*.so" -type f -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \;
+          fi
+
+          # Copy pure-Python stdlib (strip tests/idle/tkinter/pycache to keep APK lean)
+          cp -r /tmp/py-android/prefix/lib/python3.14 /tmp/py-stage/lib/python3.14
+          rm -rf \
+            /tmp/py-stage/lib/python3.14/test \
+            /tmp/py-stage/lib/python3.14/idlelib \
+            /tmp/py-stage/lib/python3.14/tkinter \
+            /tmp/py-stage/lib/python3.14/turtledemo \
+            /tmp/py-stage/lib/python3.14/lib-dynload \
+            /tmp/py-stage/lib/python3.14/ensurepip
+          find /tmp/py-stage/lib/python3.14 -name "__pycache__" -type d -exec rm -rf {} +
+
+          # Pre-bundle pure-Python pip + certifi CA bundle into site-packages
+          mkdir -p /tmp/py-stage/site-packages
+          python3 -m pip install --no-deps --target /tmp/py-stage/site-packages pip certifi
+          cp /tmp/py-stage/site-packages/certifi/cacert.pem /tmp/py-stage/cacert.pem
+          find /tmp/py-stage/site-packages -name "__pycache__" -type d -exec rm -rf {} +
+
+          (cd /tmp/py-stage && zip -qr "$GITHUB_WORKSPACE/app/src/main/assets/python-stdlib.zip" .)
+          ls -lh app/src/main/assets/python-stdlib.zip
+          ls -la app/src/main/jniLibs/arm64-v8a/ | head -n 30
+
       - name: Restore persistent debug keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
