@@ -11,11 +11,11 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
-import android.util.Base64
 
 class NodeForegroundService : Service() {
 
@@ -24,9 +24,13 @@ class NodeForegroundService : Service() {
         const val CHANNEL_ID = "antigravity_node_channel"
         const val NOTIFICATION_ID = 1001
         const val ACTION_STOP = "com.laikaxvi.antigravitynode.STOP"
+        const val ACTION_RESTART_TUNNEL = "com.laikaxvi.antigravitynode.RESTART_TUNNEL"
+
         private const val PREFS = "antigravity_node_prefs"
         private const val KEY_TOKEN = "bearer_token"
         private const val KEY_SKIP_PERMS = "skip_permissions"
+        private const val KEY_CF_TOKEN = "cf_named_token"
+        private const val KEY_CF_HOSTNAME = "cf_custom_hostname"
 
         @Volatile var isRunning = false
             private set
@@ -39,14 +43,29 @@ class NodeForegroundService : Service() {
             return if (!tunnel.isNullOrBlank()) "$tunnel/chat" else "http://${getLanIp()}:$PORT/chat"
         }
 
-        fun getSkipPermissions(context: Context): Boolean {
-            return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        fun getSkipPermissions(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(KEY_SKIP_PERMS, true)
-        }
 
         fun setSkipPermissions(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_SKIP_PERMS, enabled).apply()
+        }
+
+        fun getCloudflareToken(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_CF_TOKEN, "") ?: ""
+
+        fun getCloudflareHostname(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_CF_HOSTNAME, "") ?: ""
+
+        fun saveCloudflareConfig(context: Context, token: String, hostname: String) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_CF_TOKEN, token.trim())
+                .putString(KEY_CF_HOSTNAME, hostname.trim())
+                .apply()
         }
 
         fun getOrCreateToken(context: Context): String {
@@ -55,7 +74,10 @@ class NodeForegroundService : Service() {
             if (!existing.isNullOrBlank()) return existing
             val bytes = ByteArray(24)
             SecureRandom().nextBytes(bytes)
-            val generated = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            val generated = Base64.encodeToString(
+                bytes,
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+            )
             prefs.edit().putString(KEY_TOKEN, generated).apply()
             return generated
         }
@@ -84,18 +106,26 @@ class NodeForegroundService : Service() {
     private var server: BridgeHttpServer? = null
     private lateinit var agyManager: AgyProcessManager
     private lateinit var tunnelManager: CloudflareTunnelManager
+    private lateinit var hardwareManager: DeviceHardwareManager
 
     override fun onCreate() {
         super.onCreate()
         agyManager = AgyProcessManager(this)
         tunnelManager = CloudflareTunnelManager(this)
+        hardwareManager = DeviceHardwareManager(this)
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RESTART_TUNNEL -> {
+                if (isRunning) startTunnel()
+                return START_STICKY
+            }
         }
 
         startForeground(NOTIFICATION_ID, buildNotification())
@@ -103,16 +133,22 @@ class NodeForegroundService : Service() {
 
         if (server == null) {
             val token = getOrCreateToken(this)
-            server = BridgeHttpServer(PORT, token, agyManager).also { it.start() }
+            server = BridgeHttpServer(PORT, token, agyManager, hardwareManager).also { it.start() }
             isRunning = true
             NodeLog.add("Local bridge listening on 127.0.0.1:$PORT")
-            tunnelManager.start(PORT) { url ->
-                currentTunnelUrl = url
-                val nm = getSystemService(NotificationManager::class.java)
-                nm.notify(NOTIFICATION_ID, buildNotification())
-            }
+            startTunnel()
         }
         return START_STICKY
+    }
+
+    private fun startTunnel() {
+        val cfToken = getCloudflareToken(this)
+        val cfHost = getCloudflareHostname(this)
+        tunnelManager.start(PORT, cfToken, cfHost) { url ->
+            currentTunnelUrl = url
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification())
+        }
     }
 
     override fun onDestroy() {

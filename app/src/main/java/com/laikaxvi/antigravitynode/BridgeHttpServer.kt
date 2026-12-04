@@ -5,19 +5,23 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.util.concurrent.Executors
 
 /**
- * Lightweight zero-dependency HTTP/1.1 + SSE bridge server implementing
- * /health, /models, /chat, /reset, and /reload for Antigravity Slide-Out.
+ * Zero-dependency HTTP/1.1 + SSE bridge server implementing:
+ *   GET  /health, /models, /device, /clipboard, /files, /files/<relpath>
+ *   POST /chat, /agy, /reset, /reload, /notify, /clipboard
  */
 class BridgeHttpServer(
     private val port: Int,
     private val token: String,
-    private val agy: AgyProcessManager
+    private val agy: AgyProcessManager,
+    private val hardware: DeviceHardwareManager
 ) {
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var running = false
@@ -50,6 +54,20 @@ class BridgeHttpServer(
         NodeLog.add("HTTP/SSE bridge stopped.")
     }
 
+    private fun parseQuery(query: String?): Map<String, String> {
+        if (query.isNullOrBlank()) return emptyMap()
+        val map = mutableMapOf<String, String>()
+        for (pair in query.split("&")) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
+                val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                map[k] = v
+            }
+        }
+        return map
+    }
+
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 180_000
@@ -60,7 +78,9 @@ class BridgeHttpServer(
             val parts = reqLine.split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase()
-            val path = parts[1].substringBefore("?")
+            val fullTarget = parts[1]
+            val path = fullTarget.substringBefore("?")
+            val query = parseQuery(fullTarget.substringAfter("?", ""))
 
             val headers = mutableMapOf<String, String>()
             while (true) {
@@ -89,8 +109,11 @@ class BridgeHttpServer(
                 return
             }
 
-            // All other endpoints require Bearer token
-            if (token.isNotBlank() && headers["authorization"] != "Bearer $token") {
+            // Auth check: Bearer header OR ?token= query param (for <img src="/files/...">)
+            val authed = token.isBlank() ||
+                headers["authorization"] == "Bearer $token" ||
+                query["token"] == token
+            if (!authed) {
                 writeJson(out, 401, JSONObject().put("ok", false).put("error", "Unauthorized"))
                 return
             }
@@ -102,12 +125,48 @@ class BridgeHttpServer(
             try {
                 when {
                     path == "/models" && method == "GET" -> {
-                        val list = agy.listModels()
+                        val list = agy.listModels(force = query["refresh"] == "1")
                         val arr = JSONArray()
                         for ((id, label) in list) {
                             arr.put(JSONObject().put("id", id).put("label", label))
                         }
                         writeJson(out, 200, JSONObject().put("ok", true).put("models", arr))
+                    }
+                    path == "/device" && method == "GET" -> {
+                        writeJson(out, 200, hardware.getTelemetry())
+                    }
+                    path == "/notify" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val id = hardware.sendNotification(
+                            body.optString("title", "Antigravity Agent"),
+                            body.optString("body", "")
+                        )
+                        writeJson(out, 200, JSONObject().put("ok", true).put("notificationId", id))
+                    }
+                    path == "/clipboard" && method == "GET" -> {
+                        writeJson(out, 200, JSONObject().put("ok", true).put("text", hardware.getClipboard()))
+                    }
+                    path == "/clipboard" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val ok = hardware.setClipboard(body.optString("text", ""))
+                        writeJson(out, 200, JSONObject().put("ok", ok))
+                    }
+                    path == "/files" && method == "GET" -> {
+                        writeJson(out, 200, listWorkspaceFiles())
+                    }
+                    path.startsWith("/files/") && method == "GET" -> {
+                        val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
+                        serveWorkspaceFile(out, rel)
+                    }
+                    path == "/agy" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val argsArr = body.optJSONArray("args")
+                        val argsList = mutableListOf<String>()
+                        if (argsArr != null) {
+                            for (i in 0 until argsArr.length()) argsList.add(argsArr.getString(i))
+                        }
+                        val output = agy.runDirectCli(argsList)
+                        writeJson(out, 200, JSONObject().put("ok", true).put("output", output))
                     }
                     path == "/reset" && method == "POST" -> {
                         agy.closeProcess()
@@ -131,6 +190,53 @@ class BridgeHttpServer(
         }
     }
 
+    private fun listWorkspaceFiles(): JSONObject {
+        val root = agy.workspaceDir.canonicalFile
+        val items = JSONArray()
+        val files = root.walkTopDown()
+            .onEnter { dir -> !dir.name.startsWith(".") && dir.name != "__pycache__" }
+            .filter { it.isFile }
+            .sortedByDescending { it.lastModified() }
+            .take(150)
+
+        for (f in files) {
+            val rel = f.canonicalFile.relativeTo(root).path.replace('\\', '/')
+            val mime = guessMime(f.name)
+            items.put(JSONObject().apply {
+                put("path", rel)
+                put("name", f.name)
+                put("size", f.length())
+                put("modified", f.lastModified())
+                put("mime", mime)
+                put("isImage", mime.startsWith("image/"))
+            })
+        }
+        return JSONObject().put("ok", true).put("files", items)
+    }
+
+    private fun serveWorkspaceFile(out: BufferedOutputStream, relPath: String) {
+        val root = agy.workspaceDir.canonicalFile
+        val target = File(root, relPath).canonicalFile
+        if (!target.path.startsWith(root.path) || !target.exists() || !target.isFile) {
+            writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
+            return
+        }
+        val bytes = target.readBytes()
+        writeResponse(out, 200, guessMime(target.name), bytes)
+    }
+
+    private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "svg" -> "image/svg+xml"
+        "json" -> "application/json; charset=utf-8"
+        "md", "txt", "py", "kt", "js", "ts", "css", "sh", "log" -> "text/plain; charset=utf-8"
+        "html", "htm" -> "text/html; charset=utf-8"
+        else -> "application/octet-stream"
+    }
+
     private fun handleChat(out: BufferedOutputStream, headers: Map<String, String>, bodyStr: String) {
         val body = JSONObject(bodyStr)
         val messages = body.optJSONArray("messages")
@@ -139,6 +245,24 @@ class BridgeHttpServer(
             return
         }
         val lastUser = messages.getJSONObject(messages.length() - 1).optString("content")
+
+        // Support direct `/agy <subcommand>` right from chat or slide-out
+        if (lastUser.trim().startsWith("/agy ") || lastUser.trim() == "/agy") {
+            val rawArgs = lastUser.trim().removePrefix("/agy").trim()
+            val argsList = if (rawArgs.isEmpty()) listOf("--help") else rawArgs.split(Regex("\\s+"))
+            val cliOut = agy.runDirectCli(argsList)
+            val reply = "```text\n$cliOut\n```"
+            val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
+            if (wantsSse) {
+                writeSseHeaders(out)
+                out.write("data: ${JSONObject().put("reply", reply)}\n\ndata: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+            } else {
+                writeJson(out, 200, JSONObject().put("ok", true).put("reply", reply))
+            }
+            return
+        }
+
         val ctx = body.optJSONObject("context")
         val prompt = if (ctx != null) {
             buildString {
@@ -156,18 +280,7 @@ class BridgeHttpServer(
         val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
 
         if (wantsSse) {
-            val header = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: text/event-stream; charset=utf-8\r\n")
-                append("Cache-Control: no-cache\r\n")
-                append("Connection: close\r\n")
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")
-                append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n")
-            }
-            out.write(header.toByteArray(Charsets.UTF_8))
-            out.flush()
-
+            writeSseHeaders(out)
             val result = agy.runTurn(prompt, model) { ev ->
                 val chunk = "data: ${ev}\n\n"
                 out.write(chunk.toByteArray(Charsets.UTF_8))
@@ -180,6 +293,20 @@ class BridgeHttpServer(
             val result = agy.runTurn(prompt, model) {}
             writeJson(out, 200, result)
         }
+    }
+
+    private fun writeSseHeaders(out: BufferedOutputStream) {
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: text/event-stream; charset=utf-8\r\n")
+            append("Cache-Control: no-cache\r\n")
+            append("Connection: close\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n")
+        }
+        out.write(header.toByteArray(Charsets.UTF_8))
+        out.flush()
     }
 
     private fun writeJson(out: BufferedOutputStream, status: Int, json: JSONObject) {

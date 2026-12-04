@@ -30,7 +30,122 @@ class AgyProcessManager(private val context: Context) {
     init {
         pythonRuntime.ensureExtracted()
         ensureBinSymlinks()
+        ensureAndroidDeviceMcp()
         ensureWorkspaceSkills()
+    }
+
+    /**
+     * Seeds a zero-dependency Python 3 stdio MCP server under workspace/tools/mcp/android_device/server.py
+     * so the agent can inspect phone battery/RAM/thermals, post Android notifications, and read/write clipboard.
+     */
+    private fun ensureAndroidDeviceMcp() {
+        try {
+            val dir = File(mcpDir, "android_device").apply { mkdirs() }
+            val serverPy = File(dir, "server.py")
+            serverPy.writeText(
+                """
+                #!/usr/bin/env python3
+                import json, os, sys, urllib.request
+
+                BASE = os.environ.get("AGY_BRIDGE_URL", "http://127.0.0.1:8766").rstrip("/")
+                TOKEN = os.environ.get("AGY_BRIDGE_TOKEN", "")
+
+                TOOLS = [
+                    {
+                        "name": "get_device_status",
+                        "description": "Read Android node telemetry: battery %, charging, temperature C, RAM usage, uptime, endpoint.",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "send_notification",
+                        "description": "Post a native Android notification on the server phone.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "body": {"type": "string"}
+                            },
+                            "required": ["body"]
+                        }
+                    },
+                    {
+                        "name": "get_clipboard",
+                        "description": "Read the current text from the Android device clipboard.",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "set_clipboard",
+                        "description": "Copy text to the Android device clipboard.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"]
+                        }
+                    },
+                    {
+                        "name": "list_workspace_files",
+                        "description": "List recent files and generated images in the Android node workspace.",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    }
+                ]
+
+                def api(method, path, payload=None):
+                    headers = {"Authorization": f"Bearer {TOKEN}"}
+                    data = None
+                    if payload is not None:
+                        headers["Content-Type"] = "application/json"
+                        data = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                def call_tool(name, args):
+                    if name == "get_device_status":
+                        return api("GET", "/device")
+                    if name == "send_notification":
+                        return api("POST", "/notify", {"title": args.get("title", "Antigravity Agent"), "body": args.get("body", "")})
+                    if name == "get_clipboard":
+                        return api("GET", "/clipboard")
+                    if name == "set_clipboard":
+                        return api("POST", "/clipboard", {"text": args.get("text", "")})
+                    if name == "list_workspace_files":
+                        return api("GET", "/files")
+                    return {"ok": False, "error": f"Unknown tool: {name}"}
+
+                for raw in sys.stdin:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        res = {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "android_device", "version": "1.0.0"}
+                        }
+                    elif method == "tools/list":
+                        res = {"tools": TOOLS}
+                    elif method == "tools/call":
+                        params = msg.get("params") or {}
+                        out = call_tool(params.get("name", ""), params.get("arguments") or {})
+                        res = {"content": [{"type": "text", "text": json.dumps(out, indent=2)}]}
+                    elif mid is None:
+                        continue
+                    else:
+                        res = {}
+                    if mid is not None:
+                        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+                        sys.stdout.flush()
+                """.trimIndent() + "\n"
+            )
+        } catch (e: Exception) {
+            NodeLog.add("android_device MCP seed warning: ${e.message}")
+        }
     }
 
     /**
@@ -263,6 +378,27 @@ class AgyProcessManager(private val context: Context) {
         }
         if (result.isNotEmpty()) cachedModels = result
         return result
+    }
+
+    /**
+     * Executes `libagy.so <args>` directly (for `/agy ...` commands) and returns clean stdout/stderr.
+     */
+    fun runDirectCli(args: List<String>): String {
+        if (!binaryFile.exists()) return "Error: libagy.so not found."
+        val cmd = mutableListOf(binaryFile.absolutePath)
+        cmd.addAll(args)
+        val pb = ProcessBuilder(cmd)
+        pb.directory(workspaceDir)
+        pb.redirectErrorStream(true)
+        buildEnv(pb)
+        val p = pb.start()
+        val raw = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8)).use { it.readText() }
+        p.waitFor(30, TimeUnit.SECONDS)
+        val cleaned = raw.lines()
+            .filterNot { it.contains("logging before google.Init") }
+            .joinToString("\n")
+            .trim()
+        return cleaned.ifEmpty { "(agy exited with code ${p.exitValue()})" }
     }
 
     private var authPty: PtyProcess? = null
