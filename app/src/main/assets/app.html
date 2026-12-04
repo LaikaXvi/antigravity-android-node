@@ -354,108 +354,108 @@
         display: block;
       }
 
-      /* Tool groups & Shimmering status */
-      .tool-group {
-        border: 1px solid var(--border);
-        border-radius: 11px;
-        background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
-        margin-bottom: 10px;
-        overflow: hidden;
+      /* Antigravity-parity working dialog: plaintext actions collapsed into shimmering status text */
+      .work-group {
+        margin: 0 0 8px 0;
       }
-      .tool-group > summary {
-        display: flex;
+      .work-group > summary {
+        display: inline-flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 7px 11px;
-        font-size: 12px;
+        gap: 5px;
+        max-width: 100%;
+        padding: 2px 0;
+        font-size: 13px;
         font-weight: 500;
+        line-height: 1.4;
         color: var(--muted);
         list-style: none;
         user-select: none;
+        cursor: pointer;
       }
-      .tool-group > summary::-webkit-details-marker { display: none; }
-      .tg-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
-      .tg-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 500; }
-      .tg-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-      .tg-badge {
-        font-size: 10.5px;
-        padding: 1px 7px;
-        border-radius: 999px;
-        background: var(--surface-2);
-        color: var(--ok);
-      }
-      .tg-badge.running { color: var(--accent); }
-      .tg-chev { transition: transform 0.18s ease; opacity: 0.7; }
-      .tool-group[open] .tg-chev { transform: rotate(90deg); }
-      .tool-list {
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
-        padding: 0 8px 8px;
-        border-top: 1px solid var(--border);
-        padding-top: 7px;
-      }
-      .tool-card {
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        background: var(--bg);
-        padding: 5px 9px;
-        font-size: 11.5px;
-      }
-      .tool-card summary {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 8px;
-        list-style: none;
-      }
-      .tool-card summary::-webkit-details-marker { display: none; }
-      .tool-state {
-        font-size: 10.5px;
-        padding: 1px 6px;
-        border-radius: 999px;
-        background: var(--surface-2);
-        color: var(--ok);
-      }
-      .tool-state.running { color: var(--accent); }
-      .tool-args {
-        margin-top: 6px;
-        padding-top: 6px;
-        border-top: 1px solid var(--border);
-        font-family: ui-monospace, monospace;
-        font-size: 11px;
+      .work-group > summary::-webkit-details-marker { display: none; }
+      .work-summary-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
         color: var(--muted);
-        white-space: pre-wrap;
-        word-break: break-all;
-        max-height: 90px;
-        overflow: auto;
       }
-      .live-status {
-        display: inline-flex;
-        align-items: center;
-        gap: 7px;
-        margin-top: 6px;
-        font-size: 12.5px;
-        font-weight: 500;
-      }
-      .live-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: var(--accent);
-        animation: dotPulse 1.4s ease-in-out infinite;
-      }
-      .live-text {
-        background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 32%, var(--text) 50%, var(--muted) 68%, var(--muted) 100%);
+      .work-shimmer {
+        background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 30%, var(--text) 50%, var(--muted) 70%, var(--muted) 100%);
         background-size: 240% 100%;
         -webkit-background-clip: text;
         background-clip: text;
         color: transparent;
         animation: shimmer 1.8s linear infinite;
       }
+      .work-chev {
+        flex: 0 0 auto;
+        opacity: 0.55;
+        color: var(--muted);
+        transition: transform 0.16s ease;
+      }
+      .work-group[open] > summary .work-chev { transform: rotate(90deg); }
+      .work-steps {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        margin: 4px 0 4px 4px;
+        padding-left: 11px;
+        border-left: 1.5px solid var(--border);
+      }
+      .work-step {
+        font-size: 12.5px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .work-step > summary {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        list-style: none;
+        user-select: none;
+        cursor: pointer;
+      }
+      .work-step > summary::-webkit-details-marker { display: none; }
+      .work-step-plain {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+      }
+      .work-step-mark {
+        flex: 0 0 auto;
+        font-size: 11px;
+        opacity: 0.72;
+      }
+      .work-step-mark.is-err { color: var(--danger); opacity: 1; }
+      .work-step-label {
+        color: var(--muted);
+        word-break: break-word;
+      }
+      .work-step-detail {
+        margin: 4px 0 4px 14px;
+        padding: 6px 8px;
+        border-radius: 7px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        color: var(--muted);
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 110px;
+        overflow: auto;
+      }
+      .work-status-only {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 0;
+        margin-bottom: 4px;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.4;
+        user-select: none;
+      }
       @keyframes shimmer { 0% { background-position: 120% 0; } 100% { background-position: -120% 0; } }
-      @keyframes dotPulse { 0%, 100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.1); } }
 
       /* Composer */
       .composer-wrap { flex: 0 0 auto; padding: 8px 12px 12px; background: var(--bg); }
@@ -1010,7 +1010,7 @@
         </div>
         <div class="composer-bar">
           <select id="modelSelect" aria-label="Model">
-            <option value="default">Default (AI Ultra)</option>
+            <option value="default">Gemini Neon (medium)</option>
           </select>
           <button class="send-btn" id="chatSendBtn" aria-label="Send">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
@@ -1803,38 +1803,100 @@
         return html || "<p></p>";
       }
 
+      function toPastAction(label) {
+        const s = String(label || "").trim().replace(/(?:\.\.\.|…)+$/, "").trim();
+        if (!s) return "Completed action";
+        return s
+          .replace(/^Reading\b/i, "Read")
+          .replace(/^Writing\b/i, "Wrote")
+          .replace(/^Editing\b/i, "Edited")
+          .replace(/^Running\b/i, "Ran")
+          .replace(/^Searching\b/i, "Searched")
+          .replace(/^Listing\b/i, "Listed")
+          .replace(/^Clicking\b/i, "Clicked")
+          .replace(/^Typing\b/i, "Typed")
+          .replace(/^Scrolling\b/i, "Scrolled")
+          .replace(/^Navigating\b/i, "Navigated")
+          .replace(/^Operating\b/i, "Operated")
+          .replace(/^Working on\b/i, "Completed");
+      }
+
+      function formatPlaintextStep(t) {
+        const raw = String(t.label || t.name || "Working").trim();
+        if (t.status === "running") {
+          return raw.endsWith("…") || raw.endsWith("...") ? raw : `${raw}…`;
+        }
+        return toPastAction(raw);
+      }
+
       function summarizeToolGroup(tools) {
         const running = tools.find((t) => t.status === "running");
         if (running) {
-          return {
-            title: running.label || running.name || "Running tool…",
-            badge: `${tools.length} ${tools.length === 1 ? "step" : "steps"}`,
-            isRunning: true,
-          };
+          return { title: formatPlaintextStep(running), isRunning: true };
+        }
+        if (tools.length === 1) {
+          return { title: formatPlaintextStep(tools[0]), isRunning: false };
         }
         let cmds = 0, reads = 0, edits = 0, searches = 0, other = 0;
         for (const t of tools) {
           const n = String(t.name || t.label || "").toLowerCase();
           if (n.includes("command")) cmds++;
           else if (n.includes("read") || n.includes("view")) reads++;
-          else if (n.includes("edit") || n.includes("write")) edits++;
+          else if (n.includes("edit") || n.includes("write") || n.includes("replace")) edits++;
           else if (n.includes("search") || n.includes("find") || n.includes("list")) searches++;
           else other++;
         }
         const parts = [];
-        if (cmds) parts.push(`${cmds} ${cmds === 1 ? "command" : "commands"}`);
-        if (reads) parts.push(`${reads} ${reads === 1 ? "file read" : "files read"}`);
-        if (edits) parts.push(`${edits} ${edits === 1 ? "edit" : "edits"}`);
+        if (reads) parts.push(`read ${reads} ${reads === 1 ? "file" : "files"}`);
+        if (edits) parts.push(`edited ${edits} ${edits === 1 ? "file" : "files"}`);
+        if (cmds) parts.push(`ran ${cmds} ${cmds === 1 ? "command" : "commands"}`);
         if (searches) parts.push(`${searches} ${searches === 1 ? "search" : "searches"}`);
-        if (other) parts.push(`${other} ${other === 1 ? "tool" : "tools"}`);
-        const title = tools.length === 1
-          ? (tools[0].label || tools[0].name || "Used 1 tool")
-          : (parts.length ? `Ran ${parts.join(", ")}` : `Used ${tools.length} tools`);
+        if (other) parts.push(`${other} ${other === 1 ? "action" : "actions"}`);
+        const joined = parts.length ? parts.join(", ") : `completed ${tools.length} steps`;
         return {
-          title,
-          badge: `${tools.length} ${tools.length === 1 ? "step" : "steps"}`,
+          title: joined.charAt(0).toUpperCase() + joined.slice(1),
           isRunning: false,
         };
+      }
+
+      function renderWorkBlock(m, msgIdx) {
+        const tools = Array.isArray(m.tools) ? m.tools : [];
+        const hasTools = tools.length > 0;
+        const summary = hasTools ? summarizeToolGroup(tools) : null;
+        const isWorking = Boolean(m.status) || Boolean(summary?.isRunning);
+        if (!isWorking && !hasTools) return "";
+
+        const headingText = isWorking
+          ? (summary?.isRunning ? summary.title : (m.status || "Working…"))
+          : summary.title;
+
+        if (!hasTools) {
+          return `<div class="work-status-only"><span class="work-shimmer">${esc(headingText)}</span></div>`;
+        }
+
+        const stepsHtml = tools.map((t) => {
+          const label = formatPlaintextStep(t);
+          const isRunning = t.status === "running";
+          const isErr = t.status === "error" || t.status === "denied";
+          const mark = isRunning ? "•" : (isErr ? "✕" : "✓");
+          const labelCls = isRunning ? "work-step-label work-shimmer" : "work-step-label";
+          const hasArgs = t.args && Object.keys(t.args).length > 0;
+          const hasOut = Boolean(t.output || t.result);
+          if (!hasArgs && !hasOut) {
+            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span></div></div>`;
+          }
+          const detailParts = [];
+          if (hasArgs) detailParts.push(JSON.stringify(t.args, null, 2));
+          if (hasOut) {
+            const outVal = t.output || t.result;
+            detailParts.push(typeof outVal === "string" ? outVal : JSON.stringify(outVal, null, 2));
+          }
+          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${esc(label)}</span></summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
+        }).join("");
+
+        const openAttr = m._workOpen ? " open" : "";
+        const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
+        return `<details class="work-group" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}">${esc(headingText)}</span><svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
       }
 
       let pendingFiles = [];
@@ -1893,7 +1955,7 @@
                 </svg>
               </div>
               <h2>What are we working on?</h2>
-              <p>Chat directly with your on-device Antigravity AI Ultra agent, attach files with <b>+</b>, or prefix with <code>/agy</code> to run CLI commands.</p>
+              <p>Chat directly with your on-device Antigravity agent, attach files with <b>+</b>, or prefix with <code>/agy</code> to run CLI commands.</p>
               <div class="chips">
                 <button class="chip" data-p="/agy mcp list">/agy mcp list</button>
                 <button class="chip" data-p="Check my device battery and RAM status.">Device status</button>
@@ -1903,7 +1965,8 @@
           return;
         }
         chatEl.innerHTML = "";
-        for (const m of messages) {
+        for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+          const m = messages[msgIdx];
           const row = document.createElement("div");
           row.className = `msg msg-${m.role}${m.isError ? " msg-error" : ""}`;
           const b = document.createElement("div");
@@ -1921,24 +1984,9 @@
             const textHtml = m.content ? `<div>${esc(m.content)}</div>` : "";
             b.innerHTML = attHtml + textHtml;
           } else {
-            let toolsHtml = "";
-            if (m.tools && m.tools.length) {
-              const summary = summarizeToolGroup(m.tools);
-              const dotOrIcon = summary.isRunning
-                ? `<span class="live-dot"></span>`
-                : `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--ok);flex:0 0 auto"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
-              const cards = m.tools.map((t) => {
-                const stCls = t.status === "running" ? " running" : "";
-                const argsText = t.args && Object.keys(t.args).length ? JSON.stringify(t.args, null, 2) : "(no arguments)";
-                return `<details class="tool-card"><summary><span>${esc(t.label || t.name)}</span><span class="tool-state${stCls}">${esc(t.status || "done")}</span></summary><div class="tool-args">${esc(argsText)}</div></details>`;
-              }).join("");
-              toolsHtml = `<details class="tool-group"><summary><span class="tg-left">${dotOrIcon}<span class="tg-title">${esc(summary.title)}</span></span><span class="tg-right"><span class="tg-badge${summary.isRunning ? " running" : ""}">${esc(summary.badge)}</span><svg class="tg-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></span></summary><div class="tool-list">${cards}</div></details>`;
-            }
+            const workHtml = renderWorkBlock(m, msgIdx);
             const body = m.content === "…" ? "" : renderMd(m.content);
-            const status = m.status
-              ? `<div class="live-status"><span class="live-dot"></span><span class="live-text">${esc(m.status)}</span></div>`
-              : "";
-            b.innerHTML = toolsHtml + body + status;
+            b.innerHTML = workHtml + body;
           }
           row.appendChild(b);
           chatEl.appendChild(row);
@@ -2112,6 +2160,17 @@
         } catch {}
       }
 
+      function findNeonMediumId(models) {
+        if (!Array.isArray(models) || !models.length) return null;
+        const exact = models.find((m) => {
+          const s = `${m.id || ""} ${m.label || ""}`.toLowerCase();
+          return s.includes("neon") && s.includes("medium");
+        });
+        if (exact) return exact.id;
+        const fallback = models.find((m) => `${m.id || ""} ${m.label || ""}`.toLowerCase().includes("neon"));
+        return fallback ? fallback.id : null;
+      }
+
       async function loadModels() {
         try {
           const res = await fetch(`${activeBaseUrl()}/models`, {
@@ -2119,11 +2178,18 @@
           });
           const data = await res.json();
           if (data.ok && Array.isArray(data.models) && data.models.length) {
-            const savedId = localStorage.getItem(MODEL_KEY) || modelSelect.value || "default";
-            modelSelect.innerHTML = `<option value="default">Default (AI Ultra)</option>` +
+            const savedId = localStorage.getItem(MODEL_KEY) || "";
+            const neonId = findNeonMediumId(data.models);
+            const hasDefaultOpt = Boolean(neonId);
+            modelSelect.innerHTML =
+              (hasDefaultOpt ? "" : `<option value="default">Gemini Neon (medium)</option>`) +
               data.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("");
-            if (Array.from(modelSelect.options).some((o) => o.value === savedId)) {
+            if (savedId && savedId !== "default" && Array.from(modelSelect.options).some((o) => o.value === savedId)) {
               modelSelect.value = savedId;
+            } else if (neonId) {
+              modelSelect.value = neonId;
+            } else {
+              modelSelect.value = "default";
             }
           }
         } catch {}
@@ -2496,6 +2562,15 @@
         const a = e.target.closest("a");
         if (a && a.href) { e.preventDefault(); window.AndroidNode?.openUrl(a.href); }
       });
+      chatEl.addEventListener("toggle", (e) => {
+        const det = e.target;
+        if (det && det.classList && det.classList.contains("work-group")) {
+          const idx = Number(det.dataset.workIdx);
+          if (!Number.isNaN(idx) && messages[idx]) {
+            messages[idx]._workOpen = Boolean(det.open);
+          }
+        }
+      }, true);
 
       document.getElementById("toggleNodeBtn").onclick = () => window.AndroidNode?.toggleNode();
       document.getElementById("signInBtn").onclick = () => {

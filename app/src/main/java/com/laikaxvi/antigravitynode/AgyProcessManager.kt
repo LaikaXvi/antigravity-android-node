@@ -282,13 +282,27 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
+    private fun findNeonMediumModel(known: List<Pair<String, String>>): String? {
+        val exact = known.firstOrNull { (id, label) ->
+            val combined = "$id $label".lowercase()
+            combined.contains("neon") && combined.contains("medium")
+        }
+        if (exact != null) return exact.first
+        return known.firstOrNull { (id, label) ->
+            "$id $label".lowercase().contains("neon")
+        }?.first
+    }
+
     private fun resolveValidModel(requestedModel: String?): String? {
-        val candidate = requestedModel?.trim()?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
-            ?: return null
         val known = cachedModels ?: try { listModels(force = false) } catch (_: Exception) { emptyList() }
+        val candidate = requestedModel?.trim()?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+        if (candidate == null) {
+            return findNeonMediumModel(known)
+        }
         if (known.isNotEmpty() && known.none { it.first == candidate }) {
-            NodeLog.add("[agy] Ignoring unknown model '$candidate' (not in agy models); using default model")
-            return null
+            val fallback = findNeonMediumModel(known)
+            NodeLog.add("[agy] Ignoring unknown model '$candidate'; using ${fallback ?: "default"}")
+            return fallback
         }
         return candidate
     }
@@ -753,20 +767,35 @@ class AgyProcessManager(private val context: Context) {
     }
 
     fun formatAction(name: String, args: JSONObject?): String {
+        val customAction = args?.optString("toolAction")?.trim()?.ifBlank { null }
+        if (customAction != null) return if (customAction.endsWith("…") || customAction.endsWith("...")) customAction else "$customAction…"
         val n = name.lowercase()
-        val rawPath = args?.optString("Path")?.ifBlank { null }
+        val rawPath = args?.optString("AbsolutePath")?.ifBlank { null }
+            ?: args?.optString("Path")?.ifBlank { null }
             ?: args?.optString("TargetFile")?.ifBlank { null }
+            ?: args?.optString("DirectoryPath")?.ifBlank { null }
             ?: args?.optString("path")?.ifBlank { null }
             ?: ""
         val base = rawPath.substringAfterLast('/').substringAfterLast('\\')
         return when (n) {
-            "view_file", "read_file" -> if (base.isNotEmpty()) "Reading $base" else "Reading file…"
-            "write_to_file", "write_file" -> if (base.isNotEmpty()) "Writing $base" else "Writing file…"
-            "replace_file_content", "multi_replace_file_content", "edit_file" ->
-                if (base.isNotEmpty()) "Editing $base" else "Editing file…"
-            "run_command" -> "Running command…"
-            "search_web" -> "Searching the web…"
-            "list_dir", "find_by_name", "grep_search" -> "Searching workspace…"
+            "view_file", "read_file", "read_resource" -> if (base.isNotEmpty()) "Reading $base…" else "Reading file…"
+            "write_to_file", "write_file" -> if (base.isNotEmpty()) "Writing $base…" else "Writing file…"
+            "replace_file_content", "multi_replace_file_content", "edit_file", "sed_file" ->
+                if (base.isNotEmpty()) "Editing $base…" else "Editing file…"
+            "run_command" -> {
+                val summary = args?.optString("toolSummary")?.ifBlank { null }
+                    ?: args?.optString("CommandLine")?.ifBlank { null }
+                    ?: args?.optString("command")?.ifBlank { null }
+                    ?: ""
+                val short = summary.trim().lines().firstOrNull()?.take(42) ?: ""
+                if (short.isNotEmpty()) "Running $short…" else "Running command…"
+            }
+            "search_web", "google_search" -> {
+                val q = args?.optString("query")?.trim()?.take(36) ?: ""
+                if (q.isNotEmpty()) "Searching \"$q\"…" else "Searching the web…"
+            }
+            "list_dir", "find_by_name", "grep_search" ->
+                if (base.isNotEmpty()) "Searching $base…" else "Searching workspace…"
             else -> "Working on ${n.replace('_', ' ')}…"
         }
     }
