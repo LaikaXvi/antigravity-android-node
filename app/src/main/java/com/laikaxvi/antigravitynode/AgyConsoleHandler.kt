@@ -19,8 +19,24 @@ object AgyConsoleHandler {
     private val nonSgrCsi = Regex("\u001B\\[[0-9;?]*[A-LN-Za-ln-z]")
     private val oscSeq = Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)")
     private val sgrSeq = Regex("\u001B\\[([0-9;]*)m")
-    private val boxBorderOnly = Regex("^[\\s─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝▀▄█▌▐░▒▓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏•·]+$")
+    private val boxBorderOnly = Regex("^[\\s\\u2500-\\u25FF\\u2800-\\u28FF•·_\\-=|/\\\\<>~`'^()\\[\\]{}+#@:;.,]+$")
+    private val blockOrBoxChars = Regex("[\\u2500-\\u259F]")
+    private val artSymbolChars = Regex("[\\u2500-\\u25FF\\u2800-\\u28FF/\\\\|_\\-=+*~^`'\".,:;()\\[\\]{}#@<>·•]")
     private val urlRegex = Regex("https://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+")
+    private val logPrefixRegex = Regex("^(\\[\\d{2}:\\d{2}:\\d{2}\\])\\s*(\\[[a-zA-Z0-9_-]+\\])?\\s*(.*)$")
+
+    private fun isNoisyLine(plain: String): Boolean {
+        if (plain.contains("logging before google.Init")) return true
+        if (plain.contains("https://")) return false
+        if (boxBorderOnly.matches(plain)) return true
+        if (blockOrBoxChars.findAll(plain).count() >= 3) return true
+        // Strip leading [HH:MM:SS] [tag] before checking ASCII-art ratio
+        val body = logPrefixRegex.matchEntire(plain)?.groupValues?.get(3)?.trim() ?: plain
+        if (body.isEmpty()) return true
+        val nonWs = body.filterNot { it.isWhitespace() }
+        if (nonWs.length >= 4 && artSymbolChars.findAll(nonWs).count() * 100 / nonWs.length >= 55) return true
+        return false
+    }
 
     @Synchronized
     fun emitRaw(raw: String, defaultClass: String = "") {
@@ -31,21 +47,49 @@ object AgyConsoleHandler {
         for (piece in stripped.split("\n")) {
             val plain = sgrSeq.replace(piece, "").trim()
             if (plain.isEmpty()) continue
-            // Filter out noisy glog pre-init warnings & pure TUI border/spinner redraw frames
-            if (plain.contains("logging before google.Init")) continue
-            if (boxBorderOnly.matches(plain)) continue
-            if (plain == lastCleanText) continue
-            lastCleanText = plain
+            if (isNoisyLine(plain)) continue
+            val dedupKey = logPrefixRegex.matchEntire(plain)?.let {
+                "${it.groupValues[2]} ${it.groupValues[3]}".trim()
+            } ?: plain
+            if (dedupKey == lastCleanText) continue
+            lastCleanText = dedupKey
 
+            val lower = plain.lowercase()
             val cls = when {
                 defaultClass.isNotEmpty() -> defaultClass
-                plain.startsWith("Error:") || plain.contains("ERR ") || plain.contains("failed") -> "line-err"
-                plain.contains("Live:") || plain.contains("ready") || plain.contains("Running") -> "line-ok"
+                lower.contains("error") || lower.contains("err ") || lower.contains("failed") -> "line-err"
+                lower.contains("warn") -> "line-warn"
+                lower.contains("live:") || lower.contains("ready!") || lower.contains("signed in") ||
+                    lower.contains("running") || lower.contains("paired to") -> "line-ok"
                 else -> ""
             }
-            val html = ansiToHtml(piece.trimEnd())
+            val html = formatStructuredLine(piece.trimEnd())
             push(Line(html, cls))
         }
+    }
+
+    private fun formatStructuredLine(piece: String): String {
+        val m = logPrefixRegex.matchEntire(piece) ?: return ansiToHtml(piece)
+        val ts = m.groupValues[1]
+        val tag = m.groupValues[2]
+        val rest = m.groupValues[3]
+        val sb = StringBuilder()
+        sb.append("<span class=\"sol-ts\">").append(escapeHtml(ts)).append("</span> ")
+        if (tag.isNotEmpty()) {
+            val tagCls = when (tag.lowercase()) {
+                "[auth]" -> "sol-blue"
+                "[tunnel]" -> "sol-cyan"
+                "[node]" -> "sol-green"
+                "[mcp]", "[python]" -> "sol-violet"
+                "[bin]", "[warn]" -> "sol-yellow"
+                "[err]", "[error]" -> "sol-red"
+                else -> "sol-orange"
+            }
+            sb.append("<span class=\"sol-tag ").append(tagCls).append("\">")
+                .append(escapeHtml(tag)).append("</span> ")
+        }
+        sb.append(ansiToHtml(rest))
+        return sb.toString()
     }
 
     @Synchronized

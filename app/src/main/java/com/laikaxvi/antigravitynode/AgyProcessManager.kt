@@ -412,13 +412,36 @@ class AgyProcessManager(private val context: Context) {
     private var authWriter: BufferedWriter? = null
     @Volatile private var suppressEchoUntilMs: Long = 0L
 
-    private val tuiNoiseLineRegex = Regex("^[\\u2500-\\u257F\\u2800-\\u28FF_\\-=|*·•/\\\\<>~\\s]+$")
+    private val tuiNoiseLineRegex = Regex("^[\\u2500-\\u25FF\\u2800-\\u28FF_\\-=|*·•/\\\\<>~`'^()\\[\\]{}+#@:;.,\\s]+$")
     private val braillePrefixRegex = Regex("^[\\u2800-\\u28FF]+\\s*")
+    private val blockOrBoxCharRegex = Regex("[\\u2500-\\u259F]")
+    private val artSymbolCharRegex = Regex("[\\u2500-\\u25FF\\u2800-\\u28FF/\\\\|_\\-=+*~^`'\".,:;()\\[\\]{}#@<>·•]")
+
+    private fun isAsciiArtOrChrome(line: String): Boolean {
+        if (line.contains("https://")) return false
+        if (tuiNoiseLineRegex.matches(line)) return true
+        // Block-element / box-drawing ASCII art (e.g. Antigravity TUI logo banner)
+        if (blockOrBoxCharRegex.findAll(line).count() >= 3) return true
+        // Slanted ASCII-art banner lines where >= 55% of visible chars are art punctuation
+        val nonWs = line.filterNot { it.isWhitespace() }
+        if (nonWs.length >= 4) {
+            val artCount = artSymbolCharRegex.findAll(nonWs).count()
+            if (artCount * 100 / nonWs.length >= 55) return true
+        }
+        val lower = line.lowercase()
+        if (lower.contains("shift+up") || lower.contains("navigate") && lower.contains("shift") ||
+            lower.contains("ctrl+c to") || lower.contains("esc to") ||
+            lower.contains("enter to confirm") || lower.contains("enter to select")
+        ) return true
+        // Don't echo raw pasted Google OAuth codes (4/0A...)
+        if ((line.startsWith("4/0A") || line.startsWith("4%2F0A")) && !line.contains(" ")) return true
+        return false
+    }
 
     private fun cleanAuthLine(raw: String): String {
         val trimmed = braillePrefixRegex.replace(raw.trim(), "").trim()
         if (trimmed.length <= 2) return ""
-        if (tuiNoiseLineRegex.matches(trimmed)) return ""
+        if (isAsciiArtOrChrome(trimmed)) return ""
         return trimmed
     }
 
