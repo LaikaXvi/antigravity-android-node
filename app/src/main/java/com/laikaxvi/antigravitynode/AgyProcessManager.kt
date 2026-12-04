@@ -1,6 +1,7 @@
 package com.laikaxvi.antigravitynode
 
 import android.content.Context
+import android.system.Os
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -21,13 +22,41 @@ class AgyProcessManager(private val context: Context) {
 
     val homeDir: File = File(context.filesDir, "home").apply { mkdirs() }
     val tmpDir: File = File(context.filesDir, "tmp").apply { mkdirs() }
+    val binDir: File = File(context.filesDir, "bin").apply { mkdirs() }
     val workspaceDir: File = File(context.filesDir, "workspace").apply { mkdirs() }
     val mcpDir: File = File(workspaceDir, "tools/mcp").apply { mkdirs() }
     val pythonRuntime = PythonRuntimeManager(context)
 
     init {
         pythonRuntime.ensureExtracted()
+        ensureBinSymlinks()
         ensureWorkspaceSkills()
+    }
+
+    /**
+     * Symlinks bash -> /system/bin/sh and python3/python/agy/cloudflared -> nativeLibraryDir/lib*.so
+     * so run_command finds bash in $PATH and SELinux allows execution of the symlink targets.
+     */
+    private fun ensureBinSymlinks() {
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val links = mapOf(
+            "bash" to "/system/bin/sh",
+            "sh" to "/system/bin/sh",
+            "agy" to "$nativeDir/libagy.so",
+            "python3" to "$nativeDir/libpy3.so",
+            "python" to "$nativeDir/libpy3.so",
+            "cloudflared" to "$nativeDir/libcloudflared.so"
+        )
+        for ((name, target) in links) {
+            try {
+                if (!File(target).exists()) continue
+                val linkFile = File(binDir, name)
+                try { linkFile.delete() } catch (_: Exception) {}
+                Os.symlink(target, linkFile.absolutePath)
+            } catch (e: Exception) {
+                NodeLog.add("[bin] Symlink $name -> $target failed: ${e.message}")
+            }
+        }
     }
 
     private fun ensureWorkspaceSkills() {
@@ -116,6 +145,9 @@ class AgyProcessManager(private val context: Context) {
         env["XDG_DATA_HOME"] = File(homeDir, ".local/share").apply { mkdirs() }.absolutePath
         env["TMPDIR"] = tmpDir.absolutePath
         env["TERM"] = "dumb"
+        env["SHELL"] = File(binDir, "bash").absolutePath
+        val existingPath = env["PATH"] ?: "/system/bin:/system/xbin"
+        env["PATH"] = "${binDir.absolutePath}:$existingPath"
         env["AGY_BIN"] = binaryFile.absolutePath
         env["AGY_WORKSPACE"] = workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
