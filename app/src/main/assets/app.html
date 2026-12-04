@@ -1068,12 +1068,13 @@
           <div class="mono" id="pairEndpoint">Endpoint: …</div>
           <div class="mono" id="pairToken">Token: …</div>
           <div class="btn-row">
-            <button class="btn btn-primary" id="copyPairCodeBtn">Copy agpair:// Code</button>
+            <button class="btn btn-primary" id="downloadQrBtn">Download QR</button>
             <button class="btn btn-primary" id="shareNodeBtn">Share…</button>
           </div>
           <div class="btn-row">
-            <button class="btn" id="copyPairUrlBtn">Copy /pair# Link</button>
-            <button class="btn" id="copyPairBtn">Copy URL + Token</button>
+            <button class="btn" id="copyPairCodeBtn">Copy agpair://</button>
+            <button class="btn" id="copyPairUrlBtn">Copy /pair#</button>
+            <button class="btn" id="copyPairBtn">URL + Token</button>
           </div>
         </div>
 
@@ -2297,6 +2298,7 @@
         shareScope = btn.dataset.shareScope || "active";
         renderShareCard();
       });
+      document.getElementById("downloadQrBtn").onclick = () => window.AndroidNode?.downloadQr(shareScope);
       document.getElementById("copyPairCodeBtn").onclick = () => window.AndroidNode?.copyPairCodeScoped(shareScope);
       document.getElementById("copyPairUrlBtn").onclick = () => window.AndroidNode?.copyPairUrlScoped(shareScope);
       document.getElementById("shareNodeBtn").onclick = () => window.AndroidNode?.shareNode(shareScope);

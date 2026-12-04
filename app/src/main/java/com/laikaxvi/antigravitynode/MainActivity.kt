@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,8 +13,10 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -26,6 +29,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.color.DynamicColors
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -387,6 +394,56 @@ class MainActivity : AppCompatActivity() {
                     startActivity(Intent.createChooser(sendIntent, "Share Active Antigravity Node"))
                 } catch (e: Exception) {
                     copyText(shareText, "Copied shareable pairing info")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadQr(scope: String) {
+            val (ep, tok, label) = resolveNodeForScope(scope)
+            val pairUrl = PairingHelper.buildPairUrl(ep, tok, label)
+            consoleExec.submit {
+                try {
+                    val pngBytes = PairingHelper.generateQrPngBytes(pairUrl, sizePx = 640, margin = 4)
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                    val fileName = "antigravity-node-qr-$stamp.png"
+                    val savedLabel: String
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val resolver = applicationContext.contentResolver
+                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IllegalStateException("Could not create Downloads entry")
+                        resolver.openOutputStream(uri)?.use { os ->
+                            os.write(pngBytes)
+                            os.flush()
+                        } ?: throw IllegalStateException("Could not open Downloads stream")
+                        values.clear()
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        savedLabel = "Downloads/$fileName"
+                    } else {
+                        val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                        dir.mkdirs()
+                        val outFile = File(dir, fileName)
+                        outFile.writeBytes(pngBytes)
+                        savedLabel = outFile.absolutePath
+                    }
+
+                    NodeLog.add("Saved node QR PNG to $savedLabel")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Saved QR to $savedLabel", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    NodeLog.add("QR download failed: ${e.message}")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "QR save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }

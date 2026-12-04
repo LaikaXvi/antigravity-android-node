@@ -78,8 +78,8 @@ object PairingHelper {
         return null
     }
 
-    fun generateQrDataUrl(content: String, sizePx: Int = 360): String {
-        val hints = mapOf(EncodeHintType.MARGIN to 1)
+    fun generateQrPngBytes(content: String, sizePx: Int = 640, margin: Int = 4): ByteArray {
+        val hints = mapOf(EncodeHintType.MARGIN to margin)
         val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         for (y in 0 until sizePx) {
@@ -90,7 +90,12 @@ object PairingHelper {
         val baos = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
         bmp.recycle()
-        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        return baos.toByteArray()
+    }
+
+    fun generateQrDataUrl(content: String, sizePx: Int = 360): String {
+        val bytes = generateQrPngBytes(content, sizePx, margin = 2)
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         return "data:image/png;base64,$b64"
     }
 }
