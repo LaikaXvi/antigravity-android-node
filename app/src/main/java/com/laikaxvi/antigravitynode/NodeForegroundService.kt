@@ -31,6 +31,9 @@ class NodeForegroundService : Service() {
         private const val KEY_SKIP_PERMS = "skip_permissions"
         private const val KEY_CF_TOKEN = "cf_named_token"
         private const val KEY_CF_HOSTNAME = "cf_custom_hostname"
+        private const val KEY_TARGET_MODE = "target_mode"
+        private const val KEY_REMOTE_URL = "remote_endpoint_url"
+        private const val KEY_REMOTE_TOKEN = "remote_bearer_token"
 
         @Volatile var isRunning = false
             private set
@@ -65,6 +68,32 @@ class NodeForegroundService : Service() {
                 .edit()
                 .putString(KEY_CF_TOKEN, token.trim())
                 .putString(KEY_CF_HOSTNAME, hostname.trim())
+                .apply()
+        }
+
+        fun getTargetMode(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_TARGET_MODE, "local") ?: "local"
+
+        fun setTargetMode(context: Context, mode: String) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_TARGET_MODE, mode).apply()
+        }
+
+        fun getRemoteEndpoint(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_REMOTE_URL, "") ?: ""
+
+        fun getRemoteToken(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_REMOTE_TOKEN, "") ?: ""
+
+        fun saveRemoteNode(context: Context, endpoint: String, token: String) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_REMOTE_URL, endpoint.trim())
+                .putString(KEY_REMOTE_TOKEN, token.trim())
+                .putString(KEY_TARGET_MODE, "remote")
                 .apply()
         }
 

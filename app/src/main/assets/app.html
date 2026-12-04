@@ -572,12 +572,30 @@
         </div>
 
         <div class="card">
-          <div class="card-title">Remote Pairing</div>
+          <div class="card-title">Client Mode — Control a Remote Node</div>
+          <p style="font-size:12px;color:var(--muted)" id="targetSummary">Active chat target: This Device (Local Node)</p>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="scanQrBtn">Scan Node QR</button>
+            <button class="btn" id="useLocalBtn">Use Local</button>
+            <button class="btn" id="useRemoteBtn">Use Remote</button>
+          </div>
+          <div class="field">
+            <label for="pairPasteInput">Or paste agpair:// code / /pair# link</label>
+            <input id="pairPasteInput" type="text" placeholder="agpair://eyJ1cmwi..." />
+          </div>
+          <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Share This Node (QR Pair)</div>
+          <div style="display:flex;justify-content:center;padding:6px 0">
+            <img id="pairQr" alt="Node Pairing QR" style="width:190px;height:190px;border-radius:10px;background:#fff;padding:6px;display:none" />
+          </div>
           <div class="mono" id="pairEndpoint">Endpoint: …</div>
           <div class="mono" id="pairToken">Token: …</div>
           <div class="btn-row">
-            <button class="btn btn-primary" id="copyPairBtn">Copy Endpoint + Token</button>
-            <button class="btn" id="copyJsonBtn">Copy JSON Config</button>
+            <button class="btn btn-primary" id="copyPairCodeBtn">Copy agpair:// Code</button>
+            <button class="btn" id="copyPairBtn">Copy URL + Token</button>
           </div>
         </div>
 
@@ -648,8 +666,25 @@
     <script>
       let localPort = 8766;
       let localToken = "";
+      let targetMode = "local";
+      let remoteEndpoint = "";
+      let remoteToken = "";
       let messages = [];
       let abortCtrl = null;
+
+      function activeChatUrl() {
+        if (targetMode === "remote" && remoteEndpoint) return remoteEndpoint;
+        return `http://127.0.0.1:${localPort}/chat`;
+      }
+
+      function activeBaseUrl() {
+        return activeChatUrl().replace(/\/chat\/?$/, "");
+      }
+
+      function activeToken() {
+        if (targetMode === "remote" && remoteToken) return remoteToken;
+        return localToken;
+      }
 
       const chatEl = document.getElementById("chat");
       const chatInput = document.getElementById("chatInput");
@@ -765,12 +800,12 @@
         chatSendBtn.classList.add("stop");
 
         try {
-          const res = await fetch(`http://127.0.0.1:${localPort}/chat`, {
+          const res = await fetch(activeChatUrl(), {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
               Accept: "text/event-stream, application/json",
-              Authorization: `Bearer ${localToken}`,
+              Authorization: `Bearer ${activeToken()}`,
             },
             body: JSON.stringify({
               model: modelSelect.value === "default" ? undefined : modelSelect.value,
@@ -827,8 +862,8 @@
 
       async function loadModels() {
         try {
-          const res = await fetch(`http://127.0.0.1:${localPort}/models`, {
-            headers: { Authorization: `Bearer ${localToken}` },
+          const res = await fetch(`${activeBaseUrl()}/models`, {
+            headers: { Authorization: `Bearer ${activeToken()}` },
           });
           const data = await res.json();
           if (data.ok && Array.isArray(data.models) && data.models.length) {
@@ -843,15 +878,17 @@
       async function loadFiles() {
         const grid = document.getElementById("mediaGrid");
         const list = document.getElementById("fileList");
+        const base = activeBaseUrl();
+        const tok = activeToken();
         try {
-          const res = await fetch(`http://127.0.0.1:${localPort}/files`, {
-            headers: { Authorization: `Bearer ${localToken}` },
+          const res = await fetch(`${base}/files`, {
+            headers: { Authorization: `Bearer ${tok}` },
           });
           const data = await res.json();
           const files = data.files || [];
           const imgs = files.filter((f) => f.isImage);
           grid.innerHTML = imgs.map((f) => {
-            const url = `http://127.0.0.1:${localPort}/files/${encodeURIComponent(f.path)}?token=${encodeURIComponent(localToken)}`;
+            const url = `${base}/files/${encodeURIComponent(f.path)}?token=${encodeURIComponent(tok)}`;
             return `<div class="media-tile" onclick="openLightbox('${esc(url)}')"><img src="${esc(url)}" alt="${esc(f.name)}" /><div class="media-cap">${esc(f.name)}</div></div>`;
           }).join("");
           list.innerHTML = files.length
@@ -877,12 +914,31 @@
       };
 
       window.applyNativeState = function (state) {
+        const prevTarget = targetMode + "|" + remoteEndpoint;
         localPort = state.port || 8766;
         localToken = state.token || "";
-        document.getElementById("topDot").classList.toggle("on", !!state.running);
-        document.getElementById("topNodeLabel").textContent = state.running
-          ? `Node · ${state.batteryPct >= 0 ? state.batteryPct + "%" : "On"}`
-          : "Setup";
+        targetMode = state.targetMode || "local";
+        remoteEndpoint = state.remoteEndpoint || "";
+        remoteToken = state.remoteToken || "";
+
+        const isRemote = targetMode === "remote" && !!remoteEndpoint;
+        document.getElementById("topDot").classList.toggle("on", isRemote || !!state.running);
+        document.getElementById("topNodeLabel").textContent = isRemote
+          ? "Remote Node"
+          : (state.running ? `Local · ${state.batteryPct >= 0 ? state.batteryPct + "%" : "On"}` : "Setup");
+
+        document.getElementById("targetSummary").textContent = isRemote
+          ? `Active chat target: Remote (${remoteEndpoint})`
+          : "Active chat target: This Device (Local Node)";
+        document.getElementById("useLocalBtn").classList.toggle("btn-primary", !isRemote);
+        document.getElementById("useRemoteBtn").classList.toggle("btn-primary", isRemote);
+
+        const qrEl = document.getElementById("pairQr");
+        if (state.qrDataUrl) {
+          qrEl.src = state.qrDataUrl;
+          qrEl.style.display = "block";
+        }
+
         document.getElementById("toggleNodeBtn").textContent = state.running ? "Stop Node" : "Start Node";
         document.getElementById("skipPermsCheck").checked = !!state.skipPermissions;
         document.getElementById("pairEndpoint").textContent = `Endpoint: ${state.endpoint}`;
@@ -897,7 +953,9 @@
         if (document.activeElement !== document.getElementById("cfTokenInput")) {
           document.getElementById("cfTokenInput").value = state.cfToken || "";
         }
-        if (state.running && modelSelect.options.length <= 1) loadModels();
+        if ((isRemote || state.running) && (modelSelect.options.length <= 1 || prevTarget !== (targetMode + "|" + remoteEndpoint))) {
+          loadModels();
+        }
       };
 
       function consoleSend(val) { window.AndroidNode?.onConsoleInput(val); }
@@ -924,9 +982,9 @@
         if (abortCtrl) abortCtrl.abort();
         messages = [];
         renderChat();
-        fetch(`http://127.0.0.1:${localPort}/reset`, {
+        fetch(`${activeBaseUrl()}/reset`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${localToken}` },
+          headers: { Authorization: `Bearer ${activeToken()}` },
         }).catch(() => {});
       };
 
@@ -958,8 +1016,18 @@
       };
       document.getElementById("skipPermsCheck").onchange = (e) => window.AndroidNode?.setSkipPermissions(e.target.checked);
       document.getElementById("batteryOptBtn").onclick = () => window.AndroidNode?.requestBatteryExempt();
+      document.getElementById("scanQrBtn").onclick = () => window.AndroidNode?.scanNodeQr();
+      document.getElementById("useLocalBtn").onclick = () => window.AndroidNode?.setTargetMode("local");
+      document.getElementById("useRemoteBtn").onclick = () => window.AndroidNode?.setTargetMode("remote");
+      document.getElementById("pairPasteBtn").onclick = () => {
+        const inp = document.getElementById("pairPasteInput");
+        if (inp.value.trim()) {
+          window.AndroidNode?.pairFromCode(inp.value.trim());
+          inp.value = "";
+        }
+      };
+      document.getElementById("copyPairCodeBtn").onclick = () => window.AndroidNode?.copyPairCode();
       document.getElementById("copyPairBtn").onclick = () => window.AndroidNode?.copyPairing(false);
-      document.getElementById("copyJsonBtn").onclick = () => window.AndroidNode?.copyPairing(true);
       document.getElementById("refreshFilesBtn").onclick = loadFiles;
 
       document.getElementById("saveTunnelBtn").onclick = () => {

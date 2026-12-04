@@ -109,6 +109,38 @@ class BridgeHttpServer(
                 return
             }
 
+            if (path == "/pair" && method == "GET") {
+                val html = """
+                    <!doctype html>
+                    <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                    <title>Pair Antigravity Node</title>
+                    <style>
+                      body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1115;color:#e6e8ec;font-family:system-ui,sans-serif;padding:20px}
+                      .card{max-width:440px;width:100%;background:#161920;border:1px solid #252a35;border-radius:14px;padding:22px;display:flex;flex-direction:column;gap:12px}
+                      h1{margin:0;font-size:18px}p{margin:0;color:#8e96a4;font-size:13px;line-height:1.5}
+                      .mono{font-family:monospace;font-size:12px;background:#0a0c10;border:1px solid #252a35;border-radius:8px;padding:10px;word-break:break-all}
+                      button{padding:10px 14px;border:none;border-radius:9px;background:#8ab4f8;color:#0f1115;font-weight:700;font-size:13.5px;cursor:pointer}
+                    </style></head><body><div class="card">
+                      <h1>Pair with Antigravity Node</h1>
+                      <p>Copy the single pairing code below and paste it into the <b>Quick Pair</b> box in Antigravity Slide-Out Settings (or scan this page's QR from another Android Node).</p>
+                      <div class="mono" id="codeBox">Reading pairing fragment…</div>
+                      <button id="copyBtn">Copy Pairing Code</button>
+                    </div><script>
+                      const frag = (location.hash || "").replace(/^#/, "");
+                      const code = frag ? "agpair://" + frag : "";
+                      document.getElementById("codeBox").textContent = code || "Missing #fragment in URL.";
+                      document.getElementById("copyBtn").onclick = () => {
+                        if (!code) return;
+                        navigator.clipboard.writeText(code).then(() => {
+                          document.getElementById("copyBtn").textContent = "Copied! Paste into Slide-Out Quick Pair";
+                        });
+                      };
+                    </script></body></html>
+                """.trimIndent()
+                writeResponse(out, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                return
+            }
+
             // Auth check: Bearer header OR ?token= query param (for <img src="/files/...">)
             val authed = token.isBlank() ||
                 headers["authorization"] == "Bearer $token" ||

@@ -21,6 +21,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -110,14 +111,35 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.appendConsoleLine($jsHtml, $jsCls);", null)
     }
 
+    private var cachedQrKey: String = ""
+    private var cachedQrDataUrl: String = ""
+
     private fun pushNativeState() {
         if (!webReady) return
         val tel = hardwareManager.getTelemetry()
+        val ep = NodeForegroundService.currentEndpoint()
+        val tok = NodeForegroundService.getOrCreateToken(this)
+        val pairUrl = PairingHelper.buildPairUrl(ep, tok)
+        val pairCode = PairingHelper.buildPairCode(ep, tok)
+        if (pairUrl != cachedQrKey) {
+            cachedQrKey = pairUrl
+            cachedQrDataUrl = try {
+                PairingHelper.generateQrDataUrl(pairUrl, 340)
+            } catch (_: Exception) {
+                ""
+            }
+        }
         tel.put("port", NodeForegroundService.PORT)
-        tel.put("token", NodeForegroundService.getOrCreateToken(this))
+        tel.put("token", tok)
+        tel.put("pairCode", pairCode)
+        tel.put("pairUrl", pairUrl)
+        tel.put("qrDataUrl", cachedQrDataUrl)
         tel.put("skipPermissions", NodeForegroundService.getSkipPermissions(this))
         tel.put("cfToken", NodeForegroundService.getCloudflareToken(this))
         tel.put("cfHostname", NodeForegroundService.getCloudflareHostname(this))
+        tel.put("targetMode", NodeForegroundService.getTargetMode(this))
+        tel.put("remoteEndpoint", NodeForegroundService.getRemoteEndpoint(this))
+        tel.put("remoteToken", NodeForegroundService.getRemoteToken(this))
         webView.evaluateJavascript("window.applyNativeState(${tel});", null)
     }
 
@@ -196,6 +218,65 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                     Toast.makeText(this@MainActivity, "Open Android Battery settings manually", Toast.LENGTH_SHORT).show()
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun copyPairCode() {
+            val ep = NodeForegroundService.currentEndpoint()
+            val tok = NodeForegroundService.getOrCreateToken(this@MainActivity)
+            copyText(PairingHelper.buildPairCode(ep, tok), "Copied agpair:// code")
+        }
+
+        @JavascriptInterface
+        fun scanNodeQr() {
+            runOnUiThread {
+                try {
+                    val scanner = GmsBarcodeScanning.getClient(this@MainActivity)
+                    scanner.startScan()
+                        .addOnSuccessListener { barcode ->
+                            val raw = barcode.rawValue ?: ""
+                            pairFromCode(raw)
+                        }
+                        .addOnFailureListener { e ->
+                            Toast.makeText(
+                                this@MainActivity,
+                                "QR scan unavailable (${e.message}); paste agpair:// code instead.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Scanner error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun pairFromCode(raw: String) {
+            val parsed = PairingHelper.parsePairingString(raw)
+            runOnUiThread {
+                if (parsed == null) {
+                    Toast.makeText(this@MainActivity, "Invalid pairing QR or code", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                NodeForegroundService.saveRemoteNode(this@MainActivity, parsed.first, parsed.second)
+                NodeLog.add("Paired to remote node: ${parsed.first}")
+                Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
+                pushNativeState()
+            }
+        }
+
+        @JavascriptInterface
+        fun setTargetMode(mode: String) {
+            val clean = if (mode == "remote") "remote" else "local"
+            NodeForegroundService.setTargetMode(this@MainActivity, clean)
+            runOnUiThread {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (clean == "remote") "Chat target: Remote Node" else "Chat target: This Device",
+                    Toast.LENGTH_SHORT
+                ).show()
+                pushNativeState()
             }
         }
 
