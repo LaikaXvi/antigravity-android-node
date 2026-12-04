@@ -469,7 +469,102 @@
         background: var(--composer);
       }
       .composer-card:focus-within { border-color: var(--border-strong); }
+      .attach-row {
+        display: none;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding-bottom: 4px;
+      }
+      .attach-row.has-items { display: flex; }
+      .attach-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 210px;
+        padding: 4px 7px 4px 5px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        font-size: 11.5px;
+      }
+      .attach-thumb {
+        width: 26px;
+        height: 26px;
+        border-radius: 6px;
+        object-fit: cover;
+        flex: 0 0 auto;
+        border: 1px solid var(--border);
+      }
+      .attach-badge {
+        width: 24px;
+        height: 24px;
+        border-radius: 6px;
+        background: color-mix(in srgb, var(--accent) 18%, var(--bg));
+        color: var(--accent);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 auto;
+        font-size: 10px;
+        font-weight: 700;
+      }
+      .attach-meta { min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
+      .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      .attach-size { font-size: 10px; color: var(--muted); }
+      .attach-rm {
+        flex: 0 0 auto;
+        width: 18px;
+        height: 18px;
+        border: none;
+        border-radius: 999px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .attach-rm:active { background: rgba(242, 139, 130, 0.2); color: var(--danger); }
+      .msg-attachments {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 6px;
+      }
+      .msg-attachments:last-child { margin-bottom: 0; }
+      .msg-attach-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 8px 4px 5px;
+        border-radius: 9px;
+        background: rgba(0, 0, 0, 0.22);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        font-size: 11.5px;
+        max-width: 100%;
+      }
+      .composer-input-row {
+        display: flex;
+        align-items: flex-end;
+        gap: 8px;
+      }
+      .attach-plus-btn {
+        flex: 0 0 30px;
+        width: 30px;
+        height: 30px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface-2);
+        color: var(--text);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .attach-plus-btn:active { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
       #chatInput {
+        flex: 1 1 auto;
         width: 100%;
         border: none;
         background: transparent;
@@ -480,7 +575,8 @@
         resize: none;
         outline: none;
         max-height: 120px;
-        min-height: 24px;
+        min-height: 28px;
+        padding-top: 3px;
       }
       .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
       #modelSelect {
@@ -902,7 +998,16 @@
 
     <footer class="composer-wrap">
       <div class="composer-card">
-        <textarea id="chatInput" rows="1" placeholder="Ask Antigravity or run /agy …"></textarea>
+        <div class="attach-row" id="attachPreviewRow"></div>
+        <div class="composer-input-row">
+          <button class="attach-plus-btn" id="attachFileBtn" type="button" title="Attach images, audio, or files" aria-label="Attach files">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </button>
+          <textarea id="chatInput" rows="1" placeholder="Ask Antigravity or run /agy …"></textarea>
+        </div>
         <div class="composer-bar">
           <select id="modelSelect" aria-label="Model">
             <option value="default">Default (AI Ultra)</option>
@@ -1471,7 +1576,8 @@
 
       function savePersistedChats() {
         if (messages.length > 0) {
-          const firstUser = messages.find((m) => m.role === "user")?.content || "New Conversation";
+          const firstUserMsg = messages.find((m) => m.role === "user");
+          const firstUser = firstUserMsg?.content || firstUserMsg?.attachments?.[0]?.name || "New Conversation";
           const title = firstUser.replace(/\s+/g, " ").trim().slice(0, 42) || "New Conversation";
           let existing = conversations.find((c) => c.id === activeChatId);
           if (!existing) {
@@ -1721,6 +1827,52 @@
         };
       }
 
+      let pendingFiles = [];
+
+      function formatFileSize(bytes) {
+        if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+        if (bytes < 1024 * 1024) return `${Math.round(bytes / 102.4) / 10} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+      }
+
+      function attachKindLabel(mime, name) {
+        const m = String(mime || "").toLowerCase();
+        if (m.startsWith("image/")) return "IMG";
+        if (m.startsWith("audio/")) return "AUD";
+        if (m.startsWith("video/")) return "VID";
+        if (m === "application/pdf" || /\.pdf$/i.test(name || "")) return "PDF";
+        const ext = String(name || "").split(".").pop().toUpperCase().slice(0, 4);
+        return ext && ext.length <= 4 ? ext : "FILE";
+      }
+
+      function renderPendingFiles() {
+        const row = document.getElementById("attachPreviewRow");
+        if (!row) return;
+        row.classList.toggle("has-items", pendingFiles.length > 0);
+        if (!pendingFiles.length) {
+          row.innerHTML = "";
+          return;
+        }
+        row.innerHTML = pendingFiles.map((f, idx) => {
+          const thumb = f.previewUrl
+            ? `<img class="attach-thumb" src="${esc(f.previewUrl)}" alt="${esc(f.name)}" />`
+            : `<span class="attach-badge">${esc(attachKindLabel(f.mimeType, f.name))}</span>`;
+          return `<span class="attach-chip">${thumb}<span class="attach-meta"><span class="attach-name">${esc(f.name)}</span><span class="attach-size">${esc(formatFileSize(f.size))}</span></span><button class="attach-rm" type="button" data-rm-file="${idx}" aria-label="Remove">&times;</button></span>`;
+        }).join("");
+      }
+
+      window.onNativeAttachmentReady = function (id) {
+        try {
+          const raw = window.AndroidNode?.consumePendingAttachment(id);
+          if (!raw) return;
+          const obj = JSON.parse(raw);
+          if (obj && obj.name) {
+            pendingFiles.push(obj);
+            renderPendingFiles();
+          }
+        } catch {}
+      };
+
       function renderChat() {
         if (!messages.length) {
           chatEl.innerHTML = `
@@ -1731,7 +1883,7 @@
                 </svg>
               </div>
               <h2>What are we working on?</h2>
-              <p>Chat directly with your on-device Antigravity AI Ultra agent, or prefix with <code>/agy</code> to run CLI commands.</p>
+              <p>Chat directly with your on-device Antigravity AI Ultra agent, attach files with <b>+</b>, or prefix with <code>/agy</code> to run CLI commands.</p>
               <div class="chips">
                 <button class="chip" data-p="/agy mcp list">/agy mcp list</button>
                 <button class="chip" data-p="Check my device battery and RAM status.">Device status</button>
@@ -1747,7 +1899,17 @@
           const b = document.createElement("div");
           b.className = "bubble";
           if (m.role === "user") {
-            b.textContent = m.content;
+            let attHtml = "";
+            if (Array.isArray(m.attachments) && m.attachments.length) {
+              attHtml = `<div class="msg-attachments">${m.attachments.map((a) => {
+                const icon = a.previewUrl
+                  ? `<img class="attach-thumb" src="${esc(a.previewUrl)}" alt="${esc(a.name)}" />`
+                  : `<span class="attach-badge">${esc(attachKindLabel(a.mimeType, a.name))}</span>`;
+                return `<span class="msg-attach-chip">${icon}<span class="attach-meta"><span class="attach-name">${esc(a.name)}</span><span class="attach-size">${esc(formatFileSize(a.size))}</span></span></span>`;
+              }).join("")}</div>`;
+            }
+            const textHtml = m.content ? `<div>${esc(m.content)}</div>` : "";
+            b.innerHTML = attHtml + textHtml;
           } else {
             let toolsHtml = "";
             if (m.tools && m.tools.length) {
@@ -1776,11 +1938,24 @@
 
       async function sendChat() {
         const text = chatInput.value.trim();
-        if (!text || abortCtrl) return;
+        const outboundAttachments = pendingFiles.slice();
+        if ((!text && !outboundAttachments.length) || abortCtrl) return;
         chatInput.value = "";
         chatInput.style.height = "auto";
+        pendingFiles = [];
+        renderPendingFiles();
 
-        messages.push({ role: "user", content: text });
+        const displayMeta = outboundAttachments.map((a) => ({
+          name: a.name,
+          mimeType: a.mimeType,
+          size: a.size,
+          previewUrl: a.previewUrl || "",
+        }));
+        const effectiveText = text || (outboundAttachments.length === 1
+          ? `Attached ${outboundAttachments[0].name}`
+          : `Attached ${outboundAttachments.length} files`);
+
+        messages.push({ role: "user", content: text, attachments: displayMeta.length ? displayMeta : undefined });
         const aMsg = { role: "assistant", content: "…", tools: [], status: text.startsWith("/agy") ? "Running agy CLI…" : "Thinking…" };
         messages.push(aMsg);
         renderChat();
@@ -1791,7 +1966,18 @@
         const payload = JSON.stringify({
           model: modelSelect.value === "default" ? undefined : modelSelect.value,
           conversationId: activeConversationId || undefined,
-          messages: messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
+          messages: messages.slice(0, -1).map((m, idx, arr) => ({
+            role: m.role,
+            content: idx === arr.length - 1 ? effectiveText : (m.content || ""),
+          })),
+          attachments: outboundAttachments.length
+            ? outboundAttachments.map((a) => ({
+                name: a.name,
+                mimeType: a.mimeType,
+                size: a.size,
+                dataBase64: a.dataBase64 || "",
+              }))
+            : undefined,
         });
 
         try {
@@ -2251,6 +2437,16 @@
 
       document.getElementById("newChatBtn").onclick = startNewConversation;
 
+      document.getElementById("attachFileBtn").onclick = () => window.AndroidNode?.pickChatFiles();
+      document.getElementById("attachPreviewRow").addEventListener("click", (e) => {
+        const rm = e.target.closest("[data-rm-file]");
+        if (!rm) return;
+        const idx = Number(rm.dataset.rmFile);
+        if (!Number.isNaN(idx)) {
+          pendingFiles.splice(idx, 1);
+          renderPendingFiles();
+        }
+      });
       chatSendBtn.onclick = () => { if (abortCtrl) abortCtrl.abort(); else sendChat(); };
       chatInput.addEventListener("input", () => {
         chatInput.style.height = "auto";

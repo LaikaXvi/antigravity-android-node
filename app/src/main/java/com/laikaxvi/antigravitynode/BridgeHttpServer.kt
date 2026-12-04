@@ -2,6 +2,7 @@ package com.laikaxvi.antigravitynode
 
 import android.os.Build
 import android.os.SystemClock
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -220,6 +221,13 @@ class BridgeHttpServer(
             }
 
             val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+            if (contentLen > 28 * 1024 * 1024) {
+                writeJson(out, 400, JSONObject().put("ok", false).put("error", "Request payload too large (max ~20 MB attachments)"))
+                return
+            }
+            if (contentLen > 1024 * 1024) {
+                try { sock.soTimeout = 90_000 } catch (_: Exception) {}
+            }
             val bodyBytes = if (contentLen > 0) readExact(input, contentLen) else ByteArray(0)
             val bodyStr = String(bodyBytes, Charsets.UTF_8)
 
@@ -362,10 +370,75 @@ class BridgeHttpServer(
         "webp" -> "image/webp"
         "gif" -> "image/gif"
         "svg" -> "image/svg+xml"
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "m4a", "aac" -> "audio/mp4"
+        "ogg", "opus" -> "audio/ogg"
+        "flac" -> "audio/flac"
+        "mp4" -> "video/mp4"
+        "webm" -> "video/webm"
+        "pdf" -> "application/pdf"
         "json" -> "application/json; charset=utf-8"
-        "md", "txt", "py", "kt", "js", "ts", "css", "sh", "log" -> "text/plain; charset=utf-8"
+        "csv" -> "text/csv; charset=utf-8"
+        "xml" -> "application/xml; charset=utf-8"
+        "md", "txt", "py", "kt", "js", "ts", "css", "sh", "log", "yml", "yaml", "java", "c", "cpp", "h", "rs", "go" -> "text/plain; charset=utf-8"
         "html", "htm" -> "text/html; charset=utf-8"
         else -> "application/octet-stream"
+    }
+
+    private fun isTextLikeAttachment(mime: String, name: String): Boolean {
+        val m = mime.lowercase()
+        if (m.startsWith("text/") || m.contains("json") || m.contains("xml") || m.contains("javascript") || m.contains("yaml")) return true
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf("txt", "md", "json", "csv", "py", "js", "ts", "tsx", "jsx", "kt", "java", "c", "cpp", "h", "go", "rs", "sh", "bat", "ps1", "html", "htm", "css", "xml", "yaml", "yml", "toml", "ini", "cfg", "log", "sql", "gradle", "kts")
+    }
+
+    private fun saveAndFormatAttachments(attachments: JSONArray?): String {
+        if (attachments == null || attachments.length() == 0) return ""
+        val uploadsDir = File(agy.workspaceDir, "uploads").apply { mkdirs() }
+        val sb = StringBuilder("[Attached files]\n")
+        val stamp = System.currentTimeMillis()
+        for (i in 0 until attachments.length()) {
+            val att = attachments.optJSONObject(i) ?: continue
+            val rawName = att.optString("name", "file_${i + 1}").ifBlank { "file_${i + 1}" }
+            val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
+            val mime = att.optString("mimeType", "").ifBlank { guessMime(rawName) }
+            val dataB64 = att.optString("dataBase64", "")
+            var textContent = att.optString("textContent", "")
+
+            val targetFile = File(uploadsDir, "${stamp}_${i}_$safeName")
+            var writtenSize = att.optLong("size", 0L)
+            try {
+                if (dataB64.isNotBlank()) {
+                    val bytes = Base64.decode(dataB64, Base64.DEFAULT)
+                    targetFile.writeBytes(bytes)
+                    writtenSize = bytes.size.toLong()
+                    if (textContent.isBlank() && isTextLikeAttachment(mime, rawName) && bytes.size <= 40_000) {
+                        textContent = String(bytes, Charsets.UTF_8)
+                    }
+                } else if (textContent.isNotBlank()) {
+                    val bytes = textContent.toByteArray(Charsets.UTF_8)
+                    targetFile.writeBytes(bytes)
+                    writtenSize = bytes.size.toLong()
+                }
+            } catch (e: Exception) {
+                NodeLog.add("[upload] Failed to save $rawName: ${e.message}")
+            }
+
+            val relPath = "uploads/${targetFile.name}"
+            sb.append("- File: ").append(rawName)
+                .append(" (").append(mime).append(", ").append(writtenSize).append(" bytes)\n")
+                .append("  Saved path: ").append(targetFile.absolutePath)
+                .append(" (workspace relative: ").append(relPath).append(")\n")
+            if (textContent.isNotBlank()) {
+                val snippet = if (textContent.length > 24_000) textContent.take(24_000) + "\n… [truncated; read full file from saved path]" else textContent
+                sb.append("  Content:\n```\n").append(snippet).append("\n```\n")
+            } else {
+                sb.append("  Note: Binary/media attachment saved on disk — inspect or process this file at the saved path with your tools (e.g. view_file or Python).\n")
+            }
+        }
+        sb.append("\n")
+        return sb.toString()
     }
 
     private fun handleChat(
@@ -408,17 +481,23 @@ class BridgeHttpServer(
         }
 
         val ctx = body.optJSONObject("context")
-        val prompt = if (ctx != null) {
-            buildString {
+        val attachmentsPrefix = saveAndFormatAttachments(body.optJSONArray("attachments"))
+        val prompt = buildString {
+            if (ctx != null) {
                 append("[Browser page context]\n")
                 append("Title: ").append(ctx.optString("title")).append("\n")
                 append("URL: ").append(ctx.optString("url")).append("\n")
                 val sel = ctx.optString("selection")
                 if (sel.isNotBlank()) append("Selection:\n").append(sel).append("\n")
-                append("\n[User message]\n").append(lastUser)
+                append("\n")
             }
-        } else {
-            lastUser
+            if (attachmentsPrefix.isNotEmpty()) {
+                append(attachmentsPrefix)
+            }
+            if (ctx != null || attachmentsPrefix.isNotEmpty()) {
+                append("[User message]\n")
+            }
+            append(lastUser.ifBlank { "Please inspect the attached file(s)." })
         }
         val model = body.optString("model").takeIf { it.isNotBlank() }
         val reqCid = body.optString("conversationId").takeIf { it.isNotBlank() }

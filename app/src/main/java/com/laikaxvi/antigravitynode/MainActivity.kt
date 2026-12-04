@@ -17,9 +17,13 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.graphics.Bitmap
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -31,10 +35,13 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.color.DynamicColors
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -44,10 +51,108 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hardwareManager: DeviceHardwareManager
     private val consoleExec = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingAttachments = ConcurrentHashMap<String, String>()
     @Volatile private var webReady = false
 
     private val qrImagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) decodeQrFromUri(uri)
+    }
+
+    private val chatFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) loadChatAttachments(uris)
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = c.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "attachment"
+    }
+
+    private fun resolveMimeType(uri: Uri, name: String): String {
+        val fromResolver = try { contentResolver.getType(uri) } catch (_: Exception) { null }
+        if (!fromResolver.isNullOrBlank() && fromResolver != "application/octet-stream") return fromResolver
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return fromResolver ?: "application/octet-stream"
+    }
+
+    private fun buildImageThumbDataUrl(bytes: ByteArray): String {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sample > 160) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return ""
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+            bmp.recycle()
+            "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun loadChatAttachments(uris: List<Uri>) {
+        val maxBytes = 15 * 1024 * 1024
+        consoleExec.submit {
+            for (uri in uris) {
+                try {
+                    val name = resolveDisplayName(uri)
+                    val mime = resolveMimeType(uri, name)
+                    val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                        val baos = ByteArrayOutputStream()
+                        val buf = ByteArray(16384)
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw IllegalStateException("$name exceeds 15 MB limit")
+                            }
+                            baos.write(buf, 0, n)
+                        }
+                        baos.toByteArray()
+                    } ?: throw IllegalStateException("Cannot read $name")
+
+                    val id = UUID.randomUUID().toString()
+                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    val previewUrl = if (mime.startsWith("image/")) buildImageThumbDataUrl(bytes) else ""
+                    val obj = JSONObject().apply {
+                        put("id", id)
+                        put("name", name)
+                        put("mimeType", mime)
+                        put("size", bytes.size)
+                        put("dataBase64", b64)
+                        if (previewUrl.isNotEmpty()) put("previewUrl", previewUrl)
+                    }
+                    pendingAttachments[id] = obj.toString()
+                    runOnUiThread {
+                        if (webReady) {
+                            webView.evaluateJavascript("window.onNativeAttachmentReady(${JSONObject.quote(id)});", null)
+                        }
+                    }
+                } catch (e: Exception) {
+                    NodeLog.add("Attach error: ${e.message}")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, e.message ?: "Failed to attach file", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
     }
 
     private fun decodeQrFromUri(uri: Uri) {
@@ -534,6 +639,22 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun pickChatFiles() {
+            runOnUiThread {
+                try {
+                    chatFilePicker.launch(arrayOf("*/*"))
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun consumePendingAttachment(id: String): String {
+            return pendingAttachments.remove(id) ?: ""
         }
 
         @JavascriptInterface
