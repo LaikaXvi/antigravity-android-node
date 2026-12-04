@@ -22,6 +22,77 @@ class AgyProcessManager(private val context: Context) {
     val homeDir: File = File(context.filesDir, "home").apply { mkdirs() }
     val tmpDir: File = File(context.filesDir, "tmp").apply { mkdirs() }
     val workspaceDir: File = File(context.filesDir, "workspace").apply { mkdirs() }
+    val mcpDir: File = File(workspaceDir, "tools/mcp").apply { mkdirs() }
+
+    init {
+        ensureWorkspaceSkills()
+    }
+
+    private fun ensureWorkspaceSkills() {
+        try {
+            val skillDir = File(workspaceDir, ".agents/skills/self-extend").apply { mkdirs() }
+            val skillFile = File(skillDir, "SKILL.md")
+            skillFile.writeText(
+                """
+                ---
+                name: self-extend
+                description: >-
+                  Install external MCP tool servers, Antigravity plugins, skills, and
+                  HTTP/CLI integrations directly on this Android Node so the agent gains
+                  new tools without switching dev environments.
+                ---
+
+                # Self-Extending Android Node Agent
+
+                You are running natively on an ARM64 Android device via `libagy.so`.
+
+                ## Key Environment Paths
+                - `AGY_BIN`: Path to the `agy` CLI binary (`${binaryFile.absolutePath}`)
+                - `AGY_WORKSPACE`: Persistent writable workspace (`${workspaceDir.absolutePath}`)
+                - `HOME`: Persistent user home (`${homeDir.absolutePath}`)
+                - `AGY_BRIDGE_URL`: Local bridge URL (`http://127.0.0.1:${NodeForegroundService.PORT}`)
+                - `AGY_BRIDGE_TOKEN`: Bearer token for local bridge control endpoints
+
+                ## Adding New Tools & Integrations
+                1. **Register remote/HTTP or stdio MCP servers:**
+                   ```sh
+                   "${'$'}AGY_BIN" mcp add <name> <url-or-command>
+                   "${'$'}AGY_BIN" mcp list
+                   ```
+                2. **Install Antigravity plugins or skills:**
+                   ```sh
+                   "${'$'}AGY_BIN" plugin install <plugin-ref>
+                   ```
+                   Or create reusable workspace skills under `"${'$'}AGY_WORKSPACE/.agents/skills/<name>/SKILL.md"`.
+                3. **Scaffold local scripts & tool configs** under `"${'$'}AGY_WORKSPACE/tools/mcp/<name>/"`.
+                   Note: On unrooted Android, SELinux blocks direct `execve` of newly written ELF
+                   binaries inside app data (`filesDir`); use remote HTTP MCP servers, `/system/bin/sh`
+                   scripts, or installed runtimes.
+                4. **Auto-Reload:** Whenever you modify MCP configs, plugins, or `settings.json`,
+                   the Android Node automatically reloads the warm `agy` process after your turn
+                   (or you can trigger it immediately via `POST ${'$'}AGY_BRIDGE_URL/reload` with
+                   `Authorization: Bearer ${'$'}AGY_BRIDGE_TOKEN`).
+                """.trimIndent() + "\n"
+            )
+        } catch (e: Exception) {
+            NodeLog.add("Skill seed warning: ${e.message}")
+        }
+    }
+
+    private fun configFingerprint(): String {
+        val candidates = listOf(
+            File(homeDir, ".gemini/antigravity-cli/settings.json"),
+            File(homeDir, ".gemini/config/mcp_config.json"),
+            File(homeDir, ".gemini/config/plugins"),
+            File(workspaceDir, ".agents/skills"),
+            File(workspaceDir, "mcp_config.json")
+        )
+        return candidates.joinToString("|") { f ->
+            if (!f.exists()) "0"
+            else if (f.isDirectory) (f.list()?.sorted()?.joinToString(",") ?: "") + ":" + f.lastModified()
+            else "${f.length()}:${f.lastModified()}"
+        }
+    }
 
     private var proc: Process? = null
     private var writer: BufferedWriter? = null
@@ -42,6 +113,10 @@ class AgyProcessManager(private val context: Context) {
         env["XDG_DATA_HOME"] = File(homeDir, ".local/share").apply { mkdirs() }.absolutePath
         env["TMPDIR"] = tmpDir.absolutePath
         env["TERM"] = "dumb"
+        env["AGY_BIN"] = binaryFile.absolutePath
+        env["AGY_WORKSPACE"] = workspaceDir.absolutePath
+        env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
+        env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(context)
     }
 
     fun closeProcess() {
@@ -79,6 +154,12 @@ class AgyProcessManager(private val context: Context) {
             "--input-format", "stream-json",
             "--output-format", "stream-json"
         )
+        if (NodeForegroundService.getSkipPermissions(context)) {
+            cmd.add("--dangerously-skip-permissions")
+        } else {
+            cmd.add("--mode")
+            cmd.add("accept-edits")
+        }
         if (target != null) {
             cmd.add("--model")
             cmd.add(target)
@@ -274,6 +355,7 @@ class AgyProcessManager(private val context: Context) {
         onEvent: (JSONObject) -> Unit
     ): JSONObject {
         synchronized(lock) {
+            val beforeFp = configFingerprint()
             ensureProcess(model)
             val w = writer ?: throw IllegalStateException("agy stdin unavailable")
             val r = reader ?: throw IllegalStateException("agy stdout unavailable")
@@ -366,10 +448,18 @@ class AgyProcessManager(private val context: Context) {
                 else -> "(No text response returned.)"
             }
 
+            val afterFp = configFingerprint()
+            val autoReloaded = afterFp != beforeFp
+            if (autoReloaded) {
+                NodeLog.add("[node] Detected MCP/plugin/skill change — auto-reloading libagy.so")
+                closeProcess()
+            }
+
             return JSONObject().apply {
                 put("ok", true)
                 put("reply", reply)
                 put("tools", toolsArr)
+                put("autoReloaded", autoReloaded)
                 put("conversationId", conversationId)
             }
         }

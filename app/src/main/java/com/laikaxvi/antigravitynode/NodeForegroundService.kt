@@ -26,6 +26,7 @@ class NodeForegroundService : Service() {
         const val ACTION_STOP = "com.laikaxvi.antigravitynode.STOP"
         private const val PREFS = "antigravity_node_prefs"
         private const val KEY_TOKEN = "bearer_token"
+        private const val KEY_SKIP_PERMS = "skip_permissions"
 
         @Volatile var isRunning = false
             private set
@@ -36,6 +37,16 @@ class NodeForegroundService : Service() {
         fun currentEndpoint(): String {
             val tunnel = currentTunnelUrl
             return if (!tunnel.isNullOrBlank()) "$tunnel/chat" else "http://${getLanIp()}:$PORT/chat"
+        }
+
+        fun getSkipPermissions(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_SKIP_PERMS, true)
+        }
+
+        fun setSkipPermissions(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_SKIP_PERMS, enabled).apply()
         }
 
         fun getOrCreateToken(context: Context): String {

@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -131,6 +132,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val skipPermsCheck = CheckBox(this).apply {
+            text = "Auto-approve tools (unattended self-extension)"
+            setTextColor(Color.parseColor("#E6E8EC"))
+            isChecked = NodeForegroundService.getSkipPermissions(this@MainActivity)
+            setPadding(0, 10, 0, 10)
+            setOnCheckedChangeListener { _, checked ->
+                NodeForegroundService.setSkipPermissions(this@MainActivity, checked)
+                NodeLog.add("Auto-approve tools: $checked (reloading on next turn)")
+                agyManager.closeProcess()
+            }
+        }
+
         val authInputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 8, 0, 8)
@@ -185,6 +198,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(toggleBtn)
         root.addView(copyTokenBtn)
         root.addView(authBtn)
+        root.addView(skipPermsCheck)
         root.addView(authInputRow)
         root.addView(logScroll)
         setContentView(root)
