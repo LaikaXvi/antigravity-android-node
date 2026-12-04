@@ -189,17 +189,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private data class CachedShortPair(
+        val result: PairingHelper.ShortPairResult,
+        val createdAtMs: Long
+    )
+
+    private val shortPairCache = ConcurrentHashMap<String, CachedShortPair>()
+
     private fun applyPairedCode(raw: String) {
-        val parsed = PairingHelper.parsePairingString(raw)
-        runOnUiThread {
-            if (parsed == null) {
-                Toast.makeText(this@MainActivity, "Invalid pairing QR or code", Toast.LENGTH_SHORT).show()
-                return@runOnUiThread
+        val quick = PairingHelper.parsePairingString(raw)
+        if (quick != null) {
+            runOnUiThread {
+                NodeForegroundService.saveRemoteNode(this@MainActivity, quick.first, quick.second)
+                NodeLog.add("Paired to remote node: ${quick.first}")
+                Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
+                pushNativeState()
             }
-            NodeForegroundService.saveRemoteNode(this@MainActivity, parsed.first, parsed.second)
-            NodeLog.add("Paired to remote node: ${parsed.first}")
-            Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
-            pushNativeState()
+            return
+        }
+
+        runOnUiThread {
+            Toast.makeText(this@MainActivity, "Resolving short pairing code…", Toast.LENGTH_SHORT).show()
+        }
+        consoleExec.submit {
+            val resolved = try {
+                PairingHelper.resolvePairingInput(raw)
+            } catch (_: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (resolved == null) {
+                    Toast.makeText(this@MainActivity, "Invalid or expired pairing code", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                NodeForegroundService.saveRemoteNode(this@MainActivity, resolved.first, resolved.second)
+                NodeLog.add("Paired to remote node: ${resolved.first}")
+                Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
+                pushNativeState()
+            }
         }
     }
 
@@ -540,9 +567,64 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun requestShortPair(scope: String, forceRefresh: Boolean) {
+            val (ep, tok, label) = resolveNodeForScope(scope)
+            val cacheKey = "$ep|$tok"
+            val now = System.currentTimeMillis()
+            val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
+            if (cached != null && now - cached.createdAtMs < 10 * 60_000L) {
+                val payload = JSONObject().apply {
+                    put("ok", true)
+                    put("scope", scope)
+                    put("endpoint", ep)
+                    put("code", cached.result.code)
+                    put("shortUrl", cached.result.shortUrl)
+                    put("provider", cached.result.provider)
+                }
+                runOnUiThread {
+                    if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                }
+                return
+            }
+
+            consoleExec.submit {
+                try {
+                    val res = PairingHelper.createShortPairLink(ep, tok, label)
+                    shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("scope", scope)
+                        put("endpoint", ep)
+                        put("code", res.code)
+                        put("shortUrl", res.shortUrl)
+                        put("provider", res.provider)
+                    }
+                    runOnUiThread {
+                        if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                    }
+                } catch (e: Exception) {
+                    val payload = JSONObject().apply {
+                        put("ok", false)
+                        put("scope", scope)
+                        put("endpoint", ep)
+                        put("error", e.message ?: "Could not create short code")
+                    }
+                    runOnUiThread {
+                        if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun shareNode(scope: String) {
             val (ep, tok, label) = resolveNodeForScope(scope)
-            val shareText = PairingHelper.buildShareText(ep, tok, label)
+            val cached = shortPairCache["$ep|$tok"]?.takeIf { System.currentTimeMillis() - it.createdAtMs < 12 * 60_000L }
+            val shareText = if (cached != null) {
+                "$label — Pair Code: ${cached.result.code}\nhttps://${cached.result.shortUrl}\n\n${PairingHelper.buildShareText(ep, tok, label)}"
+            } else {
+                PairingHelper.buildShareText(ep, tok, label)
+            }
             runOnUiThread {
                 try {
                     val sendIntent = Intent(Intent.ACTION_SEND).apply {

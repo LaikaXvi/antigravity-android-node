@@ -14,13 +14,16 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Zero-dependency HTTP/1.1 + SSE bridge server implementing:
- *   GET  /health, /node-info, /models, /device, /clipboard, /files, /files/<relpath>, /pair
- *   POST /chat, /agy, /reset, /reload, /notify, /clipboard
+ *   GET  /health, /node-info, /models, /device, /clipboard, /files, /files/<relpath>, /pair, /p/<ticket>
+ *   POST /chat, /agy, /reset, /reload, /notify, /clipboard, /pair-ticket
  */
 class BridgeHttpServer(
     private val port: Int,
@@ -28,10 +31,30 @@ class BridgeHttpServer(
     private val agy: AgyProcessManager,
     private val hardware: DeviceHardwareManager
 ) {
+    private data class PairTicket(
+        val id: String,
+        val expiresAtMs: Long,
+        val remainingUses: AtomicInteger = AtomicInteger(5)
+    )
+
     private val pool = Executors.newCachedThreadPool()
     private val bindLock = Any()
+    private val pairTickets = ConcurrentHashMap<String, PairTicket>()
+    private val ticketRandom = SecureRandom()
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
+
+    private fun mintPairTicket(): PairTicket {
+        val now = System.currentTimeMillis()
+        pairTickets.entries.removeIf { it.value.expiresAtMs < now || it.value.remainingUses.get() <= 0 }
+        val alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val id = buildString(10) {
+            repeat(10) { append(alphabet[ticketRandom.nextInt(alphabet.length)]) }
+        }
+        val ticket = PairTicket(id = id, expiresAtMs = now + 15 * 60_000L)
+        pairTickets[id] = ticket
+        return ticket
+    }
 
     private fun openServerSocket(): ServerSocket {
         return ServerSocket().apply {
@@ -211,6 +234,69 @@ class BridgeHttpServer(
                 return
             }
 
+            if (path.startsWith("/p/") && method == "GET") {
+                val tid = path.removePrefix("/p/").trim()
+                val ticket = pairTickets[tid]
+                val now = System.currentTimeMillis()
+                if (ticket == null || ticket.expiresAtMs < now || ticket.remainingUses.get() <= 0) {
+                    if (tid.isNotEmpty()) pairTickets.remove(tid)
+                    val wantsJson = (headers["accept"] ?: "").contains("application/json", ignoreCase = true) ||
+                        query["format"] == "json"
+                    if (wantsJson) {
+                        writeJson(out, 410, JSONObject().put("ok", false).put("error", "Pairing code expired"))
+                    } else {
+                        val expiredHtml = "<!doctype html><html><body style='background:#0f1115;color:#e6e8ec;font-family:system-ui;display:grid;place-items:center;min-height:100vh'><div style='max-width:400px;text-align:center'><h2>Pairing Code Expired</h2><p style='color:#8e96a4'>Generate a fresh 6-character code on your Antigravity Node.</p></div></body></html>"
+                        writeResponse(out, 410, "text/html; charset=utf-8", expiredHtml.toByteArray(Charsets.UTF_8))
+                    }
+                    return
+                }
+                val left = ticket.remainingUses.decrementAndGet()
+                if (left <= 0) pairTickets.remove(tid)
+
+                val ep = NodeForegroundService.currentEndpoint()
+                val nodeName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" }
+                val wantsJson = (headers["accept"] ?: "").contains("application/json", ignoreCase = true) ||
+                    query["format"] == "json"
+                if (wantsJson) {
+                    val json = JSONObject().apply {
+                        put("ok", true)
+                        put("url", ep)
+                        put("token", token)
+                        put("name", nodeName)
+                    }
+                    writeJson(out, 200, json)
+                } else {
+                    val pairCode = PairingHelper.buildPairCode(ep, token, nodeName)
+                    val html = """
+                        <!doctype html>
+                        <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                        <title>Pair Antigravity Node</title>
+                        <style>
+                          body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1115;color:#e6e8ec;font-family:system-ui,sans-serif;padding:20px}
+                          .card{max-width:440px;width:100%;background:#161920;border:1px solid #252a35;border-radius:14px;padding:22px;display:flex;flex-direction:column;gap:12px}
+                          h1{margin:0;font-size:18px}p{margin:0;color:#8e96a4;font-size:13px;line-height:1.5}
+                          .mono{font-family:monospace;font-size:12px;background:#0a0c10;border:1px solid #252a35;border-radius:8px;padding:10px;word-break:break-all}
+                          button{padding:10px 14px;border:none;border-radius:9px;background:#8ab4f8;color:#0f1115;font-weight:700;font-size:13.5px;cursor:pointer}
+                        </style></head><body><div class="card">
+                          <h1>Pair with Antigravity Node</h1>
+                          <p>Copy the pairing code below and paste it into <b>Quick Pair</b> in Antigravity Slide-Out or another Android Node client.</p>
+                          <div class="mono" id="codeBox"></div>
+                          <button id="copyBtn">Copy Pairing Code</button>
+                        </div><script>
+                          const code = ${JSONObject.quote(pairCode)};
+                          document.getElementById("codeBox").textContent = code;
+                          document.getElementById("copyBtn").onclick = () => {
+                            navigator.clipboard.writeText(code).then(() => {
+                              document.getElementById("copyBtn").textContent = "Copied! Paste into Quick Pair";
+                            });
+                          };
+                        </script></body></html>
+                    """.trimIndent()
+                    writeResponse(out, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                }
+                return
+            }
+
             // Auth check: Bearer header OR ?token= query param (for <img src="/files/...">)
             val authed = token.isBlank() ||
                 headers["authorization"] == "Bearer $token" ||
@@ -237,6 +323,19 @@ class BridgeHttpServer(
             val headersSent = AtomicBoolean(false)
             try {
                 when {
+                    path == "/pair-ticket" && method == "POST" -> {
+                        val ticket = mintPairTicket()
+                        val ep = NodeForegroundService.currentEndpoint()
+                        val base = ep.removeSuffix("/chat").removeSuffix("/")
+                        val json = JSONObject().apply {
+                            put("ok", true)
+                            put("ticketId", ticket.id)
+                            put("ticketUrl", "$base/p/${ticket.id}")
+                            put("endpoint", ep)
+                            put("expiresInSec", 900)
+                        }
+                        writeJson(out, 200, json)
+                    }
                     path == "/node-info" && method == "GET" -> {
                         val json = JSONObject().apply {
                             put("ok", true)
@@ -581,6 +680,7 @@ class BridgeHttpServer(
             400 -> "Bad Request"
             401 -> "Unauthorized"
             404 -> "Not Found"
+            410 -> "Gone"
             else -> "Internal Server Error"
         }
         val header = buildString {

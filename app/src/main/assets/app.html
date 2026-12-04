@@ -1155,20 +1155,30 @@
             <button class="btn btn-primary" id="quickShareActiveBtn">Share Active Node…</button>
           </div>
           <div class="field">
-            <label for="pairPasteInput">Or paste agpair:// code / /pair# link</label>
-            <input id="pairPasteInput" type="text" placeholder="agpair://eyJ1cmwi..." />
+            <label for="pairPasteInput">6-char code, short link, or agpair://</label>
+            <input id="pairPasteInput" type="text" placeholder="e.g. aB3k7X or is.gd/aB3k7X" />
           </div>
           <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
         </div>
 
         <div class="card" id="shareNodeCard">
-          <div class="card-title" id="shareCardTitle">Share Active Node (QR Pair)</div>
+          <div class="card-title" id="shareCardTitle">Share Active Node</div>
           <div class="seg-row" id="shareScopeRow" style="display:none">
             <button class="seg-btn active" id="shareScopeActiveBtn" data-share-scope="active">Active Node</button>
             <button class="seg-btn" id="shareScopeLocalBtn" data-share-scope="local">This Device</button>
           </div>
+          <div style="display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);text-align:center" id="shortPairBox">
+            <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em">Quick Typable Code (≤ 6 chars · 15m)</div>
+            <div id="shortCodeValue" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:26px;font-weight:700;letter-spacing:0.14em;color:var(--accent)">……</div>
+            <div id="shortUrlValue" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:var(--muted)">Generating short link…</div>
+            <div class="btn-row" style="margin-top:4px">
+              <button class="btn btn-primary" id="copyShortCodeBtn">Copy Code</button>
+              <button class="btn" id="copyShortUrlBtn">Copy Link</button>
+              <button class="btn" id="refreshShortCodeBtn">New</button>
+            </div>
+          </div>
           <p style="font-size:11.5px;color:var(--muted)" id="shareHint">
-            Scan from another Android client or Slide-Out sidebar, or copy the pairing code below.
+            Type the 6-char code above in Slide-Out or another Android client, or scan/download the QR below.
           </p>
           <div style="display:flex;justify-content:center;padding:6px 0">
             <img id="pairQr" alt="Node Pairing QR" style="width:190px;height:190px;border-radius:10px;background:#fff;padding:6px;display:none" />
@@ -2378,6 +2388,7 @@
         if (target) target.classList.add("active");
         sheetBackBtn.classList.add("show");
         sheetTitleEl.textContent = title || "Settings";
+        if (cat === "node") fetchShortPair(false);
         if (cat === "files") loadFiles();
         if (cat === "console") setTimeout(() => { consoleOut.scrollTop = consoleOut.scrollHeight; cin.focus(); }, 60);
       }
@@ -2492,11 +2503,54 @@
         renderShareCard();
         window.AndroidNode?.shareNode("active");
       };
+      let currentShortPair = null;
+
+      function fetchShortPair(forceRefresh = false) {
+        const valEl = document.getElementById("shortCodeValue");
+        const urlEl = document.getElementById("shortUrlValue");
+        if (valEl && (forceRefresh || !currentShortPair)) valEl.textContent = "……";
+        if (urlEl && (forceRefresh || !currentShortPair)) urlEl.textContent = "Generating short link…";
+        window.AndroidNode?.requestShortPair(shareScope, !!forceRefresh);
+      }
+
+      window.onShortPairState = function (res) {
+        const valEl = document.getElementById("shortCodeValue");
+        const urlEl = document.getElementById("shortUrlValue");
+        if (!valEl || !urlEl) return;
+        if (res && res.ok && res.code) {
+          currentShortPair = res;
+          valEl.textContent = res.code;
+          urlEl.textContent = res.shortUrl || res.code;
+        } else {
+          currentShortPair = null;
+          valEl.textContent = "—";
+          urlEl.textContent = (res && res.error) || "Requires public tunnel URL";
+        }
+      };
+
+      document.getElementById("copyShortCodeBtn").onclick = () => {
+        if (currentShortPair?.code) {
+          window.AndroidNode?.copyText(currentShortPair.code, `Copied ${currentShortPair.code}`);
+        } else {
+          fetchShortPair(true);
+        }
+      };
+      document.getElementById("copyShortUrlBtn").onclick = () => {
+        if (currentShortPair?.shortUrl) {
+          window.AndroidNode?.copyText(`https://${currentShortPair.shortUrl}`, `Copied ${currentShortPair.shortUrl}`);
+        } else {
+          fetchShortPair(true);
+        }
+      };
+      document.getElementById("refreshShortCodeBtn").onclick = () => fetchShortPair(true);
+
       document.getElementById("shareScopeRow").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-share-scope]");
         if (!btn) return;
         shareScope = btn.dataset.shareScope || "active";
+        currentShortPair = null;
         renderShareCard();
+        fetchShortPair(false);
       });
       document.getElementById("downloadQrBtn").onclick = () => window.AndroidNode?.downloadQr(shareScope);
       document.getElementById("copyPairCodeBtn").onclick = () => window.AndroidNode?.copyPairCodeScoped(shareScope);
