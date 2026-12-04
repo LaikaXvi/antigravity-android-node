@@ -1156,7 +1156,7 @@
           </div>
           <div class="field">
             <label for="pairPasteInput">6-char code, short link, or agpair://</label>
-            <input id="pairPasteInput" type="text" placeholder="e.g. aB3k7X or is.gd/aB3k7X" />
+            <input id="pairPasteInput" type="text" placeholder="e.g. k7m4p9 or spoo.me/k7m4p9" />
           </div>
           <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
         </div>
@@ -2170,6 +2170,8 @@
 
       let lastNativeState = null;
       let shareScope = "active";
+      let currentShortPair = null;
+      let lastShortPairKey = "";
       let remoteHealthState = "unknown"; // "connected" | "reconnecting" | "offline" | "unknown"
       let remoteHealthBusy = false;
       let remoteHealthChecking = false;
@@ -2302,6 +2304,17 @@
         }
         document.getElementById("pairEndpoint").textContent = `Endpoint: ${ep || "—"}`;
         document.getElementById("pairToken").textContent = `Token: ${tok || "(none)"}`;
+        return ep || "";
+      }
+
+      function currentShareEndpoint() {
+        const state = lastNativeState;
+        if (!state) return "";
+        const isRemoteActive = !!state.activeIsRemote;
+        const sharingRemote = isRemoteActive && shareScope === "active";
+        return sharingRemote
+          ? (state.remoteEndpoint || state.activeEndpoint || "")
+          : (state.localEndpoint || state.endpoint || "");
       }
 
       window.applyNativeState = function (state) {
@@ -2327,7 +2340,12 @@
         document.getElementById("useRemoteBtn").classList.toggle("btn-primary", isRemote);
 
         updateTopAndHealthUi();
-        renderShareCard();
+        const shareEp = renderShareCard();
+        const nodeTabActive = document.getElementById("tab-node")?.classList.contains("active");
+        const nextShortKey = `${shareScope}|${shareEp}|${!!state.running}`;
+        if (nodeTabActive && nextShortKey !== lastShortPairKey) {
+          fetchShortPair(false);
+        }
 
         document.getElementById("toggleNodeBtn").textContent = state.running ? "Stop Node" : "Start Node";
         document.getElementById("skipPermsCheck").checked = !!state.skipPermissions;
@@ -2503,13 +2521,15 @@
         renderShareCard();
         window.AndroidNode?.shareNode("active");
       };
-      let currentShortPair = null;
-
       function fetchShortPair(forceRefresh = false) {
         const valEl = document.getElementById("shortCodeValue");
         const urlEl = document.getElementById("shortUrlValue");
+        const ep = currentShareEndpoint();
+        lastShortPairKey = `${shareScope}|${ep}|${!!lastNativeState?.running}`;
+        const endpointChanged = currentShortPair && currentShortPair.endpoint !== ep;
+        if (endpointChanged) currentShortPair = null;
         if (valEl && (forceRefresh || !currentShortPair)) valEl.textContent = "……";
-        if (urlEl && (forceRefresh || !currentShortPair)) urlEl.textContent = "Generating short link…";
+        if (urlEl && (forceRefresh || !currentShortPair)) urlEl.textContent = "Generating 6-char code…";
         window.AndroidNode?.requestShortPair(shareScope, !!forceRefresh);
       }
 
@@ -2517,14 +2537,19 @@
         const valEl = document.getElementById("shortCodeValue");
         const urlEl = document.getElementById("shortUrlValue");
         if (!valEl || !urlEl) return;
+        const expectedEp = currentShareEndpoint();
+        if (res && res.endpoint && expectedEp && res.endpoint !== expectedEp) {
+          // Ignore stale response from a previous tunnel/endpoint
+          return;
+        }
         if (res && res.ok && res.code) {
           currentShortPair = res;
           valEl.textContent = res.code;
           urlEl.textContent = res.shortUrl || res.code;
         } else {
           currentShortPair = null;
-          valEl.textContent = "—";
-          urlEl.textContent = (res && res.error) || "Requires public tunnel URL";
+          valEl.textContent = res?.notRunning ? "OFFLINE" : "—";
+          urlEl.textContent = (res && res.error) || "Tap New to retry";
         }
       };
 
@@ -2536,8 +2561,12 @@
         }
       };
       document.getElementById("copyShortUrlBtn").onclick = () => {
-        if (currentShortPair?.shortUrl) {
-          window.AndroidNode?.copyText(`https://${currentShortPair.shortUrl}`, `Copied ${currentShortPair.shortUrl}`);
+        if (currentShortPair?.code) {
+          const isWebLink = ["spoo.me", "dpaste.org", "is.gd", "da.gd"].includes(currentShortPair.provider);
+          const toCopy = isWebLink && currentShortPair.shortUrl
+            ? `https://${currentShortPair.shortUrl}`
+            : currentShortPair.code;
+          window.AndroidNode?.copyText(toCopy, `Copied ${toCopy}`);
         } else {
           fetchShortPair(true);
         }

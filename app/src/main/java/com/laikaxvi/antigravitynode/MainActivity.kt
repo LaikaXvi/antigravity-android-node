@@ -569,6 +569,24 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestShortPair(scope: String, forceRefresh: Boolean) {
             val (ep, tok, label) = resolveNodeForScope(scope)
+            val isRemoteActive = NodeForegroundService.getTargetMode(this@MainActivity) == "remote" &&
+                NodeForegroundService.getRemoteEndpoint(this@MainActivity).isNotBlank()
+            val isLocalTarget = scope == "local" || (scope != "remote" && !isRemoteActive)
+
+            if (isLocalTarget && !NodeForegroundService.isRunning) {
+                val payload = JSONObject().apply {
+                    put("ok", false)
+                    put("notRunning", true)
+                    put("scope", scope)
+                    put("endpoint", ep)
+                    put("error", "Tap Start Node above to generate a 6-char code")
+                }
+                runOnUiThread {
+                    if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                }
+                return
+            }
+
             val cacheKey = "$ep|$tok"
             val now = System.currentTimeMillis()
             val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
@@ -589,7 +607,7 @@ class MainActivity : AppCompatActivity() {
 
             consoleExec.submit {
                 try {
-                    val res = PairingHelper.createShortPairLink(ep, tok, label)
+                    val res = PairingHelper.createShortPairLink(ep, tok, label, isLocalNode = isLocalTarget)
                     shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
                     val payload = JSONObject().apply {
                         put("ok", true)
@@ -621,7 +639,9 @@ class MainActivity : AppCompatActivity() {
             val (ep, tok, label) = resolveNodeForScope(scope)
             val cached = shortPairCache["$ep|$tok"]?.takeIf { System.currentTimeMillis() - it.createdAtMs < 12 * 60_000L }
             val shareText = if (cached != null) {
-                "$label — Pair Code: ${cached.result.code}\nhttps://${cached.result.shortUrl}\n\n${PairingHelper.buildShareText(ep, tok, label)}"
+                val isWebLink = cached.result.provider in setOf("spoo.me", "dpaste.org", "is.gd", "da.gd")
+                val linkLine = if (isWebLink) "\nhttps://${cached.result.shortUrl}" else ""
+                "$label — Pair Code: ${cached.result.code}$linkLine\n\n${PairingHelper.buildShareText(ep, tok, label)}"
             } else {
                 PairingHelper.buildShareText(ep, tok, label)
             }

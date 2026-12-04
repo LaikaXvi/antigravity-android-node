@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.SecureRandom
 
 object PairingHelper {
 
@@ -26,6 +27,13 @@ object PairingHelper {
         val provider: String,
         val expiresInSec: Int = 900
     )
+
+    private val shortRandom = SecureRandom()
+    private const val CLEAN_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+    private fun generateCleanCode6(): String = buildString(6) {
+        repeat(6) { append(CLEAN_ALPHABET[shortRandom.nextInt(CLEAN_ALPHABET.length)]) }
+    }
 
     fun encodePayload(endpointUrl: String, token: String, name: String = "Android Node"): String {
         val json = JSONObject().apply {
@@ -62,10 +70,13 @@ object PairingHelper {
         urlStr: String,
         method: String = "GET",
         headers: Map<String, String> = emptyMap(),
+        body: String? = null,
+        contentType: String? = null,
         timeoutMs: Int = 10_000
     ): Pair<Int, String> {
         var conn: HttpURLConnection? = null
         return try {
+            val payloadBytes = body?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = timeoutMs
@@ -73,32 +84,55 @@ object PairingHelper {
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("User-Agent", "AntigravityNode/1.0")
+                if (contentType != null) setRequestProperty("Content-Type", contentType)
                 for ((k, v) in headers) setRequestProperty(k, v)
-                if (method == "POST") {
+                if (method == "POST" || method == "PUT") {
                     doOutput = true
-                    setRequestProperty("Content-Length", "0")
+                    setRequestProperty("Content-Length", payloadBytes.size.toString())
                 }
             }
-            if (method == "POST") {
-                conn.outputStream.use { it.flush() }
+            if (method == "POST" || method == "PUT") {
+                conn.outputStream.use {
+                    if (payloadBytes.isNotEmpty()) it.write(payloadBytes)
+                    it.flush()
+                }
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            code to body.trim()
+            val resp = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            code to resp.trim()
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
-    private fun mintTicketOrFallbackUrl(endpointUrl: String, token: String, label: String): String {
+    private fun mintTicketOrFallbackUrl(
+        endpointUrl: String,
+        token: String,
+        label: String,
+        isLocalNode: Boolean = false
+    ): String {
+        val hdrs = if (token.isNotBlank()) mapOf("Authorization" to "Bearer $token") else emptyMap()
+        // For the local host node, hit 127.0.0.1 directly (instant, avoids Quick Tunnel DNS propagation lag)
+        if (isLocalNode) {
+            try {
+                val (code, body) = httpRequest(
+                    "http://127.0.0.1:${NodeForegroundService.PORT}/pair-ticket",
+                    method = "POST",
+                    headers = hdrs,
+                    timeoutMs = 5_000
+                )
+                if (code in 200..299 && body.startsWith("{")) {
+                    val tUrl = JSONObject(body).optString("ticketUrl")
+                    if (tUrl.startsWith("http")) return tUrl
+                }
+            } catch (_: Exception) {}
+        }
         val base = endpointUrl.removeSuffix("/chat").removeSuffix("/")
         try {
-            val hdrs = if (token.isNotBlank()) mapOf("Authorization" to "Bearer $token") else emptyMap()
             val (code, body) = httpRequest("$base/pair-ticket", method = "POST", headers = hdrs, timeoutMs = 8_000)
             if (code in 200..299 && body.startsWith("{")) {
-                val obj = JSONObject(body)
-                val tUrl = obj.optString("ticketUrl")
+                val tUrl = JSONObject(body).optString("ticketUrl")
                 if (tUrl.startsWith("http")) return tUrl
             }
         } catch (_: Exception) {}
@@ -106,36 +140,92 @@ object PairingHelper {
     }
 
     /**
-     * Generates a <= 6 character typable pairing code & short link (e.g. `aB3k7X` / `is.gd/aB3k7X`)
+     * Generates a <= 6 character typable pairing code & short link (e.g. `k7m4p9` / `spoo.me/k7m4p9`)
      * backed by a 15-minute pairing ticket on the active node.
+     * Works with free Quick Tunnels (*.trycloudflare.com), Named Tunnels, and LAN Wi-Fi URLs.
      */
-    fun createShortPairLink(endpointUrl: String, token: String, label: String = "Antigravity Node"): ShortPairResult {
-        val targetUrl = mintTicketOrFallbackUrl(endpointUrl, token, label)
+    fun createShortPairLink(
+        endpointUrl: String,
+        token: String,
+        label: String = "Antigravity Node",
+        isLocalNode: Boolean = false
+    ): ShortPairResult {
+        val targetUrl = mintTicketOrFallbackUrl(endpointUrl, token, label, isLocalNode)
         val encoded = URLEncoder.encode(targetUrl, "UTF-8")
+        val preferredCode = generateCleanCode6()
 
-        // 1. Primary: is.gd (generates 6-character codes, supports /forward.php lookup)
+        val isPrivateHost = Regex(
+            "^https?://(127\\.0\\.0\\.1|localhost|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(targetUrl)
+
+        // 1. Primary: spoo.me (accepts *.trycloudflare.com & public domains, <= 6-char clickable short link)
+        if (!isPrivateHost) {
+            for (alias in listOf(preferredCode, "")) {
+                try {
+                    val form = if (alias.isNotEmpty()) "url=$encoded&alias=$alias" else "url=$encoded"
+                    val (code, body) = httpRequest(
+                        "https://spoo.me/",
+                        method = "POST",
+                        headers = mapOf("Accept" to "application/json"),
+                        body = form,
+                        contentType = "application/x-www-form-urlencoded"
+                    )
+                    if (code in 200..299 && body.startsWith("{")) {
+                        val shortUrl = JSONObject(body).optString("short_url").trim()
+                        val slug = shortUrl.substringAfterLast('/').trim()
+                        if (shortUrl.contains("spoo.me/") && slug.length in 1..6) {
+                            return ShortPairResult(
+                                code = slug,
+                                shortUrl = "spoo.me/$slug",
+                                provider = "spoo.me"
+                            )
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        // 2. Universal fallback: ntfy.sh rendezvous (works for Quick Tunnels, Named Tunnels, AND LAN Wi-Fi IPs)
         try {
-            val (code, body) = httpRequest("https://is.gd/create.php?format=json&url=$encoded")
-            if (code in 200..299 && body.startsWith("{")) {
-                val shortUrl = JSONObject(body).optString("shorturl").trim()
-                val slug = shortUrl.substringAfterLast('/').trim()
-                if (shortUrl.startsWith("https://is.gd/") && slug.length in 1..6) {
-                    return ShortPairResult(code = slug, shortUrl = shortUrl.removePrefix("https://"), provider = "is.gd")
-                }
+            val (code, _) = httpRequest(
+                "https://ntfy.sh/agpair-$preferredCode",
+                method = "POST",
+                headers = mapOf("X-Cache" to "yes"),
+                body = targetUrl,
+                contentType = "text/plain; charset=utf-8"
+            )
+            if (code in 200..299) {
+                val hint = if (isPrivateHost) "Same Wi-Fi code · type $preferredCode" else "Type code $preferredCode (15 min)"
+                return ShortPairResult(
+                    code = preferredCode,
+                    shortUrl = hint,
+                    provider = "ntfy.sh"
+                )
             }
         } catch (_: Exception) {}
 
-        // 2. Fallback: da.gd (generates 4-5 character codes, supports /coshorten lookup)
+        // 3. Secondary fallback: dpaste.org (5-char code, auto-expires, no domain blacklist)
         try {
-            val (code, body) = httpRequest("https://da.gd/s?url=$encoded")
-            val shortUrl = body.lineSequence().firstOrNull()?.trim() ?: ""
+            val form = "content=$encoded&expires=900&format=url"
+            val (code, body) = httpRequest(
+                "https://dpaste.org/api/",
+                method = "POST",
+                body = form,
+                contentType = "application/x-www-form-urlencoded"
+            )
+            val shortUrl = body.lineSequence().firstOrNull()?.trim()?.trimEnd('/') ?: ""
             val slug = shortUrl.substringAfterLast('/').trim()
-            if (code in 200..299 && shortUrl.contains("da.gd/") && slug.length in 1..6) {
-                return ShortPairResult(code = slug, shortUrl = shortUrl.removePrefix("https://").removePrefix("http://"), provider = "da.gd")
+            if (code in 200..299 && shortUrl.contains("dpaste.org/") && slug.length in 1..6) {
+                return ShortPairResult(
+                    code = slug,
+                    shortUrl = "dpaste.org/$slug",
+                    provider = "dpaste.org"
+                )
             }
         } catch (_: Exception) {}
 
-        throw IllegalStateException("Short link requires a public tunnel URL (Cloudflare Tunnel).")
+        throw IllegalStateException("Could not reach pairing relay — check internet connection or use QR.")
     }
 
     private fun redeemTicketUrl(ticketUrl: String): Pair<String, String>? {
@@ -155,10 +245,66 @@ object PairingHelper {
         return null
     }
 
+    private fun expandSpooMe(slug: String): String? {
+        return try {
+            val enc = URLEncoder.encode(slug, "UTF-8")
+            val (code, body) = httpRequest(
+                "https://spoo.me/stats/$enc",
+                method = "POST",
+                headers = mapOf("Accept" to "application/json"),
+                timeoutMs = 8_000
+            )
+            if (code in 200..299 && body.startsWith("{")) {
+                JSONObject(body).optString("url").takeIf { it.startsWith("http") }
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun expandNtfy(code6: String): String? {
+        return try {
+            val enc = URLEncoder.encode(code6.lowercase(), "UTF-8")
+            val (code, body) = httpRequest(
+                "https://ntfy.sh/agpair-$enc/json?poll=1&since=30m",
+                method = "GET",
+                headers = mapOf("Accept" to "application/x-ndjson"),
+                timeoutMs = 8_000
+            )
+            if (code !in 200..299 || body.isBlank()) return null
+            var latest: String? = null
+            for (line in body.lineSequence()) {
+                val t = line.trim()
+                if (!t.startsWith("{")) continue
+                try {
+                    val obj = JSONObject(t)
+                    if (obj.optString("event") == "message") {
+                        val msg = obj.optString("message").trim()
+                        if (msg.startsWith("http") || msg.startsWith("agpair://")) latest = msg
+                    }
+                } catch (_: Exception) {}
+            }
+            latest
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun expandDpaste(slug: String): String? {
+        return try {
+            val enc = URLEncoder.encode(slug, "UTF-8")
+            val (code, body) = httpRequest("https://dpaste.org/$enc/raw", timeoutMs = 8_000)
+            val expanded = body.lineSequence().firstOrNull()?.trim() ?: ""
+            if (code in 200..299 && (expanded.startsWith("http") || expanded.startsWith("agpair://"))) expanded else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun expandIsGd(slug: String): String? {
         return try {
             val enc = URLEncoder.encode(slug, "UTF-8")
-            val (code, body) = httpRequest("https://is.gd/forward.php?format=json&shorturl=$enc")
+            val (code, body) = httpRequest("https://is.gd/forward.php?format=json&shorturl=$enc", timeoutMs = 6_000)
             if (code in 200..299 && body.startsWith("{")) {
                 JSONObject(body).optString("url").takeIf { it.startsWith("http") }
             } else null
@@ -170,7 +316,7 @@ object PairingHelper {
     private fun expandDaGd(slug: String): String? {
         return try {
             val enc = URLEncoder.encode(slug, "UTF-8")
-            val (code, body) = httpRequest("https://da.gd/coshorten/$enc")
+            val (code, body) = httpRequest("https://da.gd/coshorten/$enc", timeoutMs = 6_000)
             val expanded = body.lineSequence().firstOrNull()?.trim() ?: ""
             if (code in 200..299 && expanded.startsWith("http")) expanded else null
         } catch (_: Exception) {
@@ -180,8 +326,8 @@ object PairingHelper {
 
     /**
      * Resolves any pairing input — offline codes (`agpair://`, `/pair#`, JSON, URL+Token),
-     * direct `/p/<ticket>` URLs, short links (`is.gd/aB3k7X`, `da.gd/ab12`), or bare 4-6 char codes (`aB3k7X`).
-     * May perform network I/O; call off the main thread.
+     * direct `/p/<ticket>` URLs, short links (`spoo.me/k7m4p9`, `dpaste.org/o88C1`, `is.gd/...`),
+     * or bare 4-6 char codes (`k7m4p9`). May perform network I/O; call off the main thread.
      */
     fun resolvePairingInput(raw: String): Pair<String, String>? {
         parsePairingString(raw)?.let { return it }
@@ -189,17 +335,26 @@ object PairingHelper {
         if (trimmed.isEmpty()) return null
 
         // Direct ticket URL: https://.../p/<ticket>
-        val directTicket = Regex("https?://\\S+/p/[A-Za-z0-9]+").find(trimmed)?.value
+        val directTicket = Regex("https?://\\S+/p/[A-Za-z0-9_-]+").find(trimmed)?.value
         if (directTicket != null) {
             return try { redeemTicketUrl(directTicket) } catch (_: Exception) { null }
         }
 
         // Short link or bare <= 6 char code
         var expandedUrl: String? = null
-        val isGdMatch = Regex("(?:https?://)?is\\.gd/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
-        val daGdMatch = Regex("(?:https?://)?da\\.gd/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
+        val spooMatch = Regex("(?:https?://)?(?:www\\.)?spoo\\.me/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
+        val dpasteMatch = Regex("(?:https?://)?(?:www\\.)?dpaste\\.org/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
+        val isGdMatch = Regex("(?:https?://)?(?:www\\.)?is\\.gd/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
+        val daGdMatch = Regex("(?:https?://)?(?:www\\.)?da\\.gd/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
 
         when {
+            spooMatch != null -> {
+                val slug = spooMatch.groupValues[1]
+                expandedUrl = expandSpooMe(slug) ?: if (slug != slug.lowercase()) expandSpooMe(slug.lowercase()) else null
+            }
+            dpasteMatch != null -> {
+                expandedUrl = expandDpaste(dpasteMatch.groupValues[1])
+            }
             isGdMatch != null -> {
                 expandedUrl = expandIsGd(isGdMatch.groupValues[1])
             }
@@ -207,7 +362,13 @@ object PairingHelper {
                 expandedUrl = expandDaGd(daGdMatch.groupValues[1])
             }
             Regex("^[A-Za-z0-9]{4,6}$").matches(trimmed) -> {
-                expandedUrl = expandIsGd(trimmed) ?: expandDaGd(trimmed)
+                val lower = trimmed.lowercase()
+                expandedUrl = expandSpooMe(trimmed)
+                    ?: (if (lower != trimmed) expandSpooMe(lower) else null)
+                    ?: expandNtfy(lower)
+                    ?: expandDpaste(trimmed)
+                    ?: expandIsGd(trimmed)
+                    ?: expandDaGd(trimmed)
             }
         }
 
