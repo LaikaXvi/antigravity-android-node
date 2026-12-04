@@ -870,15 +870,23 @@ class AgyProcessManager(private val context: Context) {
                     }
                 }
 
-                // Attempt turn; retry once automatically if a long-idle warm libagy.so pipe died before output
+                // Attempt turn; retry once automatically if a warm pipe died or a foreign conversationId doesn't exist on this node
+                var dropConversation = false
+                var keepModelOnRetry = false
                 for (attempt in 0..1) {
                     if (attempt > 0) {
-                        NodeLog.add("[agy] Warm process pipe went stale; respawning and retrying turn…")
-                        closeProcessLocked(preserveConversation = true)
+                        if (dropConversation) {
+                            NodeLog.add("[agy] Conversation not found on this node; starting fresh session with restored history…")
+                            closeProcessLocked(preserveConversation = false)
+                        } else {
+                            NodeLog.add("[agy] Warm process pipe went stale; respawning and retrying turn…")
+                            closeProcessLocked(preserveConversation = true)
+                        }
                     }
 
-                    val turnModel = if (attempt == 0) model else null
-                    ensureProcessLocked(turnModel, requestedConversationId)
+                    val turnModel = if (attempt == 0 || keepModelOnRetry) model else null
+                    val turnCid = if (dropConversation) null else requestedConversationId
+                    ensureProcessLocked(turnModel, turnCid)
                     clearRecentStderr()
                     val w = writer ?: throw IllegalStateException("agy stdin unavailable")
                     val q = stdoutQueue ?: throw IllegalStateException("agy stdout queue unavailable")
@@ -903,7 +911,7 @@ class AgyProcessManager(private val context: Context) {
                         true
                     } catch (e: Exception) {
                         NodeLog.add("[agy] stdin write failed (attempt ${attempt + 1}): ${e.message}")
-                        closeProcessLocked(preserveConversation = true)
+                        closeProcessLocked(preserveConversation = !dropConversation)
                         false
                     }
 
@@ -942,11 +950,16 @@ class AgyProcessManager(private val context: Context) {
                             val alive = proc?.isAlive == true
                             val idleMs = System.currentTimeMillis() - lastActivityMs
                             if (!alive) {
-                                closeProcessLocked(preserveConversation = true)
+                                val stderrNote = recentStderrSummary()
+                                val missingConv = Regex("conversation.+not found", RegexOption.IGNORE_CASE).containsMatchIn(stderrNote)
+                                if (missingConv || (!receivedAnyEvent && attempt == 0 && (turnCid != null || conversationId != null))) {
+                                    dropConversation = true
+                                    keepModelOnRetry = missingConv
+                                }
+                                closeProcessLocked(preserveConversation = !dropConversation)
                                 if (!receivedAnyEvent && attempt == 0) {
                                     hitImmediateEof = true
                                 } else {
-                                    val stderrNote = recentStderrSummary()
                                     resultError = if (stderrNote.isNotBlank()) stderrNote else "agy process exited unexpectedly."
                                 }
                                 break
@@ -963,7 +976,12 @@ class AgyProcessManager(private val context: Context) {
                         if (rawLine == EOF_SENTINEL) {
                             try { Thread.sleep(150) } catch (_: InterruptedException) {}
                             val stderrNote = recentStderrSummary()
-                            closeProcessLocked(preserveConversation = true)
+                            val missingConv = Regex("conversation.+not found", RegexOption.IGNORE_CASE).containsMatchIn(stderrNote)
+                            if (missingConv || (!receivedAnyEvent && attempt == 0 && (turnCid != null || conversationId != null))) {
+                                dropConversation = true
+                                keepModelOnRetry = missingConv
+                            }
+                            closeProcessLocked(preserveConversation = !dropConversation)
                             if (!receivedAnyEvent && attempt == 0) {
                                 hitImmediateEof = true
                             } else if (resultError.isBlank() && stderrNote.isNotBlank()) {
