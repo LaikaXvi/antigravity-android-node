@@ -176,35 +176,89 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.appendConsoleLine($jsHtml, $jsCls);", null)
     }
 
-    private var cachedQrKey: String = ""
-    private var cachedQrDataUrl: String = ""
+    private val qrCache = LinkedHashMap<String, String>(6, 0.75f, true)
+
+    private fun getOrBuildQr(content: String): String {
+        if (content.isBlank()) return ""
+        qrCache[content]?.let { return it }
+        val generated = try {
+            PairingHelper.generateQrDataUrl(content, 340)
+        } catch (_: Exception) {
+            ""
+        }
+        if (generated.isNotEmpty()) {
+            if (qrCache.size >= 8) {
+                val oldest = qrCache.keys.firstOrNull()
+                if (oldest != null) qrCache.remove(oldest)
+            }
+            qrCache[content] = generated
+        }
+        return generated
+    }
+
+    private fun resolveNodeForScope(scope: String): Triple<String, String, String> {
+        val localEp = NodeForegroundService.currentEndpoint()
+        val localTok = NodeForegroundService.getOrCreateToken(this)
+        val remoteEp = NodeForegroundService.getRemoteEndpoint(this)
+        val remoteTok = NodeForegroundService.getRemoteToken(this)
+        val mode = NodeForegroundService.getTargetMode(this)
+        val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" }
+
+        return when (scope) {
+            "local" -> Triple(localEp, localTok, deviceLabel)
+            "remote" -> if (remoteEp.isNotBlank()) Triple(remoteEp, remoteTok, "Antigravity Node")
+                        else Triple(localEp, localTok, deviceLabel)
+            else -> if (mode == "remote" && remoteEp.isNotBlank()) Triple(remoteEp, remoteTok, "Antigravity Node")
+                    else Triple(localEp, localTok, deviceLabel)
+        }
+    }
 
     private fun pushNativeState() {
         if (!webReady) return
         val tel = hardwareManager.getTelemetry()
-        val ep = NodeForegroundService.currentEndpoint()
-        val tok = NodeForegroundService.getOrCreateToken(this)
-        val pairUrl = PairingHelper.buildPairUrl(ep, tok)
-        val pairCode = PairingHelper.buildPairCode(ep, tok)
-        if (pairUrl != cachedQrKey) {
-            cachedQrKey = pairUrl
-            cachedQrDataUrl = try {
-                PairingHelper.generateQrDataUrl(pairUrl, 340)
-            } catch (_: Exception) {
-                ""
-            }
-        }
+        val localEp = NodeForegroundService.currentEndpoint()
+        val localTok = NodeForegroundService.getOrCreateToken(this)
+        val targetMode = NodeForegroundService.getTargetMode(this)
+        val remoteEp = NodeForegroundService.getRemoteEndpoint(this)
+        val remoteTok = NodeForegroundService.getRemoteToken(this)
+        val isRemoteActive = targetMode == "remote" && remoteEp.isNotBlank()
+
+        val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" }
+        val localPairUrl = PairingHelper.buildPairUrl(localEp, localTok, deviceLabel)
+        val localPairCode = PairingHelper.buildPairCode(localEp, localTok, deviceLabel)
+        val localQr = getOrBuildQr(localPairUrl)
+
+        val remotePairUrl = if (remoteEp.isNotBlank()) PairingHelper.buildPairUrl(remoteEp, remoteTok, "Antigravity Node") else ""
+        val remotePairCode = if (remoteEp.isNotBlank()) PairingHelper.buildPairCode(remoteEp, remoteTok, "Antigravity Node") else ""
+        val remoteQr = if (remotePairUrl.isNotBlank()) getOrBuildQr(remotePairUrl) else ""
+
+        val activeEp = if (isRemoteActive) remoteEp else localEp
+        val activeTok = if (isRemoteActive) remoteTok else localTok
+        val activePairUrl = if (isRemoteActive) remotePairUrl else localPairUrl
+        val activePairCode = if (isRemoteActive) remotePairCode else localPairCode
+        val activeQr = if (isRemoteActive) remoteQr else localQr
+
         tel.put("port", NodeForegroundService.PORT)
-        tel.put("token", tok)
-        tel.put("pairCode", pairCode)
-        tel.put("pairUrl", pairUrl)
-        tel.put("qrDataUrl", cachedQrDataUrl)
+        tel.put("token", localTok)
+        tel.put("localEndpoint", localEp)
+        tel.put("localPairCode", localPairCode)
+        tel.put("localPairUrl", localPairUrl)
+        tel.put("localQrDataUrl", localQr)
+        tel.put("remotePairCode", remotePairCode)
+        tel.put("remotePairUrl", remotePairUrl)
+        tel.put("remoteQrDataUrl", remoteQr)
+        tel.put("activeEndpoint", activeEp)
+        tel.put("activeToken", activeTok)
+        tel.put("activeIsRemote", isRemoteActive)
+        tel.put("pairCode", activePairCode)
+        tel.put("pairUrl", activePairUrl)
+        tel.put("qrDataUrl", activeQr)
         tel.put("skipPermissions", NodeForegroundService.getSkipPermissions(this))
         tel.put("cfToken", NodeForegroundService.getCloudflareToken(this))
         tel.put("cfHostname", NodeForegroundService.getCloudflareHostname(this))
-        tel.put("targetMode", NodeForegroundService.getTargetMode(this))
-        tel.put("remoteEndpoint", NodeForegroundService.getRemoteEndpoint(this))
-        tel.put("remoteToken", NodeForegroundService.getRemoteToken(this))
+        tel.put("targetMode", targetMode)
+        tel.put("remoteEndpoint", remoteEp)
+        tel.put("remoteToken", remoteTok)
         tel.put("materialYou", readMaterialYouPalette())
         webView.evaluateJavascript("window.applyNativeState(${tel});", null)
     }
@@ -304,9 +358,37 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun copyPairCode() {
-            val ep = NodeForegroundService.currentEndpoint()
-            val tok = NodeForegroundService.getOrCreateToken(this@MainActivity)
-            copyText(PairingHelper.buildPairCode(ep, tok), "Copied agpair:// code")
+            copyPairCodeScoped("active")
+        }
+
+        @JavascriptInterface
+        fun copyPairCodeScoped(scope: String) {
+            val (ep, tok, label) = resolveNodeForScope(scope)
+            copyText(PairingHelper.buildPairCode(ep, tok, label), "Copied agpair:// code")
+        }
+
+        @JavascriptInterface
+        fun copyPairUrlScoped(scope: String) {
+            val (ep, tok, label) = resolveNodeForScope(scope)
+            copyText(PairingHelper.buildPairUrl(ep, tok, label), "Copied /pair# link")
+        }
+
+        @JavascriptInterface
+        fun shareNode(scope: String) {
+            val (ep, tok, label) = resolveNodeForScope(scope)
+            val shareText = PairingHelper.buildShareText(ep, tok, label)
+            runOnUiThread {
+                try {
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "Pair with $label")
+                        putExtra(Intent.EXTRA_TEXT, shareText)
+                    }
+                    startActivity(Intent.createChooser(sendIntent, "Share Active Antigravity Node"))
+                } catch (e: Exception) {
+                    copyText(shareText, "Copied shareable pairing info")
+                }
+            }
         }
 
         @JavascriptInterface
@@ -363,8 +445,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun copyPairing(asJson: Boolean) {
-            val ep = NodeForegroundService.currentEndpoint()
-            val tok = NodeForegroundService.getOrCreateToken(this@MainActivity)
+            copyPairingScoped(asJson, "active")
+        }
+
+        @JavascriptInterface
+        fun copyPairingScoped(asJson: Boolean, scope: String) {
+            val (ep, tok, _) = resolveNodeForScope(scope)
             val text = if (asJson) {
                 JSONObject().put("endpointUrl", ep).put("apiKey", tok).put("adapter", "http").toString(2)
             } else {

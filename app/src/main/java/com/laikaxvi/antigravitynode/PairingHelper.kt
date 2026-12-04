@@ -23,31 +23,40 @@ object PairingHelper {
         )
     }
 
-    fun buildPairCode(endpointUrl: String, token: String): String =
-        "agpair://${encodePayload(endpointUrl, token)}"
+    fun buildPairCode(endpointUrl: String, token: String, name: String = "Android Node"): String =
+        "agpair://${encodePayload(endpointUrl, token, name)}"
 
-    fun buildPairUrl(endpointUrl: String, token: String): String {
+    fun buildPairUrl(endpointUrl: String, token: String, name: String = "Android Node"): String {
         val base = endpointUrl.removeSuffix("/chat").removeSuffix("/")
-        return "$base/pair#${encodePayload(endpointUrl, token)}"
+        return "$base/pair#${encodePayload(endpointUrl, token, name)}"
+    }
+
+    fun buildShareText(endpointUrl: String, token: String, label: String = "Antigravity Node"): String {
+        val code = buildPairCode(endpointUrl, token, label)
+        val url = buildPairUrl(endpointUrl, token, label)
+        return buildString {
+            append(label).append(" — Quick Pair\n")
+            append(code).append("\n\n")
+            append("Browser / Sidebar link:\n")
+            append(url)
+        }
     }
 
     fun parsePairingString(raw: String): Pair<String, String>? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
 
-        // 1. agpair://<b64> or https://.../pair#<b64>
-        val b64 = when {
-            trimmed.startsWith("agpair://") -> trimmed.removePrefix("agpair://").trim()
-            trimmed.contains("/pair#") -> trimmed.substringAfter("/pair#").trim()
-            else -> null
-        }
+        // 1. agpair://<b64> or https://.../pair#<b64> anywhere in pasted/shared text
+        val agPairMatch = Regex("agpair://([A-Za-z0-9_\\-+/=]+)").find(trimmed)?.groupValues?.getOrNull(1)
+        val urlFragMatch = Regex("/pair#([A-Za-z0-9_\\-+/=]+)").find(trimmed)?.groupValues?.getOrNull(1)
+        val b64 = agPairMatch ?: urlFragMatch
         if (!b64.isNullOrBlank()) {
             try {
                 val decoded = String(Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
                 val obj = JSONObject(decoded)
                 val u = obj.optString("url").ifBlank { obj.optString("endpointUrl") }
                 val t = obj.optString("token").ifBlank { obj.optString("apiKey") }
-                if (u.startsWith("http") && t.isNotBlank()) return u to t
+                if (u.startsWith("http")) return u to t
             } catch (_: Exception) {}
         }
 
@@ -57,7 +66,7 @@ object PairingHelper {
                 val obj = JSONObject(trimmed)
                 val u = obj.optString("url").ifBlank { obj.optString("endpointUrl") }
                 val t = obj.optString("token").ifBlank { obj.optString("apiKey") }
-                if (u.startsWith("http") && t.isNotBlank()) return u to t
+                if (u.startsWith("http")) return u to t
             } catch (_: Exception) {}
         }
 

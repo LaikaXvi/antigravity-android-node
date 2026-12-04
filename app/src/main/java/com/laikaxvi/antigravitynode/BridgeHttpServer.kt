@@ -1,20 +1,24 @@
 package com.laikaxvi.antigravitynode
 
+import android.os.Build
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.InetAddress
+import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Zero-dependency HTTP/1.1 + SSE bridge server implementing:
- *   GET  /health, /models, /device, /clipboard, /files, /files/<relpath>
+ *   GET  /health, /node-info, /models, /device, /clipboard, /files, /files/<relpath>, /pair
  *   POST /chat, /agy, /reset, /reload, /notify, /clipboard
  */
 class BridgeHttpServer(
@@ -24,23 +28,78 @@ class BridgeHttpServer(
     private val hardware: DeviceHardwareManager
 ) {
     private val pool = Executors.newCachedThreadPool()
+    private val bindLock = Any()
     @Volatile private var running = false
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
+
+    private fun openServerSocket(): ServerSocket {
+        return ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress("0.0.0.0", port), 50)
+        }
+    }
 
     fun start() {
         if (running) return
         running = true
-        val ss = ServerSocket(port, 50, InetAddress.getByName("0.0.0.0"))
-        serverSocket = ss
+        synchronized(bindLock) {
+            serverSocket = openServerSocket()
+        }
         NodeLog.add("HTTP/SSE bridge listening on 0.0.0.0:$port")
 
         pool.submit {
             while (running) {
+                val ss = synchronized(bindLock) {
+                    val cur = serverSocket
+                    if (cur != null && !cur.isClosed) cur
+                    else {
+                        try {
+                            openServerSocket().also {
+                                serverSocket = it
+                                NodeLog.add("HTTP/SSE bridge rebound on 0.0.0.0:$port")
+                            }
+                        } catch (e: Exception) {
+                            NodeLog.add("Rebind error: ${e.message}")
+                            null
+                        }
+                    }
+                }
+                if (ss == null) {
+                    try { Thread.sleep(1500) } catch (_: InterruptedException) { break }
+                    continue
+                }
                 try {
                     val client = ss.accept()
                     pool.submit { handleClient(client) }
                 } catch (e: Exception) {
-                    if (running) NodeLog.add("Accept error: ${e.message}")
+                    if (running) {
+                        NodeLog.add("Accept error: ${e.message}; verifying listener…")
+                        synchronized(bindLock) {
+                            if (serverSocket === ss) {
+                                try { ss.close() } catch (_: Exception) {}
+                                serverSocket = null
+                            }
+                        }
+                        try { Thread.sleep(500) } catch (_: InterruptedException) { break }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Ensures the listening socket is healthy after Android network transitions.
+     */
+    fun ensureListening() {
+        if (!running) return
+        synchronized(bindLock) {
+            val cur = serverSocket
+            if (cur == null || cur.isClosed) {
+                try {
+                    serverSocket = openServerSocket()
+                    NodeLog.add("HTTP/SSE bridge listener restored on 0.0.0.0:$port")
+                } catch (e: Exception) {
+                    NodeLog.add("Listener restore warning: ${e.message}")
                 }
             }
         }
@@ -48,8 +107,10 @@ class BridgeHttpServer(
 
     fun stop() {
         running = false
-        try { serverSocket?.close() } catch (_: Exception) {}
-        serverSocket = null
+        synchronized(bindLock) {
+            try { serverSocket?.close() } catch (_: Exception) {}
+            serverSocket = null
+        }
         agy.closeProcess()
         NodeLog.add("HTTP/SSE bridge stopped.")
     }
@@ -70,11 +131,16 @@ class BridgeHttpServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 180_000
+            try {
+                sock.tcpNoDelay = true
+                sock.keepAlive = true
+                sock.soTimeout = 30_000
+            } catch (_: Exception) {}
+
             val input = BufferedInputStream(sock.getInputStream())
             val out = BufferedOutputStream(sock.getOutputStream())
 
-            val reqLine = readLine(input) ?: return
+            val reqLine = try { readLine(input) } catch (_: Exception) { null } ?: return
             val parts = reqLine.split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase()
@@ -84,7 +150,7 @@ class BridgeHttpServer(
 
             val headers = mutableMapOf<String, String>()
             while (true) {
-                val h = readLine(input) ?: break
+                val h = try { readLine(input) } catch (_: Exception) { null } ?: break
                 if (h.isEmpty()) break
                 val colon = h.indexOf(':')
                 if (colon > 0) {
@@ -103,7 +169,10 @@ class BridgeHttpServer(
                     put("ok", true)
                     put("backend", "agy-android-node")
                     put("warm", agy.isWarm())
+                    put("busy", agy.isBusy)
                     put("conversationId", agy.conversationId)
+                    put("supportsHistoryResume", true)
+                    put("uptimeSec", SystemClock.elapsedRealtime() / 1000)
                 }
                 writeJson(out, 200, json)
                 return
@@ -154,8 +223,25 @@ class BridgeHttpServer(
             val bodyBytes = if (contentLen > 0) readExact(input, contentLen) else ByteArray(0)
             val bodyStr = String(bodyBytes, Charsets.UTF_8)
 
+            // Once the full request is read, disable read timeout so long SSE responses stay open
+            try { sock.soTimeout = 0 } catch (_: Exception) {}
+
+            val headersSent = AtomicBoolean(false)
             try {
                 when {
+                    path == "/node-info" && method == "GET" -> {
+                        val json = JSONObject().apply {
+                            put("ok", true)
+                            put("name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                            put("endpoint", NodeForegroundService.currentEndpoint())
+                            put("lanEndpoint", NodeForegroundService.lanEndpoint())
+                            put("tunnelUrl", NodeForegroundService.currentTunnelUrl ?: "")
+                            put("warm", agy.isWarm())
+                            put("busy", agy.isBusy)
+                            put("conversationId", agy.conversationId)
+                        }
+                        writeJson(out, 200, json)
+                    }
                     path == "/models" && method == "GET" -> {
                         val list = agy.listModels(force = query["refresh"] == "1")
                         val arr = JSONArray()
@@ -201,23 +287,36 @@ class BridgeHttpServer(
                         writeJson(out, 200, JSONObject().put("ok", true).put("output", output))
                     }
                     path == "/reset" && method == "POST" -> {
-                        agy.closeProcess()
+                        agy.closeProcess(preserveConversation = false)
                         writeJson(out, 200, JSONObject().put("ok", true))
                     }
                     path == "/reload" && method == "POST" -> {
-                        agy.closeProcess()
+                        agy.closeProcess(preserveConversation = true)
                         writeJson(out, 200, JSONObject().put("ok", true).put("reloaded", true))
                     }
                     path == "/chat" && method == "POST" -> {
-                        handleChat(out, headers, bodyStr)
+                        handleChat(out, headers, bodyStr, headersSent)
                     }
                     else -> {
                         writeJson(out, 404, JSONObject().put("ok", false).put("error", "Not found"))
                     }
                 }
+            } catch (e: IOException) {
+                // Client disconnected mid-request/response
+                NodeLog.add("Client socket closed ($path): ${e.message}")
             } catch (e: Exception) {
                 NodeLog.add("Request error ($path): ${e.message}")
-                writeJson(out, 500, JSONObject().put("ok", false).put("error", e.message ?: "Internal error"))
+                if (!headersSent.get()) {
+                    try {
+                        writeJson(out, 500, JSONObject().put("ok", false).put("error", e.message ?: "Internal error"))
+                    } catch (_: Exception) {}
+                } else {
+                    try {
+                        val errObj = JSONObject().put("delta", "Error: ${e.message ?: "Internal error"}")
+                        out.write("data: $errObj\n\ndata: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } catch (_: Exception) {}
+                }
             }
         }
     }
@@ -269,7 +368,12 @@ class BridgeHttpServer(
         else -> "application/octet-stream"
     }
 
-    private fun handleChat(out: BufferedOutputStream, headers: Map<String, String>, bodyStr: String) {
+    private fun handleChat(
+        out: BufferedOutputStream,
+        headers: Map<String, String>,
+        bodyStr: String,
+        headersSent: AtomicBoolean
+    ) {
         val body = JSONObject(bodyStr)
         val messages = body.optJSONArray("messages")
         if (messages == null || messages.length() == 0) {
@@ -277,6 +381,13 @@ class BridgeHttpServer(
             return
         }
         val lastUser = messages.getJSONObject(messages.length() - 1).optString("content")
+        val priorMessages = if (messages.length() > 1) {
+            JSONArray().apply {
+                for (i in 0 until messages.length() - 1) {
+                    put(messages.getJSONObject(i))
+                }
+            }
+        } else null
 
         // Support direct `/agy <subcommand>` right from chat or slide-out
         if (lastUser.trim().startsWith("/agy ") || lastUser.trim() == "/agy") {
@@ -286,6 +397,7 @@ class BridgeHttpServer(
             val reply = "```text\n$cliOut\n```"
             val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
             if (wantsSse) {
+                headersSent.set(true)
                 writeSseHeaders(out)
                 out.write("data: ${JSONObject().put("reply", reply)}\n\ndata: [DONE]\n\n".toByteArray(Charsets.UTF_8))
                 out.flush()
@@ -313,20 +425,53 @@ class BridgeHttpServer(
         val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
 
         if (wantsSse) {
+            headersSent.set(true)
             writeSseHeaders(out)
-            val result = agy.runTurn(prompt, model, reqCid) { ev ->
-                val chunk = "data: ${ev}\n\n"
-                out.write(chunk.toByteArray(Charsets.UTF_8))
-                out.flush()
+            val writeLock = Any()
+            val disconnected = AtomicBoolean(false)
+
+            fun writeSseRaw(text: String) {
+                if (disconnected.get()) return
+                synchronized(writeLock) {
+                    if (disconnected.get()) return
+                    try {
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } catch (_: IOException) {
+                        disconnected.set(true)
+                    }
+                }
             }
-            val doneObj = JSONObject()
-                .put("reply", result.optString("reply"))
-                .put("conversationId", result.optString("conversationId"))
-            val doneChunk = "data: ${doneObj}\n\ndata: [DONE]\n\n"
-            out.write(doneChunk.toByteArray(Charsets.UTF_8))
-            out.flush()
+
+            // Send initial keepalive comment immediately so Cloudflare/proxies mark the stream active
+            writeSseRaw(": connected\n\n")
+
+            val result = agy.runTurn(
+                prompt = prompt,
+                model = model,
+                requestedConversationId = reqCid,
+                priorMessages = priorMessages,
+                isCancelled = { disconnected.get() },
+                onHeartbeat = { writeSseRaw(": keepalive\n\n") },
+                onEvent = { ev -> writeSseRaw("data: $ev\n\n") }
+            )
+
+            if (!disconnected.get()) {
+                val doneObj = JSONObject()
+                    .put("reply", result.optString("reply"))
+                    .put("conversationId", result.optString("conversationId"))
+                writeSseRaw("data: $doneObj\n\ndata: [DONE]\n\n")
+            }
         } else {
-            val result = agy.runTurn(prompt, model, reqCid) {}
+            val result = agy.runTurn(
+                prompt = prompt,
+                model = model,
+                requestedConversationId = reqCid,
+                priorMessages = priorMessages,
+                isCancelled = { false },
+                onHeartbeat = {},
+                onEvent = {}
+            )
             writeJson(out, 200, result)
         }
     }
@@ -336,6 +481,7 @@ class BridgeHttpServer(
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: text/event-stream; charset=utf-8\r\n")
             append("Cache-Control: no-cache\r\n")
+            append("X-Accel-Buffering: no\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")

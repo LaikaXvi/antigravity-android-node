@@ -7,6 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -41,9 +45,25 @@ class NodeForegroundService : Service() {
         @Volatile var currentTunnelUrl: String? = null
             private set
 
+        fun lanEndpoint(): String = "http://${getLanIp()}:$PORT/chat"
+
         fun currentEndpoint(): String {
             val tunnel = currentTunnelUrl
-            return if (!tunnel.isNullOrBlank()) "$tunnel/chat" else "http://${getLanIp()}:$PORT/chat"
+            return if (!tunnel.isNullOrBlank()) "$tunnel/chat" else lanEndpoint()
+        }
+
+        /**
+         * Returns (endpointUrl, bearerToken, isRemote) for the currently active chat node.
+         */
+        fun activeNodeInfo(context: Context): Triple<String, String, Boolean> {
+            val mode = getTargetMode(context)
+            val remoteEp = getRemoteEndpoint(context)
+            val remoteTok = getRemoteToken(context)
+            return if (mode == "remote" && remoteEp.isNotBlank()) {
+                Triple(remoteEp, remoteTok, true)
+            } else {
+                Triple(currentEndpoint(), getOrCreateToken(context), false)
+            }
         }
 
         fun getSkipPermissions(context: Context): Boolean =
@@ -133,6 +153,7 @@ class NodeForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var server: BridgeHttpServer? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private lateinit var agyManager: AgyProcessManager
     private lateinit var tunnelManager: CloudflareTunnelManager
     private lateinit var hardwareManager: DeviceHardwareManager
@@ -157,8 +178,13 @@ class NodeForegroundService : Service() {
             }
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        }
         acquireLocks()
+        registerNetworkMonitor()
 
         if (server == null) {
             val token = getOrCreateToken(this)
@@ -166,8 +192,61 @@ class NodeForegroundService : Service() {
             isRunning = true
             NodeLog.add("Local bridge listening on 127.0.0.1:$PORT")
             startTunnel()
+        } else {
+            server?.ensureListening()
         }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        NodeLog.add("[service] OS foreground timeout notice; keeping state clean.")
+        stopSelf()
+    }
+
+    private fun registerNetworkMonitor() {
+        if (networkCallback != null) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    NodeLog.add("[net] Network available; verifying bridge & tunnel…")
+                    acquireLocks()
+                    server?.ensureListening()
+                    tunnelManager.onNetworkChanged()
+                    refreshNotification()
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    server?.ensureListening()
+                    tunnelManager.onNetworkChanged()
+                    refreshNotification()
+                }
+
+                override fun onLost(network: Network) {
+                    NodeLog.add("[net] Network connection lost; waiting for reconnect…")
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            NodeLog.add("[net] Network monitor warning: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
+    }
+
+    private fun refreshNotification() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {}
     }
 
     private fun startTunnel() {
@@ -175,14 +254,14 @@ class NodeForegroundService : Service() {
         val cfHost = getCloudflareHostname(this)
         tunnelManager.start(PORT, cfToken, cfHost) { url ->
             currentTunnelUrl = url
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.notify(NOTIFICATION_ID, buildNotification())
+            refreshNotification()
         }
     }
 
     override fun onDestroy() {
         isRunning = false
         currentTunnelUrl = null
+        unregisterNetworkMonitor()
         tunnelManager.stop()
         server?.stop()
         server = null
@@ -193,24 +272,31 @@ class NodeForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun acquireLocks() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (wakeLock == null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AntigravityNode::ServerLock").apply {
-                acquire()
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AntigravityNode::ServerLock")
             }
-        }
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (wifiLock == null) {
-            @Suppress("DEPRECATION")
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire()
             }
-            wifiLock = wm.createWifiLock(mode, "AntigravityNode::WifiLock").apply {
-                acquire()
+        } catch (_: Exception) {}
+
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (wifiLock == null) {
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "AntigravityNode::WifiLock")
             }
-        }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Exception) {}
     }
 
     private fun releaseLocks() {

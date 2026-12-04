@@ -10,6 +10,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class AgyProcessManager(private val context: Context) {
@@ -241,11 +242,21 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
-    private var proc: Process? = null
+    companion object {
+        private const val EOF_SENTINEL = "\u0000__AGY_EOF__"
+        private const val HEARTBEAT_INTERVAL_SEC = 15L
+        private const val STALL_TIMEOUT_MS = 180_000L
+    }
+
+    @Volatile private var proc: Process? = null
     private var writer: BufferedWriter? = null
     private var reader: BufferedReader? = null
+    private var stdoutQueue: LinkedBlockingQueue<String>? = null
     private var activeModel: String? = null
+    private var sessionIsFresh: Boolean = true
     @Volatile var conversationId: String? = null
+        private set
+    @Volatile var isBusy: Boolean = false
         private set
 
     private var cachedModels: List<Pair<String, String>>? = null
@@ -270,35 +281,45 @@ class AgyProcessManager(private val context: Context) {
         pythonRuntime.applyEnv(env)
     }
 
-    fun closeProcess() {
+    /**
+     * Terminates the active libagy.so process. Destroys the OS process *before* acquiring [lock]
+     * so /reset or /reload can never deadlock behind a stuck turn.
+     */
+    fun closeProcess(preserveConversation: Boolean = false) {
+        // Immediately interrupt any blocking stdout read by killing the child process first
+        proc?.let { p ->
+            try {
+                p.destroy()
+                if (!p.waitFor(500, TimeUnit.MILLISECONDS)) p.destroyForcibly()
+            } catch (_: Exception) {}
+        }
         synchronized(lock) {
-            try { writer?.close() } catch (_: Exception) {}
-            try { reader?.close() } catch (_: Exception) {}
-            proc?.let { p ->
-                try {
-                    p.destroy()
-                    if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
-                } catch (_: Exception) {}
-            }
-            proc = null
-            writer = null
-            reader = null
-            activeModel = null
-            conversationId = null
+            closeProcessLocked(preserveConversation)
         }
     }
 
-    private fun ensureProcess(requestedModel: String?, requestedConversationId: String? = null): Process {
-        val target = requestedModel?.takeIf { it.isNotBlank() && it != "default" }
-        val wantCid = requestedConversationId?.takeIf { it.isNotBlank() }
-        val current = proc
-        if (current != null && current.isAlive && activeModel == target &&
-            (wantCid == null || wantCid == conversationId)
-        ) {
-            return current
+    private fun closeProcessLocked(preserveConversation: Boolean = false) {
+        try { writer?.close() } catch (_: Exception) {}
+        try { reader?.close() } catch (_: Exception) {}
+        proc?.let { p ->
+            try {
+                p.destroy()
+                if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
+            } catch (_: Exception) {}
         }
+        stdoutQueue?.offer(EOF_SENTINEL)
+        proc = null
+        writer = null
+        reader = null
+        stdoutQueue = null
+        activeModel = null
+        if (!preserveConversation) {
+            conversationId = null
+            sessionIsFresh = true
+        }
+    }
 
-        closeProcess()
+    private fun spawnAgyLocked(target: String?, resumeCid: String?): Boolean {
         if (!binaryFile.exists()) {
             throw IllegalStateException("Native libagy.so not found at ${binaryFile.absolutePath}")
         }
@@ -318,21 +339,39 @@ class AgyProcessManager(private val context: Context) {
             cmd.add("--model")
             cmd.add(target)
         }
-        if (wantCid != null) {
+        if (resumeCid != null) {
             cmd.add("--conversation")
-            cmd.add(wantCid)
+            cmd.add(resumeCid)
         }
 
         val pb = ProcessBuilder(cmd)
         pb.directory(workspaceDir)
         buildEnv(pb)
 
-        NodeLog.add("Spawning libagy.so (model=${target ?: "default"})")
+        NodeLog.add("Spawning libagy.so (model=${target ?: "default"}${if (resumeCid != null) ", resume=${resumeCid.take(8)}" else ""})")
         val started = pb.start()
+        val q = LinkedBlockingQueue<String>()
+        val w = BufferedWriter(OutputStreamWriter(started.outputStream, Charsets.UTF_8))
+        val r = BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8))
+
         proc = started
         activeModel = target
-        writer = BufferedWriter(OutputStreamWriter(started.outputStream, Charsets.UTF_8))
-        reader = BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8))
+        writer = w
+        reader = r
+        stdoutQueue = q
+
+        // Dedicated stdout reader thread so runTurn can poll with heartbeats and stall timeouts
+        stderrExecutor.submit {
+            try {
+                while (true) {
+                    val line = r.readLine() ?: break
+                    q.offer(line)
+                }
+            } catch (_: Exception) {
+            } finally {
+                q.offer(EOF_SENTINEL)
+            }
+        }
 
         // Drain stderr continuously to prevent pipe buffer deadlock
         stderrExecutor.submit {
@@ -346,20 +385,55 @@ class AgyProcessManager(private val context: Context) {
             } catch (_: Exception) {}
         }
 
-        // Read initial init line
-        try {
-            val initLine = reader?.readLine()?.trim()
-            if (initLine != null && initLine.startsWith("{")) {
-                val obj = JSONObject(initLine)
-                obj.optString("conversation_id").takeIf { it.isNotBlank() }?.let {
-                    conversationId = it
+        // Wait up to 20s for initial init line to verify startup succeeded
+        return try {
+            val initLine = q.poll(20, TimeUnit.SECONDS)
+            if (initLine == null || initLine == EOF_SENTINEL) {
+                false
+            } else {
+                val trimmed = initLine.trim()
+                if (trimmed.startsWith("{")) {
+                    val obj = JSONObject(trimmed)
+                    obj.optString("conversation_id").takeIf { it.isNotBlank() }?.let {
+                        conversationId = it
+                    }
                 }
+                started.isAlive
             }
         } catch (e: Exception) {
             NodeLog.add("Init read note: ${e.message}")
+            started.isAlive
+        }
+    }
+
+    private fun ensureProcessLocked(requestedModel: String?, requestedConversationId: String? = null): Process {
+        val target = requestedModel?.takeIf { it.isNotBlank() && it != "default" }
+        val wantCid = requestedConversationId?.takeIf { it.isNotBlank() }
+        val current = proc
+        if (current != null && current.isAlive && activeModel == target &&
+            (wantCid == null || wantCid == conversationId)
+        ) {
+            return current
         }
 
-        return started
+        val resumeId = wantCid ?: conversationId
+        closeProcessLocked(preserveConversation = true)
+
+        if (resumeId != null) {
+            if (spawnAgyLocked(target, resumeId)) {
+                sessionIsFresh = false
+                return proc!!
+            }
+            NodeLog.add("[agy] Could not resume conversation ${resumeId.take(8)}; starting fresh session")
+            closeProcessLocked(preserveConversation = false)
+        }
+
+        if (!spawnAgyLocked(target, null)) {
+            closeProcessLocked(preserveConversation = false)
+            throw IllegalStateException("libagy.so failed to start")
+        }
+        sessionIsFresh = true
+        return proc!!
     }
 
     fun listModels(force: Boolean = false): List<Pair<String, String>> {
@@ -648,119 +722,259 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
+    private fun formatPriorHistory(priorMessages: JSONArray?, maxMessages: Int = 24, maxChars: Int = 12000): String {
+        if (priorMessages == null || priorMessages.length() == 0) return ""
+        val valid = mutableListOf<Pair<String, String>>()
+        for (i in 0 until priorMessages.length()) {
+            val m = priorMessages.optJSONObject(i) ?: continue
+            val role = m.optString("role")
+            val content = m.optString("content").trim()
+            if ((role == "user" || role == "assistant") && content.isNotEmpty() && content != "…" && !m.optBoolean("isError", false)) {
+                valid.add(role to content)
+            }
+        }
+        if (valid.isEmpty()) return ""
+        val recent = if (valid.size > maxMessages) valid.subList(valid.size - maxMessages, valid.size) else valid
+        val chunks = mutableListOf<String>()
+        var total = 0
+        for (i in recent.size - 1 downTo 0) {
+            val (role, rawText) = recent[i]
+            val label = if (role == "user") "User" else "Assistant"
+            val text = if (rawText.length > 2500) rawText.take(2500) + "… [truncated]" else rawText
+            val entry = "$label: $text"
+            if (total + entry.length > maxChars && chunks.isNotEmpty()) break
+            chunks.add(entry)
+            total += entry.length
+        }
+        if (chunks.isEmpty()) return ""
+        chunks.reverse()
+        return "[Prior conversation history restored]\n${chunks.joinToString("\n\n")}\n\n[Current message]\n"
+    }
+
     fun runTurn(
         prompt: String,
         model: String?,
         requestedConversationId: String? = null,
         onEvent: (JSONObject) -> Unit
+    ): JSONObject = runTurn(
+        prompt = prompt,
+        model = model,
+        requestedConversationId = requestedConversationId,
+        priorMessages = null,
+        isCancelled = { false },
+        onHeartbeat = {},
+        onEvent = onEvent
+    )
+
+    fun runTurn(
+        prompt: String,
+        model: String?,
+        requestedConversationId: String? = null,
+        priorMessages: JSONArray? = null,
+        isCancelled: () -> Boolean = { false },
+        onHeartbeat: () -> Unit = {},
+        onEvent: (JSONObject) -> Unit
     ): JSONObject {
         synchronized(lock) {
-            val beforeFp = configFingerprint()
-            ensureProcess(model, requestedConversationId)
-            val w = writer ?: throw IllegalStateException("agy stdin unavailable")
-            val r = reader ?: throw IllegalStateException("agy stdout unavailable")
+            isBusy = true
+            try {
+                val beforeFp = configFingerprint()
+                val deltas = StringBuilder()
+                val toolsArr = JSONArray()
+                var finalResponse = ""
+                var resultError = ""
 
-            val inputObj = JSONObject().apply {
-                put("event", "user")
-                put("message", JSONObject().put("content", prompt))
-            }
-            w.write(inputObj.toString())
-            w.newLine()
-            w.flush()
-
-            onEvent(JSONObject().put("status", "Thinking…"))
-
-            val deltas = StringBuilder()
-            val toolsArr = JSONArray()
-            var finalResponse = ""
-            var resultError = ""
-
-            while (true) {
-                val rawLine = r.readLine()
-                if (rawLine == null) {
-                    closeProcess()
-                    break
-                }
-                val line = rawLine.trim()
-                if (!line.startsWith("{") || !line.endsWith("}")) continue
-
-                val ev = try { JSONObject(line) } catch (_: Exception) { continue }
-                ev.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
-
-                when (ev.optString("event")) {
-                    "step_update" -> {
-                        val su = ev.optJSONObject("step_update") ?: continue
-                        su.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
-                        val delta = su.optString("text_delta")
-                        if (delta.isNotEmpty()) {
-                            deltas.append(delta)
-                            onEvent(JSONObject().put("delta", delta))
-                        }
-                        if (su.optString("step_type") == "tool") {
-                            val tinfo = su.optJSONObject("tool_info")
-                            val tname = su.optString("tool_name").ifBlank {
-                                tinfo?.optString("name") ?: "tool"
-                            }
-                            val targs = tinfo?.optJSONObject("parameters") ?: JSONObject()
-                            val label = formatAction(tname, targs)
-                            when (su.optString("state").uppercase()) {
-                                "ACTIVE" -> {
-                                    onEvent(JSONObject().put("status", label))
-                                    onEvent(JSONObject().put("tool", JSONObject().apply {
-                                        put("name", tname)
-                                        put("label", label)
-                                        put("args", targs)
-                                        put("status", "running")
-                                    }))
-                                }
-                                "DONE" -> {
-                                    val tOut = (tinfo?.optString("output") ?: "").take(2000)
-                                    val toolObj = JSONObject().apply {
-                                        put("name", tname)
-                                        put("label", label)
-                                        put("args", targs)
-                                        put("output", tOut)
-                                        put("status", "done")
-                                    }
-                                    toolsArr.put(toolObj)
-                                    onEvent(JSONObject().put("tool", toolObj))
-                                    onEvent(JSONObject().put("status", "Working…"))
-                                }
-                            }
-                        }
+                fun safeEmit(ev: JSONObject) {
+                    try {
+                        onEvent(ev)
+                    } catch (_: Exception) {
+                        // Never allow client socket write errors to corrupt libagy.so stdout draining
                     }
-                    "result" -> {
-                        val res = ev.optJSONObject("result")
-                        if (res != null) {
-                            res.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
-                            finalResponse = res.optString("response").trim()
-                            resultError = res.optString("error").trim()
-                        }
+                }
+
+                // Attempt turn; retry once automatically if a long-idle warm libagy.so pipe died before output
+                for (attempt in 0..1) {
+                    if (attempt > 0) {
+                        NodeLog.add("[agy] Warm process pipe went stale; respawning and retrying turn…")
+                        closeProcessLocked(preserveConversation = true)
+                    }
+
+                    ensureProcessLocked(model, requestedConversationId)
+                    val w = writer ?: throw IllegalStateException("agy stdin unavailable")
+                    val q = stdoutQueue ?: throw IllegalStateException("agy stdout queue unavailable")
+
+                    val effectivePrompt = if (sessionIsFresh && priorMessages != null && priorMessages.length() > 0) {
+                        val prefix = formatPriorHistory(priorMessages)
+                        if (prefix.isNotEmpty()) prefix + prompt else prompt
+                    } else {
+                        prompt
+                    }
+                    sessionIsFresh = false
+
+                    val inputObj = JSONObject().apply {
+                        put("event", "user")
+                        put("message", JSONObject().put("content", effectivePrompt))
+                    }
+
+                    val writeOk = try {
+                        w.write(inputObj.toString())
+                        w.newLine()
+                        w.flush()
+                        true
+                    } catch (e: Exception) {
+                        NodeLog.add("[agy] stdin write failed (attempt ${attempt + 1}): ${e.message}")
+                        closeProcessLocked(preserveConversation = true)
+                        false
+                    }
+
+                    if (!writeOk) {
+                        if (attempt == 0) continue
+                        resultError = "Failed to send message to agy process."
                         break
                     }
+
+                    if (attempt == 0) {
+                        safeEmit(JSONObject().put("status", "Thinking…"))
+                    }
+
+                    var lastActivityMs = System.currentTimeMillis()
+                    var receivedAnyEvent = false
+                    var hitImmediateEof = false
+
+                    while (true) {
+                        if (isCancelled()) {
+                            NodeLog.add("[agy] Client disconnected mid-turn; recycling warm session cleanly")
+                            closeProcessLocked(preserveConversation = true)
+                            break
+                        }
+
+                        val rawLine = try {
+                            q.poll(HEARTBEAT_INTERVAL_SEC, TimeUnit.SECONDS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            closeProcessLocked(preserveConversation = true)
+                            break
+                        }
+
+                        if (rawLine == null) {
+                            // No stdout line in HEARTBEAT_INTERVAL_SEC: send keepalive heartbeat & check health
+                            try { onHeartbeat() } catch (_: Exception) {}
+                            val alive = proc?.isAlive == true
+                            val idleMs = System.currentTimeMillis() - lastActivityMs
+                            if (!alive) {
+                                closeProcessLocked(preserveConversation = true)
+                                if (!receivedAnyEvent && attempt == 0) {
+                                    hitImmediateEof = true
+                                } else {
+                                    resultError = "agy process exited unexpectedly."
+                                }
+                                break
+                            }
+                            if (idleMs >= STALL_TIMEOUT_MS) {
+                                NodeLog.add("[agy] Turn stalled for ${idleMs / 1000}s with no output; recycling libagy.so")
+                                closeProcessLocked(preserveConversation = true)
+                                resultError = "Request timed out waiting for Antigravity response; node auto-recovered for the next turn."
+                                break
+                            }
+                            continue
+                        }
+
+                        if (rawLine == EOF_SENTINEL) {
+                            closeProcessLocked(preserveConversation = true)
+                            if (!receivedAnyEvent && attempt == 0) {
+                                hitImmediateEof = true
+                            }
+                            break
+                        }
+
+                        lastActivityMs = System.currentTimeMillis()
+                        val line = rawLine.trim()
+                        if (!line.startsWith("{") || !line.endsWith("}")) continue
+
+                        val ev = try { JSONObject(line) } catch (_: Exception) { continue }
+                        receivedAnyEvent = true
+                        ev.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
+
+                        when (ev.optString("event")) {
+                            "step_update" -> {
+                                val su = ev.optJSONObject("step_update") ?: continue
+                                su.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
+                                val delta = su.optString("text_delta")
+                                if (delta.isNotEmpty()) {
+                                    deltas.append(delta)
+                                    safeEmit(JSONObject().put("delta", delta))
+                                }
+                                if (su.optString("step_type") == "tool") {
+                                    val tinfo = su.optJSONObject("tool_info")
+                                    val tname = su.optString("tool_name").ifBlank {
+                                        tinfo?.optString("name") ?: "tool"
+                                    }
+                                    val targs = tinfo?.optJSONObject("parameters") ?: JSONObject()
+                                    val label = formatAction(tname, targs)
+                                    when (su.optString("state").uppercase()) {
+                                        "ACTIVE" -> {
+                                            safeEmit(JSONObject().put("status", label))
+                                            safeEmit(JSONObject().put("tool", JSONObject().apply {
+                                                put("name", tname)
+                                                put("label", label)
+                                                put("args", targs)
+                                                put("status", "running")
+                                            }))
+                                        }
+                                        "DONE" -> {
+                                            val tOut = (tinfo?.optString("output") ?: "").take(2000)
+                                            val toolObj = JSONObject().apply {
+                                                put("name", tname)
+                                                put("label", label)
+                                                put("args", targs)
+                                                put("output", tOut)
+                                                put("status", "done")
+                                            }
+                                            toolsArr.put(toolObj)
+                                            safeEmit(JSONObject().put("tool", toolObj))
+                                            safeEmit(JSONObject().put("status", "Working…"))
+                                        }
+                                    }
+                                }
+                            }
+                            "result" -> {
+                                val res = ev.optJSONObject("result")
+                                if (res != null) {
+                                    res.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
+                                    finalResponse = res.optString("response").trim()
+                                    resultError = res.optString("error").trim()
+                                }
+                                break
+                            }
+                        }
+                    }
+
+                    if (!hitImmediateEof) break
                 }
-            }
 
-            val reply = when {
-                finalResponse.isNotEmpty() -> finalResponse
-                deltas.isNotEmpty() -> deltas.toString().trim()
-                resultError.isNotEmpty() -> "Error: $resultError"
-                else -> "(No text response returned.)"
-            }
+                val reply = when {
+                    finalResponse.isNotEmpty() -> finalResponse
+                    deltas.isNotEmpty() -> deltas.toString().trim()
+                    resultError.isNotEmpty() -> "Error: $resultError"
+                    else -> "(No text response returned.)"
+                }
 
-            val afterFp = configFingerprint()
-            val autoReloaded = afterFp != beforeFp
-            if (autoReloaded) {
-                NodeLog.add("[node] Detected MCP/plugin/skill change — auto-reloading libagy.so")
-                closeProcess()
-            }
+                val afterFp = configFingerprint()
+                val autoReloaded = afterFp != beforeFp
+                if (autoReloaded) {
+                    NodeLog.add("[node] Detected MCP/plugin/skill change — auto-reloading libagy.so")
+                    closeProcessLocked(preserveConversation = true)
+                }
 
-            return JSONObject().apply {
-                put("ok", true)
-                put("reply", reply)
-                put("tools", toolsArr)
-                put("autoReloaded", autoReloaded)
-                put("conversationId", conversationId)
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("reply", reply)
+                    put("tools", toolsArr)
+                    put("autoReloaded", autoReloaded)
+                    put("conversationId", conversationId)
+                }
+            } finally {
+                isBusy = false
             }
         }
     }

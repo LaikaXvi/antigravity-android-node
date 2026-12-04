@@ -179,6 +179,7 @@
         background: var(--danger);
       }
       .status-dot.on { background: var(--ok); }
+      .status-dot.warn { background: var(--warn); }
 
       /* Chat Canvas */
       #chat {
@@ -1035,10 +1036,15 @@
         <div class="card">
           <div class="card-title">Client Mode — Control a Remote Node</div>
           <p style="font-size:12px;color:var(--muted)" id="targetSummary">Active chat target: This Device (Local Node)</p>
+          <p style="font-size:11.5px;color:var(--muted);display:none" id="remoteHealthLine"></p>
           <div class="btn-row">
             <button class="btn btn-primary" id="scanQrBtn">Scan Node QR</button>
             <button class="btn" id="useLocalBtn">Use Local</button>
             <button class="btn" id="useRemoteBtn">Use Remote</button>
+          </div>
+          <div class="btn-row" id="remoteQuickActions" style="display:none">
+            <button class="btn" id="reconnectRemoteBtn">Reconnect / Ping</button>
+            <button class="btn btn-primary" id="quickShareActiveBtn">Share Active Node…</button>
           </div>
           <div class="field">
             <label for="pairPasteInput">Or paste agpair:// code / /pair# link</label>
@@ -1047,8 +1053,15 @@
           <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
         </div>
 
-        <div class="card">
-          <div class="card-title">Share This Node (QR Pair)</div>
+        <div class="card" id="shareNodeCard">
+          <div class="card-title" id="shareCardTitle">Share Active Node (QR Pair)</div>
+          <div class="seg-row" id="shareScopeRow" style="display:none">
+            <button class="seg-btn active" id="shareScopeActiveBtn" data-share-scope="active">Active Node</button>
+            <button class="seg-btn" id="shareScopeLocalBtn" data-share-scope="local">This Device</button>
+          </div>
+          <p style="font-size:11.5px;color:var(--muted)" id="shareHint">
+            Scan from another Android client or Slide-Out sidebar, or copy the pairing code below.
+          </p>
           <div style="display:flex;justify-content:center;padding:6px 0">
             <img id="pairQr" alt="Node Pairing QR" style="width:190px;height:190px;border-radius:10px;background:#fff;padding:6px;display:none" />
           </div>
@@ -1056,6 +1069,10 @@
           <div class="mono" id="pairToken">Token: …</div>
           <div class="btn-row">
             <button class="btn btn-primary" id="copyPairCodeBtn">Copy agpair:// Code</button>
+            <button class="btn btn-primary" id="shareNodeBtn">Share…</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn" id="copyPairUrlBtn">Copy /pair# Link</button>
             <button class="btn" id="copyPairBtn">Copy URL + Token</button>
           </div>
         </div>
@@ -1767,51 +1784,85 @@
         abortCtrl = new AbortController();
         chatSendBtn.classList.add("stop");
 
+        const payload = JSON.stringify({
+          model: modelSelect.value === "default" ? undefined : modelSelect.value,
+          conversationId: activeConversationId || undefined,
+          messages: messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
+        });
+
         try {
-          const res = await fetch(activeChatUrl(), {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "text/event-stream, application/json",
-              Authorization: `Bearer ${activeToken()}`,
-            },
-            body: JSON.stringify({
-              model: modelSelect.value === "default" ? undefined : modelSelect.value,
-              conversationId: activeConversationId || undefined,
-              messages: messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
-            }),
-            signal: abortCtrl.signal,
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status} — make sure the Node is started in Setup.`);
-          const reader = res.body.getReader();
-          const dec = new TextDecoder();
-          let buf = "", started = false, finalReply = "";
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
-            const lines = buf.split(/\r?\n/);
-            buf = lines.pop() || "";
-            for (const line of lines) {
-              if (!line.startsWith("data:")) continue;
-              const raw = line.slice(5).trim();
-              if (!raw || raw === "[DONE]") continue;
-              try {
-                const ev = JSON.parse(raw);
-                if (ev.status) aMsg.status = ev.status;
-                if (ev.tool) {
-                  const idx = aMsg.tools.findIndex((t) => t.name === ev.tool.name && t.status === "running");
-                  if (idx !== -1 && ev.tool.status !== "running") aMsg.tools[idx] = ev.tool;
-                  else aMsg.tools.push(ev.tool);
+          let started = false, finalReply = "";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (attempt > 0) {
+              aMsg.status = "Reconnecting to node…";
+              renderChat();
+              await new Promise((r) => setTimeout(r, 1500));
+              if (abortCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+            }
+
+            try {
+              const res = await fetch(activeChatUrl(), {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "text/event-stream, application/json",
+                  Authorization: `Bearer ${activeToken()}`,
+                },
+                body: payload,
+                signal: abortCtrl.signal,
+              });
+              if (!res.ok) {
+                const transient = res.status === 502 || res.status === 503 || res.status === 504;
+                if (transient && attempt === 0) continue;
+                throw new Error(`HTTP ${res.status} — make sure the Node is started in Setup.`);
+              }
+              if (targetMode === "remote") {
+                remoteHealthState = "connected";
+                updateTopAndHealthUi();
+              }
+              const reader = res.body.getReader();
+              const dec = new TextDecoder();
+              let buf = "";
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += dec.decode(value, { stream: true });
+                const lines = buf.split(/\r?\n/);
+                buf = lines.pop() || "";
+                for (const line of lines) {
+                  if (!line.startsWith("data:")) continue;
+                  const raw = line.slice(5).trim();
+                  if (!raw || raw === "[DONE]") continue;
+                  try {
+                    const ev = JSON.parse(raw);
+                    if (ev.status) aMsg.status = ev.status;
+                    if (ev.tool) {
+                      const idx = aMsg.tools.findIndex((t) => t.name === ev.tool.name && t.status === "running");
+                      if (idx !== -1 && ev.tool.status !== "running") aMsg.tools[idx] = ev.tool;
+                      else aMsg.tools.push(ev.tool);
+                    }
+                    if (ev.delta) {
+                      if (!started) { aMsg.content = ""; started = true; }
+                      aMsg.content += ev.delta;
+                    }
+                    if (ev.reply) finalReply = ev.reply;
+                    if (ev.conversationId) activeConversationId = ev.conversationId;
+                    renderChat();
+                  } catch {}
                 }
-                if (ev.delta) {
-                  if (!started) { aMsg.content = ""; started = true; }
-                  aMsg.content += ev.delta;
+              }
+              break;
+            } catch (attemptErr) {
+              if (attemptErr.name === "AbortError") throw attemptErr;
+              const isNetworkErr = attemptErr instanceof TypeError || /network|fetch|reset|closed/i.test(attemptErr.message || "");
+              if (attempt === 0 && !started && isNetworkErr) {
+                if (targetMode === "remote") {
+                  remoteHealthState = "reconnecting";
+                  updateTopAndHealthUi();
                 }
-                if (ev.reply) finalReply = ev.reply;
-                if (ev.conversationId) activeConversationId = ev.conversationId;
-                renderChat();
-              } catch {}
+                continue;
+              }
+              throw attemptErr;
             }
           }
           if (!started && finalReply) aMsg.content = finalReply;
@@ -1819,6 +1870,10 @@
           if (err.name === "AbortError") {
             aMsg.content = aMsg.content === "…" ? "(Stopped)" : aMsg.content;
           } else {
+            if (targetMode === "remote") {
+              remoteHealthState = "offline";
+              updateTopAndHealthUi();
+            }
             aMsg.content = `Error: ${err.message}`;
             aMsg.isError = true;
           }
@@ -1913,8 +1968,145 @@
         consoleOut.scrollTop = consoleOut.scrollHeight;
       };
 
+      let lastNativeState = null;
+      let shareScope = "active";
+      let remoteHealthState = "unknown"; // "connected" | "reconnecting" | "offline" | "unknown"
+      let remoteHealthBusy = false;
+      let remoteHealthChecking = false;
+      let remoteHealthTimer = null;
+
+      function updateTopAndHealthUi() {
+        const state = lastNativeState || {};
+        const isRemote = targetMode === "remote" && !!remoteEndpoint;
+        const dot = document.getElementById("topDot");
+        const label = document.getElementById("topNodeLabel");
+        const healthLine = document.getElementById("remoteHealthLine");
+        const quickActions = document.getElementById("remoteQuickActions");
+
+        dot.classList.remove("on", "warn");
+        if (isRemote) {
+          if (remoteHealthState === "connected") {
+            dot.classList.add("on");
+            label.textContent = remoteHealthBusy ? "Remote · Busy" : "Remote Node";
+          } else if (remoteHealthState === "reconnecting" || remoteHealthState === "unknown") {
+            dot.classList.add("warn");
+            label.textContent = "Remote · Syncing";
+          } else {
+            label.textContent = "Remote · Offline";
+          }
+          if (healthLine) {
+            healthLine.style.display = "block";
+            if (remoteHealthState === "connected") {
+              healthLine.style.color = "var(--ok)";
+              healthLine.textContent = remoteHealthBusy
+                ? "Status: Connected to remote node (running turn…)"
+                : "Status: Connected and healthy";
+            } else if (remoteHealthState === "reconnecting" || remoteHealthState === "unknown") {
+              healthLine.style.color = "var(--warn)";
+              healthLine.textContent = "Status: Checking remote node connection…";
+            } else {
+              healthLine.style.color = "var(--danger)";
+              healthLine.textContent = "Status: Remote node unreachable — tap Reconnect / Ping";
+            }
+          }
+          if (quickActions) quickActions.style.display = "flex";
+        } else {
+          if (state.running) dot.classList.add("on");
+          label.textContent = state.running
+            ? `Local · ${state.batteryPct >= 0 ? state.batteryPct + "%" : "On"}`
+            : "Setup";
+          if (healthLine) healthLine.style.display = "none";
+          if (quickActions) quickActions.style.display = "none";
+        }
+      }
+
+      async function checkRemoteHealth(reloadModelsOnSuccess = false) {
+        if (targetMode !== "remote" || !remoteEndpoint || remoteHealthChecking) return;
+        remoteHealthChecking = true;
+        if (remoteHealthState === "offline" || remoteHealthState === "unknown") {
+          remoteHealthState = "reconnecting";
+          updateTopAndHealthUi();
+        }
+        try {
+          const ctrl = new AbortController();
+          const tid = setTimeout(() => ctrl.abort(), 8000);
+          const res = await fetch(`${activeBaseUrl()}/health`, {
+            method: "GET",
+            cache: "no-store",
+            headers: activeToken() ? { Authorization: `Bearer ${activeToken()}` } : {},
+            signal: ctrl.signal,
+          });
+          clearTimeout(tid);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          remoteHealthState = data && data.ok ? "connected" : "offline";
+          remoteHealthBusy = Boolean(data && data.busy);
+          if (reloadModelsOnSuccess && remoteHealthState === "connected") {
+            loadModels();
+          }
+        } catch {
+          remoteHealthState = "offline";
+          remoteHealthBusy = false;
+        } finally {
+          remoteHealthChecking = false;
+          updateTopAndHealthUi();
+        }
+      }
+
+      function ensureRemoteHealthLoop() {
+        if (remoteHealthTimer) {
+          clearInterval(remoteHealthTimer);
+          remoteHealthTimer = null;
+        }
+        if (targetMode === "remote" && remoteEndpoint) {
+          checkRemoteHealth(false);
+          remoteHealthTimer = setInterval(() => {
+            if (document.visibilityState === "visible") checkRemoteHealth(false);
+          }, 30000);
+        }
+      }
+
+      function renderShareCard() {
+        const state = lastNativeState;
+        if (!state) return;
+        const isRemoteActive = !!state.activeIsRemote;
+        const scopeRow = document.getElementById("shareScopeRow");
+        if (scopeRow) {
+          scopeRow.style.display = isRemoteActive ? "flex" : "none";
+        }
+        if (!isRemoteActive) shareScope = "active";
+
+        const activeBtn = document.getElementById("shareScopeActiveBtn");
+        const localBtn = document.getElementById("shareScopeLocalBtn");
+        if (activeBtn) activeBtn.classList.toggle("active", shareScope === "active");
+        if (localBtn) localBtn.classList.toggle("active", shareScope === "local");
+
+        const sharingRemote = isRemoteActive && shareScope === "active";
+        const ep = sharingRemote ? (state.remoteEndpoint || state.activeEndpoint) : (state.localEndpoint || state.endpoint);
+        const tok = sharingRemote ? (state.remoteToken || state.activeToken || "") : (state.token || "");
+        const qrUrl = sharingRemote ? (state.remoteQrDataUrl || state.qrDataUrl) : (state.localQrDataUrl || state.qrDataUrl);
+
+        document.getElementById("shareCardTitle").textContent = sharingRemote
+          ? "Share Active Node (Connected Remote)"
+          : (isRemoteActive ? "Share This Device (Local Node)" : "Share Active Node (This Device)");
+        document.getElementById("shareHint").textContent = sharingRemote
+          ? "Share the active remote node with another Android client or the Slide-Out browser sidebar."
+          : "Scan from another Android client or Slide-Out sidebar, or copy the pairing code below.";
+
+        const qrEl = document.getElementById("pairQr");
+        if (qrUrl) {
+          qrEl.src = qrUrl;
+          qrEl.style.display = "block";
+        } else {
+          qrEl.style.display = "none";
+        }
+        document.getElementById("pairEndpoint").textContent = `Endpoint: ${ep || "—"}`;
+        document.getElementById("pairToken").textContent = `Token: ${tok || "(none)"}`;
+      }
+
       window.applyNativeState = function (state) {
         const prevTarget = targetMode + "|" + remoteEndpoint;
+        lastNativeState = state;
         localPort = state.port || 8766;
         localToken = state.token || "";
         targetMode = state.targetMode || "local";
@@ -1922,10 +2114,11 @@
         remoteToken = state.remoteToken || "";
 
         const isRemote = targetMode === "remote" && !!remoteEndpoint;
-        document.getElementById("topDot").classList.toggle("on", isRemote || !!state.running);
-        document.getElementById("topNodeLabel").textContent = isRemote
-          ? "Remote Node"
-          : (state.running ? `Local · ${state.batteryPct >= 0 ? state.batteryPct + "%" : "On"}` : "Setup");
+        const targetChanged = prevTarget !== (targetMode + "|" + remoteEndpoint);
+        if (targetChanged) {
+          shareScope = "active";
+          remoteHealthState = isRemote ? "unknown" : "unknown";
+        }
 
         document.getElementById("targetSummary").textContent = isRemote
           ? `Active chat target: Remote (${remoteEndpoint})`
@@ -1933,16 +2126,11 @@
         document.getElementById("useLocalBtn").classList.toggle("btn-primary", !isRemote);
         document.getElementById("useRemoteBtn").classList.toggle("btn-primary", isRemote);
 
-        const qrEl = document.getElementById("pairQr");
-        if (state.qrDataUrl) {
-          qrEl.src = state.qrDataUrl;
-          qrEl.style.display = "block";
-        }
+        updateTopAndHealthUi();
+        renderShareCard();
 
         document.getElementById("toggleNodeBtn").textContent = state.running ? "Stop Node" : "Start Node";
         document.getElementById("skipPermsCheck").checked = !!state.skipPermissions;
-        document.getElementById("pairEndpoint").textContent = `Endpoint: ${state.endpoint}`;
-        document.getElementById("pairToken").textContent = `Token: ${state.token}`;
         document.getElementById("statBat").textContent = `${state.batteryPct}%${state.charging ? " ⚡" : ""}`;
         document.getElementById("statTemp").textContent = `${state.tempC}°C`;
         document.getElementById("statRam").textContent = `${state.ramUsedMb}/${state.ramTotalMb} MB`;
@@ -1965,7 +2153,10 @@
         if (document.activeElement !== document.getElementById("cfTokenInput")) {
           document.getElementById("cfTokenInput").value = state.cfToken || "";
         }
-        if ((isRemote || state.running) && (modelSelect.options.length <= 1 || prevTarget !== (targetMode + "|" + remoteEndpoint))) {
+        if (targetChanged) {
+          ensureRemoteHealthLoop();
+        }
+        if ((isRemote || state.running) && (modelSelect.options.length <= 1 || targetChanged)) {
           loadModels();
         }
         if (state.materialYou) {
@@ -2094,8 +2285,22 @@
           inp.value = "";
         }
       };
-      document.getElementById("copyPairCodeBtn").onclick = () => window.AndroidNode?.copyPairCode();
-      document.getElementById("copyPairBtn").onclick = () => window.AndroidNode?.copyPairing(false);
+      document.getElementById("reconnectRemoteBtn").onclick = () => checkRemoteHealth(true);
+      document.getElementById("quickShareActiveBtn").onclick = () => {
+        shareScope = "active";
+        renderShareCard();
+        window.AndroidNode?.shareNode("active");
+      };
+      document.getElementById("shareScopeRow").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-share-scope]");
+        if (!btn) return;
+        shareScope = btn.dataset.shareScope || "active";
+        renderShareCard();
+      });
+      document.getElementById("copyPairCodeBtn").onclick = () => window.AndroidNode?.copyPairCodeScoped(shareScope);
+      document.getElementById("copyPairUrlBtn").onclick = () => window.AndroidNode?.copyPairUrlScoped(shareScope);
+      document.getElementById("shareNodeBtn").onclick = () => window.AndroidNode?.shareNode(shareScope);
+      document.getElementById("copyPairBtn").onclick = () => window.AndroidNode?.copyPairingScoped(false, shareScope);
       document.getElementById("refreshFilesBtn").onclick = loadFiles;
 
       document.getElementById("saveTunnelBtn").onclick = () => {
@@ -2183,7 +2388,12 @@
         if (document.visibilityState === "hidden") {
           savePersistedChats();
           saveSelectedModel();
+        } else if (document.visibilityState === "visible" && targetMode === "remote" && remoteEndpoint) {
+          checkRemoteHealth(false);
         }
+      });
+      window.addEventListener("online", () => {
+        if (targetMode === "remote" && remoteEndpoint) checkRemoteHealth(true);
       });
       window.addEventListener("pagehide", () => {
         savePersistedChats();
