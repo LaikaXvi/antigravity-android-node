@@ -111,6 +111,10 @@ class LocalGgufManager(
         return String.format("%.0f MB", mb)
     }
 
+    @Volatile var gpuOffloadEnabled: Boolean = false
+    @Volatile var loadedBackend: String = "CPU (KleidiAI)"
+        private set
+
     fun statusJson(): JSONObject {
         val models = JSONArray()
         for (m in discoverModels()) {
@@ -131,6 +135,8 @@ class LocalGgufManager(
             put("running", isRunning())
             put("loadedModelPath", loadedModelPath ?: JSONObject.NULL)
             put("loadedModelName", loadedModelName ?: JSONObject.NULL)
+            put("loadedBackend", loadedBackend)
+            put("gpuOffloadEnabled", gpuOffloadEnabled)
             put("lastError", lastError ?: JSONObject.NULL)
             put("models", models)
             put("searchDirs", dirs)
@@ -140,8 +146,8 @@ class LocalGgufManager(
     fun ensureModelLoaded(
         modelSpec: String,
         ctxSize: Int = 2048,
-        threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 4)),
-        gpuLayers: Int = 99,
+        threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 3)),
+        gpuLayers: Int = if (gpuOffloadEnabled) 16 else 0,
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
         val file = resolveModelPath(modelSpec)
@@ -159,23 +165,26 @@ class LocalGgufManager(
             for (ngl in attempts) {
                 stopLocked()
                 lastError = null
-                val modeLabel = if (ngl > 0) "Vulkan GPU" else "CPU (KleidiAI)"
+                val modeLabel = if (ngl > 0) "Vulkan GPU ($ngl layers)" else "CPU (KleidiAI)"
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
                 NodeLog.add("[gguf] Starting llama-server for ${file.name} (ctx=$ctxSize, threads=$threads, ngl=$ngl)")
 
                 try {
-                    val t = threads.coerceIn(1, 6).toString()
+                    val tGen = threads.coerceIn(1, 4).toString()
+                    val tBatch = (threads + 1).coerceIn(2, 4).toString()
                     val cmd = mutableListOf(
                         binaryFile.absolutePath,
                         "--model", targetPath,
                         "--host", "127.0.0.1",
                         "--port", port.toString(),
-                        "--ctx-size", ctxSize.coerceIn(1024, 16384).toString(),
-                        "--threads", t,
-                        "--threads-batch", t,
-                        "--batch-size", "512",
-                        "--ubatch-size", "256",
+                        "--ctx-size", ctxSize.coerceIn(1024, 8192).toString(),
+                        "--threads", tGen,
+                        "--threads-batch", tBatch,
+                        "--batch-size", "256",
+                        "--ubatch-size", "128",
                         "--n-gpu-layers", ngl.toString(),
+                        "--prio", "-1",
+                        "--no-warmup",
                         "--parallel", "1",
                         "--jinja"
                     )
@@ -191,11 +200,16 @@ class LocalGgufManager(
                     env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
                     if (ngl == 0) {
                         env["GGML_VK_VISIBLE_DEVICES"] = ""
+                    } else {
+                        // Prevent Adreno 650/660 Vulkan driver SIGSEGV on cooperative matrix extensions
+                        env["GGML_VK_DISABLE_COOPMAT"] = "1"
+                        env["GGML_VK_DISABLE_COOPMAT2"] = "1"
                     }
                     val proc = pb.start()
                     serverProcess = proc
                     loadedModelPath = targetPath
                     loadedModelName = file.name
+                    loadedBackend = modeLabel
 
                     logExecutor.execute {
                         try {

@@ -393,8 +393,11 @@ class BridgeHttpServer(
                     path == "/gguf/load" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val spec = body.optString("path").ifBlank { body.optString("id") }
-                        val ctx = body.optInt("ctxSize", 8192)
-                        val threads = body.optInt("threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
+                        val ctx = body.optInt("ctxSize", 2048)
+                        val threads = body.optInt("threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 3))
+                        if (body.has("gpuOffload")) {
+                            localGguf.gpuOffloadEnabled = body.optBoolean("gpuOffload", false)
+                        }
                         val (ok, msg) = localGguf.ensureModelLoaded(spec, ctxSize = ctx, threads = threads)
                         writeJson(
                             out,

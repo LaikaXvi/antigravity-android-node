@@ -62,38 +62,14 @@ class LocalGgufAgent(
         val rules = loadRulesSummary()
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         return buildString {
-            append("You are Antigravity running locally on an Android Node via an on-disk GGUF model.\n")
-            append("## Runtime Environment\n")
-            append("- Device: ").append(deviceName).append(" (Android API ").append(Build.VERSION.SDK_INT).append(", ARM64)\n")
-            append("- Local GGUF model: ").append(gguf.loadedModelName ?: "local-gguf").append("\n")
-            append("- Workspace directory: ").append(agy.workspaceDir.absolutePath).append("\n")
-            append("- Bundled Python 3.14: ").append(agy.pythonRuntime.pythonBin.absolutePath).append(" (available as `python3` in `run_command`)\n")
-            append("- Skills directory: ").append(skillsDir.absolutePath).append("\n")
-            append("- Proposals directory: ").append(proposalsDir.absolutePath).append("\n\n")
-            append("You can inspect/edit files, run shell/Python commands, author reusable skills (`write_skill`), and submit learning proposals (`propose_learning`).\n")
+            append("You are Antigravity running locally on $deviceName (Android ARM64). Workspace: ${agy.workspaceDir.absolutePath}. Python 3.14 is available via `run_command`.\n")
             if (includeTextToolSpec) {
-                append("\n## How to Call Tools\n")
-                append("To invoke a tool, output ONLY a `<tool_call>` block with valid JSON:\n")
-                append("<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>\n")
-                append("Available tools:\n")
-                append("- `read_file`: {\"path\": \"...\"}\n")
-                append("- `write_file`: {\"path\": \"...\", \"content\": \"...\"}\n")
-                append("- `edit_file`: {\"path\": \"...\", \"target\": \"...\", \"replacement\": \"...\"}\n")
-                append("- `list_dir`: {\"path\": \"\"}\n")
-                append("- `search_files`: {\"query\": \"...\"}\n")
-                append("- `run_command`: {\"command\": \"...\"}\n")
-                append("- `write_skill`: {\"name\": \"...\", \"description\": \"...\", \"instructions\": \"...\"}\n")
-                append("- `propose_learning`: {\"title\": \"...\", \"kind\": \"rule|skill\", \"rationale\": \"...\", \"content\": \"...\"}\n")
-            } else {
-                append("Call tools via native tool-calling or `<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>`.\n")
+                append("To call a tool, output ONLY: <tool_call>{\"name\":\"tool\",\"arguments\":{...}}</tool_call>\n")
+                append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
             }
-            append("Always give concise, accurate answers after inspecting tool results.\n")
-            if (rules.isNotBlank()) {
-                append("\n## Approved Workspace Rules\n").append(rules)
-            }
-            if (skills.isNotBlank()) {
-                append("\n## Available Workspace Skills\n").append(skills)
-            }
+            append("Be concise and accurate.\n")
+            if (rules.isNotBlank()) append("Rules:\n").append(rules)
+            if (skills.isNotBlank()) append("Skills:\n").append(skills)
         }
     }
 
@@ -531,17 +507,22 @@ class LocalGgufAgent(
 
         val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
-            val startIdx = (priorMessages.length() - 16).coerceAtLeast(0)
+            // Keep history compact (~3200 chars / last 6 msgs) so 2nd+ turns never overflow 2048 ctx or OOM 6GB phones
+            val startIdx = (priorMessages.length() - 6).coerceAtLeast(0)
+            var totalChars = 0
             for (i in startIdx until priorMessages.length()) {
                 val pm = priorMessages.optJSONObject(i) ?: continue
                 val role = pm.optString("role")
                 val content = pm.optString("content")
                 if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…") {
-                    rawHistory.add(JSONObject().put("role", role).put("content", content.take(4000)))
+                    val clipped = content.take(900)
+                    if (totalChars + clipped.length > 3200) continue
+                    totalChars += clipped.length
+                    rawHistory.add(JSONObject().put("role", role).put("content", clipped))
                 }
             }
         }
-        rawHistory.add(JSONObject().put("role", "user").put("content", prompt))
+        rawHistory.add(JSONObject().put("role", "user").put("content", prompt.take(2400)))
 
         val toolsDef = toolDefinitions()
         var finalReply = ""
@@ -561,8 +542,8 @@ class LocalGgufAgent(
                         put("tool_choice", "auto")
                     }
                     put("temperature", 0.4)
-                    put("max_tokens", 1024)
-                    put("cache_prompt", true)
+                    put("max_tokens", 512)
+                    put("cache_prompt", false)
                     put("stream", true)
                 }
             }

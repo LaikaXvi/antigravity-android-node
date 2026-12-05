@@ -4289,8 +4289,23 @@
               const dec = new TextDecoder();
               let buf = "";
               let streamRenderTimer = null;
-              const scheduleStreamRender = (immediate = false) => {
-                if (immediate) {
+              const patchStreamingBodyInPlace = () => {
+                const lastRow = chatEl.lastElementChild;
+                if (!lastRow || !lastRow.classList.contains("msg-assistant")) return false;
+                const bubble = lastRow.querySelector(".bubble");
+                if (!bubble) return false;
+                let bodyEl = bubble.querySelector(".msg-body");
+                if (!bodyEl) {
+                  bodyEl = document.createElement("div");
+                  bodyEl.className = "msg-body";
+                  bubble.appendChild(bodyEl);
+                }
+                bodyEl.innerHTML = renderMd(aMsg.content);
+                chatEl.scrollTop = chatEl.scrollHeight;
+                return true;
+              };
+              const scheduleStreamRender = (urgentFull = false) => {
+                if (urgentFull) {
                   if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
                   renderChat();
                   return;
@@ -4298,8 +4313,8 @@
                 if (!streamRenderTimer) {
                   streamRenderTimer = setTimeout(() => {
                     streamRenderTimer = null;
-                    renderChat();
-                  }, 75);
+                    if (!patchStreamingBodyInPlace()) renderChat();
+                  }, 110);
                 }
               };
               while (true) {
