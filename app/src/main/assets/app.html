@@ -277,7 +277,72 @@
       }
       .chip:active { background: var(--surface-2); }
 
-      .msg { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+      .msg { display: flex; flex-direction: column; gap: 5px; width: 100%; }
+      .msg-sender {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        font-weight: 700;
+        padding: 0 4px;
+        letter-spacing: 0.01em;
+      }
+      .msg-user .msg-sender { align-self: flex-end; }
+      .msg-peer .msg-sender { align-self: flex-start; }
+      .msg-sender-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+        flex: 0 0 auto;
+      }
+      .msg-peer .bubble {
+        align-self: flex-start;
+        max-width: 86%;
+        padding: var(--msg-pad);
+        border-radius: var(--bubble-radius);
+        border-bottom-left-radius: 5px;
+        background: color-mix(in srgb, var(--peer-color, var(--accent)) 14%, var(--surface));
+        border: 1px solid color-mix(in srgb, var(--peer-color, var(--accent)) 35%, var(--border));
+        border-left: 3px solid var(--peer-color, var(--accent));
+        color: var(--text);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .msg-peer.msg-enter { animation: slideInLeft 0.26s cubic-bezier(0.22, 1, 0.36, 1) both; }
+      .user-swatches { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 0; }
+      .user-swatch {
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        border: 2px solid transparent;
+        cursor: pointer;
+      }
+      .user-swatch.active { border-color: var(--text); transform: scale(1.12); }
+      .user-roster-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 9px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+      }
+      .user-roster-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+      .user-roster-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .user-roster-sub { font-size: 11px; color: var(--muted); }
+      .conv-group-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--accent) 18%, transparent);
+        color: var(--accent);
+        font-size: 10px;
+        font-weight: 700;
+      }
       .msg-user.msg-enter { animation: slideInRight 0.26s cubic-bezier(0.22, 1, 0.36, 1) both; }
       .msg-assistant.msg-enter { animation: slideInLeft 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
       .msg-body.reveal-top-down { animation: revealTopDown 0.38s cubic-bezier(0.22, 1, 0.36, 1) both; }
@@ -1399,6 +1464,23 @@
       <!-- Settings Home: Android-style Vertical Category List -->
       <div class="tab-body active" id="tab-home">
         <div class="settings-list">
+          <div class="settings-group-label">Identity &amp; Group Chat</div>
+          <button class="settings-row" data-cat="profile" data-title="Profile &amp; Group Chat">
+            <span class="settings-glyph">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                <circle cx="9" cy="7" r="4"></circle>
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+              </svg>
+            </span>
+            <span class="settings-row-body">
+              <div class="settings-row-title">Profile &amp; Group Chat</div>
+              <div class="settings-row-sub" id="subProfile">Set username, user color &amp; manage connected users</div>
+            </span>
+            <svg class="settings-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+          </button>
+
           <div class="settings-group-label">Remote &amp; Client</div>
           <button class="settings-row" data-cat="client" data-title="Remote &amp; Client">
             <span class="settings-glyph">
@@ -1490,6 +1572,47 @@
             </span>
             <svg class="settings-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
+        </div>
+      </div>
+
+      <!-- Tab: Profile & Group Chat Management -->
+      <div class="tab-body" id="tab-profile">
+        <div class="card">
+          <div class="card-title">Your Identity</div>
+          <div class="field">
+            <label for="profileNameInput">Display Username</label>
+            <input id="profileNameInput" type="text" maxlength="32" placeholder="e.g. Layla" />
+          </div>
+          <div class="field">
+            <label>Your Chat Color</label>
+            <div class="user-swatches" id="userColorSwatches"></div>
+          </div>
+          <button class="btn btn-primary" id="saveProfileBtn">Save Profile</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Group Chat Behavior</div>
+          <label class="check-row">
+            <input type="checkbox" id="groupModeCheck" />
+            <span>Enable Group Chat mode (show sender labels &amp; peer bubbles)</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="mentionOnlyCheck" />
+            <span>Only summon Antigravity AI when <code>@agy</code> or <code>@ai</code> is mentioned</span>
+          </label>
+          <p style="font-size:11.5px;color:var(--muted)">
+            When multiple devices pair to the same Node and open the same conversation, everyone's messages sync in real time with their own username and color.
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="card-title">Connected Users on Node</div>
+            <button class="btn" style="flex:0 0 auto;padding:4px 10px;font-size:11.5px" id="refreshUsersBtn">Refresh</button>
+          </div>
+          <div id="userRosterList" style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:12px;color:var(--muted)">No users registered yet.</div>
+          </div>
         </div>
       </div>
 
@@ -1737,6 +1860,134 @@
       const THEME_KEY = "agNodeTheme_v1";
       const MODEL_KEY = "agNodeModel_v1";
       const MODEL_LABEL_KEY = "agNodeModelLabel_v1";
+      const USER_PROFILE_KEY = "agNodeUserProfile_v1";
+      const USER_COLOR_PALETTE = [
+        "#8ab4f8", "#f472b6", "#34d399", "#fbbf24", "#c084fc",
+        "#38bdf8", "#fb7185", "#4ade80", "#fb923c", "#a78bfa",
+      ];
+
+      function colorForSeed(seed) {
+        const s = String(seed || "user");
+        let h = 0;
+        for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+        return USER_COLOR_PALETTE[Math.abs(h) % USER_COLOR_PALETTE.length];
+      }
+
+      let userProfile = {
+        id: "u_" + Math.random().toString(36).slice(2, 9),
+        name: "",
+        color: USER_COLOR_PALETTE[0],
+        groupMode: false,
+        mentionOnly: false,
+      };
+
+      function loadUserProfile() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(USER_PROFILE_KEY) || "null");
+          if (saved && typeof saved === "object") {
+            userProfile = Object.assign({}, userProfile, saved);
+          }
+          if (!userProfile.id) userProfile.id = "u_" + Math.random().toString(36).slice(2, 9);
+          if (!userProfile.color) userProfile.color = colorForSeed(userProfile.id);
+          localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(userProfile));
+        } catch {}
+        syncProfileUi();
+      }
+
+      function saveUserProfile(syncRemote = true) {
+        try { localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(userProfile)); } catch {}
+        syncProfileUi();
+        if (syncRemote && userProfile.name) syncProfileToNode();
+      }
+
+      function syncProfileUi() {
+        const nameInp = document.getElementById("profileNameInput");
+        if (nameInp && document.activeElement !== nameInp) nameInp.value = userProfile.name || "";
+        const grp = document.getElementById("groupModeCheck");
+        if (grp) grp.checked = Boolean(userProfile.groupMode);
+        const men = document.getElementById("mentionOnlyCheck");
+        if (men) men.checked = Boolean(userProfile.mentionOnly);
+        const sub = document.getElementById("subProfile");
+        if (sub) {
+          const who = userProfile.name ? userProfile.name : "No username set";
+          const mode = userProfile.groupMode
+            ? (userProfile.mentionOnly ? "Group (@agy)" : "Group Chat")
+            : "Solo";
+          sub.textContent = `${who} · ${mode}`;
+        }
+        const swWrap = document.getElementById("userColorSwatches");
+        if (swWrap) {
+          swWrap.innerHTML = USER_COLOR_PALETTE.map((hex) =>
+            `<button type="button" class="user-swatch${userProfile.color === hex ? " active" : ""}" data-ucolor="${hex}" style="background:${hex}" aria-label="${hex}"></button>`
+          ).join("");
+        }
+      }
+
+      async function syncProfileToNode() {
+        const base = activeBaseUrl();
+        if (!base || !userProfile.name) return;
+        try {
+          await fetch(`${base}/users/profile`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${activeToken()}`,
+            },
+            body: JSON.stringify({
+              id: userProfile.id,
+              name: userProfile.name,
+              color: userProfile.color,
+            }),
+          });
+        } catch {}
+      }
+
+      async function loadNodeUsers() {
+        const listEl = document.getElementById("userRosterList");
+        if (!listEl) return;
+        const base = activeBaseUrl();
+        if (!base) return;
+        try {
+          const res = await fetch(`${base}/users?t=${Date.now()}`, {
+            cache: "no-store",
+            headers: { Authorization: `Bearer ${activeToken()}` },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          const users = Array.isArray(data.users) ? data.users : [];
+          if (!users.length) {
+            listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">No users registered on this node yet. Save a username above to join.</div>`;
+            return;
+          }
+          listEl.innerHTML = users.map((u) => {
+            const isMe = u.id === userProfile.id;
+            const status = u.online ? "Online" : (u.lastSeen ? formatMessageAge(u.lastSeen) : "");
+            return `<div class="user-roster-row">
+              <div class="user-roster-left">
+                <span class="msg-sender-dot" style="width:10px;height:10px;background:${esc(u.color || "#8ab4f8")}"></span>
+                <div style="min-width:0">
+                  <div class="user-roster-name" style="color:${esc(u.color || "var(--text)")}">${esc(u.name || "User")}${isMe ? " (You)" : ""}</div>
+                  <div class="user-roster-sub">${esc(status)}</div>
+                </div>
+              </div>
+              <button type="button" class="conv-del" data-del-user="${esc(u.id)}" aria-label="Remove user">&times;</button>
+            </div>`;
+          }).join("");
+        } catch {
+          listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">Connect to a running node to view users.</div>`;
+        }
+      }
+
+      async function deleteNodeUser(uid) {
+        if (!uid) return;
+        try {
+          await fetch(`${activeBaseUrl()}/users/${encodeURIComponent(uid)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${activeToken()}` },
+          });
+          loadNodeUsers();
+        } catch {}
+      }
 
       const THEME_PRESETS = [
         {
@@ -2239,10 +2490,13 @@
               : (isLive
                   ? `<span class="conv-live-pill"><span class="conv-live-dot"></span>Live</span>`
                   : "");
+            const grpBadge = (c.isGroup || (c.participantCount && c.participantCount > 1))
+              ? `<span class="conv-group-pill">Group${c.participantCount > 1 ? " · " + c.participantCount : ""}</span>`
+              : "";
             return `<div class="conv-item${isCur ? " active" : ""}" data-node-cid="${esc(cid)}">
               <div class="conv-meta">
                 <div class="conv-title">${esc(c.title || "Conversation")}</div>
-                <div class="conv-sub">${liveBadge}<span>${count} msgs${dt ? " · " + esc(dt) : ""}</span></div>
+                <div class="conv-sub">${liveBadge}${grpBadge}<span>${count} msgs${dt ? " · " + esc(dt) : ""}</span></div>
               </div>
               <button class="conv-del" data-del-node-cid="${esc(cid)}" aria-label="Delete">&times;</button>
             </div>`;
@@ -3000,13 +3254,34 @@
         chatEl.dataset.chatKey = curChatKey;
         chatEl.dataset.msgCount = String(messages.length);
 
+        const distinctSenders = new Set(
+          messages.filter((x) => x.role === "user" && (x.senderId || x.senderName)).map((x) => x.senderId || x.senderName)
+        );
+        const showSenders = Boolean(userProfile.groupMode || userProfile.name || distinctSenders.size > 1);
+
         chatEl.innerHTML = "";
         let newlyCompletedRow = null;
         for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
           const m = messages[msgIdx];
           const isNewMsg = isSameChat && msgIdx >= prevCount;
+          const isPeerUser = m.role === "user" && Boolean(m.senderId && m.senderId !== userProfile.id);
+          const roleClass = isPeerUser ? "msg-peer" : `msg-${m.role}`;
           const row = document.createElement("div");
-          row.className = `msg msg-${m.role}${m.isError ? " msg-error" : ""}${isNewMsg ? " msg-enter" : ""}`;
+          row.className = `msg ${roleClass}${m.isError ? " msg-error" : ""}${isNewMsg ? " msg-enter" : ""}`;
+          const senderColor = m.senderColor || (m.senderId || m.senderName ? colorForSeed(m.senderId || m.senderName) : userProfile.color);
+          if (isPeerUser) {
+            row.style.setProperty("--peer-color", senderColor);
+          }
+          if (m.role === "user" && showSenders) {
+            const sName = m.senderName || (isPeerUser ? "User" : (userProfile.name || ""));
+            if (sName) {
+              const sEl = document.createElement("div");
+              sEl.className = "msg-sender";
+              sEl.style.color = senderColor;
+              sEl.innerHTML = `<span class="msg-sender-dot"></span><span>${esc(sName)}</span>`;
+              row.appendChild(sEl);
+            }
+          }
           const b = document.createElement("div");
           b.className = "bubble";
           if (m.role === "user") {
@@ -3104,7 +3379,57 @@
           : `Attached ${outboundAttachments.length} files`);
 
         const nowMs = Date.now();
-        messages.push({ role: "user", content: text, createdAt: nowMs, attachments: displayMeta.length ? displayMeta : undefined });
+        const senderPayload = userProfile.name
+          ? { id: userProfile.id, name: userProfile.name, color: userProfile.color }
+          : { id: userProfile.id, name: "", color: userProfile.color };
+        const shouldTriggerAgent = !userProfile.groupMode || !userProfile.mentionOnly ||
+          /@(?:agy|ai|antigravity)\b/i.test(effectiveText) || text.startsWith("/agy");
+
+        messages.push({
+          role: "user",
+          content: text,
+          createdAt: nowMs,
+          senderId: userProfile.id,
+          senderName: userProfile.name || undefined,
+          senderColor: userProfile.color,
+          attachments: displayMeta.length ? displayMeta : undefined,
+        });
+
+        if (!shouldTriggerAgent) {
+          renderChat();
+          savePersistedChats();
+          try {
+            const res = await fetch(activeChatUrl(), {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                Authorization: `Bearer ${activeToken()}`,
+              },
+              body: JSON.stringify({
+                conversationId: activeConversationId || undefined,
+                isGroup: true,
+                triggerAgent: false,
+                sender: senderPayload,
+                messages: messages.map((m) => ({
+                  role: m.role,
+                  content: m.content || "",
+                  senderId: m.senderId,
+                  senderName: m.senderName,
+                  senderColor: m.senderColor,
+                })),
+              }),
+            });
+            const data = await res.json();
+            if (data?.conversationId) {
+              activeConversationId = data.conversationId;
+              savePersistedChats();
+              startLiveFollow(activeConversationId, false);
+            }
+          } catch {}
+          return;
+        }
+
         const aMsg = {
           role: "assistant",
           content: "…",
@@ -3122,9 +3447,15 @@
         const payload = JSON.stringify({
           model: modelSelect.value === "default" ? undefined : modelSelect.value,
           conversationId: activeConversationId || undefined,
+          isGroup: Boolean(userProfile.groupMode),
+          triggerAgent: true,
+          sender: senderPayload,
           messages: messages.slice(0, -1).map((m, idx, arr) => ({
             role: m.role,
             content: idx === arr.length - 1 ? effectiveText : (m.content || ""),
+            senderId: m.senderId,
+            senderName: m.senderName,
+            senderColor: m.senderColor,
           })),
           attachments: outboundAttachments.length
             ? outboundAttachments.map((a) => ({
@@ -3607,6 +3938,7 @@
         sheetBackBtn.classList.add("show");
         sheetTitleEl.textContent = title || "Settings";
         if (cat === "node") fetchShortPair(false);
+        if (cat === "profile") loadNodeUsers();
         if (cat === "files") loadFiles();
         if (cat === "console") setTimeout(() => { consoleOut.scrollTop = consoleOut.scrollHeight; cin.focus(); }, 60);
       }
@@ -4013,8 +4345,37 @@
         saveSelectedModel();
       });
 
+      document.getElementById("userColorSwatches").addEventListener("click", (e) => {
+        const sw = e.target.closest("[data-ucolor]");
+        if (!sw) return;
+        userProfile.color = sw.dataset.ucolor;
+        saveUserProfile(true);
+        renderChat();
+      });
+      document.getElementById("saveProfileBtn").onclick = () => {
+        userProfile.name = (document.getElementById("profileNameInput").value || "").trim().slice(0, 32);
+        saveUserProfile(true);
+        loadNodeUsers();
+        renderChat();
+      };
+      document.getElementById("groupModeCheck").onchange = (e) => {
+        userProfile.groupMode = e.target.checked;
+        saveUserProfile(false);
+        renderChat();
+      };
+      document.getElementById("mentionOnlyCheck").onchange = (e) => {
+        userProfile.mentionOnly = e.target.checked;
+        saveUserProfile(false);
+      };
+      document.getElementById("refreshUsersBtn").onclick = loadNodeUsers;
+      document.getElementById("userRosterList").addEventListener("click", (e) => {
+        const del = e.target.closest("[data-del-user]");
+        if (del) deleteNodeUser(del.dataset.delUser);
+      });
+
       loadThemeConfig();
       applyTheme();
+      loadUserProfile();
       restoreSavedModel();
       loadPersistedChats();
       renderChat();

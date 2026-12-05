@@ -4,28 +4,135 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import kotlin.math.abs
 
 /**
- * Persists conversations handled by this Android Node and tracks any live in-progress turn
- * in memory so any connected client (another Android phone, browser slide-out, etc.) can
- * immediately see the latest user prompt, live tool steps, partial text, and resume seamlessly.
+ * Persists conversations and user profiles handled by this Android Node and tracks any live
+ * in-progress turn in memory so multiple connected clients can participate in real-time group
+ * chats with per-user usernames, distinct colors, and shared Antigravity AI turns.
  */
 class NodeConversationStore(baseDir: File) {
+
+    data class SenderInfo(
+        val id: String,
+        val name: String,
+        val color: String
+    )
 
     private data class LiveTurn(
         var conversationId: String,
         val userText: String,
         val startedAt: Long,
+        val sender: SenderInfo?,
         var status: String = "Thinking…",
         val textBuf: StringBuilder = StringBuilder(),
         val tools: MutableList<JSONObject> = mutableListOf()
     )
 
     private val file = File(baseDir, "agy_conversations.json")
+    private val usersFile = File(baseDir, "agy_users.json")
     private val lock = Any()
     private val maxConversations = 40
-    private val maxMessagesPerConv = 60
+    private val maxMessagesPerConv = 80
     private var liveTurn: LiveTurn? = null
+
+    private val palette = listOf(
+        "#8ab4f8", "#f472b6", "#34d399", "#fbbf24", "#c084fc",
+        "#38bdf8", "#fb7185", "#4ade80", "#fb923c", "#a78bfa"
+    )
+
+    fun colorForUser(seed: String): String {
+        val idx = abs(seed.hashCode()) % palette.size
+        return palette[idx]
+    }
+
+    fun parseSender(obj: JSONObject?): SenderInfo? {
+        if (obj == null) return null
+        val name = obj.optString("name").trim().take(32)
+        val id = obj.optString("id").trim().take(48).ifBlank {
+            if (name.isNotBlank()) "u_${abs(name.lowercase().hashCode()).toString(36)}" else ""
+        }
+        if (id.isBlank() && name.isBlank()) return null
+        val finalName = name.ifBlank { "User" }
+        val rawColor = obj.optString("color").trim()
+        val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(rawColor)) rawColor else colorForUser(id.ifBlank { finalName })
+        return SenderInfo(id = id.ifBlank { "u_anon" }, name = finalName, color = color)
+    }
+
+    private fun loadUsersLocked(): MutableList<JSONObject> {
+        if (!usersFile.exists()) return mutableListOf()
+        return try {
+            val arr = JSONArray(usersFile.readText(Charsets.UTF_8))
+            val out = mutableListOf<JSONObject>()
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.add(it) }
+            out
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun saveUsersLocked(list: List<JSONObject>) {
+        try {
+            val arr = JSONArray()
+            for (u in list.take(50)) arr.put(u)
+            val tmp = File(usersFile.parentFile, "${usersFile.name}.tmp")
+            tmp.writeText(arr.toString(), Charsets.UTF_8)
+            tmp.renameTo(usersFile)
+        } catch (e: Exception) {
+            NodeLog.add("[users] Save warning: ${e.message}")
+        }
+    }
+
+    fun upsertUser(sender: SenderInfo): JSONObject {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val list = loadUsersLocked()
+            val existing = list.firstOrNull { it.optString("id") == sender.id }
+            val obj = if (existing != null) {
+                existing.put("name", sender.name)
+                existing.put("color", sender.color)
+                existing.put("lastSeen", now)
+                existing
+            } else {
+                JSONObject().apply {
+                    put("id", sender.id)
+                    put("name", sender.name)
+                    put("color", sender.color)
+                    put("joinedAt", now)
+                    put("lastSeen", now)
+                }.also { list.add(0, it) }
+            }
+            list.sortByDescending { it.optLong("lastSeen", 0L) }
+            saveUsersLocked(list)
+            return JSONObject(obj.toString())
+        }
+    }
+
+    fun listUsers(): JSONArray {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val arr = JSONArray()
+            for (u in loadUsersLocked()) {
+                val copy = JSONObject(u.toString())
+                copy.put("online", now - copy.optLong("lastSeen", 0L) < 90_000L)
+                arr.put(copy)
+            }
+            return arr
+        }
+    }
+
+    fun deleteUser(id: String): Boolean {
+        synchronized(lock) {
+            val list = loadUsersLocked()
+            val before = list.size
+            list.removeAll { it.optString("id") == id }
+            if (list.size != before) {
+                saveUsersLocked(list)
+                return true
+            }
+            return false
+        }
+    }
 
     private fun loadLocked(): MutableList<JSONObject> {
         if (!file.exists()) return mutableListOf()
@@ -53,17 +160,40 @@ class NodeConversationStore(baseDir: File) {
         }
     }
 
+    private fun addParticipantLocked(conv: JSONObject, sender: SenderInfo?) {
+        if (sender == null) return
+        val parts = conv.optJSONArray("participants") ?: JSONArray().also { conv.put("participants", it) }
+        for (i in 0 until parts.length()) {
+            val p = parts.optJSONObject(i) ?: continue
+            if (p.optString("id") == sender.id) {
+                p.put("name", sender.name)
+                p.put("color", sender.color)
+                return
+            }
+        }
+        parts.put(JSONObject().apply {
+            put("id", sender.id)
+            put("name", sender.name)
+            put("color", sender.color)
+        })
+        if (parts.length() > 1) conv.put("isGroup", true)
+    }
+
     private fun findOrCreateLocked(
         list: MutableList<JSONObject>,
         cid: String,
         userText: String,
         priorMessages: JSONArray?,
-        now: Long
+        now: Long,
+        isGroup: Boolean = false
     ): JSONObject {
         val existing = list.firstOrNull {
             it.optString("conversationId") == cid || it.optString("id") == cid
         }
-        if (existing != null) return existing
+        if (existing != null) {
+            if (isGroup) existing.put("isGroup", true)
+            return existing
+        }
 
         val seedMsgs = JSONArray()
         if (priorMessages != null) {
@@ -77,6 +207,9 @@ class NodeConversationStore(baseDir: File) {
                         put("role", role)
                         put("content", content)
                         put("createdAt", now - 1000L * (priorMessages.length() - i))
+                        pm.optString("senderId").takeIf { it.isNotBlank() }?.let { put("senderId", it) }
+                        pm.optString("senderName").takeIf { it.isNotBlank() }?.let { put("senderName", it) }
+                        pm.optString("senderColor").takeIf { it.isNotBlank() }?.let { put("senderColor", it) }
                     })
                 }
             }
@@ -88,41 +221,84 @@ class NodeConversationStore(baseDir: File) {
             put("id", cid)
             put("conversationId", cid)
             put("title", firstTitle)
+            put("isGroup", isGroup)
             put("createdAt", now)
             put("updatedAt", now)
             put("messages", seedMsgs)
         }.also { list.add(0, it) }
     }
 
+    private fun attachSenderFields(msg: JSONObject, sender: SenderInfo?) {
+        if (sender == null) return
+        msg.put("senderId", sender.id)
+        msg.put("senderName", sender.name)
+        msg.put("senderColor", sender.color)
+    }
+
     /**
-     * Marks a turn as started immediately so other clients see the user's message and
-     * live working status before `agy` finishes generating. Returns the tracking key.
+     * Records a human-to-human group chat message without invoking Antigravity AI.
      */
-    fun startTurn(
+    fun appendUserOnlyMessage(
         requestedConversationId: String?,
         userText: String,
+        sender: SenderInfo?,
         priorMessages: JSONArray?
     ): String {
         val now = System.currentTimeMillis()
-        val key = requestedConversationId?.takeIf { it.isNotBlank() } ?: "pending-${UUID.randomUUID().toString().take(8)}"
+        val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: "grp-${UUID.randomUUID().toString().take(8)}"
+        if (sender != null) upsertUser(sender)
         synchronized(lock) {
             val list = loadLocked()
-            val conv = findOrCreateLocked(list, key, userText, priorMessages, now)
+            val existing = findOrCreateLocked(list, cid, userText, priorMessages, now, isGroup = true)
+            addParticipantLocked(existing, sender)
+            val msgs = existing.optJSONArray("messages") ?: JSONArray().also { existing.put("messages", it) }
+            if (userText.isNotBlank()) {
+                msgs.put(JSONObject().apply {
+                    put("role", "user")
+                    put("content", userText)
+                    put("createdAt", now)
+                    attachSenderFields(this, sender)
+                })
+            }
+            if (msgs.length() > maxMessagesPerConv) {
+                val trimmed = JSONArray()
+                for (i in (msgs.length() - maxMessagesPerConv) until msgs.length()) trimmed.put(msgs.get(i))
+                existing.put("messages", trimmed)
+            }
+            existing.put("updatedAt", now)
+            list.sortByDescending { it.optLong("updatedAt", 0L) }
+            saveLocked(list)
+        }
+        return cid
+    }
+
+    fun startTurn(
+        requestedConversationId: String?,
+        userText: String,
+        priorMessages: JSONArray?,
+        sender: SenderInfo? = null,
+        isGroup: Boolean = false
+    ): String {
+        val now = System.currentTimeMillis()
+        val key = requestedConversationId?.takeIf { it.isNotBlank() } ?: "pending-${UUID.randomUUID().toString().take(8)}"
+        if (sender != null) upsertUser(sender)
+        synchronized(lock) {
+            val list = loadLocked()
+            val conv = findOrCreateLocked(list, key, userText, priorMessages, now, isGroup = isGroup)
+            addParticipantLocked(conv, sender)
             conv.put("updatedAt", now)
             list.sortByDescending { it.optLong("updatedAt", 0L) }
             saveLocked(list)
             liveTurn = LiveTurn(
                 conversationId = key,
                 userText = userText,
-                startedAt = now
+                startedAt = now,
+                sender = sender
             )
         }
         return key
     }
 
-    /**
-     * Updates the in-memory live turn with streaming deltas, status, tool steps, or real conversationId.
-     */
     fun updateLiveTurn(turnKey: String, ev: JSONObject) {
         synchronized(lock) {
             val lt = liveTurn ?: return
@@ -132,7 +308,6 @@ class NodeConversationStore(baseDir: File) {
             if (realCid.isNotBlank() && realCid != lt.conversationId) {
                 val oldKey = lt.conversationId
                 lt.conversationId = realCid
-                // Migrate placeholder entry if one was created under pending-*
                 if (oldKey.startsWith("pending-")) {
                     val list = loadLocked()
                     val pending = list.firstOrNull { it.optString("id") == oldKey }
@@ -163,16 +338,15 @@ class NodeConversationStore(baseDir: File) {
         }
     }
 
-    /**
-     * Finalizes the turn and persists both the user prompt and assistant reply to disk.
-     */
     fun finishTurn(
         turnKey: String,
         finalConversationId: String?,
         userText: String,
         reply: String,
         tools: JSONArray?,
-        priorMessages: JSONArray?
+        priorMessages: JSONArray?,
+        sender: SenderInfo? = null,
+        isGroup: Boolean = false
     ) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
@@ -181,14 +355,15 @@ class NodeConversationStore(baseDir: File) {
                 ?: lt?.conversationId?.takeIf { it.isNotBlank() }
                 ?: turnKey
             val startedAt = lt?.startedAt ?: now
+            val resolvedSender = sender ?: lt?.sender
             liveTurn = null
 
             val list = loadLocked()
-            // Remove temporary pending-* entry if a real conversationId arrived
             if (turnKey != cid && turnKey.startsWith("pending-")) {
                 list.removeAll { it.optString("id") == turnKey }
             }
-            val existing = findOrCreateLocked(list, cid, userText, priorMessages, now)
+            val existing = findOrCreateLocked(list, cid, userText, priorMessages, now, isGroup = isGroup)
+            addParticipantLocked(existing, resolvedSender)
             val msgs = existing.optJSONArray("messages") ?: JSONArray().also { existing.put("messages", it) }
 
             if (userText.isNotBlank()) {
@@ -196,6 +371,7 @@ class NodeConversationStore(baseDir: File) {
                     put("role", "user")
                     put("content", userText)
                     put("createdAt", startedAt)
+                    attachSenderFields(this, resolvedSender)
                 })
             }
             if (reply.isNotBlank()) {
@@ -238,6 +414,8 @@ class NodeConversationStore(baseDir: File) {
                 val inProg = lt != null && (lt.conversationId == cid || c.optString("id") == lt.conversationId)
                 val count = (msgs?.length() ?: 0) + (if (inProg) 2 else 0)
                 val isLive = inProg || (!activeCid.isNullOrBlank() && cid == activeCid)
+                val parts = c.optJSONArray("participants")
+                val partCount = parts?.length() ?: 0
                 arr.put(JSONObject().apply {
                     put("id", c.optString("id", cid))
                     put("conversationId", cid)
@@ -246,6 +424,8 @@ class NodeConversationStore(baseDir: File) {
                     put("messageCount", count)
                     put("isLive", isLive)
                     put("inProgress", inProg)
+                    put("isGroup", c.optBoolean("isGroup", false) || partCount > 1)
+                    put("participantCount", partCount)
                 })
             }
             return arr
@@ -257,7 +437,6 @@ class NodeConversationStore(baseDir: File) {
             val found = loadLocked().firstOrNull {
                 it.optString("id") == id || it.optString("conversationId") == id
             } ?: return null
-            // Deep copy so attaching live in-progress messages never mutates saved data
             val copy = JSONObject(found.toString())
             val lt = liveTurn
             val cid = copy.optString("conversationId", copy.optString("id"))
@@ -270,6 +449,7 @@ class NodeConversationStore(baseDir: File) {
                         put("role", "user")
                         put("content", lt.userText)
                         put("createdAt", lt.startedAt)
+                        attachSenderFields(this, lt.sender)
                     })
                 }
                 val liveTools = JSONArray()

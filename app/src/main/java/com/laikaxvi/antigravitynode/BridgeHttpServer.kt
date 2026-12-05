@@ -388,6 +388,24 @@ class BridgeHttpServer(
                         val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
                         serveWorkspaceFile(out, rel, headers["range"])
                     }
+                    path == "/users" && method == "GET" -> {
+                        writeJson(out, 200, JSONObject().put("ok", true).put("users", convStore.listUsers()))
+                    }
+                    path == "/users/profile" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val sender = convStore.parseSender(body)
+                        if (sender == null) {
+                            writeJson(out, 400, JSONObject().put("ok", false).put("error", "Missing user name or id"))
+                        } else {
+                            val saved = convStore.upsertUser(sender)
+                            writeJson(out, 200, JSONObject().put("ok", true).put("user", saved))
+                        }
+                    }
+                    path.startsWith("/users/") && method == "DELETE" -> {
+                        val uid = URLDecoder.decode(path.removePrefix("/users/"), "UTF-8").trim()
+                        val deleted = convStore.deleteUser(uid)
+                        writeJson(out, 200, JSONObject().put("ok", true).put("deleted", deleted))
+                    }
                     path == "/conversations" && method == "GET" -> {
                         val activeCid = agy.conversationId
                         val json = JSONObject().apply {
@@ -715,10 +733,37 @@ class BridgeHttpServer(
             }
             append(lastUser.ifBlank { "Please inspect the attached file(s)." })
         }
+        val sender = convStore.parseSender(body.optJSONObject("sender"))
+        val isGroup = body.optBoolean("isGroup", false)
+        val triggerAgent = body.optBoolean("triggerAgent", true)
         val model = body.optString("model").takeIf { it.isNotBlank() }
         val reqCid = body.optString("conversationId").takeIf { it.isNotBlank() }
         val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
-        val turnKey = convStore.startTurn(reqCid, lastUser, priorMessages)
+
+        // Human-to-human group message (no AI turn triggered unless @agy mentioned or auto-reply is on)
+        if (!triggerAgent) {
+            val savedCid = convStore.appendUserOnlyMessage(reqCid, lastUser, sender, priorMessages)
+            if (wantsSse) {
+                headersSent.set(true)
+                writeSseHeaders(out)
+                val doneObj = JSONObject()
+                    .put("ok", true)
+                    .put("skippedAgent", true)
+                    .put("conversationId", savedCid)
+                out.write("data: $doneObj\n\ndata: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+            } else {
+                writeJson(out, 200, JSONObject().put("ok", true).put("skippedAgent", true).put("conversationId", savedCid))
+            }
+            return
+        }
+
+        val promptWithSender = if (sender != null && sender.name.isNotBlank()) {
+            "[From ${sender.name}]: $prompt"
+        } else {
+            prompt
+        }
+        val turnKey = convStore.startTurn(reqCid, lastUser, priorMessages, sender = sender, isGroup = isGroup)
 
         if (wantsSse) {
             headersSent.set(true)
@@ -743,7 +788,7 @@ class BridgeHttpServer(
             writeSseRaw(": connected\n\n")
 
             val result = agy.runTurn(
-                prompt = prompt,
+                prompt = promptWithSender,
                 model = model,
                 requestedConversationId = reqCid,
                 priorMessages = priorMessages,
@@ -761,7 +806,9 @@ class BridgeHttpServer(
                 userText = lastUser,
                 reply = result.optString("reply"),
                 tools = result.optJSONArray("tools"),
-                priorMessages = priorMessages
+                priorMessages = priorMessages,
+                sender = sender,
+                isGroup = isGroup
             )
 
             if (!disconnected.get()) {
@@ -772,7 +819,7 @@ class BridgeHttpServer(
             }
         } else {
             val result = agy.runTurn(
-                prompt = prompt,
+                prompt = promptWithSender,
                 model = model,
                 requestedConversationId = reqCid,
                 priorMessages = priorMessages,
@@ -786,7 +833,9 @@ class BridgeHttpServer(
                 userText = lastUser,
                 reply = result.optString("reply"),
                 tools = result.optJSONArray("tools"),
-                priorMessages = priorMessages
+                priorMessages = priorMessages,
+                sender = sender,
+                isGroup = isGroup
             )
             writeJson(out, 200, result)
         }
