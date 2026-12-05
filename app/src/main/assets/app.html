@@ -261,6 +261,22 @@
       .chip:active { background: var(--surface-2); }
 
       .msg { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+      .msg-user.msg-enter { animation: slideInRight 0.26s cubic-bezier(0.22, 1, 0.36, 1) both; }
+      .msg-assistant.msg-enter { animation: slideInLeft 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
+      .msg-body.reveal-top-down { animation: revealTopDown 0.38s cubic-bezier(0.22, 1, 0.36, 1) both; }
+      .work-group.work-done { opacity: 0.78; transition: opacity 0.35s ease; }
+      @keyframes slideInRight {
+        0% { opacity: 0; transform: translateX(28px); }
+        100% { opacity: 1; transform: translateX(0); }
+      }
+      @keyframes slideInLeft {
+        0% { opacity: 0; transform: translateX(-28px); }
+        100% { opacity: 1; transform: translateX(0); }
+      }
+      @keyframes revealTopDown {
+        0% { opacity: 0; clip-path: inset(0 0 100% 0); transform: translateY(-4px); }
+        100% { opacity: 1; clip-path: inset(0 0 0 0); transform: translateY(0); }
+      }
       .msg-user .bubble {
         align-self: flex-end;
         max-width: 86%;
@@ -1079,6 +1095,20 @@
       }
       .diff-add { color: #4ade80; }
       .diff-del { color: #f87171; }
+      .diff-bar {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        margin-left: 4px;
+      }
+      .diff-pip {
+        width: 5px;
+        height: 5px;
+        border-radius: 1.5px;
+        background: var(--border-strong);
+      }
+      .diff-pip.add { background: #4ade80; }
+      .diff-pip.del { background: #f87171; }
       .edits-card {
         margin-top: 10px;
         border: 1px solid var(--border);
@@ -1959,11 +1989,11 @@
           return;
         }
         if (document.visibilityState === "hidden" || abortCtrl || liveFollowInFlight) {
-          scheduleLiveFollowTick(2500);
+          scheduleLiveFollowTick(1200);
           return;
         }
         liveFollowInFlight = true;
-        let nextDelay = 2800;
+        let nextDelay = 850;
         try {
           const base = activeBaseUrl();
           if (base) {
@@ -1985,7 +2015,7 @@
                   applyServerConversation(conv, cid, true);
                   if (!conv.inProgress) syncNodeConversations();
                 }
-                nextDelay = conv.inProgress ? 1100 : 2800;
+                nextDelay = conv.inProgress ? 350 : 850;
               }
             }
           }
@@ -2002,7 +2032,7 @@
         if (liveFollowCid === cid && liveFollowTimer && !immediate) return;
         stopLiveFollow();
         liveFollowCid = cid;
-        scheduleLiveFollowTick(immediate ? 150 : 1200);
+        scheduleLiveFollowTick(immediate ? 80 : 400);
       }
 
       async function syncNodeConversations() {
@@ -2293,31 +2323,108 @@
         return { added: add.length, removed: rem.length, diff: lines.join("\n") };
       }
 
+      function pickArgKey(obj, keys) {
+        if (!obj || typeof obj !== "object") return "";
+        for (const k of keys) {
+          if (typeof obj[k] === "string" && obj[k].length) return obj[k];
+        }
+        const entries = Object.entries(obj);
+        for (const k of keys) {
+          const kl = k.toLowerCase();
+          const hit = entries.find(([ek, ev]) => ek.toLowerCase() === kl && typeof ev === "string" && ev.length);
+          if (hit) return hit[1];
+        }
+        return "";
+      }
+
+      function renderDiffBar(added, removed) {
+        const a = Math.max(0, Number(added) || 0);
+        const r = Math.max(0, Number(removed) || 0);
+        const total = a + r;
+        if (!total) return "";
+        const pips = 5;
+        let addPips = Math.round((a / total) * pips);
+        let delPips = Math.round((r / total) * pips);
+        if (a > 0 && addPips === 0) addPips = 1;
+        if (r > 0 && delPips === 0) delPips = 1;
+        while (addPips + delPips > pips) {
+          if (addPips >= delPips && addPips > 1) addPips--;
+          else if (delPips > 1) delPips--;
+          else break;
+        }
+        const neutral = Math.max(0, pips - addPips - delPips);
+        let html = `<span class="diff-bar">`;
+        for (let i = 0; i < addPips; i++) html += `<span class="diff-pip add"></span>`;
+        for (let i = 0; i < delPips; i++) html += `<span class="diff-pip del"></span>`;
+        for (let i = 0; i < neutral; i++) html += `<span class="diff-pip"></span>`;
+        return html + `</span>`;
+      }
+
       function normalizeToolEdit(t) {
         const n = String(t.name || "").toLowerCase();
         const args = t.args || {};
-        const rawPath = t.filePath || args.AbsolutePath || args.Path || args.TargetFile || args.path || "";
+        const rawPath = t.filePath || pickArgKey(args, ["AbsolutePath", "Path", "TargetFile", "path", "file_path", "filePath", "target_file", "file"]);
         const relPath = t.relPath || rawPath.split(/[\\/]/).pop() || "";
-        const isEditTool = t.isEdit || ["write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"].includes(n);
+        const isEditTool = t.isEdit || ["write_file", "write_to_file", "create_file", "edit_file", "replace_file_content", "multi_replace_file_content", "sed_file", "patch_file"].includes(n);
         if (!isEditTool || !rawPath) return null;
-        if (typeof t.added === "number" || typeof t.removed === "number") {
-          return { filePath: rawPath, relPath, added: t.added || 0, removed: t.removed || 0, diff: t.diff || "" };
-        }
-        if (n === "write_file" || n === "write_to_file") {
-          const d = computeClientDiff("", args.Content || args.CodeContent || "");
-          return { filePath: rawPath, relPath, ...d };
-        }
-        if (n === "multi_replace_file_content" && Array.isArray(args.ReplacementChunks)) {
-          let added = 0, removed = 0, chunks = [];
-          for (const c of args.ReplacementChunks) {
-            const d = computeClientDiff(c.TargetContent || "", c.ReplacementContent || "");
-            added += d.added; removed += d.removed;
-            if (d.diff) chunks.push(d.diff);
+
+        let added = typeof t.added === "number" ? t.added : 0;
+        let removed = typeof t.removed === "number" ? t.removed : 0;
+        let diff = typeof t.diff === "string" ? t.diff : "";
+
+        if (added === 0 && removed === 0) {
+          if (n === "write_file" || n === "write_to_file" || n === "create_file") {
+            const content = pickArgKey(args, ["Content", "CodeContent", "content", "code_content", "file_text", "text"]);
+            if (content) {
+              const d = computeClientDiff("", content);
+              added = d.added; removed = d.removed; diff = diff || d.diff;
+            }
+          } else if (n === "multi_replace_file_content") {
+            const chunks = args.ReplacementChunks || args.replacement_chunks || args.chunks || args.edits;
+            if (Array.isArray(chunks)) {
+              const diffs = [];
+              for (const c of chunks) {
+                const o = pickArgKey(c, ["TargetContent", "Target", "old_str", "old_string", "target"]);
+                const nw = pickArgKey(c, ["ReplacementContent", "Replacement", "new_str", "new_string", "replacement"]);
+                const d = computeClientDiff(o, nw);
+                added += d.added; removed += d.removed;
+                if (d.diff) diffs.push(d.diff);
+              }
+              if (diffs.length) diff = diff || diffs.join("\n@@\n");
+            }
+          } else {
+            const o = pickArgKey(args, ["Target", "TargetContent", "old_str", "old_string", "old_text", "target", "search"]);
+            const nw = pickArgKey(args, ["Replacement", "ReplacementContent", "new_str", "new_string", "new_text", "replacement", "replace"]);
+            if (o || nw) {
+              const d = computeClientDiff(o, nw);
+              added = d.added; removed = d.removed; diff = diff || d.diff;
+            }
           }
-          return { filePath: rawPath, relPath, added, removed, diff: chunks.join("\n@@\n") };
         }
-        const d = computeClientDiff(args.Target || args.TargetContent || "", args.Replacement || args.ReplacementContent || "");
-        return { filePath: rawPath, relPath, ...d };
+
+        // Fallback: parse `(+N/-M lines)` or unified diff from tool output
+        const outStr = typeof t.output === "string" ? t.output : (typeof t.result === "string" ? t.result : "");
+        if (added === 0 && removed === 0 && outStr) {
+          const pm = outStr.match(/\(\+(\d+)\/-(\d+)\s*lines?\)/i);
+          if (pm) {
+            added = Number(pm[1]) || 0;
+            removed = Number(pm[2]) || 0;
+          } else {
+            const id = outStr.match(/(\d+)\s+insertions?\(\+\).*?(\d+)\s+deletions?\(-\)/i);
+            if (id) {
+              added = Number(id[1]) || 0;
+              removed = Number(id[2]) || 0;
+            } else {
+              let a = 0, r = 0;
+              for (const ln of outStr.split("\n")) {
+                if (ln.startsWith("+") && !ln.startsWith("+++")) a++;
+                else if (ln.startsWith("-") && !ln.startsWith("---")) r++;
+              }
+              if (a || r) { added = a; removed = r; diff = diff || outStr; }
+            }
+          }
+        }
+        return { filePath: rawPath, relPath, added, removed, diff };
       }
 
       function collectEditedFiles(tools) {
@@ -2619,7 +2726,8 @@
         const openAttr = m._workOpen ? " open" : "";
         const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
         const headStyle = isWorking ? shimmerStyle : "";
-        return `<details class="work-group" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}"${headStyle}>${esc(headingText)}</span>${durSpan}<svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
+        const doneCls = isWorking ? "" : " work-done";
+        return `<details class="work-group${doneCls}" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}"${headStyle}>${esc(headingText)}</span>${durSpan}<svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
       }
 
       let pendingFiles = [];
@@ -2688,11 +2796,20 @@
           return;
         }
         messageEditsRegistry.clear();
+        const prevCount = Number(chatEl.dataset.msgCount || "0");
+        const prevChatKey = chatEl.dataset.chatKey || "";
+        const curChatKey = activeChatId || activeConversationId || "new";
+        const isSameChat = prevChatKey === curChatKey;
+        chatEl.dataset.chatKey = curChatKey;
+        chatEl.dataset.msgCount = String(messages.length);
+
         chatEl.innerHTML = "";
+        let newlyCompletedRow = null;
         for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
           const m = messages[msgIdx];
+          const isNewMsg = isSameChat && msgIdx >= prevCount;
           const row = document.createElement("div");
-          row.className = `msg msg-${m.role}${m.isError ? " msg-error" : ""}`;
+          row.className = `msg msg-${m.role}${m.isError ? " msg-error" : ""}${isNewMsg ? " msg-enter" : ""}`;
           const b = document.createElement("div");
           b.className = "bubble";
           if (m.role === "user") {
@@ -2709,7 +2826,17 @@
             b.innerHTML = attHtml + textHtml;
           } else {
             const workHtml = renderWorkBlock(m, msgIdx);
-            const body = m.content === "…" ? "" : renderMd(m.content);
+            const hasContent = Boolean(m.content && m.content !== "…");
+            const isWorking = Boolean(m.status);
+            let revealCls = "";
+            if (!isWorking && hasContent && !m._revealed) {
+              m._revealed = true;
+              if (isSameChat) {
+                revealCls = " reveal-top-down";
+                newlyCompletedRow = row;
+              }
+            }
+            const body = hasContent ? `<div class="msg-body${revealCls}">${renderMd(m.content)}</div>` : "";
             const edits = collectEditedFiles(m.tools);
             let editsHtml = "";
             if (edits.length) {
@@ -2724,14 +2851,14 @@
                     <span class="ft-glyph" style="--ft-color:${meta.color}">${esc(meta.glyph)}</span>
                     <span class="edit-row-path" style="color:${meta.color}">${esc(base)}</span>
                   </span>
-                  <span class="diff-stat"><span class="diff-add">+${e.added}</span><span class="diff-del">-${e.removed}</span></span>
+                  <span class="diff-stat"><span class="diff-add">+${e.added}</span><span class="diff-del">-${e.removed}</span>${renderDiffBar(e.added, e.removed)}</span>
                 </button>`;
               }).join("");
-              editsHtml = `<div class="edits-card">
+              editsHtml = `<div class="edits-card${revealCls}">
                 <div class="edits-head">
                   <span class="edits-head-left">
                     <span>Edited ${edits.length} ${edits.length === 1 ? "file" : "files"}</span>
-                    <span class="diff-stat"><span class="diff-add">+${totalAdd}</span><span class="diff-del">-${totalDel}</span></span>
+                    <span class="diff-stat"><span class="diff-add">+${totalAdd}</span><span class="diff-del">-${totalDel}</span>${renderDiffBar(totalAdd, totalDel)}</span>
                   </span>
                   <button class="review-btn" type="button" data-review-msg="${msgIdx}" data-review-idx="0">Review</button>
                 </div>
@@ -2750,7 +2877,11 @@
           }
           chatEl.appendChild(row);
         }
-        chatEl.scrollTop = chatEl.scrollHeight;
+        if (newlyCompletedRow && newlyCompletedRow.offsetHeight > chatEl.clientHeight * 0.75) {
+          newlyCompletedRow.scrollIntoView({ behavior: "smooth", block: "start" });
+        } else {
+          chatEl.scrollTop = chatEl.scrollHeight;
+        }
       }
 
       async function sendChat() {

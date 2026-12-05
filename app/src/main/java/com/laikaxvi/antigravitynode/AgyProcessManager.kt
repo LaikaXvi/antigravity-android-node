@@ -766,15 +766,29 @@ class AgyProcessManager(private val context: Context) {
         }
     }
 
+    private fun optStringAny(obj: JSONObject?, vararg keys: String): String {
+        if (obj == null) return ""
+        for (k in keys) {
+            val v = obj.optString(k)
+            if (v.isNotEmpty()) return v
+        }
+        val it = obj.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (keys.any { it.equals(k, ignoreCase = true) }) {
+                val v = obj.optString(k)
+                if (v.isNotEmpty()) return v
+            }
+        }
+        return ""
+    }
+
     private fun extractToolPath(args: JSONObject?): String {
-        if (args == null) return ""
-        return args.optString("AbsolutePath").ifBlank { null }
-            ?: args.optString("Path").ifBlank { null }
-            ?: args.optString("TargetFile").ifBlank { null }
-            ?: args.optString("DirectoryPath").ifBlank { null }
-            ?: args.optString("path").ifBlank { null }
-            ?: args.optString("file_path").ifBlank { null }
-            ?: ""
+        return optStringAny(
+            args,
+            "AbsolutePath", "Path", "TargetFile", "DirectoryPath",
+            "path", "file_path", "filePath", "target_file", "filename", "file"
+        )
     }
 
     private fun toWorkspaceRelPath(rawPath: String): String {
@@ -803,12 +817,12 @@ class AgyProcessManager(private val context: Context) {
         return Triple(addSlice.size, remSlice.size, sb.toString().trimEnd().take(6000))
     }
 
-    private fun extractEditMeta(name: String, args: JSONObject): JSONObject? {
+    private fun extractEditMeta(name: String, args: JSONObject, outputText: String = ""): JSONObject? {
         val n = name.lowercase()
         val rawPath = extractToolPath(args)
         if (rawPath.isBlank()) return null
-        val isWrite = n == "write_file" || n == "write_to_file"
-        val isEdit = n == "edit_file" || n == "replace_file_content" || n == "multi_replace_file_content"
+        val isWrite = n == "write_file" || n == "write_to_file" || n == "create_file"
+        val isEdit = n == "edit_file" || n == "replace_file_content" || n == "multi_replace_file_content" || n == "sed_file" || n == "patch_file"
         if (!isWrite && !isEdit) return null
 
         var added = 0
@@ -816,18 +830,37 @@ class AgyProcessManager(private val context: Context) {
         val diffSb = StringBuilder()
         when {
             isWrite -> {
-                val content = args.optString("Content").ifEmpty { args.optString("CodeContent") }
-                val (a, r, d) = computeLineDiff("", content)
-                added = a
-                removed = r
-                diffSb.append(d)
+                val content = optStringAny(args, "Content", "CodeContent", "content", "code_content", "file_text", "text")
+                if (content.isNotEmpty()) {
+                    val (a, r, d) = computeLineDiff("", content)
+                    added = a
+                    removed = r
+                    diffSb.append(d)
+                } else {
+                    // Fallback: read written file line count from disk
+                    try {
+                        val f = File(rawPath).takeIf { it.exists() } ?: File(workspaceDir, rawPath)
+                        if (f.exists() && f.isFile && f.length() < 512_000) {
+                            val txt = f.readText(Charsets.UTF_8)
+                            val (a, r, d) = computeLineDiff("", txt)
+                            added = a
+                            removed = r
+                            diffSb.append(d)
+                        }
+                    } catch (_: Exception) {}
+                }
             }
             n == "multi_replace_file_content" -> {
                 val chunks = args.optJSONArray("ReplacementChunks")
+                    ?: args.optJSONArray("replacement_chunks")
+                    ?: args.optJSONArray("chunks")
+                    ?: args.optJSONArray("edits")
                 if (chunks != null) {
                     for (i in 0 until chunks.length()) {
                         val c = chunks.optJSONObject(i) ?: continue
-                        val (a, r, d) = computeLineDiff(c.optString("TargetContent"), c.optString("ReplacementContent"))
+                        val oldChunk = optStringAny(c, "TargetContent", "Target", "old_str", "old_string", "target")
+                        val newChunk = optStringAny(c, "ReplacementContent", "Replacement", "new_str", "new_string", "replacement")
+                        val (a, r, d) = computeLineDiff(oldChunk, newChunk)
                         added += a
                         removed += r
                         if (d.isNotEmpty()) {
@@ -838,14 +871,42 @@ class AgyProcessManager(private val context: Context) {
                 }
             }
             else -> {
-                val oldTxt = args.optString("Target").ifEmpty { args.optString("TargetContent") }
-                val newTxt = args.optString("Replacement").ifEmpty { args.optString("ReplacementContent") }
+                val oldTxt = optStringAny(args, "Target", "TargetContent", "old_str", "old_string", "old_text", "target", "search")
+                val newTxt = optStringAny(args, "Replacement", "ReplacementContent", "new_str", "new_string", "new_text", "replacement", "replace")
                 val (a, r, d) = computeLineDiff(oldTxt, newTxt)
                 added = a
                 removed = r
                 diffSb.append(d)
             }
         }
+
+        // Fallback: parse `(+N/-M lines)` or unified diff lines from tool output when args didn't carry full text
+        if (added == 0 && removed == 0 && outputText.isNotBlank()) {
+            val plusMinus = Regex("\\(\\+(\\d+)/-(\\d+)\\s*lines?\\)", RegexOption.IGNORE_CASE).find(outputText)
+            if (plusMinus != null) {
+                added = plusMinus.groupValues[1].toIntOrNull() ?: 0
+                removed = plusMinus.groupValues[2].toIntOrNull() ?: 0
+            } else {
+                val insDel = Regex("(\\d+)\\s+insertions?\\(\\+\\).*?(\\d+)\\s+deletions?\\(-\\)", RegexOption.IGNORE_CASE).find(outputText)
+                if (insDel != null) {
+                    added = insDel.groupValues[1].toIntOrNull() ?: 0
+                    removed = insDel.groupValues[2].toIntOrNull() ?: 0
+                } else {
+                    var aCnt = 0
+                    var rCnt = 0
+                    for (ln in outputText.lines()) {
+                        if (ln.startsWith("+") && !ln.startsWith("+++")) aCnt++
+                        else if (ln.startsWith("-") && !ln.startsWith("---")) rCnt++
+                    }
+                    if (aCnt > 0 || rCnt > 0) {
+                        added = aCnt
+                        removed = rCnt
+                        if (diffSb.isEmpty()) diffSb.append(outputText.take(6000))
+                    }
+                }
+            }
+        }
+
         return JSONObject().apply {
             put("isEdit", true)
             put("filePath", rawPath)
@@ -1111,7 +1172,7 @@ class AgyProcessManager(private val context: Context) {
                                         }
                                         "DONE" -> {
                                             val tOut = (tinfo?.optString("output") ?: "").take(2000)
-                                            val editMeta = extractEditMeta(tname, targs)
+                                            val editMeta = extractEditMeta(tname, targs, tOut)
                                             val toolObj = JSONObject().apply {
                                                 put("name", tname)
                                                 put("label", label)
