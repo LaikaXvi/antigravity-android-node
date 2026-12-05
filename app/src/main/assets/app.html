@@ -1314,18 +1314,20 @@
       <div class="composer-card">
         <div class="attach-row" id="attachPreviewRow"></div>
         <div class="composer-input-row">
-          <button class="attach-plus-btn" id="attachFileBtn" type="button" title="Attach images, audio, or files" aria-label="Attach files">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="12" y1="5" x2="12" y2="19"></line>
-              <line x1="5" y1="12" x2="19" y2="12"></line>
-            </svg>
-          </button>
           <textarea id="chatInput" rows="1" placeholder="Ask Antigravity or run /agy …"></textarea>
         </div>
         <div class="composer-bar">
-          <select id="modelSelect" aria-label="Model">
-            <option value="default">Gemini Neon (medium)</option>
-          </select>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <button class="attach-plus-btn" id="attachFileBtn" type="button" title="Attach images, audio, or files" aria-label="Attach files">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+            </button>
+            <select id="modelSelect" aria-label="Model">
+              <option value="default">Gemini Neon (medium)</option>
+            </select>
+          </div>
           <button class="send-btn" id="chatSendBtn" aria-label="Send">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
               <line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline>
@@ -2504,6 +2506,7 @@
       }
 
       const messageEditsRegistry = new Map();
+      const revealedMsgKeys = new Set();
 
       function transcodeEmojis(text) {
         const map = window.AG_EMOJI_MAP;
@@ -2894,12 +2897,15 @@
             const workHtml = renderWorkBlock(m, msgIdx);
             const hasContent = Boolean(m.content && m.content !== "…");
             const isWorking = Boolean(m.status);
+            const msgKey = `${curChatKey}:${msgIdx}:${m.createdAt || 0}`;
             let revealCls = "";
-            if (!isWorking && hasContent && !m._revealed) {
-              m._revealed = true;
-              if (isSameChat) {
+            if (!isSameChat && hasContent) {
+              revealedMsgKeys.add(msgKey);
+            } else if (isSameChat && hasContent && !revealedMsgKeys.has(msgKey)) {
+              revealedMsgKeys.add(msgKey);
+              if (msgIdx === messages.length - 1) {
                 revealCls = " reveal-top-down";
-                newlyCompletedRow = row;
+                if (!isWorking) newlyCompletedRow = row;
               }
             }
             const body = hasContent ? `<div class="msg-body${revealCls}">${renderMd(m.content)}</div>` : "";

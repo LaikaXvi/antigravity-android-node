@@ -124,9 +124,11 @@ jobs:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
-            mkdir -p ~/.android
-            printf "%s" "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            mkdir -p "$HOME/.android"
+            printf "%s" "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
             echo "Restored persistent debug.keystore for seamless in-place APK upgrades."
+            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep -E "SHA256|SHA1" || true
           fi
 
       - name: Build Android APK
@@ -134,6 +136,7 @@ jobs:
           gradle assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk antigravity-android-node.apk
           ls -lh antigravity-android-node.apk
+          keytool -printcert -jarfile antigravity-android-node.apk | grep -E "Owner|SHA256" || true
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
