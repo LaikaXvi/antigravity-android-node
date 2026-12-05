@@ -111,7 +111,8 @@ jobs:
           echo "Using SPIRV-Headers_DIR: $SPIRV_DIR"
 
           git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vk-headers
-          ls -lh /tmp/vk-headers/include/vulkan/vulkan.hpp
+          cp -r /usr/include/spirv /tmp/vk-headers/include/spirv
+          ls -lh /tmp/vk-headers/include/vulkan/vulkan.hpp /tmp/vk-headers/include/spirv/unified1/spirv.hpp
 
           # Pre-build host vulkan-shaders-gen so cross-compilation can generate SPIR-V shaders
           cmake -S /tmp/llama-src/ggml/src/ggml-vulkan/vulkan-shaders -B /tmp/vk-shaders-gen -DCMAKE_BUILD_TYPE=Release
