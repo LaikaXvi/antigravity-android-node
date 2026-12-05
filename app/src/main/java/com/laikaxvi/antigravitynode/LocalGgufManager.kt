@@ -141,6 +141,7 @@ class LocalGgufManager(
         modelSpec: String,
         ctxSize: Int = 2048,
         threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 4)),
+        gpuLayers: Int = 99,
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
         val file = resolveModelPath(modelSpec)
@@ -154,71 +155,84 @@ class LocalGgufManager(
             if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
                 return true to targetPath
             }
-            stopLocked()
-            lastError = null
-            onProgress?.invoke("Loading local GGUF: ${file.name}…")
-            NodeLog.add("[gguf] Starting llama-server for ${file.name} (ctx=$ctxSize, threads=$threads)")
+            val attempts = if (gpuLayers > 0) listOf(gpuLayers, 0) else listOf(0)
+            for (ngl in attempts) {
+                stopLocked()
+                lastError = null
+                val modeLabel = if (ngl > 0) "Vulkan GPU" else "CPU (KleidiAI)"
+                onProgress?.invoke("Loading ${file.name} on $modeLabel…")
+                NodeLog.add("[gguf] Starting llama-server for ${file.name} (ctx=$ctxSize, threads=$threads, ngl=$ngl)")
 
-            try {
-                val t = threads.coerceIn(1, 6).toString()
-                val cmd = listOf(
-                    binaryFile.absolutePath,
-                    "--model", targetPath,
-                    "--host", "127.0.0.1",
-                    "--port", port.toString(),
-                    "--ctx-size", ctxSize.coerceIn(1024, 16384).toString(),
-                    "--threads", t,
-                    "--threads-batch", t,
-                    "--batch-size", "512",
-                    "--ubatch-size", "256",
-                    "--parallel", "1",
-                    "--jinja"
-                )
-                val pb = ProcessBuilder(cmd)
-                pb.directory(workspaceDir)
-                pb.redirectErrorStream(true)
-                val env = pb.environment()
-                val nativeDir = context.applicationInfo.nativeLibraryDir
-                env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
-                val proc = pb.start()
-                serverProcess = proc
-                loadedModelPath = targetPath
-                loadedModelName = file.name
+                try {
+                    val t = threads.coerceIn(1, 6).toString()
+                    val cmd = listOf(
+                        binaryFile.absolutePath,
+                        "--model", targetPath,
+                        "--host", "127.0.0.1",
+                        "--port", port.toString(),
+                        "--ctx-size", ctxSize.coerceIn(1024, 16384).toString(),
+                        "--threads", t,
+                        "--threads-batch", t,
+                        "--batch-size", "512",
+                        "--ubatch-size", "256",
+                        "--n-gpu-layers", ngl.toString(),
+                        "--parallel", "1",
+                        "--jinja"
+                    )
+                    val pb = ProcessBuilder(cmd)
+                    pb.directory(workspaceDir)
+                    pb.redirectErrorStream(true)
+                    val env = pb.environment()
+                    val nativeDir = context.applicationInfo.nativeLibraryDir
+                    env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
+                    val proc = pb.start()
+                    serverProcess = proc
+                    loadedModelPath = targetPath
+                    loadedModelName = file.name
 
-                logExecutor.execute {
-                    try {
-                        proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
-                            if (line.isNotBlank()) {
-                                NodeLog.add("[gguf] ${line.take(220)}")
+                    logExecutor.execute {
+                        try {
+                            proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                                if (line.isNotBlank()) {
+                                    NodeLog.add("[gguf] ${line.take(220)}")
+                                }
                             }
-                        }
-                    } catch (_: Exception) {}
-                }
+                        } catch (_: Exception) {}
+                    }
 
-                // Wait up to 90s for large GGUF models to mmap & warm up
-                val deadline = System.currentTimeMillis() + 90_000L
-                while (System.currentTimeMillis() < deadline) {
-                    if (!proc.isAlive) {
-                        val code = try { proc.exitValue() } catch (_: Exception) { -1 }
-                        lastError = "llama-server exited early (code $code). Model may exceed available device RAM."
-                        loadedModelPath = null
-                        loadedModelName = null
-                        return false to (lastError ?: "Failed to start llama-server")
+                    val deadline = System.currentTimeMillis() + 90_000L
+                    var exitedEarly = false
+                    while (System.currentTimeMillis() < deadline) {
+                        if (!proc.isAlive) {
+                            val code = try { proc.exitValue() } catch (_: Exception) { -1 }
+                            lastError = "llama-server ($modeLabel) exited early (code $code)."
+                            NodeLog.add("[gguf] $lastError")
+                            exitedEarly = true
+                            break
+                        }
+                        if (checkHealth()) {
+                            NodeLog.add("[gguf] Model ready on $modeLabel: ${file.name}")
+                            return true to targetPath
+                        }
+                        Thread.sleep(450)
                     }
-                    if (checkHealth()) {
-                        NodeLog.add("[gguf] Model ready: ${file.name}")
-                        return true to targetPath
+                    if (exitedEarly && ngl > 0) {
+                        NodeLog.add("[gguf] Falling back from Vulkan GPU to CPU (KleidiAI)…")
+                        continue
                     }
-                    Thread.sleep(450)
+                    if (!exitedEarly) {
+                        lastError = "Timed out waiting for llama-server to load ${file.name}."
+                    }
+                    stopLocked()
+                    return false to (lastError ?: "Failed to load model")
+                } catch (e: Exception) {
+                    lastError = "Failed to launch llama-server: ${e.message}"
+                    stopLocked()
+                    if (ngl > 0) continue
+                    return false to (lastError ?: "Launch error")
                 }
-                lastError = "Timed out waiting for llama-server to load ${file.name}."
-                stopLocked()
-                return false to (lastError ?: "Load timeout")
-            } catch (e: Exception) {
-                lastError = "Failed to launch llama-server: ${e.message}"
-                stopLocked()
-                return false to (lastError ?: "Launch error")
             }
+            return false to (lastError ?: "Failed to load model")
         }
     }
 

@@ -89,20 +89,30 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/jniLibs/arm64-v8a/libllama_server.so
-          key: llama-server-arm64-v82-kleidiai-v2
+          key: llama-server-arm64-v82-kleidiai-vulkan-v3
 
-      - name: Build native Android Bionic ARM64 llama-server (Local GGUF engine)
+      - name: Build native Android Bionic ARM64 llama-server (Local GGUF + Vulkan GPU + KleidiAI)
         if: steps.llama-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/llama-src
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama-src
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          GLSLC_BIN="$NDK_DIR/shader-tools/linux-x86_64/glslc"
           echo "Using NDK toolchain: $NDK_DIR/build/cmake/android.toolchain.cmake"
+          echo "Using NDK glslc: $GLSLC_BIN"
+          ls -lh "$GLSLC_BIN"
+
+          # Pre-build host vulkan-shaders-gen so cross-compilation can generate SPIR-V shaders
+          cmake -S /tmp/llama-src/ggml/src/ggml-vulkan/vulkan-shaders -B /tmp/vk-shaders-gen -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/vk-shaders-gen -j"$(nproc)"
+          VK_GEN_BIN=$(find /tmp/vk-shaders-gen -type f -name "vulkan-shaders-gen" | head -n 1)
+          echo "Built host shader generator: $VK_GEN_BIN"
+
           cmake -S /tmp/llama-src -B /tmp/llama-build \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_PLATFORM=android-28 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod -O3" \
             -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod -O3" \
@@ -110,6 +120,10 @@ jobs:
             -DGGML_OPENMP=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_KLEIDIAI=ON \
+            -DGGML_VULKAN=ON \
+            -DVulkan_GLSLC_EXECUTABLE="$GLSLC_BIN" \
+            -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=/dev/null \
+            -DVULKAN_SHADERS_GEN_EXECUTABLE="$VK_GEN_BIN" \
             -DGGML_LLAMAFILE=OFF \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
