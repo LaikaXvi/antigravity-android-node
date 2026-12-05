@@ -1870,18 +1870,34 @@
       let nodeConvSourceName = "";
       let liveFollowTimer = null;
       let liveFollowCid = null;
+      let liveFollowInFlight = false;
+      let lastLiveSyncFp = "";
 
       function stopLiveFollow() {
         if (liveFollowTimer) {
-          clearInterval(liveFollowTimer);
+          clearTimeout(liveFollowTimer);
           liveFollowTimer = null;
         }
         liveFollowCid = null;
+        liveFollowInFlight = false;
+        lastLiveSyncFp = "";
       }
 
-      function applyServerConversation(conv, cidFallback) {
+      function applyServerConversation(conv, cidFallback, preserveScroll = false) {
         const resolvedCid = conv.conversationId || conv.id || cidFallback;
-        const loadedMsgs = Array.isArray(conv.messages) ? conv.messages.map((m) => ({ ...m })) : [];
+        const prevOpenStates = messages.map((m) => Boolean(m._workOpen));
+        const loadedMsgs = Array.isArray(conv.messages)
+          ? conv.messages.map((m, idx) => {
+              const copy = { ...m };
+              if (prevOpenStates[idx]) copy._workOpen = true;
+              return copy;
+            })
+          : [];
+
+        const wasAtBottom = !preserveScroll ||
+          (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 90);
+        const prevScrollTop = chatEl.scrollTop;
+
         let localMatch = conversations.find((c) => c.conversationId === resolvedCid || c.id === resolvedCid);
         if (!localMatch) {
           localMatch = {
@@ -1906,33 +1922,71 @@
           localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
         } catch {}
         renderChat();
+        if (!wasAtBottom) {
+          chatEl.scrollTop = prevScrollTop;
+        }
         renderDrawer();
         return resolvedCid;
       }
 
-      function startLiveFollow(cid) {
-        stopLiveFollow();
-        liveFollowCid = cid;
-        liveFollowTimer = setInterval(async () => {
-          if (abortCtrl || !liveFollowCid || (activeConversationId !== liveFollowCid && activeChatId !== liveFollowCid)) {
-            stopLiveFollow();
-            return;
-          }
-          try {
-            const res = await fetch(`${activeBaseUrl()}/conversations/${encodeURIComponent(liveFollowCid)}`, {
+      function scheduleLiveFollowTick(delayMs) {
+        if (liveFollowTimer) clearTimeout(liveFollowTimer);
+        if (!liveFollowCid) return;
+        liveFollowTimer = setTimeout(pollLiveConversation, delayMs);
+      }
+
+      async function pollLiveConversation() {
+        liveFollowTimer = null;
+        const cid = liveFollowCid || activeConversationId;
+        if (!cid || (activeConversationId && activeConversationId !== cid)) {
+          stopLiveFollow();
+          return;
+        }
+        if (document.visibilityState === "hidden" || abortCtrl || liveFollowInFlight) {
+          scheduleLiveFollowTick(2500);
+          return;
+        }
+        liveFollowInFlight = true;
+        let nextDelay = 2800;
+        try {
+          const base = activeBaseUrl();
+          if (base) {
+            const res = await fetch(`${base}/conversations/${encodeURIComponent(cid)}?t=${Date.now()}`, {
+              cache: "no-store",
               headers: { Authorization: `Bearer ${activeToken()}` },
             });
-            if (!res.ok) return;
-            const data = await res.json();
-            const conv = data && data.conversation;
-            if (!conv) return;
-            applyServerConversation(conv, liveFollowCid);
-            if (!conv.inProgress) {
-              stopLiveFollow();
-              syncNodeConversations();
+            if (res.ok) {
+              const data = await res.json();
+              const conv = data && data.conversation;
+              if (conv && (activeConversationId === cid || activeChatId === cid)) {
+                const fp = JSON.stringify({
+                  inProgress: Boolean(conv.inProgress),
+                  updatedAt: conv.updatedAt || 0,
+                  messages: conv.messages || [],
+                });
+                if (fp !== lastLiveSyncFp) {
+                  lastLiveSyncFp = fp;
+                  applyServerConversation(conv, cid, true);
+                  if (!conv.inProgress) syncNodeConversations();
+                }
+                nextDelay = conv.inProgress ? 1100 : 2800;
+              }
             }
-          } catch {}
-        }, 1200);
+          }
+        } catch {} finally {
+          liveFollowInFlight = false;
+        }
+        if (liveFollowCid === cid) {
+          scheduleLiveFollowTick(nextDelay);
+        }
+      }
+
+      function startLiveFollow(cid, immediate = false) {
+        if (!cid) return;
+        if (liveFollowCid === cid && liveFollowTimer && !immediate) return;
+        stopLiveFollow();
+        liveFollowCid = cid;
+        scheduleLiveFollowTick(immediate ? 150 : 1200);
       }
 
       async function syncNodeConversations() {
@@ -1940,7 +1994,8 @@
           const base = activeBaseUrl();
           const tok = activeToken();
           if (!base) return;
-          const res = await fetch(`${base}/conversations`, {
+          const res = await fetch(`${base}/conversations?t=${Date.now()}`, {
+            cache: "no-store",
             headers: { Authorization: `Bearer ${tok}` },
           });
           if (!res.ok) return;
@@ -1960,7 +2015,8 @@
         if (abortCtrl) abortCtrl.abort();
         savePersistedChats();
         try {
-          const res = await fetch(`${activeBaseUrl()}/conversations/${encodeURIComponent(cid)}`, {
+          const res = await fetch(`${activeBaseUrl()}/conversations/${encodeURIComponent(cid)}?t=${Date.now()}`, {
+            cache: "no-store",
             headers: { Authorization: `Bearer ${activeToken()}` },
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1968,11 +2024,15 @@
           const conv = data && data.conversation;
           if (!conv) return;
 
-          const resolvedCid = applyServerConversation(conv, cid);
+          const resolvedCid = applyServerConversation(conv, cid, false);
+          lastLiveSyncFp = JSON.stringify({
+            inProgress: Boolean(conv.inProgress),
+            updatedAt: conv.updatedAt || 0,
+            messages: conv.messages || [],
+          });
           toggleDrawer(false);
-          if (conv.inProgress) {
-            startLiveFollow(resolvedCid);
-          }
+          // Keep persistent live-sync active across turns (fast while working, gentle while idle)
+          startLiveFollow(resolvedCid, false);
         } catch {
           const localMatch = conversations.find((c) => c.conversationId === cid || c.id === cid);
           if (localMatch) openConversation(localMatch.id);
@@ -2069,6 +2129,7 @@
       }
 
       function startNewConversation() {
+        stopLiveFollow();
         if (abortCtrl) abortCtrl.abort();
         savePersistedChats();
         activeChatId = null;
@@ -3152,6 +3213,9 @@
           loadModels();
           syncNodeConversations();
         }
+        if ((isRemote || state.running) && activeConversationId && !abortCtrl && liveFollowCid !== activeConversationId) {
+          startLiveFollow(activeConversationId, true);
+        }
         if (state.materialYou) {
           const nextJson = JSON.stringify(state.materialYou);
           if (nextJson !== JSON.stringify(materialYouData)) {
@@ -3568,12 +3632,14 @@
         if (document.visibilityState === "hidden") {
           savePersistedChats();
           saveSelectedModel();
-        } else if (document.visibilityState === "visible" && targetMode === "remote" && remoteEndpoint) {
-          checkRemoteHealth(false);
+        } else if (document.visibilityState === "visible") {
+          if (targetMode === "remote" && remoteEndpoint) checkRemoteHealth(false);
+          if (activeConversationId && !abortCtrl) startLiveFollow(activeConversationId, true);
         }
       });
       window.addEventListener("online", () => {
         if (targetMode === "remote" && remoteEndpoint) checkRemoteHealth(true);
+        if (activeConversationId && !abortCtrl) startLiveFollow(activeConversationId, true);
       });
       window.addEventListener("pagehide", () => {
         savePersistedChats();
