@@ -2574,6 +2574,10 @@
           const rel = wsMatch[1].split("/").map(encodeURIComponent).join("/");
           return `${base}/files/${rel}${tokQ}`;
         }
+        if (clean.startsWith("/") && mediaKindFromPath(clean)) {
+          const tokAmp = tok ? `&token=${encodeURIComponent(tok)}` : "";
+          return `${base}/file?path=${encodeURIComponent(clean)}${tokAmp}`;
+        }
         const relClean = clean.replace(/^\/+/, "");
         if (relClean && mediaKindFromPath(relClean)) {
           const encoded = relClean.split("/").map(encodeURIComponent).join("/");

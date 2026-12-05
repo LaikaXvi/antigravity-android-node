@@ -377,6 +377,10 @@ class BridgeHttpServer(
                         val ok = hardware.setClipboard(body.optString("text", ""))
                         writeJson(out, 200, JSONObject().put("ok", ok))
                     }
+                    path == "/file" && method == "GET" -> {
+                        val absPath = query["path"] ?: ""
+                        serveAbsoluteFile(out, absPath, headers["range"])
+                    }
                     path == "/files" && method == "GET" -> {
                         writeJson(out, 200, listWorkspaceFiles())
                     }
@@ -485,6 +489,31 @@ class BridgeHttpServer(
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
+        streamFileWithRanges(out, target, rangeHeader)
+    }
+
+    private fun serveAbsoluteFile(out: BufferedOutputStream, rawPath: String, rangeHeader: String? = null) {
+        val clean = rawPath.trim().removePrefix("file://").substringBefore("#")
+        if (clean.isBlank()) {
+            writeJson(out, 400, JSONObject().put("ok", false).put("error", "Missing path"))
+            return
+        }
+        val appRoot = (agy.workspaceDir.parentFile ?: agy.workspaceDir).canonicalFile
+        val extRoot = android.os.Environment.getExternalStorageDirectory().canonicalFile
+        val candidate = if (clean.startsWith("/")) File(clean) else File(agy.workspaceDir, clean)
+        val target = try { candidate.canonicalFile } catch (_: Exception) {
+            writeJson(out, 400, JSONObject().put("ok", false).put("error", "Invalid path"))
+            return
+        }
+        val allowed = target.path.startsWith(appRoot.path) || target.path.startsWith(extRoot.path)
+        if (!allowed || !target.exists() || !target.isFile) {
+            writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
+            return
+        }
+        streamFileWithRanges(out, target, rangeHeader)
+    }
+
+    private fun streamFileWithRanges(out: BufferedOutputStream, target: File, rangeHeader: String? = null) {
         val totalLen = target.length()
         val mime = guessMime(target.name)
         var start = 0L
