@@ -4,8 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Antigravity Node</title>
+    <script src="emoji-map.js"></script>
     <style>
+      @font-face {
+        font-family: "Fira Code";
+        src: url("FiraCode-VF.woff2") format("woff2");
+        font-weight: 300 700;
+        font-style: normal;
+        font-display: swap;
+      }
       :root {
+        --font-mono: "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         --bg: #0f1115;
         --surface: #161920;
         --surface-2: #1f242e;
@@ -1237,6 +1246,21 @@
       .diff-line.hunk { background: rgba(138, 180, 248, 0.12); color: var(--accent); font-weight: 700; }
       .diff-line.ctx { color: var(--muted); }
 
+      code, pre, .mono, #consoleOut, #consoleInput, .ft-pill, .edit-row-path, #reviewBody, .diff-line, .work-step-detail, .review-path, .qbtn {
+        font-family: var(--font-mono) !important;
+        font-variant-ligatures: contextual;
+        font-feature-settings: "calt" 1, "liga" 1;
+      }
+      .settings-group-label {
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--accent);
+        padding: 10px 6px 2px;
+      }
+      .settings-group-label:first-child { padding-top: 2px; }
+
       /* Lightbox */
       #lightbox {
         position: fixed;
@@ -1330,7 +1354,25 @@
       <!-- Settings Home: Android-style Vertical Category List -->
       <div class="tab-body active" id="tab-home">
         <div class="settings-list">
-          <button class="settings-row" data-cat="node" data-title="Node &amp; Pairing">
+          <div class="settings-group-label">Remote &amp; Client</div>
+          <button class="settings-row" data-cat="client" data-title="Remote &amp; Client">
+            <span class="settings-glyph">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+                <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
+                <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+                <line x1="12" y1="20" x2="12.01" y2="20"></line>
+              </svg>
+            </span>
+            <span class="settings-row-body">
+              <div class="settings-row-title">Remote &amp; Client</div>
+              <div class="settings-row-sub" id="subClient">Connect to a remote node, QR scan, 6-char pair &amp; target switch</div>
+            </span>
+            <svg class="settings-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+          </button>
+
+          <div class="settings-group-label">Host Node</div>
+          <button class="settings-row" data-cat="node" data-title="Host This Node">
             <span class="settings-glyph">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2" y="3" width="20" height="7" rx="2"></rect>
@@ -1340,8 +1382,8 @@
               </svg>
             </span>
             <span class="settings-row-body">
-              <div class="settings-row-title">Node &amp; Pairing</div>
-              <div class="settings-row-sub" id="subNode">Server controls, Google Sign-In, QR &amp; telemetry</div>
+              <div class="settings-row-title">Host This Node</div>
+              <div class="settings-row-sub" id="subNode">Server controls, Google Sign-In, storage, sharing &amp; telemetry</div>
             </span>
             <svg class="settings-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
@@ -1359,6 +1401,7 @@
             <svg class="settings-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
 
+          <div class="settings-group-label">Appearance &amp; Tools</div>
           <button class="settings-row" data-cat="theme" data-title="Appearance &amp; Theme">
             <span class="settings-glyph">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1405,7 +1448,37 @@
         </div>
       </div>
 
-      <!-- Tab 1: Node & Telemetry -->
+      <!-- Tab: Remote & Client Settings -->
+      <div class="tab-body" id="tab-client">
+        <div class="card">
+          <div class="card-title">Active Chat Target</div>
+          <p style="font-size:12px;color:var(--muted)" id="targetSummary">Active chat target: This Device (Local Node)</p>
+          <p style="font-size:11.5px;color:var(--muted);display:none" id="remoteHealthLine"></p>
+          <div class="btn-row">
+            <button class="btn" id="useLocalBtn">Use Local</button>
+            <button class="btn" id="useRemoteBtn">Use Remote</button>
+          </div>
+          <div class="btn-row" id="remoteQuickActions" style="display:none">
+            <button class="btn" id="reconnectRemoteBtn">Reconnect / Ping</button>
+            <button class="btn btn-primary" id="quickShareActiveBtn">Share Active Node…</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Pair to a Remote Node</div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="scanQrBtn">Scan QR</button>
+            <button class="btn btn-primary" id="uploadQrBtn">Upload QR</button>
+          </div>
+          <div class="field">
+            <label for="pairPasteInput">6-char code, short link, or agpair://</label>
+            <input id="pairPasteInput" type="text" placeholder="e.g. k7m4p9 or spoo.me/k7m4p9" />
+          </div>
+          <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
+        </div>
+      </div>
+
+      <!-- Tab 1: Host This Node & Telemetry -->
       <div class="tab-body" id="tab-node">
         <div class="card">
           <div class="card-title">Server Controls</div>
@@ -1419,29 +1492,6 @@
           </label>
           <button class="btn" id="batteryOptBtn">Disable Battery Optimization</button>
           <button class="btn" id="storagePermBtn">Grant All Files Access</button>
-        </div>
-
-        <div class="card">
-          <div class="card-title">Client Mode — Control a Remote Node</div>
-          <p style="font-size:12px;color:var(--muted)" id="targetSummary">Active chat target: This Device (Local Node)</p>
-          <p style="font-size:11.5px;color:var(--muted);display:none" id="remoteHealthLine"></p>
-          <div class="btn-row">
-            <button class="btn btn-primary" id="scanQrBtn">Scan QR</button>
-            <button class="btn btn-primary" id="uploadQrBtn">Upload QR</button>
-          </div>
-          <div class="btn-row">
-            <button class="btn" id="useLocalBtn">Use Local</button>
-            <button class="btn" id="useRemoteBtn">Use Remote</button>
-          </div>
-          <div class="btn-row" id="remoteQuickActions" style="display:none">
-            <button class="btn" id="reconnectRemoteBtn">Reconnect / Ping</button>
-            <button class="btn btn-primary" id="quickShareActiveBtn">Share Active Node…</button>
-          </div>
-          <div class="field">
-            <label for="pairPasteInput">6-char code, short link, or agpair://</label>
-            <input id="pairPasteInput" type="text" placeholder="e.g. k7m4p9 or spoo.me/k7m4p9" />
-          </div>
-          <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
         </div>
 
         <div class="card" id="shareNodeCard">
@@ -2447,6 +2497,12 @@
 
       const messageEditsRegistry = new Map();
 
+      function transcodeEmojis(text) {
+        const map = window.AG_EMOJI_MAP;
+        if (!map || !text || !text.includes(":")) return text;
+        return text.replace(/:([a-zA-Z0-9_+-]+):/g, (m, code) => map[code.toLowerCase()] || m);
+      }
+
       function inlineMd(line) {
         const spans = [];
         let raw = String(line || "").replace(/\[([^\]]+)\]\(file:\/\/\/([^)\s]+)\)/g, (_, lbl, fp) => {
@@ -2465,6 +2521,7 @@
         out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
         out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
         out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+        out = transcodeEmojis(out);
         return out.replace(/\u0000C(\d+)\u0000/g, (_, i) => spans[Number(i)] || "");
       }
 
@@ -2823,7 +2880,7 @@
                 return `<span class="msg-attach-chip">${icon}<span class="attach-meta"><span class="attach-name">${esc(a.name)}</span><span class="attach-size">${esc(formatFileSize(a.size))}</span></span></span>`;
               }).join("")}</div>`;
             }
-            const textHtml = m.content ? `<div>${esc(m.content)}</div>` : "";
+            const textHtml = m.content ? `<div>${transcodeEmojis(esc(m.content))}</div>` : "";
             b.innerHTML = attHtml + textHtml;
           } else {
             const workHtml = renderWorkBlock(m, msgIdx);
@@ -3342,11 +3399,17 @@
         document.getElementById("statTemp").textContent = `${state.tempC}°C`;
         document.getElementById("statRam").textContent = `${state.ramUsedMb}/${state.ramTotalMb} MB`;
         document.getElementById("statUp").textContent = `${Math.floor((state.uptimeSec || 0) / 60)}m`;
+        const subClient = document.getElementById("subClient");
+        if (subClient) {
+          subClient.textContent = isRemote
+            ? `Connected to ${remoteEndpoint}`
+            : "Using This Device · Tap to pair or switch to a remote node";
+        }
         const subNode = document.getElementById("subNode");
         if (subNode) {
-          subNode.textContent = isRemote
-            ? `Remote: ${remoteEndpoint}`
-            : (state.running ? `Running · ${state.batteryPct}% battery · ${state.ramUsedMb} MB RAM` : "Stopped · Tap to start or pair");
+          subNode.textContent = state.running
+            ? `Running · ${state.batteryPct}% battery · ${state.ramUsedMb} MB RAM`
+            : "Stopped · Tap to start local server or sign in";
         }
         const subTunnel = document.getElementById("subTunnel");
         if (subTunnel) {
