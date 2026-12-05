@@ -43,6 +43,8 @@ class BridgeHttpServer(
     private val ticketRandom = SecureRandom()
     private val convStore = NodeConversationStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
     private val accountStore = NodeAccountStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
+    private val localGguf = LocalGgufManager(agy.appContext, agy.workspaceDir)
+    private val ggufAgent = LocalGgufAgent(agy, localGguf)
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -375,7 +377,45 @@ class BridgeHttpServer(
                         for ((id, label) in list) {
                             arr.put(JSONObject().put("id", id).put("label", label))
                         }
+                        for (g in localGguf.discoverModels()) {
+                            arr.put(
+                                JSONObject()
+                                    .put("id", g.id)
+                                    .put("label", "Local GGUF · ${g.name} (${localGguf.formatSize(g.sizeBytes)})")
+                                    .put("localGguf", true)
+                            )
+                        }
                         writeJson(out, 200, JSONObject().put("ok", true).put("models", arr))
+                    }
+                    path == "/gguf/models" && method == "GET" -> {
+                        writeJson(out, 200, localGguf.statusJson())
+                    }
+                    path == "/gguf/load" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val spec = body.optString("path").ifBlank { body.optString("id") }
+                        val ctx = body.optInt("ctxSize", 8192)
+                        val threads = body.optInt("threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
+                        val (ok, msg) = localGguf.ensureModelLoaded(spec, ctxSize = ctx, threads = threads)
+                        writeJson(
+                            out,
+                            if (ok) 200 else 400,
+                            localGguf.statusJson().put("ok", ok).put("message", msg)
+                        )
+                    }
+                    path == "/gguf/unload" && method == "POST" -> {
+                        localGguf.unload()
+                        writeJson(out, 200, localGguf.statusJson())
+                    }
+                    path == "/proposals" && method == "GET" -> {
+                        writeJson(out, 200, JSONObject().put("ok", true).put("proposals", ggufAgent.listProposals()))
+                    }
+                    path == "/proposals/decide" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = ggufAgent.decideProposal(
+                            body.optString("id"),
+                            body.optString("decision")
+                        )
+                        writeJson(out, code, resp)
                     }
                     path == "/device" && method == "GET" -> {
                         writeJson(out, 200, hardware.getTelemetry())
@@ -915,18 +955,34 @@ class BridgeHttpServer(
             // Send initial keepalive comment immediately so Cloudflare/proxies mark the stream active
             writeSseRaw(": connected\n\n")
 
-            val result = agy.runTurn(
-                prompt = promptWithSender,
-                model = model,
-                requestedConversationId = reqCid,
-                priorMessages = priorMessages,
-                isCancelled = { disconnected.get() },
-                onHeartbeat = { writeSseRaw(": keepalive\n\n") },
-                onEvent = { ev ->
-                    convStore.updateLiveTurn(turnKey, ev)
-                    writeSseRaw("data: $ev\n\n")
-                }
-            )
+            val useLocalGguf = model != null && model.startsWith("gguf:")
+            val result = if (useLocalGguf) {
+                ggufAgent.runTurn(
+                    prompt = promptWithSender,
+                    modelSpec = model!!,
+                    requestedConversationId = reqCid,
+                    priorMessages = priorMessages,
+                    isCancelled = { disconnected.get() },
+                    onHeartbeat = { writeSseRaw(": keepalive\n\n") },
+                    onEvent = { ev ->
+                        convStore.updateLiveTurn(turnKey, ev)
+                        writeSseRaw("data: $ev\n\n")
+                    }
+                )
+            } else {
+                agy.runTurn(
+                    prompt = promptWithSender,
+                    model = model,
+                    requestedConversationId = reqCid,
+                    priorMessages = priorMessages,
+                    isCancelled = { disconnected.get() },
+                    onHeartbeat = { writeSseRaw(": keepalive\n\n") },
+                    onEvent = { ev ->
+                        convStore.updateLiveTurn(turnKey, ev)
+                        writeSseRaw("data: $ev\n\n")
+                    }
+                )
+            }
 
             convStore.finishTurn(
                 turnKey = turnKey,
@@ -946,15 +1002,28 @@ class BridgeHttpServer(
                 writeSseRaw("data: $doneObj\n\ndata: [DONE]\n\n")
             }
         } else {
-            val result = agy.runTurn(
-                prompt = promptWithSender,
-                model = model,
-                requestedConversationId = reqCid,
-                priorMessages = priorMessages,
-                isCancelled = { false },
-                onHeartbeat = {},
-                onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
-            )
+            val useLocalGguf = model != null && model.startsWith("gguf:")
+            val result = if (useLocalGguf) {
+                ggufAgent.runTurn(
+                    prompt = promptWithSender,
+                    modelSpec = model!!,
+                    requestedConversationId = reqCid,
+                    priorMessages = priorMessages,
+                    isCancelled = { false },
+                    onHeartbeat = {},
+                    onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                )
+            } else {
+                agy.runTurn(
+                    prompt = promptWithSender,
+                    model = model,
+                    requestedConversationId = reqCid,
+                    priorMessages = priorMessages,
+                    isCancelled = { false },
+                    onHeartbeat = {},
+                    onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                )
+            }
             convStore.finishTurn(
                 turnKey = turnKey,
                 finalConversationId = result.optString("conversationId").ifBlank { reqCid },

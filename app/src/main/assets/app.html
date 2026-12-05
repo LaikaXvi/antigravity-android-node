@@ -1916,6 +1916,28 @@
           <button class="btn" id="storagePermBtn">Grant All Files Access</button>
         </div>
 
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="card-title">Local GGUF Engine (On-Device)</div>
+            <div style="display:flex;gap:6px">
+              <button class="btn" style="flex:0 0 auto;padding:4px 10px;font-size:11.5px" id="refreshGgufBtn">Scan</button>
+              <button class="btn btn-danger" style="flex:0 0 auto;padding:4px 10px;font-size:11.5px;display:none" id="unloadGgufBtn">Unload</button>
+            </div>
+          </div>
+          <div id="ggufStatusLine" style="font-size:12px;color:var(--muted)">Place .gguf files in Download/, Models/, or workspace/models/ and tap Scan.</div>
+          <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="card-title">Learning Proposals</div>
+            <button class="btn" style="flex:0 0 auto;padding:4px 10px;font-size:11.5px" id="refreshProposalsBtn">Refresh</button>
+          </div>
+          <div id="proposalsList" style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:12px;color:var(--muted)">No learning proposals yet.</div>
+          </div>
+        </div>
+
         <div class="card" id="shareNodeCard">
           <div class="card-title" id="shareCardTitle">Share Active Node</div>
           <div class="seg-row" id="shareScopeRow" style="display:none">
@@ -4736,7 +4758,11 @@
         if (target) target.classList.add("active");
         sheetBackBtn.classList.add("show");
         sheetTitleEl.textContent = title || "Settings";
-        if (cat === "node") fetchShortPair(false);
+        if (cat === "node") {
+          fetchShortPair(false);
+          loadLocalGgufModels();
+          loadLearningProposals();
+        }
         if (cat === "profile") loadNodeUsers();
         if (cat === "files") loadFiles();
         if (cat === "console") setTimeout(() => { consoleOut.scrollTop = consoleOut.scrollHeight; cin.focus(); }, 60);
@@ -5214,6 +5240,141 @@
       document.getElementById("userRosterList").addEventListener("click", (e) => {
         const del = e.target.closest("[data-del-user]");
         if (del) deleteNodeUser(del.dataset.delUser);
+      });
+
+      async function loadLocalGgufModels() {
+        const stEl = document.getElementById("ggufStatusLine");
+        const listEl = document.getElementById("ggufModelList");
+        const unloadBtn = document.getElementById("unloadGgufBtn");
+        const base = activeBaseUrl();
+        if (!base || !listEl) return;
+        try {
+          const res = await fetch(`${base}/gguf/models?t=${Date.now()}`, {
+            headers: authHeaders(),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const d = await res.json();
+          if (unloadBtn) unloadBtn.style.display = d.running ? "inline-flex" : "none";
+          if (stEl) {
+            if (!d.binaryAvailable) {
+              stEl.textContent = "Engine binary not found in this build.";
+            } else if (d.running && d.loadedModelName) {
+              stEl.textContent = `Loaded in RAM: ${d.loadedModelName}`;
+            } else {
+              stEl.textContent = "Engine idle · Select any discovered .gguf in chat or pre-load below.";
+            }
+          }
+          const models = Array.isArray(d.models) ? d.models : [];
+          if (!models.length) {
+            listEl.innerHTML = `<div style="font-size:11.5px;color:var(--muted)">No .gguf files found in Download/, Models/, or workspace/models/. Grant All Files Access if stored on SD/Download.</div>`;
+            return;
+          }
+          listEl.innerHTML = models.map((m) => `
+            <div class="user-roster-row">
+              <div class="user-roster-left" style="min-width:0">
+                <span class="msg-sender-dot" style="width:9px;height:9px;background:${m.loaded ? "var(--ok)" : "var(--accent)"}"></span>
+                <div style="min-width:0">
+                  <div class="user-roster-name">${esc(m.name)}</div>
+                  <div class="user-roster-sub">${esc(m.sizeLabel || "")}${m.loaded ? " · Loaded" : ""}</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:5px;flex:0 0 auto">
+                <button type="button" class="btn" style="padding:4px 8px;font-size:11px" data-gguf-load="${esc(m.path)}">${m.loaded ? "Loaded" : "Load"}</button>
+                <button type="button" class="btn btn-primary" style="padding:4px 8px;font-size:11px" data-gguf-use="${esc(m.id)}" data-gguf-label="Local GGUF · ${esc(m.name)}">Use</button>
+              </div>
+            </div>
+          `).join("");
+        } catch {
+          if (stEl) stEl.textContent = "Start the node & sign in to scan on-disk .gguf models.";
+        }
+      }
+
+      async function loadLearningProposals() {
+        const listEl = document.getElementById("proposalsList");
+        const base = activeBaseUrl();
+        if (!base || !listEl) return;
+        try {
+          const res = await fetch(`${base}/proposals?t=${Date.now()}`, { headers: authHeaders() });
+          if (!res.ok) return;
+          const d = await res.json();
+          const items = Array.isArray(d.proposals) ? d.proposals : [];
+          if (!items.length) {
+            listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">No learning proposals yet.</div>`;
+            return;
+          }
+          listEl.innerHTML = items.map((p) => {
+            const st = String(p.status || "pending");
+            const actions = st === "pending"
+              ? `<div style="display:flex;gap:5px;margin-top:6px">
+                   <button type="button" class="btn btn-primary" style="padding:4px 9px;font-size:11px" data-prop-id="${esc(p.id)}" data-prop-dec="approve">Approve</button>
+                   <button type="button" class="btn btn-danger" style="padding:4px 9px;font-size:11px" data-prop-id="${esc(p.id)}" data-prop-dec="reject">Reject</button>
+                 </div>`
+              : `<div style="font-size:10.5px;color:var(--muted);margin-top:4px;text-transform:uppercase">${esc(st)}</div>`;
+            return `<div class="user-roster-row" style="flex-direction:column;align-items:stretch">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+                <span class="user-roster-name">${esc(p.title || p.id)}</span>
+                <span class="role-pill">${esc(p.kind || "rule")}</span>
+              </div>
+              <div class="user-roster-sub" style="white-space:normal;margin-top:2px">${esc(p.rationale || "")}</div>
+              ${actions}
+            </div>`;
+          }).join("");
+        } catch {}
+      }
+
+      document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
+      document.getElementById("unloadGgufBtn").onclick = async () => {
+        try {
+          await fetch(`${activeBaseUrl()}/gguf/unload`, { method: "POST", headers: authHeaders() });
+          loadLocalGgufModels();
+        } catch {}
+      };
+      document.getElementById("ggufModelList").addEventListener("click", async (e) => {
+        const loadBtn = e.target.closest("[data-gguf-load]");
+        if (loadBtn) {
+          const stEl = document.getElementById("ggufStatusLine");
+          if (stEl) stEl.textContent = "Loading GGUF into RAM (may take 10–30s)…";
+          try {
+            const res = await fetch(`${activeBaseUrl()}/gguf/load`, {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ path: loadBtn.dataset.ggufLoad }),
+            });
+            const d = await res.json();
+            if (!res.ok && stEl) stEl.textContent = d.message || "Failed to load model.";
+          } catch {}
+          loadLocalGgufModels();
+          return;
+        }
+        const useBtn = e.target.closest("[data-gguf-use]");
+        if (useBtn) {
+          const id = useBtn.dataset.ggufUse;
+          const label = useBtn.dataset.ggufLabel || id;
+          if (modelSelect) {
+            if (!Array.from(modelSelect.options).some((o) => o.value === id)) {
+              const opt = document.createElement("option");
+              opt.value = id;
+              opt.textContent = label;
+              modelSelect.appendChild(opt);
+            }
+            modelSelect.value = id;
+            saveSelectedModel();
+          }
+          closeSettings();
+        }
+      });
+      document.getElementById("refreshProposalsBtn").onclick = loadLearningProposals;
+      document.getElementById("proposalsList").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-prop-id]");
+        if (!btn) return;
+        try {
+          await fetch(`${activeBaseUrl()}/proposals/decide`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ id: btn.dataset.propId, decision: btn.dataset.propDec }),
+          });
+          loadLearningProposals();
+        } catch {}
       });
 
       loadThemeConfig();

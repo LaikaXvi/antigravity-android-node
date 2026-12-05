@@ -84,6 +84,34 @@ jobs:
           file app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           ls -lh app/src/main/jniLibs/arm64-v8a/libcloudflared.so
 
+      - name: Build native Android Bionic ARM64 llama-server (Local GGUF engine)
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/llama-src
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama-src
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          echo "Using NDK toolchain: $NDK_DIR/build/cmake/android.toolchain.cmake"
+          cmake -S /tmp/llama-src -B /tmp/llama-build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_LLAMAFILE=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=ON
+          cmake --build /tmp/llama-build --target llama-server -j"$(nproc)"
+          BIN=$(find /tmp/llama-build -type f -name "llama-server" | head -n 1)
+          cp "$BIN" app/src/main/jniLibs/arm64-v8a/libllama_server.so
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" app/src/main/jniLibs/arm64-v8a/libllama_server.so || true
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libllama_server.so
+          file app/src/main/jniLibs/arm64-v8a/libllama_server.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libllama_server.so
+
       - name: Bundle official Android ARM64 Python 3.14 + pip + CA certs
         run: |
           set -euo pipefail

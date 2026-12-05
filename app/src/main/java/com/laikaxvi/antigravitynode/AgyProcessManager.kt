@@ -13,7 +13,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-class AgyProcessManager(private val context: Context) {
+class AgyProcessManager(val appContext: Context) {
+    private val context: Context get() = appContext
 
     private val lock = Any()
     private val stderrExecutor = Executors.newCachedThreadPool()

@@ -1,0 +1,256 @@
+package com.laikaxvi.antigravitynode
+
+import android.content.Context
+import android.os.Environment
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+
+/**
+ * Discovers on-disk GGUF models (internal workspace/models + external storage Download/Models)
+ * and manages the bundled native ARM64 Bionic llama-server binary (libllama_server.so) on
+ * 127.0.0.1:8767 for offline, on-device LLM inference.
+ */
+class LocalGgufManager(
+    private val context: Context,
+    private val workspaceDir: File
+) {
+    data class GgufModelInfo(
+        val id: String,
+        val name: String,
+        val path: String,
+        val sizeBytes: Long
+    )
+
+    private val lock = Any()
+    private val logExecutor = Executors.newCachedThreadPool()
+    private var serverProcess: Process? = null
+    @Volatile var loadedModelPath: String? = null
+        private set
+    @Volatile var loadedModelName: String? = null
+        private set
+    @Volatile var lastError: String? = null
+        private set
+
+    val port: Int = 8767
+    val baseUrl: String get() = "http://127.0.0.1:$port"
+
+    val binaryFile: File
+        get() = File(context.applicationInfo.nativeLibraryDir, "libllama_server.so")
+
+    val internalModelsDir: File = File(workspaceDir, "models").apply { mkdirs() }
+
+    fun searchDirectories(): List<File> {
+        val dirs = mutableListOf(internalModelsDir)
+        try {
+            val ext = Environment.getExternalStorageDirectory()
+            dirs.add(File(ext, "Download"))
+            dirs.add(File(ext, "Models"))
+            dirs.add(File(ext, "Antigravity/models"))
+            dirs.add(File(ext, "Documents/models"))
+        } catch (_: Exception) {}
+        return dirs
+    }
+
+    fun isBinaryAvailable(): Boolean = binaryFile.exists() && binaryFile.canExecute()
+
+    fun isRunning(): Boolean {
+        val p = serverProcess ?: return false
+        return try {
+            p.isAlive
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun discoverModels(): List<GgufModelInfo> {
+        val found = LinkedHashMap<String, GgufModelInfo>()
+        for (dir in searchDirectories()) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            try {
+                dir.walkTopDown()
+                    .maxDepth(3)
+                    .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 1024 * 1024 }
+                    .forEach { f ->
+                        val canon = try { f.canonicalPath } catch (_: Exception) { f.absolutePath }
+                        if (!found.containsKey(canon)) {
+                            found[canon] = GgufModelInfo(
+                                id = "gguf:$canon",
+                                name = f.name,
+                                path = canon,
+                                sizeBytes = f.length()
+                            )
+                        }
+                    }
+            } catch (_: Exception) {
+                // Ignore unreadable external directories if storage permission not granted yet
+            }
+        }
+        return found.values.sortedBy { it.name.lowercase() }
+    }
+
+    fun resolveModelPath(modelSpec: String): File? {
+        val raw = modelSpec.removePrefix("gguf:").trim()
+        if (raw.isBlank()) return null
+        val direct = File(raw)
+        if (direct.exists() && direct.isFile) return direct
+        val inInternal = File(internalModelsDir, raw)
+        if (inInternal.exists() && inInternal.isFile) return inInternal
+        return discoverModels().firstOrNull {
+            it.name.equals(raw, ignoreCase = true) || it.path == raw
+        }?.let { File(it.path) }
+    }
+
+    fun formatSize(bytes: Long): String {
+        val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+        if (gb >= 1.0) return String.format("%.2f GB", gb)
+        val mb = bytes / (1024.0 * 1024.0)
+        return String.format("%.0f MB", mb)
+    }
+
+    fun statusJson(): JSONObject {
+        val models = JSONArray()
+        for (m in discoverModels()) {
+            models.put(JSONObject().apply {
+                put("id", m.id)
+                put("name", m.name)
+                put("path", m.path)
+                put("sizeBytes", m.sizeBytes)
+                put("sizeLabel", formatSize(m.sizeBytes))
+                put("loaded", isRunning() && loadedModelPath == m.path)
+            })
+        }
+        val dirs = JSONArray()
+        for (d in searchDirectories()) dirs.put(d.absolutePath)
+        return JSONObject().apply {
+            put("ok", true)
+            put("binaryAvailable", isBinaryAvailable())
+            put("running", isRunning())
+            put("loadedModelPath", loadedModelPath ?: JSONObject.NULL)
+            put("loadedModelName", loadedModelName ?: JSONObject.NULL)
+            put("lastError", lastError ?: JSONObject.NULL)
+            put("models", models)
+            put("searchDirs", dirs)
+        }
+    }
+
+    fun ensureModelLoaded(
+        modelSpec: String,
+        ctxSize: Int = 8192,
+        threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 6)),
+        onProgress: ((String) -> Unit)? = null
+    ): Pair<Boolean, String> {
+        val file = resolveModelPath(modelSpec)
+            ?: return false to "GGUF model not found on disk: $modelSpec"
+        if (!isBinaryAvailable()) {
+            return false to "Local GGUF engine binary (libllama_server.so) is not bundled in this build."
+        }
+        val targetPath = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+
+        synchronized(lock) {
+            if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
+                return true to targetPath
+            }
+            stopLocked()
+            lastError = null
+            onProgress?.invoke("Loading local GGUF: ${file.name}…")
+            NodeLog.add("[gguf] Starting llama-server for ${file.name} (ctx=$ctxSize, threads=$threads)")
+
+            try {
+                val cmd = listOf(
+                    binaryFile.absolutePath,
+                    "--model", targetPath,
+                    "--host", "127.0.0.1",
+                    "--port", port.toString(),
+                    "--ctx-size", ctxSize.coerceIn(2048, 32768).toString(),
+                    "--threads", threads.coerceIn(1, 8).toString(),
+                    "--batch-size", "512",
+                    "--jinja"
+                )
+                val pb = ProcessBuilder(cmd)
+                pb.directory(workspaceDir)
+                pb.redirectErrorStream(true)
+                val env = pb.environment()
+                val nativeDir = context.applicationInfo.nativeLibraryDir
+                env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
+                val proc = pb.start()
+                serverProcess = proc
+                loadedModelPath = targetPath
+                loadedModelName = file.name
+
+                logExecutor.execute {
+                    try {
+                        proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                            if (line.isNotBlank()) {
+                                NodeLog.add("[gguf] ${line.take(220)}")
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                // Wait up to 90s for large GGUF models to mmap & warm up
+                val deadline = System.currentTimeMillis() + 90_000L
+                while (System.currentTimeMillis() < deadline) {
+                    if (!proc.isAlive) {
+                        val code = try { proc.exitValue() } catch (_: Exception) { -1 }
+                        lastError = "llama-server exited early (code $code). Model may exceed available device RAM."
+                        loadedModelPath = null
+                        loadedModelName = null
+                        return false to (lastError ?: "Failed to start llama-server")
+                    }
+                    if (checkHealth()) {
+                        NodeLog.add("[gguf] Model ready: ${file.name}")
+                        return true to targetPath
+                    }
+                    Thread.sleep(450)
+                }
+                lastError = "Timed out waiting for llama-server to load ${file.name}."
+                stopLocked()
+                return false to (lastError ?: "Load timeout")
+            } catch (e: Exception) {
+                lastError = "Failed to launch llama-server: ${e.message}"
+                stopLocked()
+                return false to (lastError ?: "Launch error")
+            }
+        }
+    }
+
+    private fun checkHealth(): Boolean {
+        return try {
+            val conn = (URL("$baseUrl/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1000
+                readTimeout = 1000
+            }
+            val code = conn.responseCode
+            conn.disconnect()
+            code == 200
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun unload() {
+        synchronized(lock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
+        val p = serverProcess
+        serverProcess = null
+        loadedModelPath = null
+        loadedModelName = null
+        if (p != null) {
+            try {
+                p.destroy()
+                if (!p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                    p.destroyForcibly()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+}
