@@ -103,6 +103,13 @@ jobs:
           echo "Using NDK glslc: $GLSLC_BIN"
           ls -lh "$GLSLC_BIN"
 
+          # Install SPIR-V headers required by ggml-vulkan
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq spirv-headers
+          SPIRV_CFG=$(find /usr -name "SPIRV-HeadersConfig.cmake" 2>/dev/null | head -n 1)
+          SPIRV_DIR=$(dirname "$SPIRV_CFG")
+          echo "Using SPIRV-Headers_DIR: $SPIRV_DIR"
+
           # Pre-build host vulkan-shaders-gen so cross-compilation can generate SPIR-V shaders
           cmake -S /tmp/llama-src/ggml/src/ggml-vulkan/vulkan-shaders -B /tmp/vk-shaders-gen -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/vk-shaders-gen -j"$(nproc)"
@@ -121,6 +128,7 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_KLEIDIAI=ON \
             -DGGML_VULKAN=ON \
+            -DSPIRV-Headers_DIR="$SPIRV_DIR" \
             -DVulkan_GLSLC_EXECUTABLE="$GLSLC_BIN" \
             -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=/dev/null \
             -DVULKAN_SHADERS_GEN_EXECUTABLE="$VK_GEN_BIN" \
