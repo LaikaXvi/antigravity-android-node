@@ -1,11 +1,13 @@
 package com.laikaxvi.antigravitynode
 
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -25,6 +27,8 @@ class LocalGgufAgent(
     private val skillsDir: File get() = File(agy.workspaceDir, ".agents/skills").apply { mkdirs() }
     private val rulesDir: File get() = File(agy.workspaceDir, ".agents/rules").apply { mkdirs() }
     private val proposalsDir: File get() = File(agy.workspaceDir, ".agents/proposals").apply { mkdirs() }
+    // Cache models whose Jinja template rejects native OpenAI `tools` or `system` role
+    private val compatModeModels = ConcurrentHashMap<String, Boolean>()
 
     private fun loadSkillsSummary(): String {
         val sb = StringBuilder()
@@ -48,17 +52,37 @@ class LocalGgufAgent(
         return sb.toString()
     }
 
-    private fun buildSystemPrompt(): String {
+    private fun buildSystemPrompt(includeTextToolSpec: Boolean = false): String {
         val skills = loadSkillsSummary()
         val rules = loadRulesSummary()
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         return buildString {
             append("You are Antigravity running locally on an Android Node via an on-disk GGUF model.\n")
-            append("Workspace root: ").append(agy.workspaceDir.absolutePath).append("\n")
-            append("Bundled Python 3.14 & shell commands are available via `run_command`.\n\n")
-            append("You have native tools to inspect/edit files, run commands, author reusable skills (`write_skill`), and submit learning proposals (`propose_learning`) when you discover a workflow improvement or persistent preference.\n")
-            append("If you call a tool, use the native tool-calling format OR emit:\n")
-            append("<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>\n")
-            append("Always give concise, accurate answers after inspecting results.\n")
+            append("## Runtime Environment\n")
+            append("- Device: ").append(deviceName).append(" (Android API ").append(Build.VERSION.SDK_INT).append(", ARM64)\n")
+            append("- Local GGUF model: ").append(gguf.loadedModelName ?: "local-gguf").append("\n")
+            append("- Workspace directory: ").append(agy.workspaceDir.absolutePath).append("\n")
+            append("- Bundled Python 3.14: ").append(agy.pythonRuntime.pythonBin.absolutePath).append(" (available as `python3` in `run_command`)\n")
+            append("- Skills directory: ").append(skillsDir.absolutePath).append("\n")
+            append("- Proposals directory: ").append(proposalsDir.absolutePath).append("\n\n")
+            append("You can inspect/edit files, run shell/Python commands, author reusable skills (`write_skill`), and submit learning proposals (`propose_learning`).\n")
+            if (includeTextToolSpec) {
+                append("\n## How to Call Tools\n")
+                append("To invoke a tool, output ONLY a `<tool_call>` block with valid JSON:\n")
+                append("<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>\n")
+                append("Available tools:\n")
+                append("- `read_file`: {\"path\": \"...\"}\n")
+                append("- `write_file`: {\"path\": \"...\", \"content\": \"...\"}\n")
+                append("- `edit_file`: {\"path\": \"...\", \"target\": \"...\", \"replacement\": \"...\"}\n")
+                append("- `list_dir`: {\"path\": \"\"}\n")
+                append("- `search_files`: {\"query\": \"...\"}\n")
+                append("- `run_command`: {\"command\": \"...\"}\n")
+                append("- `write_skill`: {\"name\": \"...\", \"description\": \"...\", \"instructions\": \"...\"}\n")
+                append("- `propose_learning`: {\"title\": \"...\", \"kind\": \"rule|skill\", \"rationale\": \"...\", \"content\": \"...\"}\n")
+            } else {
+                append("Call tools via native tool-calling or `<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>`.\n")
+            }
+            append("Always give concise, accurate answers after inspecting tool results.\n")
             if (rules.isNotBlank()) {
                 append("\n## Approved Workspace Rules\n").append(rules)
             }
@@ -66,6 +90,90 @@ class LocalGgufAgent(
                 append("\n## Available Workspace Skills\n").append(skills)
             }
         }
+    }
+
+    /**
+     * Normalizes conversation history into strictly alternating user/assistant turns.
+     * In compat mode (Gemma/Mistral/etc. templates without system/tool roles), merges the system
+     * prompt into the first user message and converts tool results into user turns.
+     */
+    private fun buildNormalizedMessages(
+        systemPrompt: String,
+        rawHistory: List<JSONObject>,
+        compatMode: Boolean
+    ): JSONArray {
+        val out = mutableListOf<JSONObject>()
+        var pendingSystem = systemPrompt
+
+        if (!compatMode && pendingSystem.isNotBlank()) {
+            out.add(JSONObject().put("role", "system").put("content", pendingSystem))
+            pendingSystem = ""
+        }
+
+        for (m in rawHistory) {
+            val origRole = m.optString("role")
+            if (origRole == "system") continue
+
+            if (!compatMode && (origRole == "tool" || m.has("tool_calls"))) {
+                out.add(JSONObject(m.toString()))
+                continue
+            }
+
+            val role = when (origRole) {
+                "assistant" -> "assistant"
+                else -> "user"
+            }
+            var content = m.optString("content", "")
+            if (origRole == "tool") {
+                val tName = m.optString("name", "tool")
+                content = "[Tool result for $tName]\n$content"
+            }
+            if (content.isBlank() && !m.has("tool_calls")) continue
+
+            if (pendingSystem.isNotBlank() && role == "user") {
+                content = "[System Instructions]\n$pendingSystem\n\n[User]\n$content"
+                pendingSystem = ""
+            }
+
+            // Ensure first non-system turn is always `user`
+            if (out.none { it.optString("role") != "system" } && role == "assistant") {
+                val seed = if (pendingSystem.isNotBlank()) {
+                    val s = "[System Instructions]\n$pendingSystem"
+                    pendingSystem = ""
+                    s
+                } else {
+                    "(continuing conversation)"
+                }
+                out.add(JSONObject().put("role", "user").put("content", seed))
+            }
+
+            val last = out.lastOrNull()
+            if (last != null && last.optString("role") == role && !last.has("tool_calls")) {
+                last.put("content", last.optString("content") + "\n\n" + content)
+            } else {
+                out.add(JSONObject().put("role", role).put("content", content))
+            }
+        }
+
+        val arr = JSONArray()
+        for (item in out) arr.put(item)
+        return arr
+    }
+
+    private fun callLlamaServer(reqBody: JSONObject): Pair<Int, String> {
+        val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 10_000
+            readTimeout = 180_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+        conn.outputStream.use { it.write(reqBody.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+        conn.disconnect()
+        return code to text
     }
 
     private fun toolDefinitions(): JSONArray {
@@ -326,8 +434,10 @@ class LocalGgufAgent(
             return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
         }
 
-        val chatMessages = JSONArray()
-        chatMessages.put(JSONObject().put("role", "system").put("content", buildSystemPrompt()))
+        val modelKey = gguf.loadedModelPath ?: modelSpec
+        var useCompat = compatModeModels[modelKey] == true
+
+        val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
             val startIdx = (priorMessages.length() - 16).coerceAtLeast(0)
             for (i in startIdx until priorMessages.length()) {
@@ -335,11 +445,11 @@ class LocalGgufAgent(
                 val role = pm.optString("role")
                 val content = pm.optString("content")
                 if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…") {
-                    chatMessages.put(JSONObject().put("role", role).put("content", content.take(4000)))
+                    rawHistory.add(JSONObject().put("role", role).put("content", content.take(4000)))
                 }
             }
         }
-        chatMessages.put(JSONObject().put("role", "user").put("content", prompt))
+        rawHistory.add(JSONObject().put("role", "user").put("content", prompt))
 
         val toolsDef = toolDefinitions()
         var finalReply = ""
@@ -349,29 +459,34 @@ class LocalGgufAgent(
             onEvent(JSONObject().put("status", if (step == 0) "Thinking locally…" else "Working locally…"))
             onHeartbeat?.invoke()
 
-            val reqBody = JSONObject().apply {
-                put("model", gguf.loadedModelName ?: "local-gguf")
-                put("messages", chatMessages)
-                put("tools", toolsDef)
-                put("tool_choice", "auto")
-                put("temperature", 0.4)
-                put("stream", false)
+            fun buildReq(compat: Boolean): JSONObject {
+                val msgs = buildNormalizedMessages(buildSystemPrompt(includeTextToolSpec = compat), rawHistory, compat)
+                return JSONObject().apply {
+                    put("model", gguf.loadedModelName ?: "local-gguf")
+                    put("messages", msgs)
+                    if (!compat) {
+                        put("tools", toolsDef)
+                        put("tool_choice", "auto")
+                    }
+                    put("temperature", 0.4)
+                    put("stream", false)
+                }
             }
 
             val respJson = try {
-                val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 10_000
-                    readTimeout = 180_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
+                var (code, text) = callLlamaServer(buildReq(useCompat))
+                if (code == 400 && !useCompat) {
+                    // Model's Jinja template doesn't support native tools or system/alternation rules;
+                    // switch automatically to universal compat mode (<tool_call> + strict alternation)
+                    NodeLog.add("[gguf] Template rejected native tools/roles (HTTP 400); switching ${gguf.loadedModelName} to universal compat mode.")
+                    useCompat = true
+                    compatModeModels[modelKey] = true
+                    val retry = callLlamaServer(buildReq(true))
+                    code = retry.first
+                    text = retry.second
                 }
-                conn.outputStream.use { it.write(reqBody.toString().toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
                 if (code !in 200..299) {
-                    throw RuntimeException("llama-server HTTP $code: ${text.take(260)}")
+                    throw RuntimeException("llama-server HTTP $code: ${text.take(300)}")
                 }
                 JSONObject(text)
             } catch (e: Exception) {
@@ -403,7 +518,6 @@ class LocalGgufAgent(
 
             if (callsToRun.isEmpty()) {
                 finalReply = contentText.trim().ifBlank { "(Empty response from local GGUF model)" }
-                // Stream out in small chunks for smooth top-down reveal
                 val chunkSize = 48
                 var pos = 0
                 while (pos < finalReply.length && !isCancelled()) {
@@ -415,7 +529,14 @@ class LocalGgufAgent(
             }
 
             // Append assistant tool-call message
-            chatMessages.put(msg)
+            if (useCompat) {
+                val summary = callsToRun.joinToString("\n") { (_, n, a) ->
+                    "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
+                }
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { summary }))
+            } else {
+                rawHistory.add(msg)
+            }
 
             for ((callId, fnName, argsObj) in callsToRun) {
                 if (isCancelled()) break
@@ -442,7 +563,7 @@ class LocalGgufAgent(
                 toolsLog.put(doneTool)
                 onEvent(JSONObject().put("tool", doneTool))
 
-                chatMessages.put(
+                rawHistory.add(
                     JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", callId)
