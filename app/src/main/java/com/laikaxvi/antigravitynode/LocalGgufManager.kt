@@ -139,8 +139,8 @@ class LocalGgufManager(
 
     fun ensureModelLoaded(
         modelSpec: String,
-        ctxSize: Int = 8192,
-        threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 6)),
+        ctxSize: Int = 4096,
+        threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 4)),
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
         val file = resolveModelPath(modelSpec)
@@ -160,14 +160,20 @@ class LocalGgufManager(
             NodeLog.add("[gguf] Starting llama-server for ${file.name} (ctx=$ctxSize, threads=$threads)")
 
             try {
+                val t = threads.coerceIn(1, 6).toString()
                 val cmd = listOf(
                     binaryFile.absolutePath,
                     "--model", targetPath,
                     "--host", "127.0.0.1",
                     "--port", port.toString(),
-                    "--ctx-size", ctxSize.coerceIn(2048, 32768).toString(),
-                    "--threads", threads.coerceIn(1, 8).toString(),
-                    "--batch-size", "512",
+                    "--ctx-size", ctxSize.coerceIn(1024, 16384).toString(),
+                    "--threads", t,
+                    "--threads-batch", t,
+                    "--batch-size", "256",
+                    "--ubatch-size", "128",
+                    "--flash-attn", "on",
+                    "--cache-type-k", "q8_0",
+                    "--cache-type-v", "q8_0",
                     "--jinja"
                 )
                 val pb = ProcessBuilder(cmd)

@@ -33,11 +33,16 @@ class LocalGgufAgent(
     private fun loadSkillsSummary(): String {
         val sb = StringBuilder()
         val dirs = skillsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList()
-        for (d in dirs) {
+        for (d in dirs.take(12)) {
             val md = File(d, "SKILL.md")
             if (!md.exists()) continue
-            val text = try { md.readText(Charsets.UTF_8).take(1600) } catch (_: Exception) { continue }
-            sb.append("\n### Skill: ").append(d.name).append("\n").append(text).append("\n")
+            val desc = try {
+                val head = md.readText(Charsets.UTF_8).take(400)
+                Regex("(?m)^description:\\s*(.+)$").find(head)?.groupValues?.get(1)?.trim()?.take(120) ?: ""
+            } catch (_: Exception) { "" }
+            sb.append("- ").append(d.name)
+            if (desc.isNotBlank()) sb.append(": ").append(desc)
+            sb.append(" (read `.agents/skills/").append(d.name).append("/SKILL.md` when needed)\n")
         }
         return sb.toString()
     }
@@ -45,9 +50,9 @@ class LocalGgufAgent(
     private fun loadRulesSummary(): String {
         val sb = StringBuilder()
         val files = rulesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".md") }?.sortedBy { it.name } ?: emptyList()
-        for (f in files) {
-            val text = try { f.readText(Charsets.UTF_8).take(1200) } catch (_: Exception) { continue }
-            sb.append("\n### Rule: ").append(f.nameWithoutExtension).append("\n").append(text).append("\n")
+        for (f in files.take(8)) {
+            val text = try { f.readText(Charsets.UTF_8).take(300).replace("\n", " ") } catch (_: Exception) { continue }
+            sb.append("- ").append(f.nameWithoutExtension).append(": ").append(text).append("\n")
         }
         return sb.toString()
     }
@@ -160,20 +165,107 @@ class LocalGgufAgent(
         return arr
     }
 
-    private fun callLlamaServer(reqBody: JSONObject): Pair<Int, String> {
+    private data class StreamedTurnResult(
+        val httpCode: Int,
+        val errorText: String,
+        val content: String,
+        val toolCalls: JSONArray,
+        val streamedDeltas: Boolean
+    )
+
+    private fun callLlamaServerStream(
+        reqBody: JSONObject,
+        isCancelled: () -> Boolean,
+        onHeartbeat: (() -> Unit)?,
+        onTokenDelta: (String) -> Unit
+    ): StreamedTurnResult {
         val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 180_000
+            connectTimeout = 15_000
+            readTimeout = 0 // stream indefinitely while tokens arrive; cancelled via isCancelled()
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Accept", "text/event-stream")
         }
         conn.outputStream.use { it.write(reqBody.toString().toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-        conn.disconnect()
-        return code to text
+        if (code !in 200..299) {
+            val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+            conn.disconnect()
+            return StreamedTurnResult(code, err, "", JSONArray(), false)
+        }
+
+        val contentBuf = StringBuilder()
+        val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
+        var streamedAny = false
+        var suppressLiveStream = false
+        var lastHb = System.currentTimeMillis()
+
+        try {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                while (!isCancelled()) {
+                    val line = reader.readLine() ?: break
+                    val now = System.currentTimeMillis()
+                    if (now - lastHb > 12_000L) {
+                        onHeartbeat?.invoke()
+                        lastHb = now
+                    }
+                    if (!line.startsWith("data:")) continue
+                    val payload = line.removePrefix("data:").trim()
+                    if (payload.isEmpty() || payload == "[DONE]") break
+                    val chunk = try { JSONObject(payload) } catch (_: Exception) { continue }
+                    val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
+
+                    val textDelta = delta.optString("content", "")
+                    if (textDelta.isNotEmpty()) {
+                        contentBuf.append(textDelta)
+                        if (contentBuf.contains("<tool_call>")) {
+                            suppressLiveStream = true
+                        }
+                        if (!suppressLiveStream) {
+                            streamedAny = true
+                            onTokenDelta(textDelta)
+                        }
+                    }
+
+                    val tcArr = delta.optJSONArray("tool_calls")
+                    if (tcArr != null) {
+                        suppressLiveStream = true
+                        for (i in 0 until tcArr.length()) {
+                            val tc = tcArr.optJSONObject(i) ?: continue
+                            val idx = tc.optInt("index", i)
+                            val entry = toolCallBuilders.getOrPut(idx) {
+                                Triple(StringBuilder(), StringBuilder(), StringBuilder())
+                            }
+                            tc.optString("id").takeIf { it.isNotEmpty() }?.let { entry.first.append(it) }
+                            val fn = tc.optJSONObject("function")
+                            if (fn != null) {
+                                fn.optString("name").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
+                                fn.optString("arguments").takeIf { it.isNotEmpty() }?.let { entry.third.append(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+
+        val builtCalls = JSONArray()
+        for ((idx, triple) in toolCallBuilders.entries.sortedBy { it.key }) {
+            val id = triple.first.toString().ifBlank { "call_$idx" }
+            val name = triple.second.toString().trim()
+            val args = triple.third.toString()
+            if (name.isNotBlank()) {
+                builtCalls.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("type", "function")
+                        .put("function", JSONObject().put("name", name).put("arguments", args))
+                )
+            }
+        }
+        return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny)
     }
 
     private fun toolDefinitions(): JSONArray {
@@ -469,38 +561,40 @@ class LocalGgufAgent(
                         put("tool_choice", "auto")
                     }
                     put("temperature", 0.4)
-                    put("stream", false)
+                    put("max_tokens", 1024)
+                    put("stream", true)
                 }
             }
 
-            val respJson = try {
-                var (code, text) = callLlamaServer(buildReq(useCompat))
-                if (code == 400 && !useCompat) {
-                    // Model's Jinja template doesn't support native tools or system/alternation rules;
-                    // switch automatically to universal compat mode (<tool_call> + strict alternation)
+            val turnRes = try {
+                var res = callLlamaServerStream(buildReq(useCompat), isCancelled, onHeartbeat) { tok ->
+                    onEvent(JSONObject().put("delta", tok))
+                }
+                if (res.httpCode == 400 && !useCompat) {
                     NodeLog.add("[gguf] Template rejected native tools/roles (HTTP 400); switching ${gguf.loadedModelName} to universal compat mode.")
                     useCompat = true
                     compatModeModels[modelKey] = true
-                    val retry = callLlamaServer(buildReq(true))
-                    code = retry.first
-                    text = retry.second
+                    res = callLlamaServerStream(buildReq(true), isCancelled, onHeartbeat) { tok ->
+                        onEvent(JSONObject().put("delta", tok))
+                    }
                 }
-                if (code !in 200..299) {
-                    throw RuntimeException("llama-server HTTP $code: ${text.take(300)}")
+                if (res.httpCode !in 200..299) {
+                    throw RuntimeException("llama-server HTTP ${res.httpCode}: ${res.errorText.take(300)}")
                 }
-                JSONObject(text)
+                res
             } catch (e: Exception) {
                 finalReply = "Local GGUF inference error: ${e.message}"
                 onEvent(JSONObject().put("delta", finalReply))
                 break
             }
 
-            val msg = respJson.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message") ?: JSONObject()
-            val contentText = msg.optString("content", "")
-            val nativeCalls = msg.optJSONArray("tool_calls")
+            val contentText = turnRes.content
+            val nativeCalls = turnRes.toolCalls
+            val msg = JSONObject().put("role", "assistant").put("content", contentText)
+            if (nativeCalls.length() > 0) msg.put("tool_calls", nativeCalls)
 
             val callsToRun = mutableListOf<Triple<String, String, JSONObject>>() // callId, name, args
-            if (nativeCalls != null && nativeCalls.length() > 0) {
+            if (nativeCalls.length() > 0) {
                 for (i in 0 until nativeCalls.length()) {
                     val tc = nativeCalls.optJSONObject(i) ?: continue
                     val fn = tc.optJSONObject("function") ?: continue
@@ -518,12 +612,8 @@ class LocalGgufAgent(
 
             if (callsToRun.isEmpty()) {
                 finalReply = contentText.trim().ifBlank { "(Empty response from local GGUF model)" }
-                val chunkSize = 48
-                var pos = 0
-                while (pos < finalReply.length && !isCancelled()) {
-                    val end = (pos + chunkSize).coerceAtMost(finalReply.length)
-                    onEvent(JSONObject().put("delta", finalReply.substring(pos, end)))
-                    pos = end
+                if (!turnRes.streamedDeltas) {
+                    onEvent(JSONObject().put("delta", finalReply))
                 }
                 break
             }
