@@ -1,0 +1,359 @@
+package com.laikaxvi.antigravitynode
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.UUID
+import kotlin.math.abs
+
+/**
+ * Persistent account, session, cross-session settings sync, and role-based access control (RBAC)
+ * store for Antigravity Node.
+ *
+ * Roles:
+ *  - owner / developer: full platform permissions (manage_roles, manage_users, execute_tools, host_controls, chat)
+ *  - member: standard authenticated user (chat)
+ *  - guest: limited user (chat)
+ *
+ * The first account created on a node automatically receives the "developer" role so the node
+ * operator can immediately manage roles and groups for subsequent users.
+ */
+class NodeAccountStore(baseDir: File) {
+
+    private val accountsFile = File(baseDir, "agy_accounts.json")
+    private val sessionsFile = File(baseDir, "agy_sessions.json")
+    private val lock = Any()
+    private val rng = SecureRandom()
+
+    private val validRoles = setOf("owner", "developer", "member", "guest")
+    private val palette = listOf(
+        "#8ab4f8", "#f472b6", "#34d399", "#fbbf24", "#c084fc",
+        "#38bdf8", "#fb7185", "#4ade80", "#fb923c", "#a78bfa"
+    )
+
+    private fun colorFor(seed: String): String = palette[abs(seed.hashCode()) % palette.size]
+
+    private fun tagFor(seed: String): String = (abs(seed.hashCode()) % 10000).toString().padStart(4, '0')
+
+    private fun cleanUsername(raw: String): String =
+        raw.trim().replace(Regex("#\\d{4}$"), "").trim().take(27)
+
+    private fun randomHex(bytes: Int): String {
+        val buf = ByteArray(bytes)
+        rng.nextBytes(buf)
+        return buf.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        var diff = 0
+        for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
+        return diff == 0
+    }
+
+    fun permissionsForRole(role: String): List<String> = when (role.lowercase()) {
+        "owner", "developer" -> listOf("chat", "execute_tools", "manage_users", "manage_roles", "host_controls")
+        "member" -> listOf("chat")
+        else -> listOf("chat")
+    }
+
+    private fun loadAccountsLocked(): MutableList<JSONObject> {
+        if (!accountsFile.exists()) return mutableListOf()
+        return try {
+            val arr = JSONArray(accountsFile.readText(Charsets.UTF_8))
+            val out = mutableListOf<JSONObject>()
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.add(it) }
+            out
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun saveAccountsLocked(list: List<JSONObject>) {
+        try {
+            val arr = JSONArray()
+            for (a in list) arr.put(a)
+            val tmp = File(accountsFile.parentFile, "${accountsFile.name}.tmp")
+            tmp.writeText(arr.toString(), Charsets.UTF_8)
+            tmp.renameTo(accountsFile)
+        } catch (e: Exception) {
+            NodeLog.add("[auth] Save accounts warning: ${e.message}")
+        }
+    }
+
+    private fun loadSessionsLocked(): JSONObject {
+        if (!sessionsFile.exists()) return JSONObject()
+        return try {
+            JSONObject(sessionsFile.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun saveSessionsLocked(obj: JSONObject) {
+        try {
+            val tmp = File(sessionsFile.parentFile, "${sessionsFile.name}.tmp")
+            tmp.writeText(obj.toString(), Charsets.UTF_8)
+            tmp.renameTo(sessionsFile)
+        } catch (e: Exception) {
+            NodeLog.add("[auth] Save sessions warning: ${e.message}")
+        }
+    }
+
+    private fun sanitizeAccount(acc: JSONObject): JSONObject {
+        val role = acc.optString("role", "member").lowercase()
+        val perms = JSONArray()
+        for (p in permissionsForRole(role)) perms.put(p)
+        val groups = acc.optJSONArray("groups") ?: JSONArray().put(if (role == "developer" || role == "owner") "developers" else "members")
+        val settings = acc.optJSONObject("settings") ?: JSONObject()
+        val username = acc.optString("username", "Client")
+        val tag = acc.optString("tag", tagFor(acc.optString("id", username)))
+        return JSONObject().apply {
+            put("id", acc.optString("id"))
+            put("tag", tag)
+            put("username", username)
+            put("displayName", "$username#$tag")
+            put("color", acc.optString("color", colorFor(acc.optString("id"))))
+            put("role", role)
+            put("groups", JSONArray(groups.toString()))
+            put("permissions", perms)
+            put("settings", JSONObject(settings.toString()))
+            put("createdAt", acc.optLong("createdAt", 0L))
+            put("lastLoginAt", acc.optLong("lastLoginAt", 0L))
+        }
+    }
+
+    private fun createSessionLocked(accountId: String): String {
+        val sessions = loadSessionsLocked()
+        val token = "agsess_" + UUID.randomUUID().toString().replace("-", "") + randomHex(8)
+        val now = System.currentTimeMillis()
+        sessions.put(token, JSONObject().apply {
+            put("accountId", accountId)
+            put("createdAt", now)
+            put("expiresAt", now + 30L * 24L * 3600L * 1000L) // 30 days
+        })
+        saveSessionsLocked(sessions)
+        return token
+    }
+
+    fun hasAnyAccounts(): Boolean = synchronized(lock) { loadAccountsLocked().isNotEmpty() }
+
+    fun register(
+        rawUsername: String,
+        password: String,
+        preferredColor: String = "",
+        preferredClientId: String = "",
+        preferredTag: String = "",
+        initialSettings: JSONObject? = null
+    ): Pair<Int, JSONObject> {
+        val username = cleanUsername(rawUsername)
+        if (username.length < 2) {
+            return 400 to JSONObject().put("ok", false).put("error", "Username must be at least 2 characters.")
+        }
+        if (password.length < 4) {
+            return 400 to JSONObject().put("ok", false).put("error", "Password must be at least 4 characters.")
+        }
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val accounts = loadAccountsLocked()
+            if (accounts.any { it.optString("username").equals(username, ignoreCase = true) }) {
+                return 409 to JSONObject().put("ok", false).put("error", "Username \"$username\" is already registered on this node.")
+            }
+            val isFirst = accounts.isEmpty()
+            val role = if (isFirst) "developer" else "member"
+            val groups = JSONArray().put(if (isFirst) "developers" else "members")
+            val id = preferredClientId.trim().take(48).ifBlank {
+                "cli_" + UUID.randomUUID().toString().replace("-", "").take(10)
+            }
+            val tag = if (Regex("^\\d{4}$").matches(preferredTag.trim())) preferredTag.trim() else tagFor(id)
+            val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(preferredColor.trim())) preferredColor.trim() else colorFor(id)
+            val salt = randomHex(16)
+            val hash = sha256Hex("$salt:$password")
+
+            val acc = JSONObject().apply {
+                put("id", id)
+                put("tag", tag)
+                put("username", username)
+                put("color", color)
+                put("role", role)
+                put("groups", groups)
+                put("passwordSalt", salt)
+                put("passwordHash", hash)
+                put("settings", initialSettings?.let { JSONObject(it.toString()) } ?: JSONObject())
+                put("createdAt", now)
+                put("lastLoginAt", now)
+            }
+            accounts.add(acc)
+            saveAccountsLocked(accounts)
+            val sessionToken = createSessionLocked(id)
+            val sanitized = sanitizeAccount(acc)
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("sessionToken", sessionToken)
+                put("account", sanitized)
+            }
+        }
+    }
+
+    fun login(rawUsername: String, password: String): Pair<Int, JSONObject> {
+        val username = cleanUsername(rawUsername)
+        if (username.isBlank() || password.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Enter both username and password.")
+        }
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val accounts = loadAccountsLocked()
+            val acc = accounts.firstOrNull {
+                it.optString("username").equals(username, ignoreCase = true) ||
+                    "${it.optString("username")}#${it.optString("tag")}".equals(rawUsername.trim(), ignoreCase = true)
+            } ?: return 401 to JSONObject().put("ok", false).put("error", "Invalid username or password.")
+
+            val salt = acc.optString("passwordSalt")
+            val expected = acc.optString("passwordHash")
+            val actual = sha256Hex("$salt:$password")
+            if (!constantTimeEquals(expected, actual)) {
+                return 401 to JSONObject().put("ok", false).put("error", "Invalid username or password.")
+            }
+            acc.put("lastLoginAt", now)
+            saveAccountsLocked(accounts)
+            val sessionToken = createSessionLocked(acc.optString("id"))
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("sessionToken", sessionToken)
+                put("account", sanitizeAccount(acc))
+            }
+        }
+    }
+
+    fun getSessionAccount(sessionToken: String?): JSONObject? {
+        val tok = sessionToken?.trim().orEmpty()
+        if (tok.isBlank()) return null
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val sessions = loadSessionsLocked()
+            val s = sessions.optJSONObject(tok) ?: return null
+            if (s.optLong("expiresAt", 0L) < now) {
+                sessions.remove(tok)
+                saveSessionsLocked(sessions)
+                return null
+            }
+            val accountId = s.optString("accountId")
+            val acc = loadAccountsLocked().firstOrNull { it.optString("id") == accountId } ?: return null
+            return sanitizeAccount(acc)
+        }
+    }
+
+    fun logout(sessionToken: String?): Boolean {
+        val tok = sessionToken?.trim().orEmpty()
+        if (tok.isBlank()) return false
+        synchronized(lock) {
+            val sessions = loadSessionsLocked()
+            if (sessions.has(tok)) {
+                sessions.remove(tok)
+                saveSessionsLocked(sessions)
+                return true
+            }
+            return false
+        }
+    }
+
+    fun updateSettings(
+        sessionToken: String?,
+        settingsPatch: JSONObject?,
+        newColor: String = "",
+        newUsername: String = ""
+    ): Pair<Int, JSONObject> {
+        val tok = sessionToken?.trim().orEmpty()
+        if (tok.isBlank()) return 401 to JSONObject().put("ok", false).put("error", "Sign in required.")
+        synchronized(lock) {
+            val sessions = loadSessionsLocked()
+            val s = sessions.optJSONObject(tok)
+                ?: return 401 to JSONObject().put("ok", false).put("error", "Session expired. Please sign in again.")
+            val accountId = s.optString("accountId")
+            val accounts = loadAccountsLocked()
+            val acc = accounts.firstOrNull { it.optString("id") == accountId }
+                ?: return 404 to JSONObject().put("ok", false).put("error", "Account not found.")
+
+            if (Regex("^#[0-9a-fA-F]{6}$").matches(newColor.trim())) {
+                acc.put("color", newColor.trim())
+            }
+            val cleaned = cleanUsername(newUsername)
+            if (cleaned.length >= 2 && !cleaned.equals(acc.optString("username"), ignoreCase = true)) {
+                if (accounts.any { it.optString("id") != accountId && it.optString("username").equals(cleaned, ignoreCase = true) }) {
+                    return 409 to JSONObject().put("ok", false).put("error", "Username \"$cleaned\" is already taken.")
+                }
+                acc.put("username", cleaned)
+            }
+            if (settingsPatch != null) {
+                val merged = acc.optJSONObject("settings") ?: JSONObject()
+                val keys = settingsPatch.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    merged.put(k, settingsPatch.get(k))
+                }
+                acc.put("settings", merged)
+            }
+            saveAccountsLocked(accounts)
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("account", sanitizeAccount(acc))
+            }
+        }
+    }
+
+    fun listAccounts(): JSONArray = synchronized(lock) {
+        val arr = JSONArray()
+        for (a in loadAccountsLocked()) {
+            arr.put(sanitizeAccount(a))
+        }
+        arr
+    }
+
+    fun hasPermission(sessionToken: String?, permission: String): Boolean {
+        val acc = getSessionAccount(sessionToken) ?: return false
+        val perms = acc.optJSONArray("permissions") ?: return false
+        for (i in 0 until perms.length()) {
+            if (perms.optString(i) == permission) return true
+        }
+        return false
+    }
+
+    fun setAccountRole(
+        actorSessionToken: String?,
+        targetAccountId: String,
+        newRoleRaw: String,
+        groupsArr: JSONArray? = null
+    ): Pair<Int, JSONObject> {
+        if (!hasPermission(actorSessionToken, "manage_roles")) {
+            return 403 to JSONObject().put("ok", false).put("error", "Forbidden: Developer role required to manage user roles.")
+        }
+        val newRole = newRoleRaw.trim().lowercase()
+        if (newRole !in validRoles) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid role: $newRoleRaw")
+        }
+        synchronized(lock) {
+            val accounts = loadAccountsLocked()
+            val target = accounts.firstOrNull { it.optString("id") == targetAccountId }
+                ?: return 404 to JSONObject().put("ok", false).put("error", "Target account not found.")
+            target.put("role", newRole)
+            if (groupsArr != null) {
+                target.put("groups", groupsArr)
+            } else {
+                val defaultGroup = if (newRole == "developer" || newRole == "owner") "developers" else "${newRole}s"
+                target.put("groups", JSONArray().put(defaultGroup))
+            }
+            saveAccountsLocked(accounts)
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("account", sanitizeAccount(target))
+            }
+        }
+    }
+}

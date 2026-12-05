@@ -42,6 +42,7 @@ class BridgeHttpServer(
     private val pairTickets = ConcurrentHashMap<String, PairTicket>()
     private val ticketRandom = SecureRandom()
     private val convStore = NodeConversationStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
+    private val accountStore = NodeAccountStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -390,6 +391,98 @@ class BridgeHttpServer(
                         val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
                         serveWorkspaceFile(out, rel, headers["range"])
                     }
+                    path == "/auth/register" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = accountStore.register(
+                            rawUsername = body.optString("username"),
+                            password = body.optString("password"),
+                            preferredColor = body.optString("color"),
+                            preferredClientId = body.optString("clientId"),
+                            preferredTag = body.optString("tag"),
+                            initialSettings = body.optJSONObject("settings")
+                        )
+                        if (code == 200) {
+                            resp.optJSONObject("account")?.let { acc ->
+                                convStore.parseSender(
+                                    JSONObject()
+                                        .put("id", acc.optString("id"))
+                                        .put("tag", acc.optString("tag"))
+                                        .put("name", acc.optString("displayName"))
+                                        .put("color", acc.optString("color"))
+                                )?.let { convStore.upsertUser(it) }
+                            }
+                        }
+                        writeJson(out, code, resp)
+                    }
+                    path == "/auth/login" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = accountStore.login(
+                            rawUsername = body.optString("username"),
+                            password = body.optString("password")
+                        )
+                        if (code == 200) {
+                            resp.optJSONObject("account")?.let { acc ->
+                                convStore.parseSender(
+                                    JSONObject()
+                                        .put("id", acc.optString("id"))
+                                        .put("tag", acc.optString("tag"))
+                                        .put("name", acc.optString("displayName"))
+                                        .put("color", acc.optString("color"))
+                                )?.let { convStore.upsertUser(it) }
+                            }
+                        }
+                        writeJson(out, code, resp)
+                    }
+                    path == "/auth/me" && method == "GET" -> {
+                        val sessionTok = headers["x-ag-session"]
+                        val acc = accountStore.getSessionAccount(sessionTok)
+                        if (acc == null) {
+                            writeJson(out, 401, JSONObject().put("ok", false).put("error", "Not signed in"))
+                        } else {
+                            writeJson(out, 200, JSONObject().put("ok", true).put("account", acc))
+                        }
+                    }
+                    path == "/auth/logout" && method == "POST" -> {
+                        val sessionTok = headers["x-ag-session"]
+                        accountStore.logout(sessionTok)
+                        writeJson(out, 200, JSONObject().put("ok", true))
+                    }
+                    path == "/auth/settings" && method == "POST" -> {
+                        val sessionTok = headers["x-ag-session"]
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = accountStore.updateSettings(
+                            sessionToken = sessionTok,
+                            settingsPatch = body.optJSONObject("settings"),
+                            newColor = body.optString("color"),
+                            newUsername = body.optString("username")
+                        )
+                        if (code == 200) {
+                            resp.optJSONObject("account")?.let { acc ->
+                                convStore.parseSender(
+                                    JSONObject()
+                                        .put("id", acc.optString("id"))
+                                        .put("tag", acc.optString("tag"))
+                                        .put("name", acc.optString("displayName"))
+                                        .put("color", acc.optString("color"))
+                                )?.let { convStore.upsertUser(it) }
+                            }
+                        }
+                        writeJson(out, code, resp)
+                    }
+                    path == "/auth/accounts" && method == "GET" -> {
+                        writeJson(out, 200, JSONObject().put("ok", true).put("accounts", accountStore.listAccounts()))
+                    }
+                    path == "/auth/role" && method == "POST" -> {
+                        val sessionTok = headers["x-ag-session"]
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = accountStore.setAccountRole(
+                            actorSessionToken = sessionTok,
+                            targetAccountId = body.optString("accountId"),
+                            newRoleRaw = body.optString("role"),
+                            groupsArr = body.optJSONArray("groups")
+                        )
+                        writeJson(out, code, resp)
+                    }
                     path == "/users" && method == "GET" -> {
                         writeJson(
                             out,
@@ -412,9 +505,18 @@ class BridgeHttpServer(
                         }
                     }
                     path.startsWith("/users/") && method == "DELETE" -> {
-                        val uid = URLDecoder.decode(path.removePrefix("/users/"), "UTF-8").trim()
-                        val deleted = convStore.deleteUser(uid)
-                        writeJson(out, 200, JSONObject().put("ok", true).put("deleted", deleted))
+                        val sessionTok = headers["x-ag-session"]
+                        if (accountStore.hasAnyAccounts() && !accountStore.hasPermission(sessionTok, "manage_users")) {
+                            writeJson(
+                                out,
+                                403,
+                                JSONObject().put("ok", false).put("error", "Forbidden: Developer account required to remove users.")
+                            )
+                        } else {
+                            val uid = URLDecoder.decode(path.removePrefix("/users/"), "UTF-8").trim()
+                            val deleted = convStore.deleteUser(uid)
+                            writeJson(out, 200, JSONObject().put("ok", true).put("deleted", deleted))
+                        }
                     }
                     path == "/conversations" && method == "GET" -> {
                         val activeCid = agy.conversationId
@@ -581,7 +683,7 @@ class BridgeHttpServer(
             append("Cache-Control: no-cache\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Range\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Range, X-AG-Session\r\n")
             append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n")
             append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
         }
@@ -859,7 +961,7 @@ class BridgeHttpServer(
             append("X-Accel-Buffering: no\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-AG-Session\r\n")
             append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
@@ -886,7 +988,7 @@ class BridgeHttpServer(
             append("Content-Length: ${body.size}\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-AG-Session\r\n")
             append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))

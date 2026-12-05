@@ -1012,6 +1012,45 @@
         font-weight: 700;
         color: var(--accent);
       }
+      .role-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 10px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--muted);
+      }
+      .role-pill-dev {
+        border-color: var(--ok);
+        background: color-mix(in srgb, var(--ok) 18%, transparent);
+        color: var(--ok);
+      }
+      .role-pill-member {
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 16%, transparent);
+        color: var(--accent);
+      }
+      .role-select {
+        padding: 4px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--border-strong);
+        background: var(--bg);
+        color: var(--text);
+        font-size: 11.5px;
+        font-weight: 600;
+      }
+      .auth-status-msg {
+        font-size: 11.5px;
+        color: var(--muted);
+        min-height: 16px;
+      }
+      .auth-status-msg.err { color: var(--danger); }
+      .auth-status-msg.ok { color: var(--ok); }
       .field { display: flex; flex-direction: column; gap: 4px; }
       .field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
       .field input {
@@ -1644,6 +1683,50 @@
       <!-- Tab: Profile & Group Chat Management -->
       <div class="tab-body" id="tab-profile">
         <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="card-title">Account &amp; Cross-Session Sync</div>
+            <span class="role-pill" id="authRoleBadge" style="display:none">MEMBER</span>
+          </div>
+          <div id="authSignedOutBox" style="display:flex;flex-direction:column;gap:8px">
+            <div class="field">
+              <label for="authUserInput">Account Username</label>
+              <input id="authUserInput" type="text" maxlength="27" placeholder="e.g. Layla" autocomplete="username" />
+            </div>
+            <div class="field">
+              <label for="authPassInput">Password</label>
+              <input id="authPassInput" type="password" placeholder="At least 4 characters" autocomplete="current-password" />
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-primary" id="authLoginBtn">Sign In</button>
+              <button class="btn" id="authRegisterBtn">Create Account</button>
+            </div>
+            <p style="font-size:11px;color:var(--muted)">
+              Sign in to sync your UserID, 4-digit tag, color, and settings across devices. The first account created on a node receives the <b>Developer</b> role.
+            </p>
+          </div>
+          <div id="authSignedInBox" style="display:none;flex-direction:column;gap:8px">
+            <div class="profile-id-bar">
+              <span>Signed in as <b id="authSignedInName" style="color:var(--text)">—</b></span>
+              <span id="authSignedInId" style="font-size:10.5px;opacity:0.8">ID: —</span>
+            </div>
+            <div id="authPermsLine" style="font-size:11px;color:var(--muted)">Permissions: chat</div>
+            <div class="btn-row">
+              <button class="btn btn-primary" id="authSyncBtn">Sync Settings</button>
+              <button class="btn btn-danger" id="authLogoutBtn">Sign Out</button>
+            </div>
+          </div>
+          <div class="auth-status-msg" id="authStatusMsg"></div>
+        </div>
+
+        <div class="card" id="authRolesCard" style="display:none">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="card-title">Account Roles (Developer Controls)</div>
+            <button class="btn" style="flex:0 0 auto;padding:4px 10px;font-size:11.5px" id="refreshAccountsBtn">Refresh</button>
+          </div>
+          <div id="accountRolesList" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+
+        <div class="card">
           <div class="card-title">Your Identity</div>
           <div class="field">
             <label for="profileNameInput">Display Username</label>
@@ -1931,6 +2014,8 @@
       const MODEL_KEY = "agNodeModel_v1";
       const MODEL_LABEL_KEY = "agNodeModelLabel_v1";
       const USER_PROFILE_KEY = "agNodeUserProfile_v1";
+      const AUTH_SESSION_KEY = "agNodeAuthSession_v1";
+      let authSession = { sessionToken: "", account: null };
       const USER_COLOR_PALETTE = [
         "#8ab4f8", "#f472b6", "#34d399", "#fbbf24", "#c084fc",
         "#38bdf8", "#fb7185", "#4ade80", "#fb923c", "#a78bfa",
@@ -2092,13 +2177,263 @@
         }
       }
 
+      function authHeaders(extra = {}) {
+        const h = Object.assign({ Authorization: `Bearer ${activeToken()}` }, extra);
+        if (authSession && authSession.sessionToken) {
+          h["X-AG-Session"] = authSession.sessionToken;
+        }
+        return h;
+      }
+
+      function setAuthStatus(msg, kind = "") {
+        const el = document.getElementById("authStatusMsg");
+        if (!el) return;
+        el.textContent = msg || "";
+        el.className = "auth-status-msg" + (kind ? " " + kind : "");
+      }
+
+      function saveAuthSession() {
+        try { localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(authSession)); } catch {}
+      }
+
+      function loadAuthSession() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(AUTH_SESSION_KEY) || "null");
+          if (saved && typeof saved === "object") {
+            authSession = { sessionToken: saved.sessionToken || "", account: saved.account || null };
+          }
+        } catch {}
+        renderAuthUi();
+      }
+
+      function applyAccountToLocal(acc) {
+        if (!acc || typeof acc !== "object") return;
+        userProfile.id = acc.id || userProfile.id;
+        userProfile.tag = /^\d{4}$/.test(String(acc.tag || "")) ? String(acc.tag) : tagForSeed(userProfile.id);
+        userProfile.name = cleanBaseName(acc.username || acc.displayName || userProfile.name);
+        if (acc.color) userProfile.color = acc.color;
+        const s = acc.settings && typeof acc.settings === "object" ? acc.settings : {};
+        if (typeof s.groupMode === "boolean") userProfile.groupMode = s.groupMode;
+        if (typeof s.mentionOnly === "boolean") userProfile.mentionOnly = s.mentionOnly;
+        if (s.theme && typeof s.theme === "object") {
+          themeCfg = Object.assign({}, themeCfg, s.theme);
+          saveThemeConfig();
+          applyTheme();
+        }
+        saveUserProfile(false);
+        renderChat();
+      }
+
+      function renderAuthUi() {
+        const acc = authSession?.account;
+        const signedIn = Boolean(authSession?.sessionToken && acc);
+        const outBox = document.getElementById("authSignedOutBox");
+        const inBox = document.getElementById("authSignedInBox");
+        const badge = document.getElementById("authRoleBadge");
+        const rolesCard = document.getElementById("authRolesCard");
+        if (outBox) outBox.style.display = signedIn ? "none" : "flex";
+        if (inBox) inBox.style.display = signedIn ? "flex" : "none";
+        if (badge) {
+          badge.style.display = signedIn ? "inline-flex" : "none";
+          const role = String(acc?.role || "member").toLowerCase();
+          badge.textContent = role.toUpperCase();
+          badge.className = "role-pill " + ((role === "developer" || role === "owner") ? "role-pill-dev" : "role-pill-member");
+        }
+        if (signedIn) {
+          const nameEl = document.getElementById("authSignedInName");
+          if (nameEl) nameEl.textContent = acc.displayName || `${acc.username}#${acc.tag}`;
+          const idEl = document.getElementById("authSignedInId");
+          if (idEl) idEl.textContent = `ID: ${acc.id}`;
+          const permsEl = document.getElementById("authPermsLine");
+          if (permsEl) {
+            const perms = Array.isArray(acc.permissions) ? acc.permissions.join(", ") : "chat";
+            permsEl.textContent = `Permissions: ${perms}`;
+          }
+          const isDev = acc.role === "developer" || acc.role === "owner";
+          if (rolesCard) rolesCard.style.display = isDev ? "flex" : "none";
+          if (isDev) loadNodeAccounts();
+        } else if (rolesCard) {
+          rolesCard.style.display = "none";
+        }
+      }
+
+      async function verifyAuthSession() {
+        const base = activeBaseUrl();
+        if (!base || !authSession?.sessionToken) return;
+        try {
+          const res = await fetch(`${base}/auth/me`, { headers: authHeaders() });
+          if (res.status === 401) {
+            authSession = { sessionToken: "", account: null };
+            saveAuthSession();
+            renderAuthUi();
+            return;
+          }
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data?.ok && data.account) {
+            authSession.account = data.account;
+            saveAuthSession();
+            applyAccountToLocal(data.account);
+            renderAuthUi();
+          }
+        } catch {}
+      }
+
+      async function doAuth(mode) {
+        const base = activeBaseUrl();
+        if (!base) { setAuthStatus("Connect to a running node first.", "err"); return; }
+        const username = cleanBaseName(document.getElementById("authUserInput")?.value || "");
+        const password = document.getElementById("authPassInput")?.value || "";
+        if (!username || !password) { setAuthStatus("Enter username and password.", "err"); return; }
+        setAuthStatus(mode === "register" ? "Creating account…" : "Signing in…");
+        try {
+          const bodyObj = mode === "register"
+            ? {
+                username,
+                password,
+                color: userProfile.color,
+                clientId: userProfile.id,
+                tag: userProfile.tag,
+                settings: { groupMode: userProfile.groupMode, mentionOnly: userProfile.mentionOnly, theme: themeCfg },
+              }
+            : { username, password };
+          const res = await fetch(`${base}/auth/${mode}`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(bodyObj),
+          });
+          const data = await res.json();
+          if (!res.ok || !data?.ok) {
+            setAuthStatus(data?.error || `HTTP ${res.status}`, "err");
+            return;
+          }
+          authSession = { sessionToken: data.sessionToken, account: data.account };
+          saveAuthSession();
+          const passEl = document.getElementById("authPassInput");
+          if (passEl) passEl.value = "";
+          applyAccountToLocal(data.account);
+          renderAuthUi();
+          loadNodeUsers();
+          setAuthStatus(mode === "register" ? `Account created (${data.account.role.toUpperCase()})` : "Signed in & settings synced", "ok");
+        } catch (e) {
+          setAuthStatus(`Error: ${e.message || e}`, "err");
+        }
+      }
+
+      async function pushSettingsToAccount(showStatus = false) {
+        const base = activeBaseUrl();
+        if (!base || !authSession?.sessionToken) return;
+        try {
+          const res = await fetch(`${base}/auth/settings`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              color: userProfile.color,
+              username: userProfile.name,
+              settings: {
+                groupMode: Boolean(userProfile.groupMode),
+                mentionOnly: Boolean(userProfile.mentionOnly),
+                theme: themeCfg,
+              },
+            }),
+          });
+          const data = await res.json();
+          if (res.ok && data?.ok && data.account) {
+            authSession.account = data.account;
+            saveAuthSession();
+            renderAuthUi();
+            if (showStatus) setAuthStatus("Settings synced to account.", "ok");
+          } else if (showStatus) {
+            setAuthStatus(data?.error || "Sync failed", "err");
+          }
+        } catch (e) {
+          if (showStatus) setAuthStatus(`Sync failed: ${e.message || e}`, "err");
+        }
+      }
+
+      async function logoutAccount() {
+        const base = activeBaseUrl();
+        if (base && authSession?.sessionToken) {
+          try {
+            await fetch(`${base}/auth/logout`, { method: "POST", headers: authHeaders() });
+          } catch {}
+        }
+        authSession = { sessionToken: "", account: null };
+        saveAuthSession();
+        renderAuthUi();
+        setAuthStatus("Signed out.");
+      }
+
+      async function loadNodeAccounts() {
+        const listEl = document.getElementById("accountRolesList");
+        const base = activeBaseUrl();
+        if (!listEl || !base) return;
+        try {
+          const res = await fetch(`${base}/auth/accounts`, { headers: authHeaders() });
+          if (!res.ok) return;
+          const data = await res.json();
+          const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+          if (!accounts.length) {
+            listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">No accounts yet.</div>`;
+            return;
+          }
+          listEl.innerHTML = accounts.map((a) => {
+            const r = String(a.role || "member").toLowerCase();
+            return `<div class="user-roster-row">
+              <div class="user-roster-left">
+                <span class="msg-sender-dot" style="width:10px;height:10px;background:${esc(a.color || "#8ab4f8")}"></span>
+                <div style="min-width:0">
+                  <div class="user-roster-name" style="color:${esc(a.color || "var(--text)")}">${esc(a.displayName || a.username)}</div>
+                  <div class="user-roster-sub">${esc(a.id)}</div>
+                </div>
+              </div>
+              <select class="role-select" data-role-account="${esc(a.id)}">
+                <option value="developer"${r === "developer" || r === "owner" ? " selected" : ""}>Developer</option>
+                <option value="member"${r === "member" ? " selected" : ""}>Member</option>
+                <option value="guest"${r === "guest" ? " selected" : ""}>Guest</option>
+              </select>
+            </div>`;
+          }).join("");
+        } catch {}
+      }
+
+      async function setAccountRole(accountId, role) {
+        const base = activeBaseUrl();
+        if (!base || !accountId) return;
+        try {
+          const res = await fetch(`${base}/auth/role`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ accountId, role }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data?.ok) {
+            setAuthStatus(data?.error || `HTTP ${res.status}`, "err");
+          } else {
+            setAuthStatus(`Updated ${data.account?.displayName || accountId} → ${role.toUpperCase()}`, "ok");
+            if (authSession?.account?.id === accountId) {
+              authSession.account = data.account;
+              saveAuthSession();
+              renderAuthUi();
+            }
+          }
+        } catch (e) {
+          setAuthStatus(`Role update failed: ${e.message || e}`, "err");
+        }
+      }
+
       async function deleteNodeUser(uid) {
         if (!uid) return;
         try {
-          await fetch(`${activeBaseUrl()}/users/${encodeURIComponent(uid)}`, {
+          const res = await fetch(`${activeBaseUrl()}/users/${encodeURIComponent(uid)}`, {
             method: "DELETE",
-            headers: { Authorization: `Bearer ${activeToken()}` },
+            headers: authHeaders(),
           });
+          if (res.status === 403) {
+            const d = await res.json().catch(() => ({}));
+            setAuthStatus(d?.error || "Developer account required to remove users.", "err");
+            return;
+          }
           loadNodeUsers();
         } catch {}
       }
@@ -4528,9 +4863,19 @@
       document.getElementById("saveProfileBtn").onclick = () => {
         userProfile.name = cleanBaseName(document.getElementById("profileNameInput").value);
         saveUserProfile(true);
+        pushSettingsToAccount(false);
         setTimeout(loadNodeUsers, 300);
         renderChat();
       };
+      document.getElementById("authLoginBtn").onclick = () => doAuth("login");
+      document.getElementById("authRegisterBtn").onclick = () => doAuth("register");
+      document.getElementById("authSyncBtn").onclick = () => pushSettingsToAccount(true);
+      document.getElementById("authLogoutBtn").onclick = () => logoutAccount();
+      document.getElementById("refreshAccountsBtn").onclick = loadNodeAccounts;
+      document.getElementById("accountRolesList").addEventListener("change", (e) => {
+        const sel = e.target.closest("[data-role-account]");
+        if (sel) setAccountRole(sel.dataset.roleAccount, sel.value);
+      });
       document.getElementById("groupModeCheck").onchange = (e) => {
         userProfile.groupMode = e.target.checked;
         saveUserProfile(false);
@@ -4549,7 +4894,9 @@
       loadThemeConfig();
       applyTheme();
       loadUserProfile();
+      loadAuthSession();
       restoreSavedModel();
+      setTimeout(verifyAuthSession, 1200);
       loadPersistedChats();
       renderChat();
       renderDrawer();
