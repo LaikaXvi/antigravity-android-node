@@ -193,6 +193,8 @@ class BridgeHttpServer(
                 val json = JSONObject().apply {
                     put("ok", true)
                     put("backend", "agy-android-node")
+                    put("nodeId", convStore.nodeId)
+                    put("nodeTag", convStore.nodeTag)
                     put("warm", agy.isWarm())
                     put("busy", agy.isBusy)
                     put("conversationId", agy.conversationId)
@@ -389,7 +391,15 @@ class BridgeHttpServer(
                         serveWorkspaceFile(out, rel, headers["range"])
                     }
                     path == "/users" && method == "GET" -> {
-                        writeJson(out, 200, JSONObject().put("ok", true).put("users", convStore.listUsers()))
+                        writeJson(
+                            out,
+                            200,
+                            JSONObject()
+                                .put("ok", true)
+                                .put("nodeId", convStore.nodeId)
+                                .put("nodeTag", convStore.nodeTag)
+                                .put("users", convStore.listUsers())
+                        )
                     }
                     path == "/users/profile" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })

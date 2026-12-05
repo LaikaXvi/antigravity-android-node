@@ -943,9 +943,75 @@
         color: var(--text);
         font-size: 13px;
         font-weight: 600;
+        transition: transform 0.1s ease, background 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, box-shadow 0.16s ease;
       }
+      .btn:active { transform: scale(0.97); }
       .btn-primary { background: var(--accent); border-color: transparent; color: var(--accent-fg); }
       .btn-danger { background: rgba(242, 139, 130, 0.14); border-color: var(--danger); color: var(--danger); }
+      .btn-toggle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+      }
+      .btn-toggle-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex: 0 0 auto;
+        background: var(--muted);
+        opacity: 0.55;
+        transition: background 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+      }
+      .btn-toggle-state {
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        padding: 2px 6px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        color: var(--muted);
+      }
+      .btn-toggle.is-enabled {
+        background: color-mix(in srgb, var(--ok) 18%, var(--surface-2));
+        border-color: var(--ok);
+        color: var(--text);
+        box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent);
+      }
+      .btn-toggle.is-enabled .btn-toggle-dot {
+        background: var(--ok);
+        opacity: 1;
+        box-shadow: 0 0 8px var(--ok);
+      }
+      .btn-toggle.is-enabled .btn-toggle-state {
+        background: color-mix(in srgb, var(--ok) 25%, transparent);
+        color: var(--ok);
+      }
+      .btn-toggle.is-disabled {
+        background: var(--bg);
+        border-color: var(--border);
+        color: var(--muted);
+        opacity: 0.78;
+      }
+      .btn-toggle.is-disabled:active { opacity: 1; }
+      .profile-id-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .profile-tag-pill {
+        font-weight: 700;
+        color: var(--accent);
+      }
       .field { display: flex; flex-direction: column; gap: 4px; }
       .field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
       .field input {
@@ -1581,7 +1647,11 @@
           <div class="card-title">Your Identity</div>
           <div class="field">
             <label for="profileNameInput">Display Username</label>
-            <input id="profileNameInput" type="text" maxlength="32" placeholder="e.g. Layla" />
+            <input id="profileNameInput" type="text" maxlength="27" placeholder="e.g. Layla" />
+          </div>
+          <div class="profile-id-bar" id="profileIdMeta">
+            <span>Tag: <span class="profile-tag-pill" id="profilePreviewName">#0000</span></span>
+            <span id="profileClientId" style="font-size:10.5px;opacity:0.8">ID: —</span>
           </div>
           <div class="field">
             <label>Your Chat Color</label>
@@ -1623,8 +1693,8 @@
           <p style="font-size:12px;color:var(--muted)" id="targetSummary">Active chat target: This Device (Local Node)</p>
           <p style="font-size:11.5px;color:var(--muted);display:none" id="remoteHealthLine"></p>
           <div class="btn-row">
-            <button class="btn" id="useLocalBtn">Use Local</button>
-            <button class="btn" id="useRemoteBtn">Use Remote</button>
+            <button class="btn btn-toggle is-enabled" id="useLocalBtn"><span class="btn-toggle-dot"></span><span>Use Local</span><span class="btn-toggle-state">Enabled</span></button>
+            <button class="btn btn-toggle is-disabled" id="useRemoteBtn"><span class="btn-toggle-dot"></span><span>Use Remote</span><span class="btn-toggle-state">Off</span></button>
           </div>
           <div class="btn-row" id="remoteQuickActions" style="display:none">
             <button class="btn" id="reconnectRemoteBtn">Reconnect / Ping</button>
@@ -1651,7 +1721,7 @@
         <div class="card">
           <div class="card-title">Server Controls</div>
           <div class="btn-row">
-            <button class="btn btn-primary" id="toggleNodeBtn">Start Node</button>
+            <button class="btn btn-toggle is-disabled" id="toggleNodeBtn"><span class="btn-toggle-dot"></span><span>Host Node</span><span class="btn-toggle-state">Disabled</span></button>
             <button class="btn" id="signInBtn">Google Sign-In</button>
           </div>
           <label class="check-row">
@@ -1873,13 +1943,41 @@
         return USER_COLOR_PALETTE[Math.abs(h) % USER_COLOR_PALETTE.length];
       }
 
+      function tagForSeed(seed) {
+        const s = String(seed || "client");
+        let h = 0;
+        for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) | 0;
+        return String(Math.abs(h) % 10000).padStart(4, "0");
+      }
+
+      function makeClientId() {
+        return "cli_" + Date.now().toString(36).slice(-4) + Math.random().toString(36).slice(2, 8);
+      }
+
+      function cleanBaseName(raw) {
+        return String(raw || "").trim().replace(/#\d{4}$/, "").trim().slice(0, 27);
+      }
+
+      function formatTaggedName(raw, tag) {
+        const base = cleanBaseName(raw);
+        if (!base) return "";
+        const code = /^\d{4}$/.test(String(tag || "")) ? String(tag) : tagForSeed(userProfile.id);
+        return `${base}#${code}`;
+      }
+
+      function getDisplayUsername() {
+        return formatTaggedName(userProfile.name, userProfile.tag);
+      }
+
       let userProfile = {
-        id: "u_" + Math.random().toString(36).slice(2, 9),
+        id: makeClientId(),
+        tag: "",
         name: "",
         color: USER_COLOR_PALETTE[0],
         groupMode: false,
         mentionOnly: false,
       };
+      userProfile.tag = tagForSeed(userProfile.id);
 
       function loadUserProfile() {
         try {
@@ -1887,7 +1985,9 @@
           if (saved && typeof saved === "object") {
             userProfile = Object.assign({}, userProfile, saved);
           }
-          if (!userProfile.id) userProfile.id = "u_" + Math.random().toString(36).slice(2, 9);
+          if (!userProfile.id) userProfile.id = makeClientId();
+          if (!/^\d{4}$/.test(String(userProfile.tag || ""))) userProfile.tag = tagForSeed(userProfile.id);
+          userProfile.name = cleanBaseName(userProfile.name);
           if (!userProfile.color) userProfile.color = colorForSeed(userProfile.id);
           localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(userProfile));
         } catch {}
@@ -1895,6 +1995,9 @@
       }
 
       function saveUserProfile(syncRemote = true) {
+        userProfile.name = cleanBaseName(userProfile.name);
+        if (!userProfile.id) userProfile.id = makeClientId();
+        if (!/^\d{4}$/.test(String(userProfile.tag || ""))) userProfile.tag = tagForSeed(userProfile.id);
         try { localStorage.setItem(USER_PROFILE_KEY, JSON.stringify(userProfile)); } catch {}
         syncProfileUi();
         if (syncRemote && userProfile.name) syncProfileToNode();
@@ -1903,13 +2006,21 @@
       function syncProfileUi() {
         const nameInp = document.getElementById("profileNameInput");
         if (nameInp && document.activeElement !== nameInp) nameInp.value = userProfile.name || "";
+        const prevEl = document.getElementById("profilePreviewName");
+        if (prevEl) {
+          const rawVal = nameInp ? nameInp.value : userProfile.name;
+          const tagged = formatTaggedName(rawVal, userProfile.tag);
+          prevEl.textContent = tagged || `Client#${userProfile.tag}`;
+        }
+        const idEl = document.getElementById("profileClientId");
+        if (idEl) idEl.textContent = `ID: ${userProfile.id}`;
         const grp = document.getElementById("groupModeCheck");
         if (grp) grp.checked = Boolean(userProfile.groupMode);
         const men = document.getElementById("mentionOnlyCheck");
         if (men) men.checked = Boolean(userProfile.mentionOnly);
         const sub = document.getElementById("subProfile");
         if (sub) {
-          const who = userProfile.name ? userProfile.name : "No username set";
+          const who = getDisplayUsername() || `Client#${userProfile.tag}`;
           const mode = userProfile.groupMode
             ? (userProfile.mentionOnly ? "Group (@agy)" : "Group Chat")
             : "Solo";
@@ -1925,7 +2036,8 @@
 
       async function syncProfileToNode() {
         const base = activeBaseUrl();
-        if (!base || !userProfile.name) return;
+        const taggedName = getDisplayUsername();
+        if (!base || !taggedName) return;
         try {
           await fetch(`${base}/users/profile`, {
             method: "POST",
@@ -1935,7 +2047,8 @@
             },
             body: JSON.stringify({
               id: userProfile.id,
-              name: userProfile.name,
+              tag: userProfile.tag,
+              name: taggedName,
               color: userProfile.color,
             }),
           });
@@ -1962,12 +2075,13 @@
           listEl.innerHTML = users.map((u) => {
             const isMe = u.id === userProfile.id;
             const status = u.online ? "Online" : (u.lastSeen ? formatMessageAge(u.lastSeen) : "");
+            const subLine = [u.id, status].filter(Boolean).join(" · ");
             return `<div class="user-roster-row">
               <div class="user-roster-left">
                 <span class="msg-sender-dot" style="width:10px;height:10px;background:${esc(u.color || "#8ab4f8")}"></span>
                 <div style="min-width:0">
-                  <div class="user-roster-name" style="color:${esc(u.color || "var(--text)")}">${esc(u.name || "User")}${isMe ? " (You)" : ""}</div>
-                  <div class="user-roster-sub">${esc(status)}</div>
+                  <div class="user-roster-name" style="color:${esc(u.color || "var(--text)")}">${esc(u.name || "Client")}${isMe ? " (You)" : ""}</div>
+                  <div class="user-roster-sub">${esc(subLine)}</div>
                 </div>
               </div>
               <button type="button" class="conv-del" data-del-user="${esc(u.id)}" aria-label="Remove user">&times;</button>
@@ -3273,7 +3387,10 @@
             row.style.setProperty("--peer-color", senderColor);
           }
           if (m.role === "user" && showSenders) {
-            const sName = m.senderName || (isPeerUser ? "User" : (userProfile.name || ""));
+            const fallbackName = isPeerUser
+              ? `Client#${tagForSeed(m.senderId || "peer")}`
+              : (getDisplayUsername() || (userProfile.groupMode ? `Client#${userProfile.tag}` : ""));
+            const sName = m.senderName || fallbackName;
             if (sName) {
               const sEl = document.createElement("div");
               sEl.className = "msg-sender";
@@ -3379,9 +3496,13 @@
           : `Attached ${outboundAttachments.length} files`);
 
         const nowMs = Date.now();
-        const senderPayload = userProfile.name
-          ? { id: userProfile.id, name: userProfile.name, color: userProfile.color }
-          : { id: userProfile.id, name: "", color: userProfile.color };
+        const taggedSenderName = getDisplayUsername();
+        const senderPayload = {
+          id: userProfile.id,
+          tag: userProfile.tag,
+          name: taggedSenderName,
+          color: userProfile.color,
+        };
         const shouldTriggerAgent = !userProfile.groupMode || !userProfile.mentionOnly ||
           /@(?:agy|ai|antigravity)\b/i.test(effectiveText) || text.startsWith("/agy");
 
@@ -3390,7 +3511,7 @@
           content: text,
           createdAt: nowMs,
           senderId: userProfile.id,
-          senderName: userProfile.name || undefined,
+          senderName: taggedSenderName || (userProfile.groupMode ? `Client#${userProfile.tag}` : undefined),
           senderColor: userProfile.color,
           attachments: displayMeta.length ? displayMeta : undefined,
         });
@@ -3832,6 +3953,31 @@
           : (state.localEndpoint || state.endpoint || "");
       }
 
+      function updateModeButtonsUi(isRemote, hasRemote, isRunning) {
+        const localBtn = document.getElementById("useLocalBtn");
+        const remoteBtn = document.getElementById("useRemoteBtn");
+        const hostBtn = document.getElementById("toggleNodeBtn");
+        if (localBtn) {
+          localBtn.classList.toggle("is-enabled", !isRemote);
+          localBtn.classList.toggle("is-disabled", isRemote);
+          localBtn.setAttribute("aria-pressed", String(!isRemote));
+          localBtn.innerHTML = `<span class="btn-toggle-dot"></span><span>Use Local</span><span class="btn-toggle-state">${!isRemote ? "Enabled" : "Off"}</span>`;
+        }
+        if (remoteBtn) {
+          remoteBtn.classList.toggle("is-enabled", isRemote);
+          remoteBtn.classList.toggle("is-disabled", !isRemote);
+          remoteBtn.setAttribute("aria-pressed", String(isRemote));
+          const rState = isRemote ? "Enabled" : (hasRemote ? "Off" : "Not Paired");
+          remoteBtn.innerHTML = `<span class="btn-toggle-dot"></span><span>Use Remote</span><span class="btn-toggle-state">${rState}</span>`;
+        }
+        if (hostBtn) {
+          hostBtn.classList.toggle("is-enabled", isRunning);
+          hostBtn.classList.toggle("is-disabled", !isRunning);
+          hostBtn.setAttribute("aria-pressed", String(isRunning));
+          hostBtn.innerHTML = `<span class="btn-toggle-dot"></span><span>Host Node</span><span class="btn-toggle-state">${isRunning ? "Enabled" : "Disabled"}</span>`;
+        }
+      }
+
       window.applyNativeState = function (state) {
         const prevTarget = targetMode + "|" + remoteEndpoint;
         lastNativeState = state;
@@ -3851,8 +3997,7 @@
         document.getElementById("targetSummary").textContent = isRemote
           ? `Active chat target: Remote (${remoteEndpoint})`
           : "Active chat target: This Device (Local Node)";
-        document.getElementById("useLocalBtn").classList.toggle("btn-primary", !isRemote);
-        document.getElementById("useRemoteBtn").classList.toggle("btn-primary", isRemote);
+        updateModeButtonsUi(isRemote, Boolean(remoteEndpoint), Boolean(state.running));
 
         updateTopAndHealthUi();
         const shareEp = renderShareCard();
@@ -3862,7 +4007,6 @@
           fetchShortPair(false);
         }
 
-        document.getElementById("toggleNodeBtn").textContent = state.running ? "Stop Node" : "Start Node";
         document.getElementById("skipPermsCheck").checked = !!state.skipPermissions;
         const storBtn = document.getElementById("storagePermBtn");
         if (storBtn) {
@@ -4154,7 +4298,12 @@
         }
       }, true);
 
-      document.getElementById("toggleNodeBtn").onclick = () => window.AndroidNode?.toggleNode();
+      document.getElementById("toggleNodeBtn").onclick = () => {
+        const nextRunning = !Boolean(lastNativeState?.running);
+        const isRemote = targetMode === "remote" && !!remoteEndpoint;
+        updateModeButtonsUi(isRemote, Boolean(remoteEndpoint), nextRunning);
+        window.AndroidNode?.toggleNode();
+      };
       document.getElementById("signInBtn").onclick = () => {
         openSettingsCategory("console", "AGY Console");
         window.AndroidNode?.startSignIn();
@@ -4164,8 +4313,25 @@
       document.getElementById("storagePermBtn").onclick = () => window.AndroidNode?.requestStorageAccess();
       document.getElementById("scanQrBtn").onclick = () => window.AndroidNode?.scanNodeQr();
       document.getElementById("uploadQrBtn").onclick = () => window.AndroidNode?.uploadNodeQr();
-      document.getElementById("useLocalBtn").onclick = () => window.AndroidNode?.setTargetMode("local");
-      document.getElementById("useRemoteBtn").onclick = () => window.AndroidNode?.setTargetMode("remote");
+      document.getElementById("useLocalBtn").onclick = () => {
+        targetMode = "local";
+        updateModeButtonsUi(false, Boolean(remoteEndpoint), Boolean(lastNativeState?.running));
+        window.AndroidNode?.setTargetMode("local");
+      };
+      document.getElementById("useRemoteBtn").onclick = () => {
+        if (!remoteEndpoint) {
+          const hl = document.getElementById("remoteHealthLine");
+          if (hl) {
+            hl.style.display = "block";
+            hl.textContent = "Pair a remote node below first to enable Remote mode.";
+          }
+          updateModeButtonsUi(false, false, Boolean(lastNativeState?.running));
+          return;
+        }
+        targetMode = "remote";
+        updateModeButtonsUi(true, true, Boolean(lastNativeState?.running));
+        window.AndroidNode?.setTargetMode("remote");
+      };
       document.getElementById("pairPasteBtn").onclick = () => {
         const inp = document.getElementById("pairPasteInput");
         if (inp.value.trim()) {
@@ -4352,10 +4518,17 @@
         saveUserProfile(true);
         renderChat();
       });
+      document.getElementById("profileNameInput").oninput = () => {
+        const prevEl = document.getElementById("profilePreviewName");
+        if (prevEl) {
+          const tagged = formatTaggedName(document.getElementById("profileNameInput").value, userProfile.tag);
+          prevEl.textContent = tagged || `Client#${userProfile.tag}`;
+        }
+      };
       document.getElementById("saveProfileBtn").onclick = () => {
-        userProfile.name = (document.getElementById("profileNameInput").value || "").trim().slice(0, 32);
+        userProfile.name = cleanBaseName(document.getElementById("profileNameInput").value);
         saveUserProfile(true);
-        loadNodeUsers();
+        setTimeout(loadNodeUsers, 300);
         renderChat();
       };
       document.getElementById("groupModeCheck").onchange = (e) => {

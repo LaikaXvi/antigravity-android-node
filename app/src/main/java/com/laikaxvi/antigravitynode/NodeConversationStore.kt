@@ -16,7 +16,8 @@ class NodeConversationStore(baseDir: File) {
     data class SenderInfo(
         val id: String,
         val name: String,
-        val color: String
+        val color: String,
+        val tag: String
     )
 
     private data class LiveTurn(
@@ -31,10 +32,28 @@ class NodeConversationStore(baseDir: File) {
 
     private val file = File(baseDir, "agy_conversations.json")
     private val usersFile = File(baseDir, "agy_users.json")
+    private val nodeIdFile = File(baseDir, "agy_node_id.txt")
     private val lock = Any()
     private val maxConversations = 40
     private val maxMessagesPerConv = 80
     private var liveTurn: LiveTurn? = null
+
+    val nodeId: String = loadOrCreateNodeId()
+    val nodeTag: String = tagForId(nodeId)
+
+    private fun loadOrCreateNodeId(): String {
+        try {
+            if (nodeIdFile.exists()) {
+                val existing = nodeIdFile.readText(Charsets.UTF_8).trim()
+                if (existing.isNotBlank()) return existing
+            }
+            val created = "node_" + UUID.randomUUID().toString().replace("-", "").take(10)
+            nodeIdFile.writeText(created, Charsets.UTF_8)
+            return created
+        } catch (_: Exception) {
+            return "node_" + UUID.randomUUID().toString().replace("-", "").take(10)
+        }
+    }
 
     private val palette = listOf(
         "#8ab4f8", "#f472b6", "#34d399", "#fbbf24", "#c084fc",
@@ -46,17 +65,31 @@ class NodeConversationStore(baseDir: File) {
         return palette[idx]
     }
 
+    fun tagForId(seed: String): String {
+        val h = abs(seed.hashCode()) % 10000
+        return h.toString().padStart(4, '0')
+    }
+
+    fun formatTaggedName(rawName: String, tag: String): String {
+        val clean = rawName.trim().replace(Regex("#\\d{4}$"), "").trim().take(27)
+        val base = clean.ifBlank { "Client" }
+        return "$base#$tag"
+    }
+
     fun parseSender(obj: JSONObject?): SenderInfo? {
         if (obj == null) return null
-        val name = obj.optString("name").trim().take(32)
+        val rawName = obj.optString("name").trim().take(36)
         val id = obj.optString("id").trim().take(48).ifBlank {
-            if (name.isNotBlank()) "u_${abs(name.lowercase().hashCode()).toString(36)}" else ""
+            if (rawName.isNotBlank()) "cli_${abs(rawName.lowercase().hashCode()).toString(36)}" else ""
         }
-        if (id.isBlank() && name.isBlank()) return null
-        val finalName = name.ifBlank { "User" }
+        if (id.isBlank() && rawName.isBlank()) return null
+        val finalId = id.ifBlank { "cli_" + UUID.randomUUID().toString().replace("-", "").take(8) }
+        val rawTag = obj.optString("tag").trim()
+        val tag = if (Regex("^\\d{4}$").matches(rawTag)) rawTag else tagForId(finalId)
+        val finalName = formatTaggedName(rawName, tag)
         val rawColor = obj.optString("color").trim()
-        val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(rawColor)) rawColor else colorForUser(id.ifBlank { finalName })
-        return SenderInfo(id = id.ifBlank { "u_anon" }, name = finalName, color = color)
+        val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(rawColor)) rawColor else colorForUser(finalId)
+        return SenderInfo(id = finalId, name = finalName, color = color, tag = tag)
     }
 
     private fun loadUsersLocked(): MutableList<JSONObject> {
@@ -90,6 +123,7 @@ class NodeConversationStore(baseDir: File) {
             val existing = list.firstOrNull { it.optString("id") == sender.id }
             val obj = if (existing != null) {
                 existing.put("name", sender.name)
+                existing.put("tag", sender.tag)
                 existing.put("color", sender.color)
                 existing.put("lastSeen", now)
                 existing
@@ -97,6 +131,7 @@ class NodeConversationStore(baseDir: File) {
                 JSONObject().apply {
                     put("id", sender.id)
                     put("name", sender.name)
+                    put("tag", sender.tag)
                     put("color", sender.color)
                     put("joinedAt", now)
                     put("lastSeen", now)
