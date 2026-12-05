@@ -139,7 +139,7 @@ class LocalGgufManager(
 
     fun ensureModelLoaded(
         modelSpec: String,
-        ctxSize: Int = 4096,
+        ctxSize: Int = 2048,
         threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 4)),
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
@@ -169,11 +169,9 @@ class LocalGgufManager(
                     "--ctx-size", ctxSize.coerceIn(1024, 16384).toString(),
                     "--threads", t,
                     "--threads-batch", t,
-                    "--batch-size", "256",
-                    "--ubatch-size", "128",
-                    "--flash-attn", "on",
-                    "--cache-type-k", "q8_0",
-                    "--cache-type-v", "q8_0",
+                    "--batch-size", "512",
+                    "--ubatch-size", "256",
+                    "--parallel", "1",
                     "--jinja"
                 )
                 val pb = ProcessBuilder(cmd)

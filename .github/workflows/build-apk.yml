@@ -89,7 +89,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/jniLibs/arm64-v8a/libllama_server.so
-          key: llama-server-arm64-v82-dotprod-v1
+          key: llama-server-arm64-v82-kleidiai-v2
 
       - name: Build native Android Bionic ARM64 llama-server (Local GGUF engine)
         if: steps.llama-cache.outputs.cache-hit != 'true'
@@ -109,6 +109,7 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DGGML_OPENMP=OFF \
             -DGGML_NATIVE=OFF \
+            -DGGML_CPU_KLEIDIAI=ON \
             -DGGML_LLAMAFILE=OFF \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \

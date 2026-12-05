@@ -562,6 +562,7 @@ class LocalGgufAgent(
                     }
                     put("temperature", 0.4)
                     put("max_tokens", 1024)
+                    put("cache_prompt", true)
                     put("stream", true)
                 }
             }

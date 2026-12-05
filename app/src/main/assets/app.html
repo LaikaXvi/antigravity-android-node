@@ -4288,6 +4288,20 @@
               const reader = res.body.getReader();
               const dec = new TextDecoder();
               let buf = "";
+              let streamRenderTimer = null;
+              const scheduleStreamRender = (immediate = false) => {
+                if (immediate) {
+                  if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
+                  renderChat();
+                  return;
+                }
+                if (!streamRenderTimer) {
+                  streamRenderTimer = setTimeout(() => {
+                    streamRenderTimer = null;
+                    renderChat();
+                  }, 75);
+                }
+              };
               while (true) {
                 const { value, done } = await reader.read();
                 if (done) break;
@@ -4300,8 +4314,10 @@
                   if (!raw || raw === "[DONE]") continue;
                   try {
                     const ev = JSON.parse(raw);
-                    if (ev.status) aMsg.status = ev.status;
+                    let urgent = false;
+                    if (ev.status) { aMsg.status = ev.status; urgent = true; }
                     if (ev.tool) {
+                      urgent = true;
                       const tNow = Date.now();
                       const idx = aMsg.tools.findIndex((t) => t.name === ev.tool.name && t.status === "running");
                       if (idx !== -1 && ev.tool.status !== "running") {
@@ -4316,15 +4332,16 @@
                       }
                     }
                     if (ev.delta) {
-                      if (!started) { aMsg.content = ""; started = true; }
+                      if (!started) { aMsg.content = ""; started = true; urgent = true; }
                       aMsg.content += ev.delta;
                     }
-                    if (ev.reply) finalReply = ev.reply;
+                    if (ev.reply) { finalReply = ev.reply; urgent = true; }
                     if (ev.conversationId) activeConversationId = ev.conversationId;
-                    renderChat();
+                    scheduleStreamRender(urgent);
                   } catch {}
                 }
               }
+              if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
               break;
             } catch (attemptErr) {
               if (attemptErr.name === "AbortError") throw attemptErr;
