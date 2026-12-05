@@ -165,7 +165,7 @@ class LocalGgufManager(
 
                 try {
                     val t = threads.coerceIn(1, 6).toString()
-                    val cmd = listOf(
+                    val cmd = mutableListOf(
                         binaryFile.absolutePath,
                         "--model", targetPath,
                         "--host", "127.0.0.1",
@@ -179,12 +179,19 @@ class LocalGgufManager(
                         "--parallel", "1",
                         "--jinja"
                     )
+                    if (ngl == 0) {
+                        cmd.add("--device")
+                        cmd.add("none")
+                    }
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workspaceDir)
                     pb.redirectErrorStream(true)
                     val env = pb.environment()
                     val nativeDir = context.applicationInfo.nativeLibraryDir
                     env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
+                    if (ngl == 0) {
+                        env["GGML_VK_VISIBLE_DEVICES"] = ""
+                    }
                     val proc = pb.start()
                     serverProcess = proc
                     loadedModelPath = targetPath

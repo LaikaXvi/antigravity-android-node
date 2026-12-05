@@ -89,7 +89,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/jniLibs/arm64-v8a/libllama_server.so
-          key: llama-server-arm64-v82-kleidiai-vulkan-v3
+          key: llama-server-arm64-v82-kleidiai-vk13-v4
 
       - name: Build native Android Bionic ARM64 llama-server (Local GGUF + Vulkan GPU + KleidiAI)
         if: steps.llama-cache.outputs.cache-hit != 'true'
@@ -103,14 +103,14 @@ jobs:
           echo "Using NDK glslc: $GLSLC_BIN"
           ls -lh "$GLSLC_BIN"
 
-          # Install SPIR-V headers + Khronos Vulkan-Headers (provides matching vulkan.h & C++ vulkan.hpp)
+          # Install SPIR-V headers + Khronos Vulkan-Headers v1.3.296 (matches Android Vulkan 1.3 loader)
           sudo apt-get update -qq
           sudo apt-get install -y -qq spirv-headers
           SPIRV_CFG=$(find /usr -name "SPIRV-HeadersConfig.cmake" 2>/dev/null | head -n 1)
           SPIRV_DIR=$(dirname "$SPIRV_CFG")
           echo "Using SPIRV-Headers_DIR: $SPIRV_DIR"
 
-          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vk-headers
+          git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vk-headers
           cp -r /usr/include/spirv /tmp/vk-headers/include/spirv
           ls -lh /tmp/vk-headers/include/vulkan/vulkan.hpp /tmp/vk-headers/include/spirv/unified1/spirv.hpp
 
