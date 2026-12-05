@@ -1573,18 +1573,13 @@
           </div>
         </div>
 
-        <div class="auth-gate-nodebar">
-          <span id="gateNodeStatus">Checking node status…</span>
-          <button type="button" class="btn btn-primary" id="gateStartNodeBtn" style="flex:0 0 auto;padding:5px 10px;font-size:11.5px;display:none">Start Local Node</button>
-        </div>
-
         <div class="field">
-          <label for="gateUserInput">Username</label>
-          <input id="gateUserInput" type="text" maxlength="27" placeholder="Enter a username" autocomplete="username" />
+          <label for="gateUserInput">Email</label>
+          <input id="gateUserInput" type="email" maxlength="120" placeholder="you@example.com" autocomplete="email" />
         </div>
         <div class="field">
           <label for="gatePassInput">Password</label>
-          <input id="gatePassInput" type="password" placeholder="At least 4 characters" autocomplete="current-password" />
+          <input id="gatePassInput" type="password" placeholder="At least 6 characters" autocomplete="current-password" />
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-primary" id="gateLoginBtn">Sign In</button>
@@ -1592,23 +1587,8 @@
         </div>
         <div class="auth-status-msg" id="gateStatusMsg"></div>
         <p style="font-size:11px;color:var(--muted)">
-          Your UserID, 4-digit tag, color, and settings sync across sessions. The first account on a node receives the <b>Developer</b> role.
+          Your UserID, 4-digit tag, color, and settings sync across all your devices automatically.
         </p>
-
-        <details class="auth-gate-details">
-          <summary>Connect to a Remote Node (Pair / QR)</summary>
-          <div style="display:flex;flex-direction:column;gap:8px">
-            <div class="btn-row">
-              <button type="button" class="btn" id="gateScanQrBtn">Scan QR</button>
-              <button type="button" class="btn" id="gateUploadQrBtn">Upload QR</button>
-            </div>
-            <div class="field">
-              <label for="gatePairInput">6-char code, short link, or agpair://</label>
-              <input id="gatePairInput" type="text" placeholder="e.g. k7m4p9 or agpair://…" />
-            </div>
-            <button type="button" class="btn" id="gatePairBtn">Connect to Remote Node</button>
-          </div>
-        </details>
       </div>
     </div>
     <header class="topbar">
@@ -1810,19 +1790,19 @@
           </div>
           <div id="authSignedOutBox" style="display:flex;flex-direction:column;gap:8px">
             <div class="field">
-              <label for="authUserInput">Account Username</label>
-              <input id="authUserInput" type="text" maxlength="27" placeholder="Enter a username" autocomplete="username" />
+              <label for="authUserInput">Email</label>
+              <input id="authUserInput" type="email" maxlength="120" placeholder="you@example.com" autocomplete="email" />
             </div>
             <div class="field">
               <label for="authPassInput">Password</label>
-              <input id="authPassInput" type="password" placeholder="At least 4 characters" autocomplete="current-password" />
+              <input id="authPassInput" type="password" placeholder="At least 6 characters" autocomplete="current-password" />
             </div>
             <div class="btn-row">
               <button class="btn btn-primary" id="authLoginBtn">Sign In</button>
               <button class="btn" id="authRegisterBtn">Create Account</button>
             </div>
             <p style="font-size:11px;color:var(--muted)">
-              Sign in to sync your UserID, 4-digit tag, color, and settings across devices. The first account created on a node receives the <b>Developer</b> role.
+              Sign in with Firebase to sync your UserID, 4-digit tag, color, and settings across all devices.
             </p>
           </div>
           <div id="authSignedInBox" style="display:none;flex-direction:column;gap:8px">
@@ -2135,8 +2115,13 @@
       const MODEL_KEY = "agNodeModel_v1";
       const MODEL_LABEL_KEY = "agNodeModelLabel_v1";
       const USER_PROFILE_KEY = "agNodeUserProfile_v1";
-      const AUTH_SESSION_KEY = "agNodeAuthSession_v1";
-      let authSession = { sessionToken: "", account: null };
+      const AUTH_SESSION_KEY = "agNodeAuthSession_v2";
+      const FB_PROJECT_ID = "bm-01-bde63";
+      const FB_API_KEY = "AIzaSyAH88jLmfYbD57DxpRr2y24NmsdHz8mZsI";
+      const FB_AUTH_BASE = "https://identitytoolkit.googleapis.com/v1";
+      const FB_TOKEN_URL = `https://securetoken.googleapis.com/v1/token?key=${FB_API_KEY}`;
+      const FB_FS_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT_ID}/databases/(default)/documents`;
+      let authSession = { sessionToken: "", refreshToken: "", expiresAt: 0, account: null };
 
       // Automatically attach X-AG-Session to all node API requests
       const _origFetch = window.fetch.bind(window);
@@ -2343,7 +2328,12 @@
         try {
           const saved = JSON.parse(localStorage.getItem(AUTH_SESSION_KEY) || "null");
           if (saved && typeof saved === "object") {
-            authSession = { sessionToken: saved.sessionToken || "", account: saved.account || null };
+            authSession = {
+              sessionToken: saved.sessionToken || "",
+              refreshToken: saved.refreshToken || "",
+              expiresAt: Number(saved.expiresAt || 0),
+              account: saved.account || null,
+            };
           }
         } catch {}
         renderAuthUi();
@@ -2402,97 +2392,259 @@
         }
       }
 
-      async function verifyAuthSession() {
-        const base = activeBaseUrl();
-        if (!base || !authSession?.sessionToken) return;
+      function fbFieldStr(fields, key, fallback = "") {
+        return fields && fields[key] && typeof fields[key].stringValue === "string" ? fields[key].stringValue : fallback;
+      }
+
+      function fbFieldGroups(fields) {
+        const vals = fields?.groups?.arrayValue?.values;
+        if (!Array.isArray(vals)) return ["members"];
+        return vals.map((v) => v?.stringValue).filter(Boolean);
+      }
+
+      function fbPermissionsForRole(role) {
+        const r = String(role || "member").toLowerCase();
+        if (r === "developer" || r === "owner") {
+          return ["chat", "execute_tools", "manage_users", "manage_roles", "host_controls"];
+        }
+        return ["chat"];
+      }
+
+      function fbDocToAccount(doc, fallbackUid = "", fallbackEmail = "") {
+        const fields = doc?.fields || {};
+        const uid = fbFieldStr(fields, "uid", fallbackUid);
+        const tag = fbFieldStr(fields, "tag", tagForSeed(uid));
+        const email = fbFieldStr(fields, "email", fallbackEmail);
+        const username = cleanBaseName(fbFieldStr(fields, "username", email.split("@")[0] || "Client")) || "Client";
+        const displayName = fbFieldStr(fields, "displayName", `${username}#${tag}`);
+        const color = fbFieldStr(fields, "color", colorForSeed(uid));
+        const role = fbFieldStr(fields, "role", "member").toLowerCase();
+        const groups = fbFieldGroups(fields);
+        let settings = {};
         try {
-          const res = await fetch(`${base}/auth/me`, { headers: authHeaders() });
-          if (res.status === 401) {
-            authSession = { sessionToken: "", account: null };
-            saveAuthSession();
-            renderAuthUi();
-            return;
+          const raw = fbFieldStr(fields, "settingsJson", "{}");
+          settings = JSON.parse(raw) || {};
+        } catch {}
+        return {
+          id: uid,
+          tag,
+          username,
+          displayName,
+          email,
+          color,
+          role,
+          groups,
+          permissions: fbPermissionsForRole(role),
+          settings,
+        };
+      }
+
+      async function fbRefreshIdToken() {
+        if (!authSession?.refreshToken) return false;
+        try {
+          const res = await _origFetch(FB_TOKEN_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(authSession.refreshToken)}`,
+          });
+          if (!res.ok) return false;
+          const d = await res.json();
+          if (!d?.id_token) return false;
+          authSession.sessionToken = d.id_token;
+          authSession.refreshToken = d.refresh_token || authSession.refreshToken;
+          authSession.expiresAt = Date.now() + (Number(d.expires_in || 3600) * 1000);
+          saveAuthSession();
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      async function fbEnsureFreshToken() {
+        if (!authSession?.sessionToken) return false;
+        if (authSession.expiresAt && Date.now() > authSession.expiresAt - 180_000) {
+          return await fbRefreshIdToken();
+        }
+        return true;
+      }
+
+      async function fbLoadOrCreateUserDoc(uid, email, idToken, isSignUp = false) {
+        const docUrl = `${FB_FS_BASE}/users/${encodeURIComponent(uid)}`;
+        const headers = { Authorization: `Bearer ${idToken}` };
+        try {
+          const getRes = await _origFetch(docUrl, { method: "GET", headers });
+          if (getRes.ok) {
+            return fbDocToAccount(await getRes.json(), uid, email);
           }
-          if (!res.ok) return;
-          const data = await res.json();
-          if (data?.ok && data.account) {
-            authSession.account = data.account;
+          if (getRes.status === 404 || isSignUp) {
+            const tag = tagForSeed(uid);
+            const username = cleanBaseName(userProfile.name || email.split("@")[0] || "Client") || "Client";
+            const color = userProfile.color || colorForSeed(uid);
+            const settingsObj = { groupMode: Boolean(userProfile.groupMode), mentionOnly: Boolean(userProfile.mentionOnly), theme: themeCfg };
+            const body = {
+              fields: {
+                uid: { stringValue: uid },
+                tag: { stringValue: tag },
+                username: { stringValue: username },
+                displayName: { stringValue: `${username}#${tag}` },
+                email: { stringValue: email || "" },
+                color: { stringValue: color },
+                role: { stringValue: "member" },
+                groups: { arrayValue: { values: [{ stringValue: "members" }] } },
+                settingsJson: { stringValue: JSON.stringify(settingsObj) },
+                updatedAt: { integerValue: String(Date.now()) },
+              },
+            };
+            const putRes = await _origFetch(docUrl, {
+              method: "PATCH",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            });
+            if (putRes.ok) {
+              return fbDocToAccount(await putRes.json(), uid, email);
+            }
+          }
+        } catch {}
+        // Graceful fallback if Firestore isn't enabled yet
+        const tag = tagForSeed(uid);
+        const username = cleanBaseName(userProfile.name || email.split("@")[0] || "Client") || "Client";
+        return {
+          id: uid,
+          tag,
+          username,
+          displayName: `${username}#${tag}`,
+          email,
+          color: userProfile.color || colorForSeed(uid),
+          role: "member",
+          groups: ["members"],
+          permissions: fbPermissionsForRole("member"),
+          settings: {},
+        };
+      }
+
+      async function verifyAuthSession() {
+        if (!authSession?.sessionToken) return;
+        const ok = await fbEnsureFreshToken();
+        if (!ok) {
+          authSession = { sessionToken: "", refreshToken: "", expiresAt: 0, account: null };
+          saveAuthSession();
+          renderAuthUi();
+          return;
+        }
+        try {
+          const res = await _origFetch(`${FB_AUTH_BASE}/accounts:lookup?key=${FB_API_KEY}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ idToken: authSession.sessionToken }),
+          });
+          if (!res.ok) {
+            const refreshed = await fbRefreshIdToken();
+            if (!refreshed) {
+              authSession = { sessionToken: "", refreshToken: "", expiresAt: 0, account: null };
+              saveAuthSession();
+              renderAuthUi();
+              return;
+            }
+          }
+          const uid = authSession.account?.id;
+          const email = authSession.account?.email || "";
+          if (uid) {
+            const acc = await fbLoadOrCreateUserDoc(uid, email, authSession.sessionToken, false);
+            authSession.account = acc;
             saveAuthSession();
-            applyAccountToLocal(data.account);
+            applyAccountToLocal(acc);
             renderAuthUi();
           }
         } catch {}
       }
 
       async function doAuth(mode, fromGate = false) {
-        const base = activeBaseUrl();
-        if (!base) { setAuthStatus("Connect to a running node first.", "err"); return; }
         const uEl = document.getElementById(fromGate ? "gateUserInput" : "authUserInput");
         const pEl = document.getElementById(fromGate ? "gatePassInput" : "authPassInput");
-        const username = cleanBaseName(uEl?.value || "");
+        const email = (uEl?.value || "").trim();
         const password = pEl?.value || "";
-        if (!username || !password) { setAuthStatus("Enter username and password.", "err"); return; }
-        setAuthStatus(mode === "register" ? "Creating account…" : "Signing in…");
+        if (!email || !email.includes("@")) { setAuthStatus("Enter a valid email address.", "err"); return; }
+        if (password.length < 6) { setAuthStatus("Password must be at least 6 characters.", "err"); return; }
+        setAuthStatus(mode === "register" ? "Creating Firebase account…" : "Signing in…");
         try {
-          const bodyObj = mode === "register"
-            ? {
-                username,
-                password,
-                color: userProfile.color,
-                clientId: userProfile.id,
-                tag: userProfile.tag,
-                settings: { groupMode: userProfile.groupMode, mentionOnly: userProfile.mentionOnly, theme: themeCfg },
-              }
-            : { username, password };
-          const res = await fetch(`${base}/auth/${mode}`, {
+          const endpoint = mode === "register"
+            ? `${FB_AUTH_BASE}/accounts:signUp?key=${FB_API_KEY}`
+            : `${FB_AUTH_BASE}/accounts:signInWithPassword?key=${FB_API_KEY}`;
+          const res = await _origFetch(endpoint, {
             method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify(bodyObj),
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email, password, returnSecureToken: true }),
           });
           const data = await res.json();
-          if (!res.ok || !data?.ok) {
-            setAuthStatus(data?.error || `HTTP ${res.status}`, "err");
+          if (!res.ok || !data?.idToken) {
+            const code = data?.error?.message || `HTTP ${res.status}`;
+            setAuthStatus(code.replace(/_/g, " "), "err");
             return;
           }
-          authSession = { sessionToken: data.sessionToken, account: data.account };
+          const uid = data.localId;
+          const idToken = data.idToken;
+          const acc = await fbLoadOrCreateUserDoc(uid, data.email || email, idToken, mode === "register");
+          authSession = {
+            sessionToken: idToken,
+            refreshToken: data.refreshToken || "",
+            expiresAt: Date.now() + (Number(data.expiresIn || 3600) * 1000),
+            account: acc,
+          };
           saveAuthSession();
           if (pEl) pEl.value = "";
-          applyAccountToLocal(data.account);
+          applyAccountToLocal(acc);
           renderAuthUi();
+          syncProfileToNode();
           loadModels();
           syncNodeConversations();
           loadNodeUsers();
-          setAuthStatus(mode === "register" ? `Account created (${data.account.role.toUpperCase()})` : "Signed in & settings synced", "ok");
+          setAuthStatus(mode === "register" ? `Account created (${acc.displayName})` : "Signed in & settings synced", "ok");
         } catch (e) {
           setAuthStatus(`Error: ${e.message || e}`, "err");
         }
       }
 
       async function pushSettingsToAccount(showStatus = false) {
-        const base = activeBaseUrl();
-        if (!base || !authSession?.sessionToken) return;
+        if (!authSession?.sessionToken || !authSession?.account?.id) return;
+        await fbEnsureFreshToken();
+        const uid = authSession.account.id;
+        const tag = userProfile.tag || tagForSeed(uid);
+        const username = cleanBaseName(userProfile.name || authSession.account.username || "Client") || "Client";
+        const displayName = `${username}#${tag}`;
+        const settingsObj = {
+          groupMode: Boolean(userProfile.groupMode),
+          mentionOnly: Boolean(userProfile.mentionOnly),
+          theme: themeCfg,
+        };
+        const mask = ["username", "displayName", "tag", "color", "settingsJson", "updatedAt"]
+          .map((f) => `updateMask.fieldPaths=${encodeURIComponent(f)}`)
+          .join("&");
         try {
-          const res = await fetch(`${base}/auth/settings`, {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
+          const res = await _origFetch(`${FB_FS_BASE}/users/${encodeURIComponent(uid)}?${mask}`, {
+            method: "PATCH",
+            headers: {
+              Authorization: `Bearer ${authSession.sessionToken}`,
+              "Content-Type": "application/json",
+            },
             body: JSON.stringify({
-              color: userProfile.color,
-              username: userProfile.name,
-              settings: {
-                groupMode: Boolean(userProfile.groupMode),
-                mentionOnly: Boolean(userProfile.mentionOnly),
-                theme: themeCfg,
+              fields: {
+                username: { stringValue: username },
+                displayName: { stringValue: displayName },
+                tag: { stringValue: tag },
+                color: { stringValue: userProfile.color || colorForSeed(uid) },
+                settingsJson: { stringValue: JSON.stringify(settingsObj) },
+                updatedAt: { integerValue: String(Date.now()) },
               },
             }),
           });
-          const data = await res.json();
-          if (res.ok && data?.ok && data.account) {
-            authSession.account = data.account;
+          if (res.ok) {
+            const acc = fbDocToAccount(await res.json(), uid, authSession.account.email);
+            authSession.account = acc;
             saveAuthSession();
             renderAuthUi();
-            if (showStatus) setAuthStatus("Settings synced to account.", "ok");
+            if (showStatus) setAuthStatus("Settings synced to Firebase.", "ok");
           } else if (showStatus) {
-            setAuthStatus(data?.error || "Sync failed", "err");
+            setAuthStatus(`Sync failed (HTTP ${res.status})`, "err");
           }
         } catch (e) {
           if (showStatus) setAuthStatus(`Sync failed: ${e.message || e}`, "err");
@@ -2500,13 +2652,7 @@
       }
 
       async function logoutAccount() {
-        const base = activeBaseUrl();
-        if (base && authSession?.sessionToken) {
-          try {
-            await fetch(`${base}/auth/logout`, { method: "POST", headers: authHeaders() });
-          } catch {}
-        }
-        authSession = { sessionToken: "", account: null };
+        authSession = { sessionToken: "", refreshToken: "", expiresAt: 0, account: null };
         saveAuthSession();
         renderAuthUi();
         setAuthStatus("Signed out.");
@@ -2514,18 +2660,21 @@
 
       async function loadNodeAccounts() {
         const listEl = document.getElementById("accountRolesList");
-        const base = activeBaseUrl();
-        if (!listEl || !base) return;
+        if (!listEl || !authSession?.sessionToken) return;
+        await fbEnsureFreshToken();
         try {
-          const res = await fetch(`${base}/auth/accounts`, { headers: authHeaders() });
+          const res = await _origFetch(`${FB_FS_BASE}/users?pageSize=100`, {
+            headers: { Authorization: `Bearer ${authSession.sessionToken}` },
+          });
           if (!res.ok) return;
           const data = await res.json();
-          const accounts = Array.isArray(data.accounts) ? data.accounts : [];
-          if (!accounts.length) {
+          const docs = Array.isArray(data.documents) ? data.documents : [];
+          if (!docs.length) {
             listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">No accounts yet.</div>`;
             return;
           }
-          listEl.innerHTML = accounts.map((a) => {
+          listEl.innerHTML = docs.map((doc) => {
+            const a = fbDocToAccount(doc);
             const r = String(a.role || "member").toLowerCase();
             return `<div class="user-roster-row">
               <div class="user-roster-left">
@@ -2546,21 +2695,32 @@
       }
 
       async function setAccountRole(accountId, role) {
-        const base = activeBaseUrl();
-        if (!base || !accountId) return;
+        if (!authSession?.sessionToken || !accountId) return;
+        await fbEnsureFreshToken();
+        const grp = role === "developer" ? "developers" : `${role}s`;
+        const mask = "updateMask.fieldPaths=role&updateMask.fieldPaths=groups&updateMask.fieldPaths=updatedAt";
         try {
-          const res = await fetch(`${base}/auth/role`, {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ accountId, role }),
+          const res = await _origFetch(`${FB_FS_BASE}/users/${encodeURIComponent(accountId)}?${mask}`, {
+            method: "PATCH",
+            headers: {
+              Authorization: `Bearer ${authSession.sessionToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              fields: {
+                role: { stringValue: role },
+                groups: { arrayValue: { values: [{ stringValue: grp }] } },
+                updatedAt: { integerValue: String(Date.now()) },
+              },
+            }),
           });
-          const data = await res.json();
-          if (!res.ok || !data?.ok) {
-            setAuthStatus(data?.error || `HTTP ${res.status}`, "err");
+          if (!res.ok) {
+            setAuthStatus(`Role update denied (HTTP ${res.status})`, "err");
           } else {
-            setAuthStatus(`Updated ${data.account?.displayName || accountId} → ${role.toUpperCase()}`, "ok");
+            const acc = fbDocToAccount(await res.json(), accountId);
+            setAuthStatus(`Updated ${acc.displayName} → ${role.toUpperCase()}`, "ok");
             if (authSession?.account?.id === accountId) {
-              authSession.account = data.account;
+              authSession.account = acc;
               saveAuthSession();
               renderAuthUi();
             }
@@ -5034,16 +5194,6 @@
       document.getElementById("gatePassInput").addEventListener("keydown", (e) => {
         if (e.key === "Enter") { e.preventDefault(); doAuth("login", true); }
       });
-      document.getElementById("gateStartNodeBtn").onclick = () => window.AndroidNode?.toggleNode();
-      document.getElementById("gateScanQrBtn").onclick = () => window.AndroidNode?.scanNodeQr();
-      document.getElementById("gateUploadQrBtn").onclick = () => window.AndroidNode?.uploadNodeQr();
-      document.getElementById("gatePairBtn").onclick = () => {
-        const inp = document.getElementById("gatePairInput");
-        if (inp && inp.value.trim()) {
-          window.AndroidNode?.pairFromCode(inp.value.trim());
-          inp.value = "";
-        }
-      };
       document.getElementById("authSyncBtn").onclick = () => pushSettingsToAccount(true);
       document.getElementById("authLogoutBtn").onclick = () => logoutAccount();
       document.getElementById("refreshAccountsBtn").onclick = loadNodeAccounts;

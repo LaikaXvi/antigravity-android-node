@@ -3,9 +3,12 @@ package com.laikaxvi.antigravitynode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
@@ -26,6 +29,14 @@ class NodeAccountStore(baseDir: File) {
     private val sessionsFile = File(baseDir, "agy_sessions.json")
     private val lock = Any()
     private val rng = SecureRandom()
+
+    companion object {
+        const val FIREBASE_PROJECT_ID = "bm-01-bde63"
+        const val FIREBASE_WEB_API_KEY = "AIzaSyAH88jLmfYbD57DxpRr2y24NmsdHz8mZsI"
+    }
+
+    private data class CachedFirebaseUser(val accountJson: String, val expiresAt: Long)
+    private val firebaseCache = ConcurrentHashMap<String, CachedFirebaseUser>()
 
     private val validRoles = setOf("owner", "developer", "member", "guest")
     private val palette = listOf(
@@ -232,9 +243,104 @@ class NodeAccountStore(baseDir: File) {
         }
     }
 
+    private fun verifyFirebaseIdToken(idToken: String): JSONObject? {
+        val now = System.currentTimeMillis()
+        val cached = firebaseCache[idToken]
+        if (cached != null && cached.expiresAt > now) {
+            return try { JSONObject(cached.accountJson) } catch (_: Exception) { null }
+        }
+        return try {
+            val lookupUrl = URL("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=$FIREBASE_WEB_API_KEY")
+            val conn = (lookupUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 6000
+                readTimeout = 6000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            conn.outputStream.use { os ->
+                os.write(JSONObject().put("idToken", idToken).toString().toByteArray(Charsets.UTF_8))
+            }
+            if (conn.responseCode !in 200..299) return null
+            val respText = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val users = JSONObject(respText).optJSONArray("users") ?: return null
+            val fbUser = users.optJSONObject(0) ?: return null
+            val uid = fbUser.optString("localId").trim()
+            if (uid.isBlank()) return null
+            val email = fbUser.optString("email").trim()
+            var username = cleanUsername(fbUser.optString("displayName").ifBlank { email.substringBefore("@") })
+            if (username.isBlank()) username = "Client"
+            var tag = tagFor(uid)
+            var color = colorFor(uid)
+            var role = "member"
+            var groups = JSONArray().put("members")
+
+            // Try reading role/profile from Firestore /users/{uid}
+            try {
+                val fsUrl = URL("https://firestore.googleapis.com/v1/projects/$FIREBASE_PROJECT_ID/databases/(default)/documents/users/$uid")
+                val fsConn = (fsUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    setRequestProperty("Authorization", "Bearer $idToken")
+                }
+                if (fsConn.responseCode in 200..299) {
+                    val doc = JSONObject(fsConn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+                    val fields = doc.optJSONObject("fields")
+                    if (fields != null) {
+                        val fsRole = fields.optJSONObject("role")?.optString("stringValue")?.trim()?.lowercase().orEmpty()
+                        if (fsRole in validRoles) role = fsRole
+                        val fsName = fields.optJSONObject("username")?.optString("stringValue")?.trim().orEmpty()
+                        if (fsName.isNotBlank()) username = cleanUsername(fsName)
+                        val fsTag = fields.optJSONObject("tag")?.optString("stringValue")?.trim().orEmpty()
+                        if (Regex("^\\d{4}$").matches(fsTag)) tag = fsTag
+                        val fsColor = fields.optJSONObject("color")?.optString("stringValue")?.trim().orEmpty()
+                        if (Regex("^#[0-9a-fA-F]{6}$").matches(fsColor)) color = fsColor
+                        val fsGroups = fields.optJSONObject("groups")?.optJSONObject("arrayValue")?.optJSONArray("values")
+                        if (fsGroups != null && fsGroups.length() > 0) {
+                            val gArr = JSONArray()
+                            for (i in 0 until fsGroups.length()) {
+                                val g = fsGroups.optJSONObject(i)?.optString("stringValue")?.trim().orEmpty()
+                                if (g.isNotBlank()) gArr.put(g)
+                            }
+                            if (gArr.length() > 0) groups = gArr
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Firestore optional / not yet enabled; default role=member
+            }
+
+            val perms = JSONArray()
+            for (p in permissionsForRole(role)) perms.put(p)
+            val acc = JSONObject().apply {
+                put("id", uid)
+                put("tag", tag)
+                put("username", username)
+                put("displayName", "$username#$tag")
+                put("email", email)
+                put("color", color)
+                put("role", role)
+                put("groups", groups)
+                put("permissions", perms)
+                put("provider", "firebase")
+            }
+            firebaseCache[idToken] = CachedFirebaseUser(acc.toString(), now + 180_000L)
+            if (firebaseCache.size > 64) firebaseCache.clear()
+            acc
+        } catch (e: Exception) {
+            NodeLog.add("[auth] Firebase token lookup failed: ${e.message}")
+            null
+        }
+    }
+
     fun getSessionAccount(sessionToken: String?): JSONObject? {
         val tok = sessionToken?.trim().orEmpty()
         if (tok.isBlank()) return null
+        // Firebase ID tokens are JWTs (three dot-separated base64url segments)
+        if (!tok.startsWith("agsess_") && tok.count { it == '.' } == 2) {
+            return verifyFirebaseIdToken(tok)
+        }
         val now = System.currentTimeMillis()
         synchronized(lock) {
             val sessions = loadSessionsLocked()

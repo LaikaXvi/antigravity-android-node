@@ -326,9 +326,9 @@ class BridgeHttpServer(
 
             val headersSent = AtomicBoolean(false)
             try {
-                // Gate all functional endpoints behind an active user account session once accounts exist
+                // Gate all functional endpoints behind an active Firebase or Node account session
                 val isAuthExempt = path == "/pair-ticket" || path == "/node-info" || path.startsWith("/auth/")
-                if (!isAuthExempt && accountStore.hasAnyAccounts()) {
+                if (!isAuthExempt) {
                     val sessionTok = headers["x-ag-session"] ?: query["session"]
                     if (accountStore.getSessionAccount(sessionTok) == null) {
                         writeJson(
@@ -522,7 +522,7 @@ class BridgeHttpServer(
                     }
                     path.startsWith("/users/") && method == "DELETE" -> {
                         val sessionTok = headers["x-ag-session"]
-                        if (accountStore.hasAnyAccounts() && !accountStore.hasPermission(sessionTok, "manage_users")) {
+                        if (!accountStore.hasPermission(sessionTok, "manage_users")) {
                             writeJson(
                                 out,
                                 403,
