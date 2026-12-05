@@ -1418,6 +1418,7 @@
             <span>Auto-approve tools (unattended self-extension)</span>
           </label>
           <button class="btn" id="batteryOptBtn">Disable Battery Optimization</button>
+          <button class="btn" id="storagePermBtn">Grant All Files Access</button>
         </div>
 
         <div class="card">
@@ -3333,6 +3334,10 @@
 
         document.getElementById("toggleNodeBtn").textContent = state.running ? "Stop Node" : "Start Node";
         document.getElementById("skipPermsCheck").checked = !!state.skipPermissions;
+        const storBtn = document.getElementById("storagePermBtn");
+        if (storBtn) {
+          storBtn.textContent = state.storageGranted ? "All Files Access: Granted ✓" : "Grant All Files Access";
+        }
         document.getElementById("statBat").textContent = `${state.batteryPct}%${state.charging ? " ⚡" : ""}`;
         document.getElementById("statTemp").textContent = `${state.tempC}°C`;
         document.getElementById("statRam").textContent = `${state.ramUsedMb}/${state.ramTotalMb} MB`;
@@ -3614,6 +3619,7 @@
       };
       document.getElementById("skipPermsCheck").onchange = (e) => window.AndroidNode?.setSkipPermissions(e.target.checked);
       document.getElementById("batteryOptBtn").onclick = () => window.AndroidNode?.requestBatteryExempt();
+      document.getElementById("storagePermBtn").onclick = () => window.AndroidNode?.requestStorageAccess();
       document.getElementById("scanQrBtn").onclick = () => window.AndroidNode?.scanNodeQr();
       document.getElementById("uploadQrBtn").onclick = () => window.AndroidNode?.uploadNodeQr();
       document.getElementById("useLocalBtn").onclick = () => window.AndroidNode?.setTargetMode("local");

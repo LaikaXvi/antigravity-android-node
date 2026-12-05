@@ -452,8 +452,20 @@ class MainActivity : AppCompatActivity() {
         tel.put("targetMode", targetMode)
         tel.put("remoteEndpoint", remoteEp)
         tel.put("remoteToken", remoteTok)
+        tel.put("storageGranted", hasAllFilesAccess())
         tel.put("materialYou", readMaterialYouPalette())
         webView.evaluateJavascript("window.applyNativeState(${tel});", null)
+    }
+
+    private fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.os.Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
     }
 
     inner class AndroidNodeBridge {
@@ -469,6 +481,36 @@ class MainActivity : AppCompatActivity() {
                     ctrl.isAppearanceLightStatusBars = isLight
                     ctrl.isAppearanceLightNavigationBars = isLight
                 } catch (_: Exception) {}
+            }
+        }
+
+        @JavascriptInterface
+        fun requestStorageAccess() {
+            runOnUiThread {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        try {
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                            startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }
+                    } else {
+                        ActivityCompat.requestPermissions(
+                            this@MainActivity,
+                            arrayOf(
+                                Manifest.permission.READ_EXTERNAL_STORAGE,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ),
+                            101
+                        )
+                    }
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Storage settings error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
