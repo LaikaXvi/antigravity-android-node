@@ -103,12 +103,15 @@ jobs:
           echo "Using NDK glslc: $GLSLC_BIN"
           ls -lh "$GLSLC_BIN"
 
-          # Install SPIR-V headers required by ggml-vulkan
+          # Install SPIR-V headers + Khronos Vulkan-Headers (provides matching vulkan.h & C++ vulkan.hpp)
           sudo apt-get update -qq
           sudo apt-get install -y -qq spirv-headers
           SPIRV_CFG=$(find /usr -name "SPIRV-HeadersConfig.cmake" 2>/dev/null | head -n 1)
           SPIRV_DIR=$(dirname "$SPIRV_CFG")
           echo "Using SPIRV-Headers_DIR: $SPIRV_DIR"
+
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vk-headers
+          ls -lh /tmp/vk-headers/include/vulkan/vulkan.hpp
 
           # Pre-build host vulkan-shaders-gen so cross-compilation can generate SPIR-V shaders
           cmake -S /tmp/llama-src/ggml/src/ggml-vulkan/vulkan-shaders -B /tmp/vk-shaders-gen -DCMAKE_BUILD_TYPE=Release
@@ -121,13 +124,14 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-28 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod -O3" \
-            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod -O3" \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod -O3 -I/tmp/vk-headers/include" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod -O3 -I/tmp/vk-headers/include" \
             -DBUILD_SHARED_LIBS=OFF \
             -DGGML_OPENMP=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_KLEIDIAI=ON \
             -DGGML_VULKAN=ON \
+            -DVulkan_INCLUDE_DIR=/tmp/vk-headers/include \
             -DSPIRV-Headers_DIR="$SPIRV_DIR" \
             -DVulkan_GLSLC_EXECUTABLE="$GLSLC_BIN" \
             -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=/dev/null \
