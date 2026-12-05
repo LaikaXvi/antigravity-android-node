@@ -408,13 +408,26 @@
         white-space: nowrap;
         color: var(--muted);
       }
-      .work-shimmer {
-        background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 30%, var(--text) 50%, var(--muted) 70%, var(--muted) 100%);
-        background-size: 240% 100%;
+      .work-shimmer,
+      .work-summary-text.work-shimmer,
+      .work-step-label.work-shimmer {
+        display: inline-block;
+        background-image: linear-gradient(
+          110deg,
+          var(--muted) 0%,
+          var(--muted) 35%,
+          var(--text) 50%,
+          var(--muted) 65%,
+          var(--muted) 100%
+        );
+        background-size: 300% 100%;
+        background-repeat: no-repeat;
         -webkit-background-clip: text;
         background-clip: text;
-        color: transparent;
+        color: transparent !important;
+        -webkit-text-fill-color: transparent !important;
         animation: shimmer 1.8s linear infinite;
+        will-change: background-position;
       }
       .work-chev {
         flex: 0 0 auto;
@@ -520,7 +533,10 @@
         font-variant-numeric: tabular-nums;
         user-select: none;
       }
-      @keyframes shimmer { 0% { background-position: 120% 0; } 100% { background-position: -120% 0; } }
+      @keyframes shimmer {
+        0% { background-position: 100% 50%; }
+        100% { background-position: 0% 50%; }
+      }
 
       /* Composer */
       .composer-wrap { flex: 0 0 auto; padding: 8px 12px 12px; background: var(--bg); }
@@ -2560,8 +2576,10 @@
               ? `<span class="work-dur">${esc(formatElapsed(durMs))}</span>`
               : "");
 
+        const shimmerStyle = ` style="animation-delay:${-((Date.now() % 1800) / 1000).toFixed(3)}s"`;
+
         if (!hasTools) {
-          return `<div class="work-status-only"><span class="work-shimmer">${esc(headingText)}</span>${durSpan}</div>`;
+          return `<div class="work-status-only"><span class="work-shimmer"${shimmerStyle}>${esc(headingText)}</span>${durSpan}</div>`;
         }
 
         const stepsHtml = tools.map((t) => {
@@ -2570,6 +2588,7 @@
           const isErr = t.status === "error" || t.status === "denied";
           const mark = isRunning ? "•" : (isErr ? "✕" : "✓");
           const labelCls = isRunning ? "work-step-label work-shimmer" : "work-step-label";
+          const stepStyle = isRunning ? shimmerStyle : "";
           const ed = normalizeToolEdit(t);
           const fp = t.filePath || (t.args && (t.args.AbsolutePath || t.args.Path || t.args.TargetFile || t.args.path)) || "";
           const labelContent = fp && looksLikeFile(fp)
@@ -2586,7 +2605,7 @@
           const hasArgs = t.args && Object.keys(t.args).length > 0;
           const hasOut = Boolean(t.output || t.result);
           if (!hasArgs && !hasOut) {
-            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${labelContent}</span>${diffSpan}${stepDur}</div></div>`;
+            return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</div></div>`;
           }
           const detailParts = [];
           if (hasArgs) detailParts.push(JSON.stringify(t.args, null, 2));
@@ -2594,12 +2613,13 @@
             const outVal = t.output || t.result;
             detailParts.push(typeof outVal === "string" ? outVal : JSON.stringify(outVal, null, 2));
           }
-          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}">${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
+          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
         }).join("");
 
         const openAttr = m._workOpen ? " open" : "";
         const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
-        return `<details class="work-group" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}">${esc(headingText)}</span>${durSpan}<svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
+        const headStyle = isWorking ? shimmerStyle : "";
+        return `<details class="work-group" data-work-idx="${msgIdx}"${openAttr}><summary><span class="${textCls}"${headStyle}>${esc(headingText)}</span>${durSpan}<svg class="work-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></summary><div class="work-steps">${stepsHtml}</div></details>`;
       }
 
       let pendingFiles = [];
