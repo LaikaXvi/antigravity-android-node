@@ -382,7 +382,7 @@ class BridgeHttpServer(
                     }
                     path.startsWith("/files/") && method == "GET" -> {
                         val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
-                        serveWorkspaceFile(out, rel)
+                        serveWorkspaceFile(out, rel, headers["range"])
                     }
                     path == "/conversations" && method == "GET" -> {
                         val activeCid = agy.conversationId
@@ -478,30 +478,92 @@ class BridgeHttpServer(
         return JSONObject().put("ok", true).put("files", items)
     }
 
-    private fun serveWorkspaceFile(out: BufferedOutputStream, relPath: String) {
+    private fun serveWorkspaceFile(out: BufferedOutputStream, relPath: String, rangeHeader: String? = null) {
         val root = agy.workspaceDir.canonicalFile
         val target = File(root, relPath).canonicalFile
         if (!target.path.startsWith(root.path) || !target.exists() || !target.isFile) {
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
-        val bytes = target.readBytes()
-        writeResponse(out, 200, guessMime(target.name), bytes)
+        val totalLen = target.length()
+        val mime = guessMime(target.name)
+        var start = 0L
+        var end = (totalLen - 1L).coerceAtLeast(0L)
+        var isPartial = false
+
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=") && totalLen > 0) {
+            val spec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
+            val dash = spec.indexOf('-')
+            if (dash >= 0) {
+                val sStr = spec.substring(0, dash).trim()
+                val eStr = spec.substring(dash + 1).trim()
+                if (sStr.isNotEmpty()) {
+                    start = sStr.toLongOrNull()?.coerceIn(0L, totalLen - 1L) ?: 0L
+                    end = eStr.toLongOrNull()?.coerceIn(start, totalLen - 1L) ?: (totalLen - 1L)
+                    isPartial = true
+                } else if (eStr.isNotEmpty()) {
+                    val suffix = eStr.toLongOrNull() ?: 0L
+                    if (suffix > 0) {
+                        start = (totalLen - suffix).coerceAtLeast(0L)
+                        end = totalLen - 1L
+                        isPartial = true
+                    }
+                }
+            }
+        }
+
+        val contentLen = if (totalLen == 0L) 0L else (end - start + 1L)
+        val header = buildString {
+            append(if (isPartial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+            append("Content-Type: $mime\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (isPartial) {
+                append("Content-Range: bytes $start-$end/$totalLen\r\n")
+            }
+            append("Content-Length: $contentLen\r\n")
+            append("Cache-Control: no-cache\r\n")
+            append("Connection: close\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Range\r\n")
+            append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
+        }
+        out.write(header.toByteArray(Charsets.UTF_8))
+        if (contentLen > 0L) {
+            java.io.RandomAccessFile(target, "r").use { raf ->
+                raf.seek(start)
+                val buf = ByteArray(16384)
+                var remaining = contentLen
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = raf.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    remaining -= n
+                }
+            }
+        }
+        out.flush()
     }
 
     private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
         "png" -> "image/png"
         "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"
+        "avif" -> "image/avif"
         "gif" -> "image/gif"
         "svg" -> "image/svg+xml"
         "mp3" -> "audio/mpeg"
         "wav" -> "audio/wav"
         "m4a", "aac" -> "audio/mp4"
         "ogg", "opus" -> "audio/ogg"
+        "weba" -> "audio/webm"
         "flac" -> "audio/flac"
-        "mp4" -> "video/mp4"
+        "mp4", "m4v" -> "video/mp4"
+        "mov" -> "video/quicktime"
         "webm" -> "video/webm"
+        "ogv" -> "video/ogg"
+        "mkv" -> "video/x-matroska"
         "pdf" -> "application/pdf"
         "json" -> "application/json; charset=utf-8"
         "csv" -> "text/csv; charset=utf-8"

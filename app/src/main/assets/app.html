@@ -408,11 +408,46 @@
         border-radius: 0 7px 7px 0;
       }
       .bubble a { color: var(--accent); text-decoration: underline; }
-      .bubble img {
+      .bubble img, .md-img {
         max-width: 100%;
-        border-radius: 10px;
+        max-height: 360px;
+        border-radius: 12px;
         border: 1px solid var(--border);
-        margin: 6px 0;
+        margin: 8px 0;
+        display: block;
+        object-fit: contain;
+        background: var(--code-bg);
+        cursor: pointer;
+      }
+      .md-video {
+        width: 100%;
+        max-height: 320px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        margin: 8px 0;
+        display: block;
+        background: #000;
+      }
+      .md-audio-wrap {
+        margin: 8px 0;
+        padding: 8px 10px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .md-audio-cap {
+        font-size: 11.5px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .md-audio {
+        width: 100%;
+        height: 36px;
         display: block;
       }
 
@@ -2514,22 +2549,111 @@
         return text.replace(/:([a-zA-Z0-9_+-]+):/g, (m, code) => map[code.toLowerCase()] || m);
       }
 
+      function mediaKindFromPath(src) {
+        const clean = String(src || "").split("?")[0].split("#")[0].toLowerCase();
+        if (/\.(png|jpe?g|gif|webp|avif|svg)$/.test(clean) || /^data:image\//i.test(src || "")) return "image";
+        if (/\.(mp4|webm|mov|m4v|mkv|ogv)$/.test(clean) || /^data:video\//i.test(src || "")) return "video";
+        if (/\.(mp3|wav|ogg|m4a|aac|flac|opus|weba)$/.test(clean) || /^data:audio\//i.test(src || "")) return "audio";
+        return "";
+      }
+
+      function resolveMediaSrc(rawSrc) {
+        const src = String(rawSrc || "").trim();
+        if (!src) return "";
+        if (/^(https?:\/\/|data:(?:image|video|audio)\/)/i.test(src)) return src;
+        const base = activeBaseUrl().replace(/\/+$/, "");
+        if (!base) return "";
+        const tok = activeToken();
+        const tokQ = tok ? `?token=${encodeURIComponent(tok)}` : "";
+        if (src.startsWith("/files/")) {
+          return `${base}${src}${src.includes("?") ? "" : tokQ}`;
+        }
+        const clean = src.replace(/^file:\/\//i, "").replace(/#.*$/, "");
+        const wsMatch = clean.match(/\/workspace\/(.+)$/i);
+        if (wsMatch) {
+          const rel = wsMatch[1].split("/").map(encodeURIComponent).join("/");
+          return `${base}/files/${rel}${tokQ}`;
+        }
+        const relClean = clean.replace(/^\/+/, "");
+        if (relClean && mediaKindFromPath(relClean)) {
+          const encoded = relClean.split("/").map(encodeURIComponent).join("/");
+          return `${base}/files/${encoded}${tokQ}`;
+        }
+        return "";
+      }
+
+      function renderMediaEmbed(url, label) {
+        const kind = mediaKindFromPath(url) || mediaKindFromPath(label);
+        const safeUrl = esc(url);
+        const cap = label || url.split("?")[0].split("/").pop() || "Media";
+        if (kind === "image") {
+          return `<img class="md-img" src="${safeUrl}" alt="${esc(cap)}" loading="lazy" data-lightbox-src="${safeUrl}" />`;
+        }
+        if (kind === "video") {
+          return `<video class="md-video" controls playsinline preload="metadata" src="${safeUrl}"></video>`;
+        }
+        if (kind === "audio") {
+          return `<div class="md-audio-wrap"><div class="md-audio-cap">${esc(cap)}</div><audio class="md-audio" controls preload="metadata" src="${safeUrl}"></audio></div>`;
+        }
+        return "";
+      }
+
       function inlineMd(line) {
         const spans = [];
-        let raw = String(line || "").replace(/\[([^\]]+)\]\(file:\/\/\/([^)\s]+)\)/g, (_, lbl, fp) => {
-          const decoded = decodeURIComponent(fp).replace(/#L\d+(?:-L?\d+)?$/, "");
-          spans.push(renderFilePill(decoded, lbl));
+        const stash = (html) => {
+          spans.push(html);
           return `\u0000C${spans.length - 1}\u0000`;
+        };
+        let raw = String(line || "");
+
+        // 1. Markdown images: ![alt](src)
+        raw = raw.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, alt, src) => {
+          const resolved = resolveMediaSrc(src);
+          if (!resolved) return match;
+          return stash(renderMediaEmbed(resolved, alt || "Image"));
         });
+
+        // 2. Markdown links: [label](url) — render inline players for image/video/audio & filetype pills for file://
+        raw = raw.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/|\/files\/)[^)\s]+)\)/g, (match, lbl, url) => {
+          const kind = mediaKindFromPath(url);
+          if (kind) {
+            const resolved = resolveMediaSrc(url);
+            if (resolved) {
+              const linkHtml = /^https?:\/\//i.test(url)
+                ? `<a href="${esc(url)}">${esc(lbl)}</a>`
+                : renderFilePill(decodeURIComponent(url.replace(/^file:\/\/\/?/i, "")), lbl);
+              return stash(linkHtml + renderMediaEmbed(resolved, lbl));
+            }
+          }
+          if (/^file:\/\//i.test(url)) {
+            const decoded = decodeURIComponent(url.replace(/^file:\/\/\/?/i, "")).replace(/#L\d+(?:-L?\d+)?$/, "");
+            return stash(renderFilePill(decoded, lbl));
+          }
+          if (/^https?:\/\//i.test(url)) {
+            return stash(`<a href="${esc(url)}">${esc(lbl)}</a>`);
+          }
+          return match;
+        });
+
+        // 3. Inline code spans
         let out = esc(raw).replace(/`([^`]+)`/g, (_, c) => {
           if (looksLikeFile(c)) {
-            spans.push(renderFilePill(c));
-          } else {
-            spans.push(`<code>${c}</code>`);
+            return stash(renderFilePill(c));
           }
-          return `\u0000C${spans.length - 1}\u0000`;
+          return stash(`<code>${c}</code>`);
         });
-        out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
+
+        // 4. Bare media URLs (https://.../*.png|mp4|mp3|wav|webm|...)
+        out = out.replace(
+          /(^|[\s(])(https?:\/\/[^\s<)]+\.(?:png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|m4v|mkv|ogv|mp3|wav|ogg|m4a|aac|flac|opus|weba)(?:\?[^\s<)]*)?)/gi,
+          (_, lead, url) => {
+            const unesc = url.replace(/&amp;/g, "&");
+            return lead + stash(renderMediaEmbed(unesc, unesc.split("?")[0].split("/").pop()));
+          }
+        );
+
+        // 5. Bare non-media URLs
+        out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2">$2</a>');
         out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
         out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
         out = transcodeEmojis(out);
@@ -3651,6 +3775,11 @@
       });
 
       chatEl.addEventListener("click", (e) => {
+        const lbImg = e.target.closest("[data-lightbox-src]");
+        if (lbImg) {
+          openLightbox(lbImg.dataset.lightboxSrc);
+          return;
+        }
         const rev = e.target.closest("[data-review-msg]");
         if (rev) {
           const edits = messageEditsRegistry.get(rev.dataset.reviewMsg);
