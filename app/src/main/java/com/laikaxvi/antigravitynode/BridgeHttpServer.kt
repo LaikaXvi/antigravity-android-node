@@ -326,6 +326,22 @@ class BridgeHttpServer(
 
             val headersSent = AtomicBoolean(false)
             try {
+                // Gate all functional endpoints behind an active user account session once accounts exist
+                val isAuthExempt = path == "/pair-ticket" || path == "/node-info" || path.startsWith("/auth/")
+                if (!isAuthExempt && accountStore.hasAnyAccounts()) {
+                    val sessionTok = headers["x-ag-session"] ?: query["session"]
+                    if (accountStore.getSessionAccount(sessionTok) == null) {
+                        writeJson(
+                            out,
+                            401,
+                            JSONObject()
+                                .put("ok", false)
+                                .put("authRequired", true)
+                                .put("error", "Sign in required.")
+                        )
+                        return
+                    }
+                }
                 when {
                     path == "/pair-ticket" && method == "POST" -> {
                         val ticket = mintPairTicket()

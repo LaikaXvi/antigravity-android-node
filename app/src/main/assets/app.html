@@ -1487,9 +1487,130 @@
       }
       #lightbox.open { display: flex; }
       #lightbox img { max-width: 100%; max-height: 90vh; border-radius: 10px; }
+
+      /* Full-screen Sign-In Gate */
+      #authGateOverlay {
+        position: fixed;
+        inset: 0;
+        z-index: 250;
+        background: var(--bg);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+        overflow-y: auto;
+      }
+      #authGateOverlay.unlocked { display: none; }
+      .auth-gate-card {
+        width: 100%;
+        max-width: 400px;
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: 16px;
+        padding: 20px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      }
+      .auth-gate-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .auth-gate-logo {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        background: color-mix(in srgb, var(--accent) 20%, var(--surface-2));
+        border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+        color: var(--accent);
+        display: grid;
+        place-items: center;
+        flex: 0 0 auto;
+      }
+      .auth-gate-title { font-size: 17px; font-weight: 700; }
+      .auth-gate-sub { font-size: 12px; color: var(--muted); }
+      .auth-gate-nodebar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .auth-gate-details {
+        border-top: 1px solid var(--border);
+        padding-top: 10px;
+        font-size: 12px;
+      }
+      .auth-gate-details summary {
+        cursor: pointer;
+        color: var(--accent);
+        font-weight: 600;
+        list-style: none;
+      }
+      .auth-gate-details[open] summary { margin-bottom: 8px; }
     </style>
   </head>
   <body>
+    <div id="authGateOverlay" role="dialog" aria-modal="true" aria-label="Sign in to Antigravity">
+      <div class="auth-gate-card">
+        <div class="auth-gate-brand">
+          <div class="auth-gate-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="5 17 12 5 19 17"></polyline>
+              <circle cx="12" cy="15.5" r="1.4" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </div>
+          <div>
+            <div class="auth-gate-title">Antigravity</div>
+            <div class="auth-gate-sub">Sign in or create an account to continue</div>
+          </div>
+        </div>
+
+        <div class="auth-gate-nodebar">
+          <span id="gateNodeStatus">Checking node status…</span>
+          <button type="button" class="btn btn-primary" id="gateStartNodeBtn" style="flex:0 0 auto;padding:5px 10px;font-size:11.5px;display:none">Start Local Node</button>
+        </div>
+
+        <div class="field">
+          <label for="gateUserInput">Username</label>
+          <input id="gateUserInput" type="text" maxlength="27" placeholder="Enter a username" autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="gatePassInput">Password</label>
+          <input id="gatePassInput" type="password" placeholder="At least 4 characters" autocomplete="current-password" />
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="gateLoginBtn">Sign In</button>
+          <button type="button" class="btn" id="gateRegisterBtn">Create Account</button>
+        </div>
+        <div class="auth-status-msg" id="gateStatusMsg"></div>
+        <p style="font-size:11px;color:var(--muted)">
+          Your UserID, 4-digit tag, color, and settings sync across sessions. The first account on a node receives the <b>Developer</b> role.
+        </p>
+
+        <details class="auth-gate-details">
+          <summary>Connect to a Remote Node (Pair / QR)</summary>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="btn-row">
+              <button type="button" class="btn" id="gateScanQrBtn">Scan QR</button>
+              <button type="button" class="btn" id="gateUploadQrBtn">Upload QR</button>
+            </div>
+            <div class="field">
+              <label for="gatePairInput">6-char code, short link, or agpair://</label>
+              <input id="gatePairInput" type="text" placeholder="e.g. k7m4p9 or agpair://…" />
+            </div>
+            <button type="button" class="btn" id="gatePairBtn">Connect to Remote Node</button>
+          </div>
+        </details>
+      </div>
+    </div>
     <header class="topbar">
       <button class="brand" id="openDrawerBtn" aria-label="Conversations">
         <span class="brand-icon">
@@ -2016,6 +2137,26 @@
       const USER_PROFILE_KEY = "agNodeUserProfile_v1";
       const AUTH_SESSION_KEY = "agNodeAuthSession_v1";
       let authSession = { sessionToken: "", account: null };
+
+      // Automatically attach X-AG-Session to all node API requests
+      const _origFetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {
+        const opts = init ? Object.assign({}, init) : {};
+        if (authSession && authSession.sessionToken && opts.headers) {
+          if (opts.headers instanceof Headers) {
+            if (!opts.headers.has("X-AG-Session") && opts.headers.has("Authorization")) {
+              opts.headers.set("X-AG-Session", authSession.sessionToken);
+            }
+          } else if (typeof opts.headers === "object") {
+            const h = Object.assign({}, opts.headers);
+            if (!h["X-AG-Session"] && (h["Authorization"] || h["authorization"])) {
+              h["X-AG-Session"] = authSession.sessionToken;
+            }
+            opts.headers = h;
+          }
+        }
+        return _origFetch(input, opts);
+      };
       const USER_COLOR_PALETTE = [
         "#8ab4f8", "#f472b6", "#34d399", "#fbbf24", "#c084fc",
         "#38bdf8", "#fb7185", "#4ade80", "#fb923c", "#a78bfa",
@@ -2186,10 +2327,12 @@
       }
 
       function setAuthStatus(msg, kind = "") {
-        const el = document.getElementById("authStatusMsg");
-        if (!el) return;
-        el.textContent = msg || "";
-        el.className = "auth-status-msg" + (kind ? " " + kind : "");
+        for (const id of ["authStatusMsg", "gateStatusMsg"]) {
+          const el = document.getElementById(id);
+          if (!el) continue;
+          el.textContent = msg || "";
+          el.className = "auth-status-msg" + (kind ? " " + kind : "");
+        }
       }
 
       function saveAuthSession() {
@@ -2227,6 +2370,8 @@
       function renderAuthUi() {
         const acc = authSession?.account;
         const signedIn = Boolean(authSession?.sessionToken && acc);
+        const gate = document.getElementById("authGateOverlay");
+        if (gate) gate.classList.toggle("unlocked", signedIn);
         const outBox = document.getElementById("authSignedOutBox");
         const inBox = document.getElementById("authSignedInBox");
         const badge = document.getElementById("authRoleBadge");
@@ -2279,11 +2424,13 @@
         } catch {}
       }
 
-      async function doAuth(mode) {
+      async function doAuth(mode, fromGate = false) {
         const base = activeBaseUrl();
         if (!base) { setAuthStatus("Connect to a running node first.", "err"); return; }
-        const username = cleanBaseName(document.getElementById("authUserInput")?.value || "");
-        const password = document.getElementById("authPassInput")?.value || "";
+        const uEl = document.getElementById(fromGate ? "gateUserInput" : "authUserInput");
+        const pEl = document.getElementById(fromGate ? "gatePassInput" : "authPassInput");
+        const username = cleanBaseName(uEl?.value || "");
+        const password = pEl?.value || "";
         if (!username || !password) { setAuthStatus("Enter username and password.", "err"); return; }
         setAuthStatus(mode === "register" ? "Creating account…" : "Signing in…");
         try {
@@ -2309,10 +2456,11 @@
           }
           authSession = { sessionToken: data.sessionToken, account: data.account };
           saveAuthSession();
-          const passEl = document.getElementById("authPassInput");
-          if (passEl) passEl.value = "";
+          if (pEl) pEl.value = "";
           applyAccountToLocal(data.account);
           renderAuthUi();
+          loadModels();
+          syncNodeConversations();
           loadNodeUsers();
           setAuthStatus(mode === "register" ? `Account created (${data.account.role.toUpperCase()})` : "Signed in & settings synced", "ok");
         } catch (e) {
@@ -3267,7 +3415,10 @@
         const base = activeBaseUrl().replace(/\/+$/, "");
         if (!base) return "";
         const tok = activeToken();
-        const tokQ = tok ? `?token=${encodeURIComponent(tok)}` : "";
+        const sess = authSession?.sessionToken ? `session=${encodeURIComponent(authSession.sessionToken)}` : "";
+        const qParts = [tok ? `token=${encodeURIComponent(tok)}` : "", sess].filter(Boolean);
+        const tokQ = qParts.length ? `?${qParts.join("&")}` : "";
+        const tokAmp = qParts.length ? `&${qParts.join("&")}` : "";
         if (src.startsWith("/files/")) {
           return `${base}${src}${src.includes("?") ? "" : tokQ}`;
         }
@@ -3278,7 +3429,6 @@
           return `${base}/files/${rel}${tokQ}`;
         }
         if (clean.startsWith("/") && mediaKindFromPath(clean)) {
-          const tokAmp = tok ? `&token=${encodeURIComponent(tok)}` : "";
           return `${base}/file?path=${encodeURIComponent(clean)}${tokAmp}`;
         }
         const relClean = clean.replace(/^\/+/, "");
@@ -4333,6 +4483,16 @@
           ? `Active chat target: Remote (${remoteEndpoint})`
           : "Active chat target: This Device (Local Node)";
         updateModeButtonsUi(isRemote, Boolean(remoteEndpoint), Boolean(state.running));
+        const gateStatus = document.getElementById("gateNodeStatus");
+        const gateStartBtn = document.getElementById("gateStartNodeBtn");
+        if (gateStatus) {
+          gateStatus.textContent = isRemote
+            ? `Remote Node: ${remoteEndpoint}`
+            : (state.running ? "Local Node: Running" : "Local Node: Stopped — start to sign in");
+        }
+        if (gateStartBtn) {
+          gateStartBtn.style.display = (!isRemote && !state.running) ? "inline-flex" : "none";
+        }
 
         updateTopAndHealthUi();
         const shareEp = renderShareCard();
@@ -4867,8 +5027,23 @@
         setTimeout(loadNodeUsers, 300);
         renderChat();
       };
-      document.getElementById("authLoginBtn").onclick = () => doAuth("login");
-      document.getElementById("authRegisterBtn").onclick = () => doAuth("register");
+      document.getElementById("authLoginBtn").onclick = () => doAuth("login", false);
+      document.getElementById("authRegisterBtn").onclick = () => doAuth("register", false);
+      document.getElementById("gateLoginBtn").onclick = () => doAuth("login", true);
+      document.getElementById("gateRegisterBtn").onclick = () => doAuth("register", true);
+      document.getElementById("gatePassInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); doAuth("login", true); }
+      });
+      document.getElementById("gateStartNodeBtn").onclick = () => window.AndroidNode?.toggleNode();
+      document.getElementById("gateScanQrBtn").onclick = () => window.AndroidNode?.scanNodeQr();
+      document.getElementById("gateUploadQrBtn").onclick = () => window.AndroidNode?.uploadNodeQr();
+      document.getElementById("gatePairBtn").onclick = () => {
+        const inp = document.getElementById("gatePairInput");
+        if (inp && inp.value.trim()) {
+          window.AndroidNode?.pairFromCode(inp.value.trim());
+          inp.value = "";
+        }
+      };
       document.getElementById("authSyncBtn").onclick = () => pushSettingsToAccount(true);
       document.getElementById("authLogoutBtn").onclick = () => logoutAccount();
       document.getElementById("refreshAccountsBtn").onclick = loadNodeAccounts;
