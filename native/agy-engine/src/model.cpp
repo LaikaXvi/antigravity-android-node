@@ -43,8 +43,9 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                                                    cfg_.n_heads > 0 ? cfg_.n_embd / cfg_.n_heads : 0));
     cfg_.n_ff = static_cast<int>(gguf_.get_int(k("feed_forward_length"), 0));
     cfg_.rms_eps = static_cast<float>(gguf_.get_float(k("attention.layer_norm_rms_epsilon"), 1e-6));
-    cfg_.rope_freq_base = static_cast<float>(gguf_.get_float(k("rope.freq_base"), cfg_.is_gemma3 ? 1000000.0 : 1000000.0));
+    cfg_.rope_freq_base = static_cast<float>(gguf_.get_float(k("rope.freq_base"), 1000000.0));
     cfg_.rope_local_freq_base = static_cast<float>(gguf_.get_float(k("rope.local_freq_base"), 10000.0));
+    cfg_.rope_global_scale = static_cast<float>(gguf_.get_float(k("rope.scaling.factor"), cfg_.is_gemma3 ? 8.0 : 1.0));
     cfg_.sliding_window = static_cast<int>(gguf_.get_int(k("attention.sliding_window"), cfg_.is_gemma3 ? 1024 : 0));
     cfg_.max_ctx = std::max(256, max_ctx);
     cfg_.embd_scale = cfg_.is_gemma ? std::sqrt(static_cast<float>(cfg_.n_embd)) : 1.0f;
@@ -184,24 +185,28 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
 
-        // 1. Pre-attention RMSNorm + quantize once for Q, K, V
+        // 1. Pre-attention RMSNorm + quantize if ANY of wq/wk/wv runs on CPU (critical for mixed Q6_K layers!)
         rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        if (!cl_.has_tensor(lw.wq)) quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        if (!cl_.has_tensor(lw.wq) || !cl_.has_tensor(lw.wk) || !cl_.has_tensor(lw.wv)) {
+            quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        }
 
         linear(*lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
         linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
         linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
 
         // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + RoPE
+        const int rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
+                             ? static_cast<int>(static_cast<float>(pos) / cfg_.rope_global_scale) : pos;
         for (int h = 0; h < cfg_.n_heads; ++h) {
             float* qh = q_.data() + h * cfg_.head_dim;
             if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-            apply_rope_neox(qh, cfg_.head_dim, pos, rope_base);
+            apply_rope_neox(qh, cfg_.head_dim, rope_pos, rope_base);
         }
         for (int h = 0; h < cfg_.n_kv_heads; ++h) {
             float* kh = k_.data() + h * cfg_.head_dim;
             if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-            apply_rope_neox(kh, cfg_.head_dim, pos, rope_base);
+            apply_rope_neox(kh, cfg_.head_dim, rope_pos, rope_base);
         }
 
         // 3. Store quantized K, V into Q8_0 KV Cache
@@ -259,7 +264,9 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
 
         // 6. FFN: RMSNorm -> Gate & Up -> SwiGLU/GeGLU -> Down -> optional Gemma-3 post-FFN norm -> residual
         rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        if (!cl_.has_tensor(lw.w_gate)) quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        if (!cl_.has_tensor(lw.w_gate) || !cl_.has_tensor(lw.w_up)) {
+            quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        }
         linear(*lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
         linear(*lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
 
@@ -340,18 +347,20 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
 
         for (int b = 0; b < B; ++b) {
             const int pos = start_pos + b;
+            const int rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
+                                 ? static_cast<int>(static_cast<float>(pos) / cfg_.rope_global_scale) : pos;
             float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
             float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
             float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;
             for (int h = 0; h < cfg_.n_heads; ++h) {
                 float* qh = qb + h * cfg_.head_dim;
                 if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-                apply_rope_neox(qh, cfg_.head_dim, pos, rope_base);
+                apply_rope_neox(qh, cfg_.head_dim, rope_pos, rope_base);
             }
             for (int h = 0; h < cfg_.n_kv_heads; ++h) {
                 float* kh = kb + h * cfg_.head_dim;
                 if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-                apply_rope_neox(kh, cfg_.head_dim, pos, rope_base);
+                apply_rope_neox(kh, cfg_.head_dim, rope_pos, rope_base);
             }
             quantize_row_q8_0(kb, k_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
             quantize_row_q8_0(vb, v_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);

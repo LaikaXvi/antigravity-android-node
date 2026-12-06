@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.7] — Fix Mixed-Quant Stale Q8 Activation Bug + Gemma-3 Global RoPE Scaling
+
+### Fixed
+- **Stale `q8_buf_` Activation Bug (`src/model.cpp`):** Fixed critical accuracy bug where `quantize_row_q8_0()` was skipped whenever `wq` (or `w_gate`) was on Adreno GPU, causing mixed `Q6_K` `wv`/`w_up` tensors on CPU to multiply against stale activations from the previous layer (which caused disconnected 1-word replies like `"Perfect."` / `"Got it."`).
+- **Gemma-3 Global RoPE Linear Scaling:** Reads `gemma3.rope.scaling.factor` (default `8.0`) and applies it on global attention layers (`(l + 1) % 6 == 0`).
+
+---
+
 ## [v2.0.0-agy-engine.6] — Fix Adreno OpenCL FP16 Scale Decoding Bug
 
 ### Fixed

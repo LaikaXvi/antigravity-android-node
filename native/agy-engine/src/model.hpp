@@ -39,6 +39,7 @@ struct ModelConfig {
     float rms_eps = 1e-6f;
     float rope_freq_base = 1000000.0f;
     float rope_local_freq_base = 10000.0f;
+    float rope_global_scale = 1.0f;
     int sliding_window = 0;
     int global_layer_period = 6; // Gemma-3: every 6th layer is global attention
 };
