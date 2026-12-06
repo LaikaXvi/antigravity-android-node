@@ -1925,6 +1925,13 @@
             </div>
           </div>
           <div class="field">
+            <label>Inference Engine</label>
+            <div class="seg-row" id="ggufEngineRow">
+              <button type="button" class="seg-btn active" data-gguf-engine="agy-engine">agy-engine (Custom)</button>
+              <button type="button" class="seg-btn" data-gguf-engine="llama.cpp">llama.cpp</button>
+            </div>
+          </div>
+          <div class="field">
             <label>Performance &amp; Thermal Throttling</label>
             <div class="seg-row" id="ggufPerfRow">
               <button type="button" class="seg-btn active" data-gguf-perf="auto">Auto</button>
@@ -5338,6 +5345,12 @@
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const d = await res.json();
           if (unloadBtn) unloadBtn.style.display = d.running ? "inline-flex" : "none";
+          const engRow = document.getElementById("ggufEngineRow");
+          if (engRow && d.engineBackend) {
+            engRow.querySelectorAll("[data-gguf-engine]").forEach((b) => {
+              b.classList.toggle("active", b.dataset.ggufEngine === d.engineBackend);
+            });
+          }
           const perfRow = document.getElementById("ggufPerfRow");
           if (perfRow && d.perfProfile) {
             perfRow.querySelectorAll("[data-gguf-perf]").forEach((b) => {
@@ -5453,6 +5466,22 @@
       }
 
       document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
+      document.getElementById("ggufEngineRow").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-gguf-engine]");
+        if (!btn) return;
+        const eng = btn.dataset.ggufEngine;
+        document.querySelectorAll("#ggufEngineRow [data-gguf-engine]").forEach((b) => b.classList.toggle("active", b === btn));
+        const stEl = document.getElementById("ggufStatusLine");
+        if (stEl) stEl.textContent = `Switching engine to ${eng}…`;
+        try {
+          await fetch(`${activeBaseUrl()}/gguf/profile`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ engineBackend: eng }),
+          });
+        } catch {}
+        loadLocalGgufModels();
+      });
       document.getElementById("ggufPerfRow").addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-gguf-perf]");
         if (!btn) return;

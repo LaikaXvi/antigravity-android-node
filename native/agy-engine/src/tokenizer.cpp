@@ -1,0 +1,364 @@
+#include "tokenizer.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <sstream>
+
+namespace agy {
+
+namespace {
+
+std::string codepoint_to_utf8(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+size_t utf8_char_len(unsigned char c) {
+    if ((c & 0x80) == 0) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+} // namespace
+
+void Tokenizer::init_gpt2_byte_map() {
+    bool printable[256] = {};
+    for (int b = '!'; b <= '~'; ++b) printable[b] = true;
+    for (int b = 0xA1; b <= 0xAC; ++b) printable[b] = true;
+    for (int b = 0xAE; b <= 0xFF; ++b) printable[b] = true;
+    int n = 0;
+    for (int b = 0; b < 256; ++b) {
+        uint32_t cp = printable[b] ? static_cast<uint32_t>(b) : static_cast<uint32_t>(256 + n++);
+        std::string u = codepoint_to_utf8(cp);
+        byte_to_utf8_[b] = u;
+        utf8_to_byte_[u] = static_cast<uint8_t>(b);
+    }
+}
+
+int32_t Tokenizer::find_token(const std::string& s) const {
+    auto it = token_to_id_.find(s);
+    return it != token_to_id_.end() ? it->second : -1;
+}
+
+bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string& err) {
+    init_gpt2_byte_map();
+    const auto* toks = gguf.get_str_array("tokenizer.ggml.tokens");
+    if (!toks || toks->empty()) {
+        err = "GGUF missing tokenizer.ggml.tokens";
+        return false;
+    }
+    vocab_ = *toks;
+    token_to_id_.reserve(vocab_.size() * 2);
+    for (size_t i = 0; i < vocab_.size(); ++i) {
+        token_to_id_[vocab_[i]] = static_cast<int32_t>(i);
+    }
+
+    if (const auto* sc = gguf.get_float_array("tokenizer.ggml.scores")) {
+        scores_ = *sc;
+    }
+
+    const std::string model_type = gguf.get_str("tokenizer.ggml.model", "gpt2");
+    if (model_type == "llama" || arch.find("gemma") != std::string::npos) {
+        mode_ = Mode::SPM;
+    } else {
+        mode_ = Mode::GPT2_BPE;
+    }
+
+    if (const auto* merges = gguf.get_str_array("tokenizer.ggml.merges")) {
+        merge_rank_.reserve(merges->size() * 2);
+        for (size_t i = 0; i < merges->size(); ++i) {
+            merge_rank_[(*merges)[i]] = static_cast<int32_t>(i);
+        }
+        // Gemma-3 uses SPM whitespace (▁) with BPE merges in GGUF
+        if (mode_ == Mode::SPM && !merges->empty() && scores_.empty()) {
+            // keep SPM mode; encode_segment_spm handles both scores and merges
+        }
+    }
+
+    bos_id_ = static_cast<int32_t>(gguf.get_int("tokenizer.ggml.bos_token_id", -1));
+    eos_id_ = static_cast<int32_t>(gguf.get_int("tokenizer.ggml.eos_token_id", -1));
+    add_bos_default_ = gguf.get_bool("tokenizer.ggml.add_bos_token", arch.find("gemma") != std::string::npos);
+
+    if (eos_id_ >= 0) eos_ids_.insert(eos_id_);
+    const int32_t eot = static_cast<int32_t>(gguf.get_int("tokenizer.ggml.eot_token_id", -1));
+    if (eot >= 0) eos_ids_.insert(eot);
+
+    // Register common stop / chat control tokens
+    static const char* kStopNames[] = {
+        "<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>", "</s>", "<|eot_id|>"
+    };
+    for (const char* name : kStopNames) {
+        int32_t id = find_token(name);
+        if (id >= 0) eos_ids_.insert(id);
+    }
+
+    // Collect control/special tokens for exact matching before BPE/SPM splitting
+    if (const auto* ttypes = gguf.get_int_array("tokenizer.ggml.token_type")) {
+        for (size_t i = 0; i < ttypes->size() && i < vocab_.size(); ++i) {
+            if ((*ttypes)[i] == 3 || (*ttypes)[i] == 4) { // CONTROL or USER_DEFINED
+                if (!vocab_[i].empty() && vocab_[i].size() >= 3) {
+                    special_ids_.insert(static_cast<int32_t>(i));
+                    special_tokens_.emplace_back(vocab_[i], static_cast<int32_t>(i));
+                }
+            }
+        }
+    }
+    static const char* kChatSpecials[] = {
+        "<|im_start|>", "<|im_end|>", "<start_of_turn>", "<end_of_turn>",
+        "<bos>", "<eos>", "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
+        "<think>", "</think>"
+    };
+    for (const char* s : kChatSpecials) {
+        int32_t id = find_token(s);
+        if (id >= 0 && !special_ids_.count(id)) {
+            special_ids_.insert(id);
+            special_tokens_.emplace_back(s, id);
+        }
+    }
+    // Sort longest first so greedy match picks the longest special token
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+    return true;
+}
+
+void Tokenizer::encode_segment_bpe(const std::string& seg, std::vector<int32_t>& out) const {
+    if (seg.empty()) return;
+    // Map raw bytes to GPT-2 unicode symbols
+    std::vector<std::string> syms;
+    syms.reserve(seg.size());
+    for (unsigned char ch : seg) {
+        syms.push_back(byte_to_utf8_[ch]);
+    }
+
+    // Greedy lowest-rank BPE merges
+    while (syms.size() >= 2) {
+        int32_t best_rank = std::numeric_limits<int32_t>::max();
+        size_t best_idx = std::string::npos;
+        for (size_t i = 0; i + 1 < syms.size(); ++i) {
+            std::string pair = syms[i] + " " + syms[i + 1];
+            auto it = merge_rank_.find(pair);
+            if (it != merge_rank_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx == std::string::npos) break;
+        syms[best_idx] += syms[best_idx + 1];
+        syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    }
+
+    for (const auto& s : syms) {
+        int32_t id = find_token(s);
+        if (id >= 0) {
+            out.push_back(id);
+        } else {
+            // Byte fallback
+            for (size_t i = 0; i < s.size();) {
+                size_t len = utf8_char_len(static_cast<unsigned char>(s[i]));
+                std::string ch = s.substr(i, len);
+                int32_t cid = find_token(ch);
+                if (cid >= 0) out.push_back(cid);
+                i += len;
+            }
+        }
+    }
+}
+
+void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>& out) const {
+    if (seg.empty()) return;
+    // Replace ASCII spaces with SentencePiece metaspace ▁ (U+2581 = \xE2\x96\x81)
+    std::string sp;
+    sp.reserve(seg.size() * 2);
+    for (char ch : seg) {
+        if (ch == ' ') sp += "\xE2\x96\x81";
+        else sp.push_back(ch);
+    }
+
+    std::vector<std::string> syms;
+    for (size_t i = 0; i < sp.size();) {
+        size_t len = utf8_char_len(static_cast<unsigned char>(sp[i]));
+        if (i + len > sp.size()) len = sp.size() - i;
+        syms.push_back(sp.substr(i, len));
+        i += len;
+    }
+
+    if (!merge_rank_.empty()) {
+        // Gemma-3 BPE merges over SentencePiece symbols
+        while (syms.size() >= 2) {
+            int32_t best_rank = std::numeric_limits<int32_t>::max();
+            size_t best_idx = std::string::npos;
+            for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                std::string pair = syms[i] + " " + syms[i + 1];
+                auto it = merge_rank_.find(pair);
+                if (it != merge_rank_.end() && it->second < best_rank) {
+                    best_rank = it->second;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == std::string::npos) break;
+            syms[best_idx] += syms[best_idx + 1];
+            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+    } else if (!scores_.empty()) {
+        // Classic SentencePiece highest-score merge
+        while (syms.size() >= 2) {
+            float best_score = -1e30f;
+            size_t best_idx = std::string::npos;
+            for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                int32_t id = find_token(syms[i] + syms[i + 1]);
+                if (id >= 0 && static_cast<size_t>(id) < scores_.size() && scores_[id] > best_score) {
+                    best_score = scores_[id];
+                    best_idx = i;
+                }
+            }
+            if (best_idx == std::string::npos) break;
+            syms[best_idx] += syms[best_idx + 1];
+            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+    }
+
+    for (const auto& s : syms) {
+        int32_t id = find_token(s);
+        if (id >= 0) {
+            out.push_back(id);
+        } else {
+            // Byte fallback <0xXX>
+            for (unsigned char b : s) {
+                char hex[8];
+                std::snprintf(hex, sizeof(hex), "<0x%02X>", b);
+                int32_t bid = find_token(hex);
+                if (bid >= 0) out.push_back(bid);
+            }
+        }
+    }
+}
+
+std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) const {
+    std::vector<int32_t> out;
+    if (add_bos && bos_id_ >= 0) out.push_back(bos_id_);
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        // Check special tokens at current position
+        int32_t matched_id = -1;
+        size_t matched_len = 0;
+        for (const auto& [sp, id] : special_tokens_) {
+            if (pos + sp.size() <= text.size() && text.compare(pos, sp.size(), sp) == 0) {
+                matched_id = id;
+                matched_len = sp.size();
+                break;
+            }
+        }
+        if (matched_id >= 0) {
+            out.push_back(matched_id);
+            pos += matched_len;
+            continue;
+        }
+
+        // Scan until next potential special token start ('<')
+        size_t next = text.find('<', pos + 1);
+        if (next == std::string::npos) next = text.size();
+        std::string chunk = text.substr(pos, next - pos);
+        if (mode_ == Mode::GPT2_BPE) {
+            encode_segment_bpe(chunk, out);
+        } else {
+            encode_segment_spm(chunk, out);
+        }
+        pos = next;
+    }
+    return out;
+}
+
+std::string Tokenizer::decode_token(int32_t id) const {
+    if (id < 0 || static_cast<size_t>(id) >= vocab_.size()) return "";
+    if (special_ids_.count(id) || eos_ids_.count(id)) return "";
+    const std::string& piece = vocab_[id];
+
+    // Byte token <0xXX>
+    if (piece.size() == 6 && piece[0] == '<' && piece[1] == '0' && piece[2] == 'x' && piece[5] == '>') {
+        unsigned int b = 0;
+        if (std::sscanf(piece.c_str(), "<0x%02X>", &b) == 1) {
+            return std::string(1, static_cast<char>(b));
+        }
+    }
+
+    if (mode_ == Mode::SPM) {
+        std::string out;
+        out.reserve(piece.size());
+        for (size_t i = 0; i < piece.size();) {
+            if (i + 3 <= piece.size() &&
+                static_cast<unsigned char>(piece[i]) == 0xE2 &&
+                static_cast<unsigned char>(piece[i + 1]) == 0x96 &&
+                static_cast<unsigned char>(piece[i + 2]) == 0x81) {
+                out.push_back(' ');
+                i += 3;
+            } else {
+                out.push_back(piece[i++]);
+            }
+        }
+        return out;
+    }
+
+    // GPT-2 byte-level BPE reverse mapping
+    std::string out;
+    out.reserve(piece.size());
+    for (size_t i = 0; i < piece.size();) {
+        size_t len = utf8_char_len(static_cast<unsigned char>(piece[i]));
+        if (i + len > piece.size()) len = piece.size() - i;
+        std::string sym = piece.substr(i, len);
+        auto it = utf8_to_byte_.find(sym);
+        if (it != utf8_to_byte_.end()) {
+            out.push_back(static_cast<char>(it->second));
+        } else {
+            out += sym;
+        }
+        i += len;
+    }
+    return out;
+}
+
+std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs, const std::string& arch) const {
+    std::ostringstream ss;
+    const bool is_gemma = arch.find("gemma") != std::string::npos;
+    if (is_gemma) {
+        std::string pending_sys;
+        for (const auto& m : msgs) {
+            if (m.role == "system") {
+                if (!pending_sys.empty()) pending_sys += "\n\n";
+                pending_sys += m.content;
+                continue;
+            }
+            const std::string role = (m.role == "assistant" || m.role == "model") ? "model" : "user";
+            ss << "<start_of_turn>" << role << "\n";
+            if (role == "user" && !pending_sys.empty()) {
+                ss << pending_sys << "\n\n";
+                pending_sys.clear();
+            }
+            ss << m.content << "<end_of_turn>\n";
+        }
+        ss << "<start_of_turn>model\n";
+        return encode(ss.str(), true);
+    }
+
+    // Qwen2 / Qwen3 / ChatML default
+    for (const auto& m : msgs) {
+        ss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
+    }
+    ss << "<|im_start|>assistant\n";
+    return encode(ss.str(), add_bos_default_);
+}
+
+} // namespace agy

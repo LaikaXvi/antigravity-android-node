@@ -418,6 +418,12 @@ class BridgeHttpServer(
                         if (body.has("gpuOffload")) {
                             localGguf.gpuOffloadEnabled = body.optBoolean("gpuOffload", false)
                         }
+                        if (body.has("engineBackend")) {
+                            val eng = body.optString("engineBackend", "agy-engine").lowercase()
+                            if (eng in setOf("agy-engine", "llama.cpp")) {
+                                localGguf.engineBackend = eng
+                            }
+                        }
                         if (body.has("perfProfile")) {
                             localGguf.perfProfile = body.optString("perfProfile", "auto").lowercase()
                         }
@@ -444,6 +450,12 @@ class BridgeHttpServer(
                         }
                         if (body.has("gpuOffload")) {
                             localGguf.gpuOffloadEnabled = body.optBoolean("gpuOffload", false)
+                        }
+                        if (body.has("engineBackend")) {
+                            val eng = body.optString("engineBackend", "agy-engine").lowercase()
+                            if (eng in setOf("agy-engine", "llama.cpp")) {
+                                localGguf.engineBackend = eng
+                            }
                         }
                         // If a model is currently loaded, reload with the new profile/GPU setting immediately
                         val curPath = localGguf.loadedModelPath

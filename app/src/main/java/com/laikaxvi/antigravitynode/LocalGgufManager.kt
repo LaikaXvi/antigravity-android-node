@@ -46,11 +46,17 @@ class LocalGgufManager(
 
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libllama_server.so")
+    val agyEngineFile: File
+        get() = File(context.applicationInfo.nativeLibraryDir, "libagy_engine.so")
     val rpcBinaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "librpc_server.so")
     private val rpcPeersFile: File
         get() = File(workspaceDir, ".agents/rpc_peers.txt")
 
+    // Engine backend selector: "agy-engine" (custom zero-copy C++20) or "llama.cpp"
+    @Volatile var engineBackend: String = "agy-engine"
+
+    fun isAgyEngineAvailable(): Boolean = agyEngineFile.exists() && agyEngineFile.canExecute()
     fun isRpcAvailable(): Boolean = rpcBinaryFile.exists() && rpcBinaryFile.canExecute()
 
     fun isRpcWorkerRunning(): Boolean {
@@ -351,7 +357,9 @@ class LocalGgufManager(
         for (d in searchDirectories()) dirs.put(d.absolutePath)
         return JSONObject().apply {
             put("ok", true)
-            put("binaryAvailable", isBinaryAvailable())
+            put("binaryAvailable", isBinaryAvailable() || isAgyEngineAvailable())
+            put("agyEngineAvailable", isAgyEngineAvailable())
+            put("engineBackend", engineBackend)
             put("running", isRunning())
             put("loadedModelPath", loadedModelPath ?: JSONObject.NULL)
             put("loadedModelName", loadedModelName ?: JSONObject.NULL)
@@ -426,13 +434,14 @@ class LocalGgufManager(
     ): Pair<Boolean, String> {
         val file = resolveModelPath(modelSpec)
             ?: return false to "GGUF model not found on disk: $modelSpec"
-        if (!isBinaryAvailable()) {
-            return false to "Local GGUF engine binary (libllama_server.so) is not bundled in this build."
+        if (!isBinaryAvailable() && !isAgyEngineAvailable()) {
+            return false to "No local GGUF engine binary found in this build."
         }
         val targetPath = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
         val tuning = resolveTuning(tempC, batteryPct, charging)
         val rpcPeers = getRpcPeers()
         val hasRpcCluster = rpcPeers.isNotBlank()
+        val useAgyEngine = engineBackend == "agy-engine" && isAgyEngineAvailable() && !hasRpcCluster
         val isLargeModel = file.length() > 3_200_000_000L
         val isLargeSolo = isLargeModel && !hasRpcCluster
         val effCtx = (ctxSize ?: if (isLargeModel) 1024 else tuning.ctxSize).coerceIn(1024, 8192)
@@ -446,6 +455,62 @@ class LocalGgufManager(
             // Never reload an already-loaded model just because Auto temp fluctuated by 1 degree
             if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
                 return true to targetPath
+            }
+            if (useAgyEngine) {
+                stopLocked()
+                lastError = null
+                val modeLabel = "agy-engine v0.1 (Zero-Copy NEON · ${tuning.effectiveProfile})"
+                onProgress?.invoke("Loading ${file.name} on $modeLabel…")
+                NodeLog.add("[agy-engine] Starting libagy_engine.so for ${file.name} (ctx=$effCtx, t=$effGenThreads, mask=${coreMask ?: "auto"})")
+                try {
+                    val cmd = mutableListOf(
+                        agyEngineFile.absolutePath,
+                        "--model", targetPath,
+                        "--host", "127.0.0.1",
+                        "--port", port.toString(),
+                        "--ctx-size", effCtx.toString(),
+                        "--threads", effGenThreads.toString()
+                    )
+                    if (coreMask != null) {
+                        cmd.add("--cpu-mask")
+                        cmd.add(coreMask)
+                    }
+                    val pb = ProcessBuilder(cmd)
+                    pb.directory(workspaceDir)
+                    pb.redirectErrorStream(true)
+                    val proc = pb.start()
+                    serverProcess = proc
+                    loadedModelPath = targetPath
+                    loadedModelName = file.name
+                    loadedBackend = modeLabel
+                    lastEffectiveProfile = tuning.effectiveProfile
+                    lastCoreMask = coreMask ?: "auto"
+                    logExecutor.execute {
+                        try {
+                            proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                                if (line.isNotBlank()) NodeLog.add("[agy-engine] ${line.take(220)}")
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    val deadline = System.currentTimeMillis() + 60_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        if (!proc.isAlive) {
+                            val code = try { proc.exitValue() } catch (_: Exception) { -1 }
+                            lastError = "agy-engine exited early (code $code); falling back to llama.cpp…"
+                            NodeLog.add("[agy-engine] $lastError")
+                            stopLocked()
+                            break
+                        }
+                        if (checkHealth()) {
+                            NodeLog.add("[agy-engine] Model ready (zero-copy mmap): ${file.name}")
+                            return true to targetPath
+                        }
+                        Thread.sleep(250)
+                    }
+                } catch (e: Exception) {
+                    NodeLog.add("[agy-engine] Launch error: ${e.message}; falling back to llama.cpp")
+                    stopLocked()
+                }
             }
             val (attempts, planNote) = if (hasRpcCluster) {
                 // On 8 GB + 6 GB phones, 24 layers across both Adreno GPUs (~1.8G + ~1.3G) + 12 clean mmap layers

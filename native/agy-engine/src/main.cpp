@@ -1,0 +1,350 @@
+#include "model.hpp"
+
+#include <arpa/inet.h>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sched.h>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+// Minimal JSON string extractor starting at opening '"'
+bool parse_json_string(const std::string& s, size_t& pos, std::string& out) {
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        char c = s[pos++];
+        if (c == '"') return true;
+        if (c == '\\' && pos < s.size()) {
+            char e = s[pos++];
+            switch (e) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u':
+                    if (pos + 4 <= s.size()) {
+                        unsigned int cp = 0;
+                        std::sscanf(s.substr(pos, 4).c_str(), "%x", &cp);
+                        pos += 4;
+                        if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                        else if (cp < 0x800) {
+                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        }
+                    }
+                    break;
+                default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+void skip_ws(const std::string& s, size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
+}
+
+double extract_json_number(const std::string& body, const std::string& key, double def) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return def;
+    p = body.find(':', p + pat.size());
+    if (p == std::string::npos) return def;
+    ++p;
+    skip_ws(body, p);
+    char* end = nullptr;
+    double v = std::strtod(body.c_str() + p, &end);
+    return (end != body.c_str() + p) ? v : def;
+}
+
+std::vector<agy::ChatMessage> extract_messages(const std::string& body) {
+    std::vector<agy::ChatMessage> msgs;
+    size_t p = body.find("\"messages\"");
+    if (p == std::string::npos) return msgs;
+    p = body.find('[', p);
+    if (p == std::string::npos) return msgs;
+    ++p;
+
+    while (p < body.size()) {
+        skip_ws(body, p);
+        if (p >= body.size() || body[p] == ']') break;
+        if (body[p] == ',') { ++p; continue; }
+        if (body[p] != '{') { ++p; continue; }
+        ++p;
+
+        agy::ChatMessage m;
+        int depth = 1;
+        while (p < body.size() && depth > 0) {
+            skip_ws(body, p);
+            if (p >= body.size()) break;
+            if (body[p] == '}') { --depth; ++p; break; }
+            if (body[p] == ',') { ++p; continue; }
+            if (body[p] != '"') { ++p; continue; }
+
+            std::string k;
+            if (!parse_json_string(body, p, k)) break;
+            skip_ws(body, p);
+            if (p < body.size() && body[p] == ':') ++p;
+            skip_ws(body, p);
+
+            if (p < body.size() && body[p] == '"') {
+                std::string val;
+                parse_json_string(body, p, val);
+                if (k == "role") m.role = std::move(val);
+                else if (k == "content") m.content = std::move(val);
+            } else {
+                // Skip non-string value (nested object/array/primitive)
+                int sub = 0;
+                while (p < body.size()) {
+                    char ch = body[p];
+                    if (ch == '"') {
+                        std::string dummy;
+                        parse_json_string(body, p, dummy);
+                        continue;
+                    }
+                    if (ch == '{' || ch == '[') ++sub;
+                    else if (ch == '}' || ch == ']') {
+                        if (sub == 0) break;
+                        --sub;
+                    } else if (ch == ',' && sub == 0) {
+                        break;
+                    }
+                    ++p;
+                }
+            }
+        }
+        if (!m.role.empty() && !m.content.empty()) {
+            msgs.push_back(std::move(m));
+        }
+    }
+    return msgs;
+}
+
+bool send_all(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_str(int fd, const std::string& s) {
+    return send_all(fd, s.data(), s.size());
+}
+
+void pin_cpu_mask(const std::string& hex_mask) {
+    if (hex_mask.empty()) return;
+    unsigned long mask = std::strtoul(hex_mask.c_str(), nullptr, 0);
+    if (mask == 0) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < 64; ++i) {
+        if ((mask >> i) & 1UL) CPU_SET(i, &set);
+    }
+    ::sched_setaffinity(0, sizeof(set), &set);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
+
+    std::string model_path;
+    std::string host = "127.0.0.1";
+    int port = 8767;
+    int ctx_size = 2048;
+    int threads = 4;
+    std::string cpu_mask;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+        if (a == "--model" || a == "-m") model_path = next();
+        else if (a == "--host") host = next();
+        else if (a == "--port" || a == "-p") port = std::atoi(next().c_str());
+        else if (a == "--ctx-size" || a == "-c") ctx_size = std::atoi(next().c_str());
+        else if (a == "--threads" || a == "-t") threads = std::atoi(next().c_str());
+        else if (a == "--cpu-mask") cpu_mask = next();
+    }
+
+    if (model_path.empty()) {
+        std::cerr << "[agy-engine] Usage: agy-engine --model <path.gguf> [--port 8767] [--ctx-size 2048] [--threads 4]\n";
+        return 1;
+    }
+
+    pin_cpu_mask(cpu_mask);
+
+    std::cerr << "[agy-engine] v0.1.0 (Phase 1: Zero-Copy mmap + ARMv8.2 NEON sdot) loading " << model_path << "...\n";
+    agy::TransformerModel model;
+    std::string err;
+    if (!model.load(model_path, ctx_size, threads, err)) {
+        std::cerr << "[agy-engine] Load failed: " << err << "\n";
+        return 2;
+    }
+    const auto& cfg = model.config();
+    std::cerr << "[agy-engine] Ready! arch=" << cfg.arch
+              << " layers=" << cfg.n_layers
+              << " embd=" << cfg.n_embd
+              << " heads=" << cfg.n_heads << "/" << cfg.n_kv_heads
+              << " vocab=" << cfg.vocab_size
+              << " ctx=" << cfg.max_ctx
+              << " threads=" << threads << "\n";
+
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        std::cerr << "[agy-engine] socket() failed\n";
+        return 3;
+    }
+    int opt = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+
+    if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv, 8) != 0) {
+        std::cerr << "[agy-engine] bind/listen failed on " << host << ":" << port << "\n";
+        ::close(srv);
+        return 4;
+    }
+    std::cerr << "[agy-engine] Listening on http://" << host << ":" << port << "\n";
+
+    for (;;) {
+        int cli = ::accept(srv, nullptr, nullptr);
+        if (cli < 0) continue;
+        int nodelay = 1;
+        ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        // Read HTTP headers
+        std::string req;
+        char buf[4096];
+        size_t hdr_end = std::string::npos;
+        while (hdr_end == std::string::npos && req.size() < 65536) {
+            ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<size_t>(n));
+            hdr_end = req.find("\r\n\r\n");
+        }
+        if (hdr_end == std::string::npos) {
+            ::close(cli);
+            continue;
+        }
+
+        std::string headers = req.substr(0, hdr_end);
+        std::string body = req.substr(hdr_end + 4);
+        size_t content_len = 0;
+        {
+            std::string lower = headers;
+            for (char& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            size_t cl = lower.find("content-length:");
+            if (cl != std::string::npos) {
+                content_len = static_cast<size_t>(std::strtoull(lower.c_str() + cl + 15, nullptr, 10));
+            }
+        }
+        while (body.size() < content_len && body.size() < 8 * 1024 * 1024) {
+            ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            body.append(buf, static_cast<size_t>(n));
+        }
+
+        // Parse request line
+        std::istringstream rl(headers.substr(0, headers.find("\r\n")));
+        std::string method, path;
+        rl >> method >> path;
+
+        if (method == "GET" && path == "/health") {
+            std::ostringstream js;
+            js << "{\"status\":\"ok\",\"engine\":\"agy-engine\",\"version\":\"0.1.0\",\"arch\":\""
+               << json_escape(cfg.arch) << "\",\"tok_per_sec\":" << model.last_tok_per_sec() << "}";
+            std::string payload = js.str();
+            std::ostringstream resp;
+            resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                 << payload.size() << "\r\nConnection: close\r\n\r\n" << payload;
+            send_str(cli, resp.str());
+            ::close(cli);
+            continue;
+        }
+
+        if (method == "POST" && path == "/v1/chat/completions") {
+            auto msgs = extract_messages(body);
+            agy::SamplerConfig sc;
+            sc.temperature = static_cast<float>(extract_json_number(body, "temperature", 0.7));
+            sc.top_k       = static_cast<int>(extract_json_number(body, "top_k", 64));
+            sc.top_p       = static_cast<float>(extract_json_number(body, "top_p", 0.95));
+            sc.max_tokens  = static_cast<int>(extract_json_number(body, "max_tokens", 512));
+
+            std::string sse_hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\n";
+            if (!send_str(cli, sse_hdr)) {
+                ::close(cli);
+                continue;
+            }
+
+            int n_gen = model.generate(msgs, sc, [&](const std::string& piece) {
+                std::string ev = "data: {\"choices\":[{\"delta\":{\"content\":\"" + json_escape(piece) + "\"}}]}\n\n";
+                return send_str(cli, ev);
+            });
+            send_str(cli, "data: [DONE]\n\n");
+            std::cerr << "[agy-engine] Generated " << n_gen << " tokens (" << model.last_tok_per_sec() << " tok/s)\n";
+            ::close(cli);
+            continue;
+        }
+
+        std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+        send_str(cli, nf);
+        ::close(cli);
+    }
+    return 0;
+}

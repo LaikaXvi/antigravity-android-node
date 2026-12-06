@@ -1,0 +1,112 @@
+#pragma once
+
+#include "gguf.hpp"
+#include "kernels.hpp"
+#include "tokenizer.hpp"
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace agy {
+
+struct SamplerConfig {
+    float temperature = 0.7f;
+    int top_k = 64;
+    float top_p = 0.95f;
+    int max_tokens = 512;
+};
+
+struct ModelConfig {
+    std::string arch;
+    bool is_gemma = false;
+    bool is_gemma3 = false;
+    bool rms_add_one = false;
+    bool use_geglu = false;
+    float embd_scale = 1.0f;
+
+    int n_embd = 0;
+    int n_layers = 0;
+    int n_heads = 0;
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    int n_ff = 0;
+    int vocab_size = 0;
+    int max_ctx = 2048;
+
+    float rms_eps = 1e-6f;
+    float rope_freq_base = 1000000.0f;
+    float rope_local_freq_base = 10000.0f;
+    int sliding_window = 0;
+    int global_layer_period = 6; // Gemma-3: every 6th layer is global attention
+};
+
+struct LayerWeights {
+    std::vector<float> attn_norm;
+    std::vector<float> post_attn_norm;
+    std::vector<float> ffn_norm;
+    std::vector<float> post_ffn_norm;
+    std::vector<float> q_norm;
+    std::vector<float> k_norm;
+
+    const TensorView* wq = nullptr;
+    const TensorView* wk = nullptr;
+    const TensorView* wv = nullptr;
+    const TensorView* wo = nullptr;
+    const TensorView* w_gate = nullptr;
+    const TensorView* w_up = nullptr;
+    const TensorView* w_down = nullptr;
+};
+
+class TransformerModel {
+public:
+    bool load(const std::string& gguf_path, int max_ctx, int n_threads, std::string& err);
+
+    // Run chat completion with prefix KV-cache reuse and streaming token callback
+    // Returns generated token count and updates last_tok_per_sec_
+    int generate(const std::vector<ChatMessage>& messages,
+                 const SamplerConfig& sampler,
+                 const std::function<bool(const std::string& piece)>& on_token);
+
+    const ModelConfig& config() const { return cfg_; }
+    double last_tok_per_sec() const { return last_tok_per_sec_; }
+
+private:
+    GgufFile gguf_;
+    Tokenizer tokenizer_;
+    ModelConfig cfg_;
+    std::unique_ptr<ThreadPool> pool_;
+
+    const TensorView* tok_embd_ = nullptr;
+    const TensorView* output_weight_ = nullptr;
+    std::vector<float> output_norm_;
+    std::vector<LayerWeights> layers_;
+
+    // Quantized Q8_0 KV Cache: [layer][pos * kv_dim_blocks]
+    int kv_dim_ = 0;
+    int kv_blocks_per_pos_ = 0;
+    std::vector<std::vector<BlockQ8_0_F32>> k_cache_;
+    std::vector<std::vector<BlockQ8_0_F32>> v_cache_;
+    std::vector<int32_t> cached_tokens_;
+
+    // Reusable activation scratchpads (allocated once on load -> zero per-token malloc)
+    std::vector<float> x_;
+    std::vector<float> xb_;
+    std::vector<float> xb2_;
+    std::vector<float> q_;
+    std::vector<float> k_;
+    std::vector<float> v_;
+    std::vector<float> att_;
+    std::vector<float> h1_;
+    std::vector<float> h2_;
+    std::vector<float> logits_;
+    std::vector<BlockQ8_0_F32> q8_buf_;
+
+    double last_tok_per_sec_ = 0.0;
+
+    void forward_token(int32_t token_id, int pos, bool compute_logits);
+    int32_t sample_logits(const SamplerConfig& sc);
+};
+
+} // namespace agy

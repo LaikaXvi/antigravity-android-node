@@ -168,6 +168,22 @@ jobs:
           [ -f app/src/main/jniLibs/arm64-v8a/librpc_server.so ] && chmod 755 app/src/main/jniLibs/arm64-v8a/librpc_server.so
           ls -lh app/src/main/jniLibs/arm64-v8a/libllama* app/src/main/jniLibs/arm64-v8a/librpc* app/src/main/jniLibs/arm64-v8a/libggml*
 
+      - name: Build custom agy-engine (C++20 Zero-Copy mmap + ARMv8.2 NEON sdot)
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/agy-engine-build
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          cmake -S native/agy-engine -B /tmp/agy-engine-build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/agy-engine-build --target agy-engine -j"$(nproc)"
+          cp /tmp/agy-engine-build/agy-engine app/src/main/jniLibs/arm64-v8a/libagy_engine.so
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" app/src/main/jniLibs/arm64-v8a/libagy_engine.so 2>/dev/null || true
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libagy_engine.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libagy_engine.so
+
       - name: Bundle official Android ARM64 Python 3.14 + pip + CA certs
         run: |
           set -euo pipefail
@@ -228,16 +244,24 @@ jobs:
           name: antigravity-android-node-apk
           path: antigravity-android-node.apk
 
+      - name: Publish versioned tag release (when triggered by v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "Antigravity Android Node ${{ github.ref_name }} (build ${{ github.run_number }})"
+          body_path: CHANGELOG.md
+          prerelease: true
+          files: |
+            antigravity-android-node.apk
+
       - name: Publish rolling 'latest' APK release on main
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: "Antigravity Android Node (Latest — agy v${{ steps.agy.outputs.version }})"
-          body: |
-            Native ARM64 Android Server Node APK bundling Google's official Android Bionic `agy` v${{ steps.agy.outputs.version }}.
-
-            Sideload `antigravity-android-node.apk` onto any ARM64 Android device (locked bootloader OK), sign in to Google AI Ultra inside the app, and connect your Antigravity Slide-Out browser extension to `http://<phone-ip>:8766/chat` (or over Tailscale).
+          name: "Antigravity Android Node (Latest — v2.0.0-agy-engine.1+${{ github.run_number }})"
+          body_path: CHANGELOG.md
           make_latest: true
           files: |
             antigravity-android-node.apk
