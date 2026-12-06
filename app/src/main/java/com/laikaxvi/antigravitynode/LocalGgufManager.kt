@@ -109,14 +109,17 @@ class LocalGgufManager(
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val mi = ActivityManager.MemoryInfo()
             if (am != null) am.getMemoryInfo(mi)
-            // Expose safe GPU/RAM budget on the worker phone (leave ~1.4 GB for Android OS)
+            // Expose a conservative GPU/RAM budget on the worker phone (max 1.8 GB so 6 GB phones never trip lmkd)
             val safeMb = if (mi.availMem > 0L) {
-                ((mi.availMem - 1_400_000_000L) / (1024L * 1024L)).coerceIn(1024L, 3200L)
-            } else 2048L
+                ((mi.availMem - 1_600_000_000L) / (1024L * 1024L)).coerceIn(1024L, 1800L)
+            } else 1400L
 
-            // Try with explicit memory budget (-m) first; if newer rpc-server rejects -m, retry with -H -p only
+            val rpcCacheDir = File(workspaceDir, ".cache/rpc").apply { mkdirs() }
+            // Enable -c (local UFS flash tensor cache) so reloads take ~3-5s instead of re-transferring over Wi-Fi
             val attempts = listOf(
+                listOf(rpcBinaryFile.absolutePath, "-H", "0.0.0.0", "-p", rpcPort.toString(), "-m", safeMb.toString(), "-c"),
                 listOf(rpcBinaryFile.absolutePath, "-H", "0.0.0.0", "-p", rpcPort.toString(), "-m", safeMb.toString()),
+                listOf(rpcBinaryFile.absolutePath, "-H", "0.0.0.0", "-p", rpcPort.toString(), "-c"),
                 listOf(rpcBinaryFile.absolutePath, "-H", "0.0.0.0", "-p", rpcPort.toString())
             )
             var lastDiag = ""
@@ -132,6 +135,8 @@ class LocalGgufManager(
                     ).joinToString(":")
                     env["GGML_BACKEND_PATH"] = nativeDir
                     env["GGML_OPENCL_ADRENO_E17_QUIRKS"] = "1"
+                    env["HOME"] = workspaceDir.absolutePath
+                    env["LLAMA_CACHE"] = rpcCacheDir.absolutePath
                     val proc = pb.start()
                     rpcWorkerProcess = proc
                     val outBuf = StringBuffer()
@@ -428,10 +433,11 @@ class LocalGgufManager(
         val tuning = resolveTuning(tempC, batteryPct, charging)
         val rpcPeers = getRpcPeers()
         val hasRpcCluster = rpcPeers.isNotBlank()
-        val isLargeSolo = file.length() > 3_200_000_000L && !hasRpcCluster
-        val effCtx = (ctxSize ?: if (isLargeSolo) 1024 else tuning.ctxSize).coerceIn(1024, 8192)
-        val effBatch = if (isLargeSolo) 128 else tuning.batchSize
-        val effUbatch = if (isLargeSolo) 128 else tuning.ubatchSize
+        val isLargeModel = file.length() > 3_200_000_000L
+        val isLargeSolo = isLargeModel && !hasRpcCluster
+        val effCtx = (ctxSize ?: if (isLargeModel) 1024 else tuning.ctxSize).coerceIn(1024, 8192)
+        val effBatch = if (isLargeModel) 128 else tuning.batchSize
+        val effUbatch = if (isLargeModel) 128 else tuning.ubatchSize
         val effGenThreads = (threads ?: tuning.threadsGen).coerceIn(1, 4)
         val effBatchThreads = tuning.threadsBatch.coerceIn(effGenThreads, 4)
         val coreMask = computePerfCoreMask(effBatchThreads)
@@ -442,7 +448,10 @@ class LocalGgufManager(
                 return true to targetPath
             }
             val (attempts, planNote) = if (hasRpcCluster) {
-                listOf(99, 0) to "rpc-cluster ($rpcPeers)"
+                // On 8 GB + 6 GB phones, 24 layers across both Adreno GPUs (~1.8G + ~1.3G) + 12 clean mmap layers
+                // stays safely below both phones' lmkd limits while keeping GPU acceleration high
+                val clusterNgl = if (isLargeModel) 24 else 99
+                listOf(clusterNgl, 0) to "rpc-cluster ${clusterNgl}L ($rpcPeers)"
             } else {
                 computeGpuLayerPlan(file.length(), gpuLayers)
             }
@@ -483,7 +492,7 @@ class LocalGgufManager(
                     if (hasRpcCluster && ngl > 0) {
                         cmd.addAll(listOf("--rpc", rpcPeers))
                     }
-                    if (isLargeSolo) {
+                    if (isLargeModel) {
                         // Keep CPU layers in clean, reclaimable file-backed mmap instead of KleidiAI anonymous heap repack
                         cmd.add("--no-repack")
                     }
@@ -491,8 +500,8 @@ class LocalGgufManager(
                         // Gemma-3 was trained in BF16 (range 3.4e38) and overflows FP16 (max 65504) on Adreno OpenCL;
                         // force FP32 KV cache and disable FP16 flash-attn to prevent NaN/multilingual gibberish.
                         cmd.addAll(listOf("--cache-type-k", "f32", "--cache-type-v", "f32", "--flash-attn", "off"))
-                    } else if (isLargeSolo) {
-                        // Ultra-low KV cache footprint for single-phone 7B-8B models on 8 GB Android RAM
+                    } else if (isLargeModel) {
+                        // Ultra-low KV cache footprint for 7B-8B models on 6-8 GB Android phones
                         cmd.addAll(listOf("--cache-type-k", "q4_0", "--cache-type-v", "q4_0"))
                     } else if (hasRpcCluster) {
                         cmd.addAll(listOf("--cache-type-k", "q8_0", "--cache-type-v", "q8_0"))
