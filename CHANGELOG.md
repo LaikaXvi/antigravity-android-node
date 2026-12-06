@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.13] — Zero-Spill Adreno OpenCL GEMM + UI Compositor Breather
+
+### Fixed
+- **Adreno Register-Spill Stall (`src/opencl_backend.cpp`):** Removed `float w1[32], w2[32], sum[8]` private arrays (which overflowed Adreno's 48-register file into slow global LPDDR5 scratchpad and stalled the GPU for minutes); replaced with zero-spill scalar register decoding (`B <= 4`, ~12 registers/thread).
+- **UI Responsiveness During Cold Prefill (`src/model.cpp`):** Reduced chunk size to 4 tokens with a 2ms compositor breather between chunks so Android's touchscreen & 120Hz UI stay responsive during cold start.
+
+---
+
 ## [v2.0.0-agy-engine.12] — Single-Pass Multi-Token OpenCL GEMM (Up to 8x Faster Cold Prefill)
 
 ### Improved

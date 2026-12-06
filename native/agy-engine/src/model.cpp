@@ -535,9 +535,9 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
               << " prompt_tok=" << prompt.size() << " cached=" << common
               << " to_prefill=" << n_prefill << "\n";
     auto tp0 = std::chrono::steady_clock::now();
-    // Keep GPU GEMM prefill chunks small (8 tokens) so each Adreno kernel finishes in <20ms
-    // and never blocks Android's SurfaceFlinger UI compositor!
-    constexpr size_t kChunk = 8;
+    // Keep GPU GEMM prefill chunks at B <= 4 (matches zero-spill Adreno register budget)
+    // with a 2ms compositor breather between chunks so Android UI stays 100% smooth!
+    constexpr size_t kChunk = 4;
     size_t idx = common;
     while (idx < prompt.size()) {
         const size_t chunk = std::min(kChunk, prompt.size() - idx);
@@ -545,6 +545,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last);
         for (size_t k = 0; k < chunk; ++k) cached_tokens_.push_back(prompt[idx + k]);
         idx += chunk;
+        if (!is_last) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     auto tp1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
