@@ -35,6 +35,8 @@ class LocalGgufAgent(
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
             "You are Antigravity, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely."
+        private const val LEGACY_DEFAULT_SYSTEM_PROMPT =
+            "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks."
 
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
@@ -45,7 +47,8 @@ class LocalGgufAgent(
     fun getSystemPrompt(): String {
         return try {
             if (systemPromptFile.exists()) {
-                systemPromptFile.readText(Charsets.UTF_8).trim().ifBlank { DEFAULT_SYSTEM_PROMPT }
+                val raw = systemPromptFile.readText(Charsets.UTF_8).trim()
+                if (raw.isBlank() || raw == LEGACY_DEFAULT_SYSTEM_PROMPT) DEFAULT_SYSTEM_PROMPT else raw
             } else {
                 DEFAULT_SYSTEM_PROMPT
             }
@@ -218,6 +221,7 @@ class LocalGgufAgent(
         reqBody: JSONObject,
         isCancelled: () -> Boolean,
         onHeartbeat: (() -> Unit)?,
+        abortOnToolCall: Boolean = false,
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
         val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
@@ -262,6 +266,7 @@ class LocalGgufAgent(
                         contentBuf.append(textDelta)
                         if (contentBuf.contains("<tool_call>")) {
                             suppressLiveStream = true
+                            if (abortOnToolCall) break
                         }
                         if (!suppressLiveStream) {
                             streamedAny = true
@@ -627,24 +632,38 @@ class LocalGgufAgent(
                 val role = pm.optString("role")
                 val content = pm.optString("content")
                 if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
-                    val clipped = content.take(900)
+                    val cleaned = if (role == "assistant") {
+                        content.replace(Regex("<tool_call>[\\s\\S]*?</tool_call>"), "").trim()
+                    } else {
+                        content
+                    }
+                    if (cleaned.isBlank()) continue
+                    val clipped = cleaned.take(900)
                     if (totalChars + clipped.length > 3600) continue
                     totalChars += clipped.length
                     rawHistory.add(JSONObject().put("role", role).put("content", clipped))
                 }
             }
         }
-        rawHistory.add(JSONObject().put("role", "user").put("content", prompt.take(2400)))
+        val cleanUserText = prompt.substringAfterLast("[User message]\n")
+            .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
+            .trim()
+        val isPureCapabilitiesQuestion = Regex(
+            "^\\s*(what|which|list|tell me|describe|show)\\b[^.;\\n]{0,40}\\b(tools?|capabilities|functions?)\\b[^/\\\\]*$",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(cleanUserText) &&
+            !Regex("\\b(read|write|edit|run|execute|file|dir|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+        val effectiveUserPrompt = if (isPureCapabilitiesQuestion) {
+            "${prompt.take(2250)}\n(Answer directly in plain text listing your tools; do not emit <tool_call>.)"
+        } else {
+            prompt.take(2400)
+        }
+        rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
         val toolsDef = toolDefinitions()
         var finalReply = ""
         val seenToolCalls = HashSet<String>()
         var forcePlainText = false
-        val isPureCapabilitiesQuestion = Regex(
-            "^\\s*(what|which|list|tell me|describe|show)\\b[^.;\\n]{0,40}\\b(tools?|capabilities|functions?)\\b[^/\\\\]*$",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(prompt.trim()) &&
-            !Regex("\\b(read|write|edit|run|execute|file|dir|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
 
         for (step in 0 until 12) {
             if (isCancelled()) break
@@ -676,14 +695,15 @@ class LocalGgufAgent(
             }
 
             val turnRes = try {
-                var res = callLlamaServerStream(buildReq(useCompat), isCancelled, onHeartbeat) { tok ->
+                val abortEarly = isPureCapabilitiesQuestion || forcePlainText
+                var res = callLlamaServerStream(buildReq(useCompat), isCancelled, onHeartbeat, abortOnToolCall = abortEarly) { tok ->
                     onEvent(JSONObject().put("delta", tok))
                 }
                 if (res.httpCode == 400 && !useCompat) {
                     NodeLog.add("[gguf] Template rejected native tools/roles (HTTP 400); switching ${gguf.loadedModelName} to universal compat mode.")
                     useCompat = true
                     compatModeModels[modelKey] = true
-                    res = callLlamaServerStream(buildReq(true), isCancelled, onHeartbeat) { tok ->
+                    res = callLlamaServerStream(buildReq(true), isCancelled, onHeartbeat, abortOnToolCall = abortEarly) { tok ->
                         onEvent(JSONObject().put("delta", tok))
                     }
                 }

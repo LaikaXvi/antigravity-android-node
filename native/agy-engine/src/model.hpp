@@ -116,6 +116,10 @@ private:
     std::vector<float> h2_;
     std::vector<float> logits_;
     std::vector<BlockQ8_0_F32> q8_buf_;
+    std::vector<float> rope_inv_global_;
+    std::vector<float> rope_inv_local_;
+    std::vector<float> rope_cos_;
+    std::vector<float> rope_sin_;
 
     // Pre-allocated batch scratchpads (zero per-chunk heap churn)
     static constexpr int kBatchChunk = 32;

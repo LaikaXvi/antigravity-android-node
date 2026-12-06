@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 10);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.24 (Zero-Stall Tiled NEON sdot + Lazy KV + 4-Perf-Core Work-Stealing) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.25 (Zero-Spill Q6_K/Q8_0 + NEON GeGLU/RoPE + Prefix-Pure Agent) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {

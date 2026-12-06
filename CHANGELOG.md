@@ -4,6 +4,17 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.25] — Zero-Spill `Q6_K`/`Q8_0` + NEON `geglu`/`silu` & Shared RoPE + Clean Self-Chat Prompting
+
+### Improved
+- **19-Register Zero-Spill `Q6_K` + Tiled `Q8_0` (`src/kernels.cpp`):** Rewrote `dot4_q6_k_q8_0` and `dot_q6_k_q8_0_4tok` (`l = 0, 16` loop) to use only 19 live NEON registers instead of 33, eliminating inner-loop stack spills across the `550 MB` `Q6_K` `lm_head` and `w_down`; added `dot4_q8_0_q8_0` and `dot_q8_0_q8_0_4tok` and wired `Q8_0` into `matvec()` and `matmul_batch()`.
+- **NEON Padé `geglu_mul`/`silu_mul` + Shared Precomputed RoPE (`src/kernels.hpp`, `src/kernels.cpp`, `src/model.hpp`, `src/model.cpp`):** Vectorized `geglu_mul` and `silu_mul` using a fast Padé $[7/6]$ NEON `fast_tanh_f32x4` helper, precomputed global/local inverse frequencies once in `load()`, shared `compute_rope_cs` + NEON `apply_rope_neox_cs` across all Q/K heads per token/layer, and parallelized the batch FFN GeGLU/SwiGLU + Q8 quantization pass across all 4 workers.
+- **Self-Chat Context Trim & Clean Capabilities Replies (`BridgeHttpServer.kt`, `LocalGgufAgent.kt`):**
+  - Stopped prepending redundant self-hosted `/chat` `[Browser page context]` headers (~35 wasted tokens per turn) while keeping context for external shared pages/selections.
+  - Upgraded legacy `.agents/system_prompt.txt` strings seamlessly, stripped stale `<tool_call>` blocks when replaying prior turns, evaluated pure capabilities questions on clean user text with inline plain-text guidance (100% prefix cache hit), and aborted unwanted `<tool_call>` emissions early over SSE.
+
+---
+
 ## [v2.0.0-agy-engine.24] — Zero-Stall Tiled NEON `sdot` + Lazy KV Cache + 4-Perf-Core Work-Stealing + Invariant Prefix Cache
 
 ### Improved

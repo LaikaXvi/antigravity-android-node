@@ -69,6 +69,8 @@ void matmul_batch(ThreadPool& pool,
 
 void rms_norm(float* out, const float* x, const float* w, int n, float eps, bool add_one = false);
 void apply_rope_neox(float* vec, int head_dim, float pos, float freq_base);
+void compute_rope_cs(float* cos_out, float* sin_out, const float* inv_freq, int half_dim, float pos);
+void apply_rope_neox_cs(float* vec, const float* cos_v, const float* sin_v, int head_dim);
 void silu_mul(float* gate, const float* up, int n);
 void geglu_mul(float* gate, const float* up, int n);
 void softmax_inplace(float* x, int n);

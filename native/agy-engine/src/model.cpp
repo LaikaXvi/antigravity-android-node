@@ -185,6 +185,17 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     logits_.resize(static_cast<size_t>(cfg_.vocab_size));
     q8_buf_.resize(static_cast<size_t>(std::max({cfg_.n_embd, q_dim, cfg_.n_ff}) / 32 + 1));
 
+    const int half_head = cfg_.head_dim / 2;
+    rope_inv_global_.resize(static_cast<size_t>(half_head));
+    rope_inv_local_.resize(static_cast<size_t>(half_head));
+    rope_cos_.resize(static_cast<size_t>(half_head));
+    rope_sin_.resize(static_cast<size_t>(half_head));
+    for (int i = 0; i < half_head; ++i) {
+        const float exp_f = static_cast<float>(2 * i) / static_cast<float>(cfg_.head_dim);
+        rope_inv_global_[static_cast<size_t>(i)] = 1.0f / std::pow(cfg_.rope_freq_base, exp_f);
+        rope_inv_local_[static_cast<size_t>(i)]  = 1.0f / std::pow(cfg_.rope_local_freq_base, exp_f);
+    }
+
     // Pre-allocate batch scratchpads once for kBatchChunk tokens (zero prefill heap churn)
     const size_t b_chunk = static_cast<size_t>(kBatchChunk);
     b_x_.resize(b_chunk * static_cast<size_t>(cfg_.n_embd));
@@ -396,7 +407,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         auto tl0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto& lw = layers_[l];
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
-        const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
+        const float* inv_freq = (cfg_.is_gemma3 && !is_global) ? rope_inv_local_.data() : rope_inv_global_.data();
 
         // 1. Pre-attention RMSNorm + fused GPU QKV dispatch (single x upload + single sync!) or CPU fallback
         rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
@@ -408,19 +419,20 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
         }
 
-        // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + RoPE (floating-point pos for Gemma-3 global 1/8 scaling!)
+        // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + shared precomputed RoPE
         const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
                                ? (static_cast<float>(pos) / cfg_.rope_global_scale)
                                : static_cast<float>(pos);
+        compute_rope_cs(rope_cos_.data(), rope_sin_.data(), inv_freq, cfg_.head_dim / 2, rope_pos);
         for (int h = 0; h < cfg_.n_heads; ++h) {
             float* qh = q_.data() + h * cfg_.head_dim;
             if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-            apply_rope_neox(qh, cfg_.head_dim, rope_pos, rope_base);
+            apply_rope_neox_cs(qh, rope_cos_.data(), rope_sin_.data(), cfg_.head_dim);
         }
         for (int h = 0; h < cfg_.n_kv_heads; ++h) {
             float* kh = k_.data() + h * cfg_.head_dim;
             if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-            apply_rope_neox(kh, cfg_.head_dim, rope_pos, rope_base);
+            apply_rope_neox_cs(kh, rope_cos_.data(), rope_sin_.data(), cfg_.head_dim);
         }
 
         // 3. Store quantized K, V into Q8_0 KV Cache
@@ -559,7 +571,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const auto& lw = layers_[l];
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
-        const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
+        const float* inv_freq = (cfg_.is_gemma3 && !is_global) ? rope_inv_local_.data() : rope_inv_global_.data();
 
         auto batch_lin = [&](const TensorView& W, const float* Xin, const BlockQ8_0_F32* Xq, float* Yout, int rows, int cols) {
             if (cl_.has_tensor(&W) && cl_.matmul_batch(&W, Xin, Yout, B, rows, cols)) return;
@@ -583,18 +595,19 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
             const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
                                    ? (static_cast<float>(pos) / cfg_.rope_global_scale)
                                    : static_cast<float>(pos);
+            compute_rope_cs(rope_cos_.data(), rope_sin_.data(), inv_freq, cfg_.head_dim / 2, rope_pos);
             float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
             float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
             float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;
             for (int h = 0; h < cfg_.n_heads; ++h) {
                 float* qh = qb + h * cfg_.head_dim;
                 if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-                apply_rope_neox(qh, cfg_.head_dim, rope_pos, rope_base);
+                apply_rope_neox_cs(qh, rope_cos_.data(), rope_sin_.data(), cfg_.head_dim);
             }
             for (int h = 0; h < cfg_.n_kv_heads; ++h) {
                 float* kh = kb + h * cfg_.head_dim;
                 if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-                apply_rope_neox(kh, cfg_.head_dim, rope_pos, rope_base);
+                apply_rope_neox_cs(kh, rope_cos_.data(), rope_sin_.data(), cfg_.head_dim);
             }
             quantize_row_q8_0(kb, k_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
             quantize_row_q8_0(vb, v_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
@@ -650,15 +663,18 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
 
         batch_lin(*lw.w_gate, Xb.data(), Xq8.data(), H1.data(), cfg_.n_ff, E);
         batch_lin(*lw.w_up,   Xb.data(), Xq8.data(), H2.data(), cfg_.n_ff, E);
-        for (int b = 0; b < B; ++b) {
-            float* g_b = H1.data() + static_cast<size_t>(b) * cfg_.n_ff;
-            const float* u_b = H2.data() + static_cast<size_t>(b) * cfg_.n_ff;
-            if (cfg_.use_geglu) geglu_mul(g_b, u_b, cfg_.n_ff);
-            else silu_mul(g_b, u_b, cfg_.n_ff);
-            if (!cl_.has_tensor(lw.w_down)) {
-                quantize_row_q8_0(g_b, Xq8.data() + static_cast<size_t>(b) * (cfg_.n_ff / 32), cfg_.n_ff);
+        const bool need_down_q8 = !cl_.has_tensor(lw.w_down);
+        pool_->parallel_for(B, [&](int b0, int b1) {
+            for (int b = b0; b < b1; ++b) {
+                float* g_b = H1.data() + static_cast<size_t>(b) * cfg_.n_ff;
+                const float* u_b = H2.data() + static_cast<size_t>(b) * cfg_.n_ff;
+                if (cfg_.use_geglu) geglu_mul(g_b, u_b, cfg_.n_ff);
+                else silu_mul(g_b, u_b, cfg_.n_ff);
+                if (need_down_q8) {
+                    quantize_row_q8_0(g_b, Xq8.data() + static_cast<size_t>(b) * (cfg_.n_ff / 32), cfg_.n_ff);
+                }
             }
-        }
+        });
         batch_lin(*lw.w_down, H1.data(), Xq8.data(), Xb2.data(), E, cfg_.n_ff);
         for (int b = 0; b < B; ++b) {
             float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;

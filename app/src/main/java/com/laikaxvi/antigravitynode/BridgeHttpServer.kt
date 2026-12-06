@@ -983,20 +983,23 @@ class BridgeHttpServer(
         }
 
         val ctx = body.optJSONObject("context")
+        val ctxSel = ctx?.optString("selection").orEmpty().trim()
+        val ctxUrl = ctx?.optString("url").orEmpty().trim()
+        val isSelfChatUrl = ctxUrl.endsWith("/chat") || ctxUrl.contains("/chat?") || ctxUrl.contains("/chat#")
+        val includeBrowserCtx = ctx != null && (ctxSel.isNotBlank() || (ctxUrl.isNotBlank() && !isSelfChatUrl))
         val attachmentsPrefix = saveAndFormatAttachments(body.optJSONArray("attachments"))
         val prompt = buildString {
-            if (ctx != null) {
+            if (includeBrowserCtx && ctx != null) {
                 append("[Browser page context]\n")
                 append("Title: ").append(ctx.optString("title")).append("\n")
-                append("URL: ").append(ctx.optString("url")).append("\n")
-                val sel = ctx.optString("selection")
-                if (sel.isNotBlank()) append("Selection:\n").append(sel).append("\n")
+                append("URL: ").append(ctxUrl).append("\n")
+                if (ctxSel.isNotBlank()) append("Selection:\n").append(ctxSel).append("\n")
                 append("\n")
             }
             if (attachmentsPrefix.isNotEmpty()) {
                 append(attachmentsPrefix)
             }
-            if (ctx != null || attachmentsPrefix.isNotEmpty()) {
+            if (includeBrowserCtx || attachmentsPrefix.isNotEmpty()) {
                 append("[User message]\n")
             }
             append(lastUser.ifBlank { "Please inspect the attached file(s)." })
