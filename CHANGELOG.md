@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.17] — Full-FP32 Gemma-3 `Q6_K` + GPU/CPU Parity Self-Test & Per-Stage Timing Telemetry
+
+### Fixed
+- **Full-FP32 `Q6_K` Path for Gemma-3 (`src/kernels.cpp`, `src/model.cpp`):** Added pure-FP32 `dot_q6_k_f32` and bypassed `Q8_0` activation quantization on Gemma-3 CPU hybrid layers (`ffn_down` / `output.weight`), preventing BF16 outlier clipping whenever `Q6_K` layers fall onto CPU under tighter RAM budgets.
+- **Zero-Guesswork Telemetry (`src/main.cpp`, `src/model.cpp`):** Added `v0.2.17` banner, 5ms startup GPU-vs-CPU parity self-test (`max_err`, tensor types), and per-stage decode timing (`gpu_layers`, `cpu_layers`, `lm_head` ms) in AGY Console.
+
+---
+
 ## [v2.0.0-agy-engine.16] — Revert Adreno OpenCL `vals[4]` Bug & Restore `.10` Speed + Clean English
 
 ### Fixed

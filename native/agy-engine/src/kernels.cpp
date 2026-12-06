@@ -312,6 +312,36 @@ inline float dot_q6_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
     return sumf;
 }
 
+// Full-FP32 Q6_K kernel (Gemma-3 outlier-safe when x_q8 == nullptr!)
+inline float dot_q6_k_f32(const uint8_t* w_row, const float* x, int nb) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + i * 210;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* sc  = reinterpret_cast<const int8_t*>(blk + 192);
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk + 208, 2);
+        const float d = fp16_to_fp32(dh);
+        const float* xp = x + i * 256;
+        for (int n = 0; n < 256; n += 128) {
+            for (int l = 0; l < 32; ++l) {
+                int is = l / 16;
+                int8_t q1 = static_cast<int8_t>((ql[l +  0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                int8_t q3 = static_cast<int8_t>((ql[l +  0] >> 4)   | (((qh[l] >> 4) & 3) << 4)) - 32;
+                int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3) << 4)) - 32;
+                sumf += d * sc[is + 0] * q1 * xp[n + l +  0];
+                sumf += d * sc[is + 2] * q2 * xp[n + l + 32];
+                sumf += d * sc[is + 4] * q3 * xp[n + l + 64];
+                sumf += d * sc[is + 6] * q4 * xp[n + l + 96];
+            }
+            ql += 64; qh += 32; sc += 8;
+        }
+    }
+    return sumf;
+}
+
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
     if (j < 4) {
         sc = q[j] & 63;
@@ -397,7 +427,7 @@ inline float eval_row(GgmlType type, const uint8_t* row_ptr, const float* x, con
     switch (type) {
         case GgmlType::Q4_0: return dot_q4_0_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q8_0: return dot_q8_0_q8_0(row_ptr, x_q8, nb);
-        case GgmlType::Q6_K: return dot_q6_k_q8_0(row_ptr, x_q8, nb);
+        case GgmlType::Q6_K: return x_q8 ? dot_q6_k_q8_0(row_ptr, x_q8, nb) : dot_q6_k_f32(row_ptr, x, nb);
         case GgmlType::Q4_K: return dot_q4_k_f32(row_ptr, x, nb);
         case GgmlType::F16: {
             const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptr);

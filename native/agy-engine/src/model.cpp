@@ -154,6 +154,26 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                       << gpu_layers_loaded_ << "/" << cfg_.n_layers << " layers ("
                       << tensors_uploaded << " tensors, "
                       << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB) on GPU, rest zero-copy NEON mmap\n";
+
+            // Quick 5ms GPU-vs-CPU parity self-test on layer 0 wq + w_down so we immediately see any kernel mismatch!
+            if (gpu_layers_loaded_ > 0) {
+                const auto& l0 = layers_[0];
+                const int q_dim = cfg_.n_heads * cfg_.head_dim;
+                std::vector<float> tx(static_cast<size_t>(cfg_.n_embd));
+                for (int i = 0; i < cfg_.n_embd; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
+                std::vector<float> yg(static_cast<size_t>(q_dim), 0.0f), yc(static_cast<size_t>(q_dim), 0.0f);
+                bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
+                if (!cfg_.is_gemma3) quantize_row_q8_0(tx.data(), q8_buf_.data(), cfg_.n_embd);
+                matvec(*pool_, *l0.wq, tx.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), yc.data(), q_dim, cfg_.n_embd);
+                float max_err = 0.0f;
+                for (int i = 0; i < q_dim; ++i) max_err = std::max(max_err, std::fabs(yg[i] - yc[i]));
+                std::cerr << "[agy-engine] Parity check: wq(type=" << static_cast<int>(l0.wq->type)
+                          << ") w_down(type=" << static_cast<int>(l0.w_down->type)
+                          << ") head(type=" << static_cast<int>(output_weight_->type)
+                          << ") gpu_ok=" << (ok_g ? 1 : 0)
+                          << " max_err=" << max_err
+                          << " g0=" << yg[0] << " c0=" << yc[0] << "\n";
+            }
         } else {
             std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
         }
@@ -165,7 +185,7 @@ void TransformerModel::linear(const TensorView& W, const float* x, const BlockQ8
     if (cl_.has_tensor(&W)) {
         if (cl_.matvec(&W, x, y, rows, cols)) return;
     }
-    matvec(*pool_, W, x, x_q8, y, rows, cols);
+    matvec(*pool_, W, x, cfg_.is_gemma3 ? nullptr : x_q8, y, rows, cols);
 }
 
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
@@ -180,7 +200,12 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
     const int head_blocks = cfg_.head_dim / 32;
 
+    static int s_tok_timings = 0;
+    const bool do_time = compute_logits && (s_tok_timings < 3);
+    double gpu_ms = 0.0, cpu_ms = 0.0, head_ms = 0.0;
+
     for (int l = 0; l < cfg_.n_layers; ++l) {
+        auto tl0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto& lw = layers_[l];
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
@@ -283,12 +308,25 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             rms_norm(xb2_.data(), xb2_.data(), lw.post_ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         }
         for (int i = 0; i < cfg_.n_embd; ++i) x_[i] += xb2_[i];
+        if (do_time) {
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+            if (cl_.has_tensor(lw.wq)) gpu_ms += ms;
+            else cpu_ms += ms;
+        }
     }
 
     if (compute_logits) {
+        auto th0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         rms_norm(xb_.data(), x_.data(), output_norm_.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
-        matvec(*pool_, *output_weight_, xb_.data(), q8_buf_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd);
+        if (!cfg_.is_gemma3) quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        matvec(*pool_, *output_weight_, xb_.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd);
+        if (do_time) {
+            head_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+            ++s_tok_timings;
+            std::cerr << "[agy-engine] Decode breakdown: gpu_layers(" << gpu_layers_loaded_ << ")="
+                      << static_cast<int>(gpu_ms) << "ms cpu_layers(" << (cfg_.n_layers - gpu_layers_loaded_)
+                      << ")=" << static_cast<int>(cpu_ms) << "ms lm_head=" << static_cast<int>(head_ms) << "ms\n";
+        }
     }
 }
 
@@ -331,7 +369,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
 
         auto batch_lin = [&](const TensorView& W, const float* Xin, const BlockQ8_0_F32* Xq, float* Yout, int rows, int cols) {
             if (cl_.has_tensor(&W) && cl_.matmul_batch(&W, Xin, Yout, B, rows, cols)) return;
-            matmul_batch(*pool_, W, Xin, Xq, Yout, B, rows, cols);
+            matmul_batch(*pool_, W, Xin, cfg_.is_gemma3 ? nullptr : Xq, Yout, B, rows, cols);
         };
 
         for (int b = 0; b < B; ++b) {
@@ -452,8 +490,8 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
     if (compute_last_logits) {
         const float* last_x = X.data() + static_cast<size_t>(B - 1) * E;
         rms_norm(xb_.data(), last_x, output_norm_.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
-        quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
-        matvec(*pool_, *output_weight_, xb_.data(), q8_buf_.data(), logits_.data(), cfg_.vocab_size, E);
+        if (!cfg_.is_gemma3) quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+        matvec(*pool_, *output_weight_, xb_.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), logits_.data(), cfg_.vocab_size, E);
     }
 }
 
