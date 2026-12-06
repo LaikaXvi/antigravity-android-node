@@ -461,13 +461,15 @@ class LocalGgufManager(
                 lastError = null
                 val (gpuPlan, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
                 val agyNgl = gpuPlan.firstOrNull() ?: 0
+                val agyThreads = effBatchThreads.coerceAtLeast(4)
+                val agyMask = computePerfCoreMask(agyThreads) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {
-                    "agy-engine v0.2 (Hybrid Adreno ${agyNgl}L + NEON)"
+                    "agy-engine v0.3 (Hybrid Adreno ${agyNgl}L + NEON)"
                 } else {
-                    "agy-engine v0.2 (Zero-Copy NEON · ${tuning.effectiveProfile})"
+                    "agy-engine v0.3 (Zero-Copy NEON · ${tuning.effectiveProfile})"
                 }
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
-                NodeLog.add("[agy-engine] Starting libagy_engine.so for ${file.name} (ctx=$effCtx, t=$effGenThreads, ngl=$agyNgl, plan=$planNote, mask=${coreMask ?: "auto"})")
+                NodeLog.add("[agy-engine] Starting libagy_engine.so for ${file.name} (ctx=$effCtx, t=$agyThreads, ngl=$agyNgl, plan=$planNote, mask=${agyMask ?: "auto"})")
                 try {
                     val cmd = mutableListOf(
                         agyEngineFile.absolutePath,
@@ -475,12 +477,12 @@ class LocalGgufManager(
                         "--host", "127.0.0.1",
                         "--port", port.toString(),
                         "--ctx-size", effCtx.toString(),
-                        "--threads", effGenThreads.toString(),
+                        "--threads", agyThreads.toString(),
                         "--gpu-layers", agyNgl.toString()
                     )
-                    if (coreMask != null) {
+                    if (agyMask != null) {
                         cmd.add("--cpu-mask")
-                        cmd.add(coreMask)
+                        cmd.add(agyMask)
                     }
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workspaceDir)

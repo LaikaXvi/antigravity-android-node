@@ -126,18 +126,25 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         std::string cl_info;
         if (cl_.init(cl_info)) {
             const int target_layers = std::min(gpu_layers, cfg_.n_layers);
+            int tensors_uploaded = 0;
             for (int l = 0; l < target_layers; ++l) {
                 const auto& lw = layers_[l];
-                bool ok = cl_.upload_tensor(lw.wq) && cl_.upload_tensor(lw.wk) &&
-                          cl_.upload_tensor(lw.wv) && cl_.upload_tensor(lw.wo) &&
-                          cl_.upload_tensor(lw.w_gate) && cl_.upload_tensor(lw.w_up) &&
-                          cl_.upload_tensor(lw.w_down);
-                if (!ok) break;
-                ++gpu_layers_loaded_;
+                // Upload every GPU-supported tensor in this layer; never abort the whole layer if one
+                // tensor (e.g. Q6_K in Bartowski imatrix GGUFs) falls back to fast NEON sdot CPU.
+                int layer_ok = 0;
+                const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
+                for (const TensorView* tv : list) {
+                    if (cl_.upload_tensor(tv)) {
+                        ++layer_ok;
+                        ++tensors_uploaded;
+                    }
+                }
+                if (layer_ok > 0) ++gpu_layers_loaded_;
             }
             std::cerr << "[agy-engine] Hybrid Adreno OpenCL active (" << cl_info << "): "
-                      << gpu_layers_loaded_ << "/" << cfg_.n_layers << " layers on GPU ("
-                      << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB), rest zero-copy NEON mmap\n";
+                      << gpu_layers_loaded_ << "/" << cfg_.n_layers << " layers ("
+                      << tensors_uploaded << " tensors, "
+                      << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB) on GPU, rest zero-copy NEON mmap\n";
         } else {
             std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
         }
@@ -492,6 +499,9 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
     cached_tokens_.resize(common);
     const size_t n_prefill = prompt.size() - common;
+    std::cerr << "[agy-engine] Generate: msgs=" << messages.size()
+              << " prompt_tok=" << prompt.size() << " cached=" << common
+              << " to_prefill=" << n_prefill << "\n";
     auto tp0 = std::chrono::steady_clock::now();
     constexpr size_t kChunk = 32;
     size_t idx = common;
@@ -504,7 +514,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     }
     auto tp1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-    std::cerr << "[agy-engine] Prefill " << n_prefill << " tok (cached=" << common << ") in "
+    std::cerr << "[agy-engine] Prefill " << n_prefill << " tok in "
               << static_cast<int>(prefill_ms) << " ms ("
               << (prefill_ms > 0.1 ? (n_prefill * 1000.0 / prefill_ms) : 0.0) << " tok/s)\n";
 
@@ -514,6 +524,11 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
     for (int step = 0; step < sampler.max_tokens && pos < cfg_.max_ctx; ++step) {
         int32_t next_id = sample_logits(sampler);
+        if (step < 3) {
+            std::cerr << "[agy-engine] tok[" << step << "] id=" << next_id
+                      << " eos=" << (tokenizer_.is_eos(next_id) ? 1 : 0)
+                      << " text=\"" << tokenizer_.decode_token(next_id) << "\"\n";
+        }
         if (tokenizer_.is_eos(next_id)) break;
 
         std::string piece = tokenizer_.decode_token(next_id);

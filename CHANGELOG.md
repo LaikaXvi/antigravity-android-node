@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.3] — Hybrid GPU Layer Upload Fix + Live Token Telemetry
+
+### Fixed
+- **Hybrid Adreno OpenCL Layer Upload (`src/model.cpp`):** Fixed early `break` at layer 0 when a Bartowski imatrix `Q4_0` GGUF contains a mixed `Q6_K`/`Q4_K` tensor (`0/36 layers on GPU`); now uploads every `Q4_0`/`Q8_0` tensor across all target GPU layers while routing mixed tensors to NEON `sdot`.
+- **Snapdragon Performance Core Utilization (`LocalGgufManager.kt`):** Uses 4 performance threads for `agy-engine` instead of throttling down to 2 threads on charged devices.
+- **Live Prefill & Token Telemetry (`src/model.cpp`):** Logs `Generate: msgs=.. prompt_tok=..`, prefill ms/tok/s, and first 3 generated token IDs directly to AGY Console.
+
+---
+
 ## [v2.0.0-agy-engine.2] — `agy-engine` Phase 2 (Hybrid Adreno OpenCL GPU + Batched Prefill + NEON Q6_K)
 
 ### Added
