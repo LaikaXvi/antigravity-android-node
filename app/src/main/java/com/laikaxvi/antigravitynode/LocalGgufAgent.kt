@@ -130,9 +130,9 @@ class LocalGgufAgent(
             append(basePrompt).append("\n")
             append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 available via run_command).\n")
             if (includeTextToolSpec) {
-                append("To perform an action, DO NOT just say yes or pretend you did it — immediately output a tool call like:\n")
-                append("<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\n")
-                append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
+                append("To perform a workspace, file, or shell action, immediately output a tool call (do NOT call a tool if the user is only asking a general question or asking what tools you have):\n")
+                append("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>\n")
+                append("Available tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
                 append("Stop after emitting <tool_call> and wait for [Tool result].\n")
             }
             if (rules.isNotBlank()) append("Rules:\n").append(rules)

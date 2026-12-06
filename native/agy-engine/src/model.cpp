@@ -163,6 +163,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 std::vector<float> tx(static_cast<size_t>(cfg_.n_embd));
                 for (int i = 0; i < cfg_.n_embd; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
                 std::vector<float> yg(static_cast<size_t>(q_dim), 0.0f);
+                // Untimed warmup absorbs first-launch Qualcomm Adreno shader JIT overhead
+                cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
                 auto tw0 = std::chrono::steady_clock::now();
                 const bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
                 const double wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();

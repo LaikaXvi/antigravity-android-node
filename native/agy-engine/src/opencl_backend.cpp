@@ -27,7 +27,6 @@ using cl_event = void*;
 constexpr cl_int CL_SUCCESS = 0;
 constexpr cl_bitfield CL_DEVICE_TYPE_GPU = (1 << 2);
 constexpr cl_uint CL_DEVICE_NAME = 0x102B;
-constexpr cl_bitfield CL_MEM_READ_WRITE = (1 << 0);
 constexpr cl_bitfield CL_MEM_WRITE_ONLY = (1 << 1);
 constexpr cl_bitfield CL_MEM_READ_ONLY  = (1 << 2);
 constexpr cl_bitfield CL_MEM_COPY_HOST_PTR = (1 << 5);
@@ -112,31 +111,15 @@ inline float load_fp16_as_f32(__global const uchar* p) {
     } \
     if (lid == 0) Y[row] = lmem[0];
 
-#define CL_REDUCE_4() \
-    __local float lmem0[64]; \
-    __local float lmem1[64]; \
-    __local float lmem2[64]; \
-    __local float lmem3[64]; \
-    lmem0[lid] = s0; \
-    lmem1[lid] = s1; \
-    lmem2[lid] = s2; \
-    lmem3[lid] = s3; \
+#define CL_REDUCE_GEMM() \
+    __local float lmem[64]; \
+    lmem[lid] = sum; \
     barrier(CLK_LOCAL_MEM_FENCE); \
     for (int s = 32; s > 0; s >>= 1) { \
-        if (lid < s) { \
-            lmem0[lid] += lmem0[lid + s]; \
-            lmem1[lid] += lmem1[lid + s]; \
-            lmem2[lid] += lmem2[lid + s]; \
-            lmem3[lid] += lmem3[lid + s]; \
-        } \
+        if (lid < s) lmem[lid] += lmem[lid + s]; \
         barrier(CLK_LOCAL_MEM_FENCE); \
     } \
-    if (lid == 0) { \
-        Y[(ulong)row] = lmem0[0]; \
-        if (B > 1) Y[(ulong)rows + (ulong)row] = lmem1[0]; \
-        if (B > 2) Y[2UL * (ulong)rows + (ulong)row] = lmem2[0]; \
-        if (B > 3) Y[3UL * (ulong)rows + (ulong)row] = lmem3[0]; \
-    }
+    if (lid == 0) Y[(ulong)tok * (ulong)rows + (ulong)row] = lmem[0];
 
 // Q4_0 (18 bytes / 32 elements): 4 blocks in parallel per work-group (tid=0..15, grp=0..3)
 __kernel void q4_0_gemv_f32(
@@ -177,14 +160,15 @@ __kernel void q4_0_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
+    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
-    if (row >= rows) return;
+    if (row >= rows || tok >= B) return;
 
     const int tid = lid & 15;
     const int grp = lid >> 4;
-    const int cols = nb * 32;
     const ulong row_off = (ulong)row * (ulong)nb * 18UL;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 32);
+    float sum = 0.0f;
 
     for (int b = grp; b < nb; b += 4) {
         __global const uchar* blk = W + row_off + (ulong)b * 18UL;
@@ -193,13 +177,10 @@ __kernel void q4_0_gemm_f32(
         const float w0 = d * (float)((int)(q & 0x0Fu) - 8);
         const float w1 = d * (float)((int)(q >> 4) - 8);
         const int xoff = b * 32 + tid;
-        s0 = fma(w0, X[xoff], fma(w1, X[xoff + 16], s0));
-        if (B > 1) s1 = fma(w0, X[cols + xoff], fma(w1, X[cols + xoff + 16], s1));
-        if (B > 2) s2 = fma(w0, X[2 * cols + xoff], fma(w1, X[2 * cols + xoff + 16], s2));
-        if (B > 3) s3 = fma(w0, X[3 * cols + xoff], fma(w1, X[3 * cols + xoff + 16], s3));
+        sum = fma(w0, Xt[xoff], fma(w1, Xt[xoff + 16], sum));
     }
 
-    CL_REDUCE_4()
+    CL_REDUCE_GEMM()
 }
 
 // Q8_0 (34 bytes / 32 elements): 2 blocks in parallel per work-group (tid=0..31, grp=0..1)
@@ -238,27 +219,24 @@ __kernel void q8_0_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
+    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
-    if (row >= rows) return;
+    if (row >= rows || tok >= B) return;
 
     const int tid = lid & 31;
     const int grp = lid >> 5;
-    const int cols = nb * 32;
     const ulong row_off = (ulong)row * (ulong)nb * 34UL;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 32);
+    float sum = 0.0f;
 
     for (int b = grp; b < nb; b += 2) {
         __global const uchar* blk = W + row_off + (ulong)b * 34UL;
         const float d = load_fp16_as_f32(blk);
         const float w = d * (float)((__global const char*)(blk + 2))[tid];
-        const int xoff = b * 32 + tid;
-        s0 = fma(w, X[xoff], s0);
-        if (B > 1) s1 = fma(w, X[cols + xoff], s1);
-        if (B > 2) s2 = fma(w, X[2 * cols + xoff], s2);
-        if (B > 3) s3 = fma(w, X[3 * cols + xoff], s3);
+        sum = fma(w, Xt[b * 32 + tid], sum);
     }
 
-    CL_REDUCE_4()
+    CL_REDUCE_GEMM()
 }
 
 // Q4_K (144 bytes / 256 elements): 2 super-blocks in parallel, 32-byte coalesced loads (tid=0..31, grp=0..1)
@@ -323,14 +301,15 @@ __kernel void q4_k_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
+    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
-    if (row >= rows) return;
+    if (row >= rows || tok >= B) return;
 
     const int tid = lid & 31;
     const int grp = lid >> 5;
-    const int cols = nb * 256;
     const ulong row_off = (ulong)row * (ulong)nb * 144UL;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256);
+    float sum = 0.0f;
 
     for (int b = grp; b < nb; b += 2) {
         __global const uchar* blk = W + row_off + (ulong)b * 144UL;
@@ -359,16 +338,13 @@ __kernel void q4_k_gemm_f32(
             const float w0 = fma(d1, (float)(qv & 0x0Fu), -min1);
             const float w1 = fma(d2, (float)(qv >> 4),    -min2);
             const int xoff = b * 256 + j + tid;
-            s0 = fma(w0, X[xoff], fma(w1, X[xoff + 32], s0));
-            if (B > 1) s1 = fma(w0, X[cols + xoff], fma(w1, X[cols + xoff + 32], s1));
-            if (B > 2) s2 = fma(w0, X[2 * cols + xoff], fma(w1, X[2 * cols + xoff + 32], s2));
-            if (B > 3) s3 = fma(w0, X[3 * cols + xoff], fma(w1, X[3 * cols + xoff + 32], s3));
+            sum = fma(w0, Xt[xoff], fma(w1, Xt[xoff + 32], sum));
             q += 32;
             is += 2;
         }
     }
 
-    CL_REDUCE_4()
+    CL_REDUCE_GEMM()
 }
 
 // Q6_K (210 bytes / 256 elements): ZERO inner loops — all 64 threads cover 2 halves x 32 lanes!
@@ -420,15 +396,16 @@ __kernel void q6_k_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
+    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
-    if (row >= rows) return;
+    if (row >= rows || tok >= B) return;
 
     const int l = lid & 31;
     const int grp = lid >> 5;
     const int is = l >> 4;
-    const int cols = nb * 256;
     const ulong row_off = (ulong)row * (ulong)nb * 210UL;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256);
+    float sum = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
         __global const uchar* blk = W + row_off + (ulong)b * 210UL;
@@ -446,13 +423,10 @@ __kernel void q6_k_gemm_f32(
         const float w4 = d * (float)sc[is + 6] * (float)((int)((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32);
 
         const int xoff = b * 256 + grp * 128 + l;
-        s0 = fma(w1, X[xoff], fma(w2, X[xoff + 32], fma(w3, X[xoff + 64], fma(w4, X[xoff + 96], s0))));
-        if (B > 1) s1 = fma(w1, X[cols + xoff], fma(w2, X[cols + xoff + 32], fma(w3, X[cols + xoff + 64], fma(w4, X[cols + xoff + 96], s1))));
-        if (B > 2) s2 = fma(w1, X[2 * cols + xoff], fma(w2, X[2 * cols + xoff + 32], fma(w3, X[2 * cols + xoff + 64], fma(w4, X[2 * cols + xoff + 96], s2))));
-        if (B > 3) s3 = fma(w1, X[3 * cols + xoff], fma(w2, X[3 * cols + xoff + 32], fma(w3, X[3 * cols + xoff + 64], fma(w4, X[3 * cols + xoff + 96], s3))));
+        sum = fma(w1, Xt[xoff], fma(w2, Xt[xoff + 32], fma(w3, Xt[xoff + 64], fma(w4, Xt[xoff + 96], sum))));
     }
 
-    CL_REDUCE_4()
+    CL_REDUCE_GEMM()
 }
 )CL";
 
@@ -767,16 +741,14 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
         case GgmlType::Q6_K: kern = k_q6_k_gemm_; nb = cols / 256; break;
         default: return false;
     }
-    // Single-pass 4-token coalesced 1D GEMM (4x weight reuse + full 64-thread occupancy!)
-    constexpr int kMaxGpuBatch = 4;
+    // 2D coalesced GEMM with single-lmem reduction (sb <= 8 keeps Adreno kernels fast & UI-smooth)
+    constexpr int kMaxGpuBatch = 8;
     const int alloc_b = std::min(B, kMaxGpuBatch);
     const size_t x_alloc = static_cast<size_t>(alloc_b) * static_cast<size_t>(cols) * sizeof(float);
     const size_t y_alloc = static_cast<size_t>(alloc_b) * static_cast<size_t>(rows) * sizeof(float);
     if (!ensure_io_buffers(x_alloc, y_alloc)) return false;
 
     cl_mem w_buf = it->second;
-    const size_t local = 64;
-    const size_t global = static_cast<size_t>(rows) * local;
     for (int b0 = 0; b0 < B; b0 += kMaxGpuBatch) {
         const int sb = std::min(kMaxGpuBatch, B - b0);
         const size_t xb_bytes = static_cast<size_t>(sb) * static_cast<size_t>(cols) * sizeof(float);
@@ -793,7 +765,9 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
         g_cl.setKernelArg(kern, 4, sizeof(int), &rows);
         g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
 
-        if (g_cl.enqueueNDRangeKernel(queue_, kern, 1, nullptr, &global, &local, 0, nullptr, nullptr) != CL_SUCCESS) {
+        const size_t local[2] = {64, 1};
+        const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(sb)};
+        if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
             return false;
         }
         if (g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, yb_bytes,

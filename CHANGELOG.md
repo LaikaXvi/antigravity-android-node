@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.21] — Unlock Hybrid Adreno OpenCL (`2D` Coalesced GEMM) + Zero-Stall NEON `sdot` + Clean Tool Triggering
+
+### Improved
+- **Adreno OpenCL 2D Coalesced GEMM (`src/opencl_backend.cpp`):** `.20` achieved `q4k_gemv_err=0` and `q6k_gemv_err=1.9e-6`, while Qualcomm Adreno miscompiled `.20`'s multi-`lmem0..3` `CL_REDUCE_4` GEMM reduction (`0.302782`). Replaced `CL_REDUCE_4` with a single-`lmem[64]` `2D` grid `(rows * 64, sb)` (`sb <= 8`) across all 4 `*_gemm_f32` kernels to unlock all 16–21 GPU hybrid layers cleanly.
+- **Zero-Stall NEON `quantize_row_q8_0` + `sdot` (`src/kernels.cpp`):** Vectorized `quantize_row_q8_0` with ARMv8 NEON `vcvtnq_s32_f32`, removed 80+ per-row `vaddvq_s32` pipeline stalls in `dot_q6_k_q8_0` / `dot_q4_k_q8_0` / `dot_q4_0_q8_0` / `dot_q8_0_q8_0` using 4-lane `vfmaq_n_f32`, and added `__builtin_prefetch`.
+- **Warmup `wq_ms` & Smarter Tool Trigger (`src/model.cpp`, `LocalGgufAgent.kt`):** Added an untimed OpenCL shader JIT warmup before measuring steady-state `wq_ms`, and clarified tool-use instructions so asking `"What are your current tools?"` answers directly in 1 turn instead of running `list_dir`.
+
+---
+
 ## [v2.0.0-agy-engine.20] — Coalesced Intra-Block Adreno OpenCL Kernels + Fused QKV/FFN Dispatches (50x–150x Faster GPU)
 
 ### Improved

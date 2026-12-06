@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 10);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.20 (Phase 2: Coalesced Adreno OpenCL + Fused QKV/FFN + NEON sdot) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.21 (Phase 2: 2D Coalesced Adreno OpenCL + Zero-Stall NEON sdot) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
