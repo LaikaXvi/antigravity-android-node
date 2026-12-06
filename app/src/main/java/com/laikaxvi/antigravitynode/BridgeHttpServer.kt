@@ -463,6 +463,37 @@ class BridgeHttpServer(
                         localGguf.unload()
                         writeJson(out, 200, localGguf.statusJson())
                     }
+                    path == "/gguf/rpc/worker" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val enable = body.optBoolean("enabled", !localGguf.isRpcWorkerRunning())
+                        val (ok, msg) = if (enable) {
+                            localGguf.startRpcWorker()
+                        } else {
+                            localGguf.stopRpcWorker()
+                            true to "RPC worker stopped"
+                        }
+                        writeJson(
+                            out,
+                            if (ok) 200 else 400,
+                            localGguf.statusJson().put("ok", ok).put("message", msg)
+                        )
+                    }
+                    path == "/gguf/rpc/peers" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val saved = localGguf.setRpcPeers(body.optString("peers", ""))
+                        val curPath = localGguf.loadedModelPath
+                        if (!curPath.isNullOrBlank()) {
+                            localGguf.unload()
+                            val tel = hardware.getTelemetry()
+                            localGguf.ensureModelLoaded(
+                                modelSpec = curPath,
+                                tempC = tel.optDouble("tempC", 34.0),
+                                batteryPct = tel.optInt("batteryPct", 80),
+                                charging = tel.optBoolean("charging", false)
+                            )
+                        }
+                        writeJson(out, 200, localGguf.statusJson().put("ok", true).put("rpcPeers", saved))
+                    }
                     path == "/proposals" && method == "GET" -> {
                         writeJson(out, 200, JSONObject().put("ok", true).put("proposals", ggufAgent.listProposals()))
                     }

@@ -90,12 +90,13 @@ jobs:
         with:
           path: |
             app/src/main/jniLibs/arm64-v8a/libllama_server.so
+            app/src/main/jniLibs/arm64-v8a/librpc_server.so
             app/src/main/jniLibs/arm64-v8a/libllama*.so
             app/src/main/jniLibs/arm64-v8a/libggml*.so
             app/src/main/jniLibs/arm64-v8a/libmtmd*.so
-          key: llama-server-arm64-adreno-opencl-v5
+          key: llama-server-arm64-adreno-opencl-rpc-v6
 
-      - name: Build native Android Bionic ARM64 llama-server (Adreno OpenCL GPU + KleidiAI)
+      - name: Build native Android Bionic ARM64 llama-server + rpc-server (Adreno OpenCL GPU + KleidiAI + RPC)
         if: steps.llama-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -137,6 +138,7 @@ jobs:
             -DGGML_OPENCL=ON \
             -DGGML_OPENCL_EMBED_KERNELS=ON \
             -DGGML_OPENCL_USE_ADRENO_KERNELS=ON \
+            -DGGML_RPC=ON \
             -DOpenCL_INCLUDE_DIR=/tmp/ocl-stage/include \
             -DOpenCL_LIBRARY=/tmp/ocl-stage/lib/libOpenCL.so \
             -DGGML_VULKAN=OFF \
@@ -145,19 +147,24 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=ON
-          cmake --build /tmp/llama-build --target llama-server -j"$(nproc)"
+          cmake --build /tmp/llama-build --target llama-server rpc-server -j"$(nproc)"
           BIN=$(find /tmp/llama-build -type f -name "llama-server" | head -n 1)
           cp "$BIN" app/src/main/jniLibs/arm64-v8a/libllama_server.so
+          RPC_BIN=$(find /tmp/llama-build -type f -name "rpc-server" | head -n 1)
+          if [ -n "$RPC_BIN" ]; then
+            cp "$RPC_BIN" app/src/main/jniLibs/arm64-v8a/librpc_server.so
+          fi
 
-          # Copy llama/ggml shared libs & dynamic backend plugins (libggml-cpu.so, libggml-opencl.so)
+          # Copy llama/ggml shared libs & dynamic backend plugins (libggml-cpu.so, libggml-opencl.so, libggml-rpc.so)
           find /tmp/llama-build/bin -maxdepth 1 -type f -name "lib*.so*" | while read -r lib; do
             base=$(basename "$lib" | sed -E 's/\.so\..*/.so/')
             cp -L "$lib" "app/src/main/jniLibs/arm64-v8a/$base"
           done
           STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          "$STRIP_BIN" app/src/main/jniLibs/arm64-v8a/libllama_server.so app/src/main/jniLibs/arm64-v8a/libllama*.so app/src/main/jniLibs/arm64-v8a/libggml*.so 2>/dev/null || true
+          "$STRIP_BIN" app/src/main/jniLibs/arm64-v8a/libllama_server.so app/src/main/jniLibs/arm64-v8a/librpc_server.so app/src/main/jniLibs/arm64-v8a/libllama*.so app/src/main/jniLibs/arm64-v8a/libggml*.so 2>/dev/null || true
           chmod 755 app/src/main/jniLibs/arm64-v8a/libllama_server.so
-          ls -lh app/src/main/jniLibs/arm64-v8a/libllama* app/src/main/jniLibs/arm64-v8a/libggml*
+          [ -f app/src/main/jniLibs/arm64-v8a/librpc_server.so ] && chmod 755 app/src/main/jniLibs/arm64-v8a/librpc_server.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libllama* app/src/main/jniLibs/arm64-v8a/librpc* app/src/main/jniLibs/arm64-v8a/libggml*
 
       - name: Bundle official Android ARM64 Python 3.14 + pip + CA certs
         run: |

@@ -27,8 +27,10 @@ class LocalGgufManager(
     )
 
     private val lock = Any()
+    private val rpcLock = Any()
     private val logExecutor = Executors.newCachedThreadPool()
     private var serverProcess: Process? = null
+    private var rpcWorkerProcess: Process? = null
     @Volatile var loadedModelPath: String? = null
         private set
     @Volatile var loadedModelName: String? = null
@@ -37,10 +39,130 @@ class LocalGgufManager(
         private set
 
     val port: Int = 8767
+    val rpcPort: Int = 50052
     val baseUrl: String get() = "http://127.0.0.1:$port"
 
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libllama_server.so")
+    val rpcBinaryFile: File
+        get() = File(context.applicationInfo.nativeLibraryDir, "librpc_server.so")
+    private val rpcPeersFile: File
+        get() = File(workspaceDir, ".agents/rpc_peers.txt")
+
+    fun isRpcAvailable(): Boolean = rpcBinaryFile.exists() && rpcBinaryFile.canExecute()
+
+    fun isRpcWorkerRunning(): Boolean {
+        val p = rpcWorkerProcess ?: return false
+        return try { p.isAlive } catch (_: Exception) { false }
+    }
+
+    fun getRpcWorkerAddr(): String {
+        val lan = try {
+            NodeForegroundService.lanEndpoint()
+                .removePrefix("http://")
+                .removePrefix("https://")
+                .substringBefore("/")
+                .substringBefore(":")
+        } catch (_: Exception) { "" }
+        val ip = lan.ifBlank { "127.0.0.1" }
+        return "$ip:$rpcPort"
+    }
+
+    fun getRpcPeers(): String {
+        return try {
+            if (rpcPeersFile.exists()) rpcPeersFile.readText(Charsets.UTF_8).trim() else ""
+        } catch (_: Exception) { "" }
+    }
+
+    fun setRpcPeers(raw: String): String {
+        val cleaned = raw.split(',', '\n', ' ')
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.contains(':') }
+            .distinct()
+            .joinToString(",")
+        try {
+            if (cleaned.isBlank()) {
+                if (rpcPeersFile.exists()) rpcPeersFile.delete()
+            } else {
+                rpcPeersFile.parentFile?.mkdirs()
+                rpcPeersFile.writeText(cleaned, Charsets.UTF_8)
+            }
+        } catch (_: Exception) {}
+        return cleaned
+    }
+
+    fun startRpcWorker(): Pair<Boolean, String> {
+        if (!isRpcAvailable()) {
+            return false to "librpc_server.so is not bundled in this build."
+        }
+        synchronized(rpcLock) {
+            if (isRpcWorkerRunning()) return true to "RPC worker already running at ${getRpcWorkerAddr()}"
+            stopRpcWorkerLocked()
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            if (am != null) am.getMemoryInfo(mi)
+            // Expose safe GPU/RAM budget on the worker phone (leave ~1.4 GB for Android OS)
+            val safeMb = if (mi.availMem > 0L) {
+                ((mi.availMem - 1_400_000_000L) / (1024L * 1024L)).coerceIn(1024L, 3200L)
+            } else 2048L
+            return try {
+                val cmd = listOf(
+                    rpcBinaryFile.absolutePath,
+                    "--host", "0.0.0.0",
+                    "--port", rpcPort.toString(),
+                    "--mem", safeMb.toString()
+                )
+                val pb = ProcessBuilder(cmd)
+                pb.directory(workspaceDir)
+                pb.redirectErrorStream(true)
+                val env = pb.environment()
+                val nativeDir = context.applicationInfo.nativeLibraryDir
+                env["LD_LIBRARY_PATH"] = listOfNotNull(
+                    nativeDir, "/vendor/lib64", "/system/vendor/lib64", env["LD_LIBRARY_PATH"]
+                ).joinToString(":")
+                env["GGML_BACKEND_PATH"] = nativeDir
+                env["GGML_OPENCL_ADRENO_E17_QUIRKS"] = "1"
+                val proc = pb.start()
+                rpcWorkerProcess = proc
+                logExecutor.execute {
+                    try {
+                        proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                            if (line.isNotBlank()) NodeLog.add("[rpc] ${line.take(220)}")
+                        }
+                    } catch (_: Exception) {}
+                }
+                Thread.sleep(600)
+                if (!proc.isAlive) {
+                    val code = try { proc.exitValue() } catch (_: Exception) { -1 }
+                    rpcWorkerProcess = null
+                    false to "RPC worker exited early (code $code)."
+                } else {
+                    val addr = getRpcWorkerAddr()
+                    NodeLog.add("[rpc] GPU Cluster Worker ready at $addr (budget=${safeMb} MB)")
+                    true to "Worker listening at $addr (${safeMb} MB)"
+                }
+            } catch (e: Exception) {
+                false to "Failed to start RPC worker: ${e.message}"
+            }
+        }
+    }
+
+    fun stopRpcWorker() {
+        synchronized(rpcLock) {
+            stopRpcWorkerLocked()
+        }
+    }
+
+    private fun stopRpcWorkerLocked() {
+        val p = rpcWorkerProcess
+        rpcWorkerProcess = null
+        if (p != null) {
+            try {
+                p.destroy()
+                if (!p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly()
+            } catch (_: Exception) {}
+        }
+    }
 
     val internalModelsDir: File = File(workspaceDir, "models").apply { mkdirs() }
 
@@ -214,6 +336,10 @@ class LocalGgufManager(
             put("effectiveProfile", lastEffectiveProfile)
             put("coreMask", lastCoreMask)
             put("gpuOffloadEnabled", gpuOffloadEnabled)
+            put("rpcAvailable", isRpcAvailable())
+            put("rpcWorkerRunning", isRpcWorkerRunning())
+            put("rpcWorkerAddr", getRpcWorkerAddr())
+            put("rpcPeers", getRpcPeers())
             put("lastError", lastError ?: JSONObject.NULL)
             put("models", models)
             put("searchDirs", dirs)
@@ -239,10 +365,11 @@ class LocalGgufManager(
             else listOf(requestedNgl, 0) to "full-default"
         }
 
-        // Reserve 1.5 GB headroom for Android + WebView + KV cache + OpenCL scratchpad,
-        // and never pin more than 38% of total physical RAM in unswappable OpenCL DMA-BUF.
-        val reserveBytes = 1_500_000_000L
-        val maxPinnedByTotal = (totalBytes * 0.38).toLong()
+        // Reserve 1.8 GB headroom for Android + WebView + KV cache + OpenCL scratchpad on large models,
+        // and cap pinned OpenCL DMA-BUF to 26% of total RAM for >3.2 GB solo models (38% for smaller models).
+        val isLargeSolo = modelBytes > 3_200_000_000L
+        val reserveBytes = if (isLargeSolo) 1_800_000_000L else 1_500_000_000L
+        val maxPinnedByTotal = (totalBytes * if (isLargeSolo) 0.26 else 0.38).toLong()
         val safeGpuBytes = minOf((availBytes - reserveBytes).coerceAtLeast(0L), maxPinnedByTotal)
         val availGb = String.format("%.2f", availBytes / 1_073_741_824.0)
         val totalGb = String.format("%.1f", totalBytes / 1_073_741_824.0)
@@ -256,7 +383,7 @@ class LocalGgufManager(
             val estLayers = if (modelBytes >= 3_800_000_000L) 36 else 28
             val hybridNgl = ((safeGpuBytes.toDouble() / modelBytes.toDouble()) * estLayers)
                 .toInt()
-                .coerceIn(6, estLayers - 6)
+                .coerceIn(6, if (isLargeSolo) 12 else estLayers - 6)
             return listOf(hybridNgl, 0) to "hybrid ${hybridNgl}L (avail=${availGb}G/${totalGb}G, gpuBudget=${budgetGb}G)"
         }
         return listOf(0) to "cpu-mmap (avail=${availGb}G/${totalGb}G, gpuBudget=${budgetGb}G)"
@@ -279,10 +406,12 @@ class LocalGgufManager(
         }
         val targetPath = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
         val tuning = resolveTuning(tempC, batteryPct, charging)
-        val isLargeModel = file.length() > 3_200_000_000L
-        val effCtx = (ctxSize ?: if (isLargeModel) minOf(tuning.ctxSize, 1536) else tuning.ctxSize).coerceIn(1024, 8192)
-        val effBatch = if (isLargeModel) minOf(tuning.batchSize, 256) else tuning.batchSize
-        val effUbatch = if (isLargeModel) minOf(tuning.ubatchSize, 256) else tuning.ubatchSize
+        val rpcPeers = getRpcPeers()
+        val hasRpcCluster = rpcPeers.isNotBlank()
+        val isLargeSolo = file.length() > 3_200_000_000L && !hasRpcCluster
+        val effCtx = (ctxSize ?: if (isLargeSolo) 1024 else tuning.ctxSize).coerceIn(1024, 8192)
+        val effBatch = if (isLargeSolo) 128 else tuning.batchSize
+        val effUbatch = if (isLargeSolo) 128 else tuning.ubatchSize
         val effGenThreads = (threads ?: tuning.threadsGen).coerceIn(1, 4)
         val effBatchThreads = tuning.threadsBatch.coerceIn(effGenThreads, 4)
         val coreMask = computePerfCoreMask(effBatchThreads)
@@ -292,18 +421,24 @@ class LocalGgufManager(
             if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
                 return true to targetPath
             }
-            val (attempts, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
+            val (attempts, planNote) = if (hasRpcCluster) {
+                listOf(99, 0) to "rpc-cluster ($rpcPeers)"
+            } else {
+                computeGpuLayerPlan(file.length(), gpuLayers)
+            }
             NodeLog.add("[gguf] RAM-aware GPU plan for ${file.name} (${formatSize(file.length())}): $planNote -> attempts=$attempts")
             for (ngl in attempts) {
                 stopLocked()
                 lastError = null
+                val peerCount = if (hasRpcCluster) rpcPeers.split(',').count { it.isNotBlank() } else 0
                 val modeLabel = when {
+                    hasRpcCluster && ngl > 0 -> "Adreno Cluster (Local + $peerCount peer${if (peerCount == 1) "" else "s"})"
                     ngl >= 99 -> "Adreno OpenCL GPU"
                     ngl > 0 -> "Adreno OpenCL (${ngl}L hybrid) + KleidiAI"
                     else -> "CPU (KleidiAI · ${tuning.effectiveProfile})"
                 }
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
-                NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, large=$isLargeModel, ctx=$effCtx, batch=$effBatch/$effUbatch, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
+                NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, largeSolo=$isLargeSolo, rpc=${if (hasRpcCluster) rpcPeers else "none"}, ctx=$effCtx, batch=$effBatch/$effUbatch, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
 
                 try {
                     val isGemma3 = file.name.contains("gemma-3", ignoreCase = true) ||
@@ -325,12 +460,21 @@ class LocalGgufManager(
                         "--parallel", "1",
                         "--jinja"
                     )
+                    if (hasRpcCluster && ngl > 0) {
+                        cmd.addAll(listOf("--rpc", rpcPeers))
+                    }
+                    if (isLargeSolo) {
+                        // Keep CPU layers in clean, reclaimable file-backed mmap instead of KleidiAI anonymous heap repack
+                        cmd.add("--no-repack")
+                    }
                     if (isGemma3 && ngl > 0) {
                         // Gemma-3 was trained in BF16 (range 3.4e38) and overflows FP16 (max 65504) on Adreno OpenCL;
                         // force FP32 KV cache and disable FP16 flash-attn to prevent NaN/multilingual gibberish.
                         cmd.addAll(listOf("--cache-type-k", "f32", "--cache-type-v", "f32", "--flash-attn", "off"))
-                    } else if (isLargeModel) {
-                        // Cut KV cache RAM in half on 7B-8B models to avoid Android lmkd OOM kills
+                    } else if (isLargeSolo) {
+                        // Ultra-low KV cache footprint for single-phone 7B-8B models on 8 GB Android RAM
+                        cmd.addAll(listOf("--cache-type-k", "q4_0", "--cache-type-v", "q4_0"))
+                    } else if (hasRpcCluster) {
                         cmd.addAll(listOf("--cache-type-k", "q8_0", "--cache-type-v", "q8_0"))
                     }
                     if (coreMask != null) {

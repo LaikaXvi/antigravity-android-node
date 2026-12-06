@@ -1941,6 +1941,30 @@
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
           <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
             <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
+              <span>Adreno GPU Cluster (Multi-Phone RPC)</span>
+              <span id="rpcClusterBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
+            </summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+              <p style="font-size:11.5px;color:var(--muted);line-height:1.4">
+                Pool RAM &amp; Adreno GPUs across 2+ phones on the same Wi-Fi to run 8B–14B models with zero OOM. Start <b>GPU Worker</b> on your helper phone, then paste its address on your main phone.
+              </p>
+              <div class="btn-row">
+                <button type="button" class="btn" id="toggleRpcWorkerBtn">Start GPU Worker</button>
+                <button type="button" class="btn" id="copyRpcAddrBtn">Copy Address</button>
+              </div>
+              <div id="rpcWorkerLine" class="mono" style="font-size:11.5px">Worker address: —</div>
+              <div class="field">
+                <label for="rpcPeersInput">Worker Peer Address(es) (comma-separated)</label>
+                <input id="rpcPeersInput" type="text" placeholder="e.g. 192.168.1.45:50052" />
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="saveRpcPeersBtn">Save Cluster Peers</button>
+                <button type="button" class="btn" id="clearRpcPeersBtn">Clear</button>
+              </div>
+            </div>
+          </details>
+          <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
               <span>System Prompt (Local Persona)</span>
               <span id="ggufPromptStatus" style="font-size:11px;font-weight:500;color:var(--muted)">Default</span>
             </summary>
@@ -5332,6 +5356,28 @@
           if (promptSt && typeof d.isCustomSystemPrompt === "boolean") {
             promptSt.textContent = d.isCustomSystemPrompt ? "Custom" : "Default (Antigravity)";
           }
+          const rpcBadge = document.getElementById("rpcClusterBadge");
+          const rpcBtn = document.getElementById("toggleRpcWorkerBtn");
+          const rpcLine = document.getElementById("rpcWorkerLine");
+          const rpcPeersInp = document.getElementById("rpcPeersInput");
+          if (rpcBtn) {
+            rpcBtn.textContent = d.rpcWorkerRunning ? "Stop GPU Worker" : "Start GPU Worker";
+            rpcBtn.classList.toggle("btn-danger", Boolean(d.rpcWorkerRunning));
+            rpcBtn.classList.toggle("btn-primary", !d.rpcWorkerRunning);
+          }
+          if (rpcLine) {
+            const addr = d.rpcWorkerAddr || "—";
+            rpcLine.dataset.addr = addr;
+            rpcLine.textContent = d.rpcWorkerRunning ? `Worker ACTIVE: ${addr}` : `Worker address: ${addr}`;
+          }
+          if (rpcPeersInp && typeof d.rpcPeers === "string" && document.activeElement !== rpcPeersInp) {
+            rpcPeersInp.value = d.rpcPeers;
+          }
+          if (rpcBadge) {
+            if (d.rpcWorkerRunning) rpcBadge.textContent = "Worker ON";
+            else if (d.rpcPeers) rpcBadge.textContent = `Host (${d.rpcPeers.split(",").filter(Boolean).length} peer)`;
+            else rpcBadge.textContent = "Off";
+          }
           if (stEl) {
             if (!d.binaryAvailable) {
               stEl.textContent = "Engine binary not found in this build.";
@@ -5462,6 +5508,47 @@
       };
       document.getElementById("resetGgufPromptBtn").onclick = () => {
         saveGgufSystemPrompt("");
+      };
+      document.getElementById("toggleRpcWorkerBtn").onclick = async () => {
+        const btn = document.getElementById("toggleRpcWorkerBtn");
+        const isRunning = btn?.classList.contains("btn-danger");
+        if (btn) btn.textContent = isRunning ? "Stopping…" : "Starting…";
+        try {
+          const res = await fetch(`${activeBaseUrl()}/gguf/rpc/worker`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ enabled: !isRunning }),
+          });
+          const d = await res.json();
+          const line = document.getElementById("rpcWorkerLine");
+          if (line && d.message) line.textContent = d.message;
+        } catch {}
+        loadLocalGgufModels();
+      };
+      document.getElementById("copyRpcAddrBtn").onclick = () => {
+        const addr = document.getElementById("rpcWorkerLine")?.dataset?.addr || "";
+        if (addr && addr !== "—") window.AndroidNode?.copyText(addr, `Copied ${addr}`);
+      };
+      async function saveRpcPeers(peersVal) {
+        const stEl = document.getElementById("ggufStatusLine");
+        if (stEl) stEl.textContent = peersVal ? "Saving GPU cluster peers…" : "Clearing GPU cluster peers…";
+        try {
+          await fetch(`${activeBaseUrl()}/gguf/rpc/peers`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ peers: peersVal }),
+          });
+        } catch {}
+        loadLocalGgufModels();
+      }
+      document.getElementById("saveRpcPeersBtn").onclick = () => {
+        const inp = document.getElementById("rpcPeersInput");
+        saveRpcPeers(inp ? inp.value.trim() : "");
+      };
+      document.getElementById("clearRpcPeersBtn").onclick = () => {
+        const inp = document.getElementById("rpcPeersInput");
+        if (inp) inp.value = "";
+        saveRpcPeers("");
       };
       document.getElementById("ggufModelList").addEventListener("click", async (e) => {
         const loadBtn = e.target.closest("[data-gguf-load]");
