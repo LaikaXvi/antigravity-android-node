@@ -255,6 +255,8 @@ class LocalGgufManager(
                 NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, ctx=$effCtx, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
 
                 try {
+                    val isGemma3 = file.name.contains("gemma-3", ignoreCase = true) ||
+                        file.name.contains("gemma3", ignoreCase = true)
                     val cmd = mutableListOf(
                         binaryFile.absolutePath,
                         "--model", targetPath,
@@ -272,6 +274,11 @@ class LocalGgufManager(
                         "--parallel", "1",
                         "--jinja"
                     )
+                    if (isGemma3 && ngl > 0) {
+                        // Gemma-3 was trained in BF16 (range 3.4e38) and overflows FP16 (max 65504) on Adreno OpenCL;
+                        // force FP32 KV cache and disable FP16 flash-attn to prevent NaN/multilingual gibberish.
+                        cmd.addAll(listOf("--cache-type-k", "f32", "--cache-type-v", "f32", "--flash-attn", "off"))
+                    }
                     if (coreMask != null) {
                         cmd.add("--cpu-mask")
                         cmd.add(coreMask)
@@ -294,6 +301,9 @@ class LocalGgufManager(
                         env["LD_LIBRARY_PATH"]
                     ).joinToString(":")
                     env["GGML_BACKEND_PATH"] = nativeDir
+                    if (ngl > 0) {
+                        env["GGML_OPENCL_ADRENO_E17_QUIRKS"] = "1"
+                    }
                     val proc = pb.start()
                     serverProcess = proc
                     loadedModelPath = targetPath
