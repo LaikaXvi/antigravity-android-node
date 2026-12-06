@@ -4,6 +4,16 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.22] — Auto GPU/CPU Benchmark Gate + Tiled 4-Row/4-Token NEON `sdot` + Work-Stealing Pool
+
+### Improved
+- **Layer-0 OpenCL vs. NEON `sdot` Benchmark Gate (`src/model.cpp`):** `.21` achieved exact OpenCL parity (`q4k_err=0/0`, `q6k_err=8.94e-8/8.94e-8`), revealing that Adreno 660 serialized global byte loads (`wq_ms=39.13ms`, ~75 MB/s) — ~80x slower than multi-core ARMv8.2 NEON `sdot`. Startup now probes only `layers_[0].wq` first (`gpu_wq_ms` vs `cpu_wq_ms`); when NEON `sdot` wins (`gpu_wq_ms > cpu_wq_ms * 1.1`), OpenCL shuts down before uploading 700+ MB of duplicate weights, saving RAM and load latency while keeping full OpenCL offload active on faster Adreno 750/830 GPUs.
+- **4-Row GEMV + 4-Token Prefill GEMM (`src/kernels.cpp`):** Added register-tiled `dot4_{q4_k,q6_k,q4_0}_q8_0` (loading Q8_0 activation blocks once across 4 rows per decode step) and single-unpack `dot_{q4_k,q6_k,q4_0}_q8_0_4tok` (loading weight blocks & scales once across 4 tokens per prefill batch).
+- **Atomic Work-Stealing `ThreadPool` + 6-Core Unlock (`src/kernels.hpp`, `src/kernels.cpp`, `LocalGgufManager.kt`):** Replaced static `tid * chunk` slicing with a lock-free atomic work-stealing cursor on 4-row-aligned tiles (`(raw_tile + 3) & ~3`) so heterogeneous X1+A78+A55 cores never stall on stragglers, unlocking 6 threads (saving 2 cores for UI/bridge/tunnel) on 8-core SoCs outside `eco`.
+- **NEON `rms_norm`, KV-Cache Attention & Zero-Allocation Top-K (`src/kernels.cpp`, `src/model.cpp`):** Vectorized `rms_norm`, `dot_f32_q8_0_blocks`, and `mad_f32_q8_0_blocks` with ARM NEON, and replaced per-token `262k`-element `sample_logits` heap allocations with a bounded min-heap Top-K (`k <= 256`).
+
+---
+
 ## [v2.0.0-agy-engine.21] — Unlock Hybrid Adreno OpenCL (`2D` Coalesced GEMM) + Zero-Stall NEON `sdot` + Clean Tool Triggering
 
 ### Improved

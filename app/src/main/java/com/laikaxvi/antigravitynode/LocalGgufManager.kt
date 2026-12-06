@@ -461,7 +461,8 @@ class LocalGgufManager(
                 lastError = null
                 val (gpuPlan, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
                 val agyNgl = gpuPlan.firstOrNull() ?: 0
-                val agyThreads = effBatchThreads.coerceAtLeast(4)
+                val totalCores = Runtime.getRuntime().availableProcessors()
+                val agyThreads = if (tuning.effectiveProfile == "eco") 4 else (totalCores - 2).coerceIn(4, 6)
                 val agyMask = computePerfCoreMask(agyThreads) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {
                     "agy-engine v0.3 (Hybrid Adreno ${agyNgl}L + NEON)"

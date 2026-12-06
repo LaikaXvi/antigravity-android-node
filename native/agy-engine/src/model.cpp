@@ -130,44 +130,36 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
     pool_ = std::make_unique<ThreadPool>(n_threads);
 
-    // Phase 2: Hybrid Adreno OpenCL GPU Offloading (FP32 accumulators — Gemma-3 safe!)
+    // Phase 2: Hybrid Adreno OpenCL GPU Offloading with auto layer-0 speed & parity gate
     gpu_layers_loaded_ = 0;
-    if (gpu_layers > 0) {
+    if (gpu_layers > 0 && cfg_.n_layers > 0) {
         std::string cl_info;
         if (cl_.init(cl_info)) {
-            const int target_layers = std::min(gpu_layers, cfg_.n_layers);
-            int tensors_uploaded = 0;
-            for (int l = 0; l < target_layers; ++l) {
-                const auto& lw = layers_[l];
-                // Upload every GPU-supported tensor in this layer; never abort the whole layer if one
-                // tensor (e.g. Q6_K in Bartowski imatrix GGUFs) falls back to fast NEON sdot CPU.
-                int layer_ok = 0;
-                const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
-                for (const TensorView* tv : list) {
-                    if (cl_.upload_tensor(tv)) {
-                        ++layer_ok;
-                        ++tensors_uploaded;
-                    }
-                }
-                if (layer_ok > 0) ++gpu_layers_loaded_;
-            }
-            std::cerr << "[agy-engine] Hybrid Adreno OpenCL active (" << cl_info << "): "
-                      << gpu_layers_loaded_ << "/" << cfg_.n_layers << " layers ("
-                      << tensors_uploaded << " tensors, "
-                      << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB) on GPU, rest zero-copy NEON mmap\n";
-
-            // Quick GPU-vs-CPU parity & speed self-test across GEMV + B=4 GEMM on wq (Q4_K) and w_down (Q6_K)
-            if (gpu_layers_loaded_ > 0) {
-                const auto& l0 = layers_[0];
+            const auto& l0 = layers_[0];
+            bool use_opencl = cl_.upload_tensor(l0.wq);
+            if (use_opencl) {
                 const int q_dim = cfg_.n_heads * cfg_.head_dim;
                 std::vector<float> tx(static_cast<size_t>(cfg_.n_embd));
                 for (int i = 0; i < cfg_.n_embd; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
+                std::vector<BlockQ8_0_F32> tx_q8(static_cast<size_t>(cfg_.n_embd / 32));
+                quantize_row_q8_0(tx.data(), tx_q8.data(), cfg_.n_embd);
+
                 std::vector<float> yg(static_cast<size_t>(q_dim), 0.0f);
+                std::vector<float> yc(static_cast<size_t>(q_dim), 0.0f);
+
                 // Untimed warmup absorbs first-launch Qualcomm Adreno shader JIT overhead
                 cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
                 auto tw0 = std::chrono::steady_clock::now();
                 const bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
-                const double wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                const double gpu_wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+
+                // Benchmark tiled NEON sdot on the same layer-0 wq matrix (warmup + 3 timed runs)
+                matvec(*pool_, *l0.wq, tx.data(), tx_q8.data(), yc.data(), q_dim, cfg_.n_embd);
+                auto tc0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < 3; ++r) {
+                    matvec(*pool_, *l0.wq, tx.data(), tx_q8.data(), yc.data(), q_dim, cfg_.n_embd);
+                }
+                const double cpu_wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count() / 3.0;
 
                 std::vector<float> row0(static_cast<size_t>(cfg_.n_embd), 0.0f);
                 dequantize_row(*l0.wq, 0, row0.data(), cfg_.n_embd);
@@ -175,75 +167,119 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 for (int i = 0; i < cfg_.n_embd; ++i) ref0 += static_cast<double>(row0[i]) * static_cast<double>(tx[i]);
                 const float q4k_gemv_err = std::fabs(yg[0] - static_cast<float>(ref0));
 
-                const float batch_scales[4] = {1.0f, 0.5f, -0.5f, 0.25f};
-                std::vector<float> tx4(static_cast<size_t>(4) * cfg_.n_embd);
-                for (int b = 0; b < 4; ++b) {
-                    for (int i = 0; i < cfg_.n_embd; ++i) {
-                        tx4[static_cast<size_t>(b) * cfg_.n_embd + i] = tx[i] * batch_scales[b];
-                    }
+                char g_buf[32], c_buf[32];
+                std::snprintf(g_buf, sizeof(g_buf), "%.2f", gpu_wq_ms);
+                std::snprintf(c_buf, sizeof(c_buf), "%.2f", cpu_wq_ms);
+                std::cerr << "[agy-engine] Backend benchmark (" << cl_info << "): gpu_wq_ms=" << g_buf
+                          << " cpu_wq_ms=" << c_buf << " gpu_err=" << q4k_gemv_err << "\n";
+
+                if (!ok_g || q4k_gemv_err > 0.05f || gpu_wq_ms > cpu_wq_ms * 1.1) {
+                    std::cerr << "[agy-engine] Selecting zero-copy NEON sdot CPU (faster & saves GPU RAM copy)\n";
+                    cl_.shutdown();
+                    use_opencl = false;
                 }
-                std::vector<float> yg4(static_cast<size_t>(4) * q_dim, 0.0f);
-                const bool ok_g4 = cl_.matmul_batch(l0.wq, tx4.data(), yg4.data(), 4, q_dim, cfg_.n_embd);
-                float q4k_gemm_err = 0.0f;
-                for (int b = 0; b < 4; ++b) {
-                    const float expected = static_cast<float>(ref0) * batch_scales[b];
-                    q4k_gemm_err = std::max(q4k_gemm_err, std::fabs(yg4[static_cast<size_t>(b) * q_dim] - expected));
-                }
+            } else {
+                std::cerr << "[agy-engine] OpenCL layer-0 wq unsupported; using zero-copy NEON sdot CPU\n";
+                cl_.shutdown();
+            }
 
-                bool ok_d1 = true, ok_d4 = true;
-                float q6k_gemv_err = 0.0f, q6k_gemm_err = 0.0f;
-                const bool check_wdown = cl_.has_tensor(l0.w_down);
-                if (check_wdown) {
-                    std::vector<float> tff(static_cast<size_t>(cfg_.n_ff));
-                    for (int i = 0; i < cfg_.n_ff; ++i) tff[i] = static_cast<float>((i % 13) - 6) * 0.1f;
-                    std::vector<float> yd1(static_cast<size_t>(cfg_.n_embd), 0.0f);
-                    ok_d1 = cl_.matvec(l0.w_down, tff.data(), yd1.data(), cfg_.n_embd, cfg_.n_ff);
-
-                    std::vector<float> row_d0(static_cast<size_t>(cfg_.n_ff), 0.0f);
-                    dequantize_row(*l0.w_down, 0, row_d0.data(), cfg_.n_ff);
-                    double ref_d0 = 0.0;
-                    for (int i = 0; i < cfg_.n_ff; ++i) ref_d0 += static_cast<double>(row_d0[i]) * static_cast<double>(tff[i]);
-                    q6k_gemv_err = std::fabs(yd1[0] - static_cast<float>(ref_d0));
-
-                    std::vector<float> tff4(static_cast<size_t>(4) * cfg_.n_ff);
-                    for (int b = 0; b < 4; ++b) {
-                        for (int i = 0; i < cfg_.n_ff; ++i) {
-                            tff4[static_cast<size_t>(b) * cfg_.n_ff + i] = tff[i] * batch_scales[b];
+            if (use_opencl) {
+                const int target_layers = std::min(gpu_layers, cfg_.n_layers);
+                int tensors_uploaded = 1; // l0.wq already uploaded
+                for (int l = 0; l < target_layers; ++l) {
+                    const auto& lw = layers_[l];
+                    int layer_ok = (l == 0) ? 1 : 0;
+                    const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
+                    for (const TensorView* tv : list) {
+                        if (l == 0 && tv == l0.wq) continue;
+                        if (cl_.upload_tensor(tv)) {
+                            ++layer_ok;
+                            ++tensors_uploaded;
                         }
                     }
-                    std::vector<float> yd4(static_cast<size_t>(4) * cfg_.n_embd, 0.0f);
-                    ok_d4 = cl_.matmul_batch(l0.w_down, tff4.data(), yd4.data(), 4, cfg_.n_embd, cfg_.n_ff);
-                    for (int b = 0; b < 4; ++b) {
-                        const float expected = static_cast<float>(ref_d0) * batch_scales[b];
-                        q6k_gemm_err = std::max(q6k_gemm_err, std::fabs(yd4[static_cast<size_t>(b) * cfg_.n_embd] - expected));
-                    }
+                    if (layer_ok > 0) ++gpu_layers_loaded_;
                 }
+                std::cerr << "[agy-engine] Hybrid Adreno OpenCL active (" << cl_info << "): "
+                          << gpu_layers_loaded_ << "/" << cfg_.n_layers << " layers ("
+                          << tensors_uploaded << " tensors, "
+                          << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB) on GPU, rest zero-copy NEON mmap\n";
 
-                char ms_buf[32];
-                std::snprintf(ms_buf, sizeof(ms_buf), "%.2f", wq_ms);
-                std::cerr << "[agy-engine] Parity check: q4k_err=" << q4k_gemv_err << "/" << q4k_gemm_err
-                          << " q6k_err=" << q6k_gemv_err << "/" << q6k_gemm_err
-                          << " wq_ms=" << ms_buf << "\n";
-                if (!ok_g || !ok_g4 || q4k_gemv_err > 0.05f || q4k_gemm_err > 0.05f ||
-                    (check_wdown && (!ok_d1 || !ok_d4 || q6k_gemv_err > 0.05f || q6k_gemm_err > 0.05f))) {
-                    std::cerr << "[agy-engine] WARNING: GPU parity mismatch (>0.05); disabling OpenCL fallback to CPU!\n";
-                    cl_.shutdown();
-                    gpu_layers_loaded_ = 0;
-                }
                 if (gpu_layers_loaded_ > 0) {
-                    size_t released_bytes = 0;
-                    for (int l = 0; l < target_layers; ++l) {
-                        const auto& lw = layers_[l];
-                        const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
-                        for (const TensorView* tv : list) {
-                            if (cl_.has_tensor(tv)) {
-                                gguf_.release_pages(tv);
-                                released_bytes += tv->nbytes;
+                    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+                    std::vector<float> tx(static_cast<size_t>(cfg_.n_embd));
+                    for (int i = 0; i < cfg_.n_embd; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
+                    std::vector<float> row0(static_cast<size_t>(cfg_.n_embd), 0.0f);
+                    dequantize_row(*l0.wq, 0, row0.data(), cfg_.n_embd);
+                    double ref0 = 0.0;
+                    for (int i = 0; i < cfg_.n_embd; ++i) ref0 += static_cast<double>(row0[i]) * static_cast<double>(tx[i]);
+
+                    const float batch_scales[4] = {1.0f, 0.5f, -0.5f, 0.25f};
+                    std::vector<float> tx4(static_cast<size_t>(4) * cfg_.n_embd);
+                    for (int b = 0; b < 4; ++b) {
+                        for (int i = 0; i < cfg_.n_embd; ++i) {
+                            tx4[static_cast<size_t>(b) * cfg_.n_embd + i] = tx[i] * batch_scales[b];
+                        }
+                    }
+                    std::vector<float> yg4(static_cast<size_t>(4) * q_dim, 0.0f);
+                    const bool ok_g4 = cl_.matmul_batch(l0.wq, tx4.data(), yg4.data(), 4, q_dim, cfg_.n_embd);
+                    float q4k_gemm_err = 0.0f;
+                    for (int b = 0; b < 4; ++b) {
+                        const float expected = static_cast<float>(ref0) * batch_scales[b];
+                        q4k_gemm_err = std::max(q4k_gemm_err, std::fabs(yg4[static_cast<size_t>(b) * q_dim] - expected));
+                    }
+
+                    bool ok_d1 = true, ok_d4 = true;
+                    float q6k_gemv_err = 0.0f, q6k_gemm_err = 0.0f;
+                    const bool check_wdown = cl_.has_tensor(l0.w_down);
+                    if (check_wdown) {
+                        std::vector<float> tff(static_cast<size_t>(cfg_.n_ff));
+                        for (int i = 0; i < cfg_.n_ff; ++i) tff[i] = static_cast<float>((i % 13) - 6) * 0.1f;
+                        std::vector<float> yd1(static_cast<size_t>(cfg_.n_embd), 0.0f);
+                        ok_d1 = cl_.matvec(l0.w_down, tff.data(), yd1.data(), cfg_.n_embd, cfg_.n_ff);
+
+                        std::vector<float> row_d0(static_cast<size_t>(cfg_.n_ff), 0.0f);
+                        dequantize_row(*l0.w_down, 0, row_d0.data(), cfg_.n_ff);
+                        double ref_d0 = 0.0;
+                        for (int i = 0; i < cfg_.n_ff; ++i) ref_d0 += static_cast<double>(row_d0[i]) * static_cast<double>(tff[i]);
+                        q6k_gemv_err = std::fabs(yd1[0] - static_cast<float>(ref_d0));
+
+                        std::vector<float> tff4(static_cast<size_t>(4) * cfg_.n_ff);
+                        for (int b = 0; b < 4; ++b) {
+                            for (int i = 0; i < cfg_.n_ff; ++i) {
+                                tff4[static_cast<size_t>(b) * cfg_.n_ff + i] = tff[i] * batch_scales[b];
                             }
                         }
+                        std::vector<float> yd4(static_cast<size_t>(4) * cfg_.n_embd, 0.0f);
+                        ok_d4 = cl_.matmul_batch(l0.w_down, tff4.data(), yd4.data(), 4, cfg_.n_embd, cfg_.n_ff);
+                        for (int b = 0; b < 4; ++b) {
+                            const float expected = static_cast<float>(ref_d0) * batch_scales[b];
+                            q6k_gemm_err = std::max(q6k_gemm_err, std::fabs(yd4[static_cast<size_t>(b) * cfg_.n_embd] - expected));
+                        }
                     }
-                    std::cerr << "[agy-engine] Released ~" << (released_bytes / (1024 * 1024))
-                              << " MB of duplicate mmap page cache for GPU-resident tensors\n";
+
+                    std::cerr << "[agy-engine] Parity check: q4k_gemm_err=" << q4k_gemm_err
+                              << " q6k_err=" << q6k_gemv_err << "/" << q6k_gemm_err << "\n";
+                    if (!ok_g4 || q4k_gemm_err > 0.05f ||
+                        (check_wdown && (!ok_d1 || !ok_d4 || q6k_gemv_err > 0.05f || q6k_gemm_err > 0.05f))) {
+                        std::cerr << "[agy-engine] WARNING: GPU parity mismatch (>0.05); disabling OpenCL fallback to CPU!\n";
+                        cl_.shutdown();
+                        gpu_layers_loaded_ = 0;
+                    }
+                    if (gpu_layers_loaded_ > 0) {
+                        size_t released_bytes = 0;
+                        for (int l = 0; l < target_layers; ++l) {
+                            const auto& lw = layers_[l];
+                            const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
+                            for (const TensorView* tv : list) {
+                                if (cl_.has_tensor(tv)) {
+                                    gguf_.release_pages(tv);
+                                    released_bytes += tv->nbytes;
+                                }
+                            }
+                        }
+                        std::cerr << "[agy-engine] Released ~" << (released_bytes / (1024 * 1024))
+                                  << " MB of duplicate mmap page cache for GPU-resident tensors\n";
+                    }
                 }
             }
         } else {
@@ -327,15 +363,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
 
                 for (int t = t_start; t <= pos; ++t) {
                     const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
-                    float dot = 0.0f;
-                    for (int b = 0; b < head_blocks; ++b) {
-                        const float* qb = qh + b * 32;
-                        const float d = kt[b].d;
-                        float bs = 0.0f;
-                        for (int j = 0; j < 32; ++j) bs += qb[j] * static_cast<float>(kt[b].qs[j]);
-                        dot += bs * d;
-                    }
-                    att_h[t - t_start] = dot * attn_scale;
+                    att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
                 }
                 softmax_inplace(att_h, t_len);
 
@@ -344,11 +372,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
                 for (int t = t_start; t <= pos; ++t) {
                     const float a = att_h[t - t_start];
                     const BlockQ8_0_F32* vt = v_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
-                    for (int b = 0; b < head_blocks; ++b) {
-                        const float ad = a * vt[b].d;
-                        float* ob = out_h + b * 32;
-                        for (int j = 0; j < 32; ++j) ob[j] += ad * static_cast<float>(vt[b].qs[j]);
-                    }
+                    mad_f32_q8_0_blocks(out_h, a, vt, head_blocks);
                 }
             }
         });
@@ -495,14 +519,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
                     float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
                     for (int t = t_start; t <= pos; ++t) {
                         const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
-                        float dot = 0.0f;
-                        for (int bi = 0; bi < head_blocks; ++bi) {
-                            const float* qblk = qh + bi * 32;
-                            float bs = 0.0f;
-                            for (int j = 0; j < 32; ++j) bs += qblk[j] * static_cast<float>(kt[bi].qs[j]);
-                            dot += bs * kt[bi].d;
-                        }
-                        att_h[t - t_start] = dot * attn_scale;
+                        att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
                     }
                     softmax_inplace(att_h, t_len);
                     float* oh = out_b + h * cfg_.head_dim;
@@ -510,11 +527,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
                     for (int t = t_start; t <= pos; ++t) {
                         const float a = att_h[t - t_start];
                         const BlockQ8_0_F32* vt = v_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
-                        for (int bi = 0; bi < head_blocks; ++bi) {
-                            const float ad = a * vt[bi].d;
-                            float* oblk = oh + bi * 32;
-                            for (int j = 0; j < 32; ++j) oblk[j] += ad * static_cast<float>(vt[bi].qs[j]);
-                        }
+                        mad_f32_q8_0_blocks(oh, a, vt, head_blocks);
                     }
                 }
             });
@@ -574,27 +587,36 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
         return static_cast<int32_t>(std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
     }
 
-    // Top-K selection
-    const int k = std::clamp(sc.top_k, 1, V);
+    // Zero-waste bounded min-heap Top-K selection (avoids allocating 2.1 MB on 262k vocabs per token)
+    const int k = std::clamp(sc.top_k, 1, std::min(V, 256));
     std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(static_cast<size_t>(V));
+    cand.reserve(static_cast<size_t>(k));
+    auto min_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return a.first > b.first;
+    };
     const float inv_t = 1.0f / sc.temperature;
     for (int i = 0; i < V; ++i) {
-        float v = logits_[i];
-        if (std::isfinite(v)) cand.emplace_back(v * inv_t, i);
+        const float v = logits_[i];
+        if (!std::isfinite(v)) continue;
+        const float scaled = v * inv_t;
+        if (static_cast<int>(cand.size()) < k) {
+            cand.emplace_back(scaled, i);
+            if (static_cast<int>(cand.size()) == k) {
+                std::make_heap(cand.begin(), cand.end(), min_cmp);
+            }
+        } else if (scaled > cand.front().first) {
+            std::pop_heap(cand.begin(), cand.end(), min_cmp);
+            cand.back() = {scaled, i};
+            std::push_heap(cand.begin(), cand.end(), min_cmp);
+        }
     }
     if (cand.empty()) return 0;
-    if (static_cast<int>(cand.size()) > k) {
-        std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        cand.resize(static_cast<size_t>(k));
-    }
     std::sort(cand.begin(), cand.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
 
     const float max_l = cand[0].first;
     double sum = 0.0;
-    std::vector<float> probs(cand.size());
+    float probs[256];
     for (size_t i = 0; i < cand.size(); ++i) {
         probs[i] = std::exp(cand[i].first - max_l);
         sum += probs[i];

@@ -17,7 +17,7 @@ struct BlockQ8_0_F32 {
     int8_t qs[32];
 };
 
-// Deadlock-free mutex+condvar thread pool: 0% idle CPU, zero ARM64 memory-ordering races
+// Atomic work-stealing mutex+condvar thread pool: 0% idle CPU, handles big.LITTLE speeds cleanly
 class ThreadPool {
 public:
     explicit ThreadPool(int n_threads);
@@ -37,6 +37,8 @@ private:
     bool stop_ = false;
     const std::function<void(int, int)>* cur_fn_ = nullptr;
     int cur_items_ = 0;
+    int tile_size_ = 16;
+    std::atomic<int> next_idx_{0};
 };
 
 float fp16_to_fp32(uint16_t h);
@@ -70,5 +72,9 @@ void apply_rope_neox(float* vec, int head_dim, float pos, float freq_base);
 void silu_mul(float* gate, const float* up, int n);
 void geglu_mul(float* gate, const float* up, int n);
 void softmax_inplace(float* x, int n);
+
+// Fast NEON FP32 <-> Q8_0 KV-cache attention helpers (n_blocks * 32 elements)
+float dot_f32_q8_0_blocks(const float* q, const BlockQ8_0_F32* k, int n_blocks);
+void mad_f32_q8_0_blocks(float* out, float weight, const BlockQ8_0_F32* v, int n_blocks);
 
 } // namespace agy
