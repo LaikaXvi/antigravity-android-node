@@ -183,7 +183,8 @@ __kernel void q8_0_gemv_f32(
     if (lid == 0) Y[row] = lmem[0];
 }
 
-// Batched Q4_0 GEMM: 2D grid (row, token_b) — loads weights across Adreno's L2 cache for all B tokens
+// Single-pass multi-token Q4_0 GEMM (B <= 8): reads each weight block ONCE and multiplies all B tokens!
+// Cuts prefill LPDDR5 bandwidth by up to 8x compared to naive 2D grid.
 __kernel void q4_0_gemm_f32(
     __global const uchar* W,
     __global const float* X,
@@ -193,39 +194,49 @@ __kernel void q4_0_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
-    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
     const int lsz = get_local_size(0);
-    if (row >= rows || tok >= B) return;
+    if (row >= rows) return;
 
     const ulong row_off = (ulong)row * (ulong)nb * 18UL;
-    __global const float* x_tok = X + (ulong)tok * (ulong)(nb * 32);
-    float sum = 0.0f;
+    const int cols = nb * 32;
+    float sum[8];
+    for (int t = 0; t < 8; ++t) sum[t] = 0.0f;
 
     for (int b = lid; b < nb; b += lsz) {
         __global const uchar* blk = W + row_off + (ulong)b * 18UL;
         const float d = load_fp16_as_f32(blk);
         __global const uchar* qs = blk + 2;
-        __global const float* xb = x_tok + b * 32;
-
-        float acc = 0.0f;
+        float w_lo[16], w_hi[16];
         #pragma unroll 4
         for (int j = 0; j < 16; ++j) {
             uchar q = qs[j];
-            acc = fma((float)((int)(q & 0x0Fu) - 8), xb[j], acc);
-            acc = fma((float)((int)(q >> 4) - 8), xb[j + 16], acc);
+            w_lo[j] = (float)((int)(q & 0x0Fu) - 8) * d;
+            w_hi[j] = (float)((int)(q >> 4) - 8) * d;
         }
-        sum = fma(acc, d, sum);
+        for (int t = 0; t < B; ++t) {
+            __global const float* xb = X + (ulong)t * (ulong)cols + b * 32;
+            float acc = 0.0f;
+            #pragma unroll 4
+            for (int j = 0; j < 16; ++j) {
+                acc = fma(w_lo[j], xb[j], acc);
+                acc = fma(w_hi[j], xb[j + 16], acc);
+            }
+            sum[t] += acc;
+        }
     }
 
     __local float lmem[64];
-    lmem[lid] = sum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int s = lsz >> 1; s > 0; s >>= 1) {
-        if (lid < s) lmem[lid] += lmem[lid + s];
+    for (int t = 0; t < B; ++t) {
+        lmem[lid] = sum[t];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int s = lsz >> 1; s > 0; s >>= 1) {
+            if (lid < s) lmem[lid] += lmem[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) Y[(ulong)t * (ulong)rows + (ulong)row] = lmem[0];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid == 0) Y[(ulong)tok * (ulong)rows + (ulong)row] = lmem[0];
 }
 
 __kernel void q8_0_gemm_f32(
@@ -237,37 +248,42 @@ __kernel void q8_0_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
-    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
     const int lsz = get_local_size(0);
-    if (row >= rows || tok >= B) return;
+    if (row >= rows) return;
 
     const ulong row_off = (ulong)row * (ulong)nb * 34UL;
-    __global const float* x_tok = X + (ulong)tok * (ulong)(nb * 32);
-    float sum = 0.0f;
+    const int cols = nb * 32;
+    float sum[8];
+    for (int t = 0; t < 8; ++t) sum[t] = 0.0f;
 
     for (int b = lid; b < nb; b += lsz) {
         __global const uchar* blk = W + row_off + (ulong)b * 34UL;
         const float d = load_fp16_as_f32(blk);
         __global const char* qs = (__global const char*)(blk + 2);
-        __global const float* xb = x_tok + b * 32;
-
-        float acc = 0.0f;
+        float wf[32];
         #pragma unroll 4
-        for (int j = 0; j < 32; ++j) {
-            acc = fma((float)qs[j], xb[j], acc);
+        for (int j = 0; j < 32; ++j) wf[j] = (float)qs[j] * d;
+        for (int t = 0; t < B; ++t) {
+            __global const float* xb = X + (ulong)t * (ulong)cols + b * 32;
+            float acc = 0.0f;
+            #pragma unroll 4
+            for (int j = 0; j < 32; ++j) acc = fma(wf[j], xb[j], acc);
+            sum[t] += acc;
         }
-        sum = fma(acc, d, sum);
     }
 
     __local float lmem[64];
-    lmem[lid] = sum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int s = lsz >> 1; s > 0; s >>= 1) {
-        if (lid < s) lmem[lid] += lmem[lid + s];
+    for (int t = 0; t < B; ++t) {
+        lmem[lid] = sum[t];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int s = lsz >> 1; s > 0; s >>= 1) {
+            if (lid < s) lmem[lid] += lmem[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) Y[(ulong)t * (ulong)rows + (ulong)row] = lmem[0];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid == 0) Y[(ulong)tok * (ulong)rows + (ulong)row] = lmem[0];
 }
 
 // Q4_K (144 bytes / 256 elements) OpenCL kernels (pure FP32 accumulators — Gemma-3 safe!)
@@ -351,14 +367,14 @@ __kernel void q4_k_gemm_f32(
     const int nb)
 {
     const int row = get_group_id(0);
-    const int tok = get_group_id(1);
     const int lid = get_local_id(0);
     const int lsz = get_local_size(0);
-    if (row >= rows || tok >= B) return;
+    if (row >= rows) return;
 
     const ulong row_off = (ulong)row * (ulong)nb * 144UL;
-    __global const float* x_tok = X + (ulong)tok * (ulong)(nb * 256);
-    float sum = 0.0f;
+    const int cols = nb * 256;
+    float sum[8];
+    for (int t = 0; t < 8; ++t) sum[t] = 0.0f;
 
     for (int b = lid; b < nb; b += lsz) {
         __global const uchar* blk = W + row_off + (ulong)b * 144UL;
@@ -366,7 +382,6 @@ __kernel void q4_k_gemm_f32(
         const float dmin = load_fp16_as_f32(blk + 2);
         __global const uchar* scales = blk + 4;
         __global const uchar* q = blk + 16;
-        __global const float* xp = x_tok + b * 256;
 
         int is = 0;
         for (int j = 0; j < 256; j += 64) {
@@ -375,34 +390,39 @@ __kernel void q4_k_gemm_f32(
             cl_get_scale_min_k4(is + 1, scales, &sc2, &m2);
             const float d1 = d * (float)sc1, min1 = dmin * (float)m1;
             const float d2 = d * (float)sc2, min2 = dmin * (float)m2;
-            float a1 = 0.0f, a2 = 0.0f, sx1 = 0.0f, sx2 = 0.0f;
+            float w1[32], w2[32];
             #pragma unroll 4
             for (int l = 0; l < 32; ++l) {
                 uchar qv = q[l];
-                float x0 = xp[j + l];
-                float x1 = xp[j + 32 + l];
-                a1  = fma((float)(qv & 0x0Fu), x0, a1);
-                sx1 += x0;
-                a2  = fma((float)(qv >> 4), x1, a2);
-                sx2 += x1;
+                w1[l] = fma(d1, (float)(qv & 0x0Fu), -min1);
+                w2[l] = fma(d2, (float)(qv >> 4), -min2);
             }
-            sum = fma(d1, a1, sum);
-            sum = fma(-min1, sx1, sum);
-            sum = fma(d2, a2, sum);
-            sum = fma(-min2, sx2, sum);
+            for (int t = 0; t < B; ++t) {
+                __global const float* xp = X + (ulong)t * (ulong)cols + b * 256 + j;
+                float acc = 0.0f;
+                #pragma unroll 4
+                for (int l = 0; l < 32; ++l) {
+                    acc = fma(w1[l], xp[l], acc);
+                    acc = fma(w2[l], xp[l + 32], acc);
+                }
+                sum[t] += acc;
+            }
             q += 32;
             is += 2;
         }
     }
 
     __local float lmem[64];
-    lmem[lid] = sum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int s = lsz >> 1; s > 0; s >>= 1) {
-        if (lid < s) lmem[lid] += lmem[lid + s];
+    for (int t = 0; t < B; ++t) {
+        lmem[lid] = sum[t];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int s = lsz >> 1; s > 0; s >>= 1) {
+            if (lid < s) lmem[lid] += lmem[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) Y[(ulong)t * (ulong)rows + (ulong)row] = lmem[0];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid == 0) Y[(ulong)tok * (ulong)rows + (ulong)row] = lmem[0];
 }
 
 // Q6_K (210 bytes / 256 elements) OpenCL kernels (pure FP32 accumulators)
@@ -765,10 +785,19 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
     g_cl.setKernelArg(kern, 4, sizeof(int), &rows);
     g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
 
-    const size_t local[2] = {64, 1};
-    const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(B)};
-    if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
-        return false;
+    // For Q4_0 / Q8_0 / Q4_K (single-pass B<=8 kernels), launch 1D grid (rows * 64); Q6_K uses 2D grid.
+    if (tv->type == GgmlType::Q6_K) {
+        const size_t local[2] = {64, 1};
+        const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(B)};
+        if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return false;
+        }
+    } else {
+        const size_t local = 64;
+        const size_t global = static_cast<size_t>(rows) * 64;
+        if (g_cl.enqueueNDRangeKernel(queue_, kern, 1, nullptr, &global, &local, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return false;
+        }
     }
     return g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, y_bytes, Y, 0, nullptr, nullptr) == CL_SUCCESS;
 }

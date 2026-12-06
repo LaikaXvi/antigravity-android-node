@@ -13,7 +13,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 20000 + ciRun
-        versionName = "2.0.0-agy-engine.11+$ciRun"
+        versionName = "2.0.0-agy-engine.12+$ciRun"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

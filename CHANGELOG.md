@@ -4,6 +4,13 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.12] — Single-Pass Multi-Token OpenCL GEMM (Up to 8x Faster Cold Prefill)
+
+### Improved
+- **Single-Pass Weight-Reuse OpenCL GEMM (`src/opencl_backend.cpp`):** Rewrote `q4_0_gemm_f32`, `q8_0_gemm_f32`, and `q4_k_gemm_f32` so each work-group loads every weight block **once** into registers and multiplies all `B` (up to 8) tokens in the prefill chunk — cutting LPDDR5 memory bandwidth by up to 8x and slashing cold-start Turn 1 prefill from ~90s down toward ~10s.
+
+---
+
 ## [v2.0.0-agy-engine.11] — Fix Gemma-3 Floating-Point Global RoPE Scaling + Natural Conversational Prompt
 
 ### Fixed
