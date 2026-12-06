@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -155,32 +156,75 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                       << tensors_uploaded << " tensors, "
                       << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB) on GPU, rest zero-copy NEON mmap\n";
 
-            // Quick 5ms GPU-vs-CPU parity self-test on layer 0 wq + w_down so we immediately see any kernel mismatch!
+            // Quick GPU-vs-CPU parity & speed self-test across GEMV + B=4 GEMM on wq (Q4_K) and w_down (Q6_K)
             if (gpu_layers_loaded_ > 0) {
                 const auto& l0 = layers_[0];
                 const int q_dim = cfg_.n_heads * cfg_.head_dim;
                 std::vector<float> tx(static_cast<size_t>(cfg_.n_embd));
                 for (int i = 0; i < cfg_.n_embd; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
-                std::vector<float> yg(static_cast<size_t>(q_dim), 0.0f), yc(static_cast<size_t>(q_dim), 0.0f);
-                bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
-                quantize_row_q8_0(tx.data(), q8_buf_.data(), cfg_.n_embd);
-                matvec(*pool_, *l0.wq, tx.data(), q8_buf_.data(), yc.data(), q_dim, cfg_.n_embd);
+                std::vector<float> yg(static_cast<size_t>(q_dim), 0.0f);
+                auto tw0 = std::chrono::steady_clock::now();
+                const bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
+                const double wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+
                 std::vector<float> row0(static_cast<size_t>(cfg_.n_embd), 0.0f);
                 dequantize_row(*l0.wq, 0, row0.data(), cfg_.n_embd);
                 double ref0 = 0.0;
                 for (int i = 0; i < cfg_.n_embd; ++i) ref0 += static_cast<double>(row0[i]) * static_cast<double>(tx[i]);
-                const float gpu_err = std::fabs(yg[0] - static_cast<float>(ref0));
-                const float cpu_err = std::fabs(yc[0] - static_cast<float>(ref0));
-                std::cerr << "[agy-engine] Parity check: wq(type=" << static_cast<int>(l0.wq->type)
-                          << ") w_down(type=" << static_cast<int>(l0.w_down->type)
-                          << ") head(type=" << static_cast<int>(output_weight_->type)
-                          << ") gpu_ok=" << (ok_g ? 1 : 0)
-                          << " gpu_err=" << gpu_err
-                          << " cpu_err=" << cpu_err
-                          << " ref0=" << ref0
-                          << " g0=" << yg[0] << " c0=" << yc[0] << "\n";
-                if (!ok_g || gpu_err > 0.05f) {
-                    std::cerr << "[agy-engine] WARNING: GPU Q4_K parity mismatch (|g0-ref0|>0.05); disabling OpenCL fallback to CPU!\n";
+                const float q4k_gemv_err = std::fabs(yg[0] - static_cast<float>(ref0));
+
+                const float batch_scales[4] = {1.0f, 0.5f, -0.5f, 0.25f};
+                std::vector<float> tx4(static_cast<size_t>(4) * cfg_.n_embd);
+                for (int b = 0; b < 4; ++b) {
+                    for (int i = 0; i < cfg_.n_embd; ++i) {
+                        tx4[static_cast<size_t>(b) * cfg_.n_embd + i] = tx[i] * batch_scales[b];
+                    }
+                }
+                std::vector<float> yg4(static_cast<size_t>(4) * q_dim, 0.0f);
+                const bool ok_g4 = cl_.matmul_batch(l0.wq, tx4.data(), yg4.data(), 4, q_dim, cfg_.n_embd);
+                float q4k_gemm_err = 0.0f;
+                for (int b = 0; b < 4; ++b) {
+                    const float expected = static_cast<float>(ref0) * batch_scales[b];
+                    q4k_gemm_err = std::max(q4k_gemm_err, std::fabs(yg4[static_cast<size_t>(b) * q_dim] - expected));
+                }
+
+                bool ok_d1 = true, ok_d4 = true;
+                float q6k_gemv_err = 0.0f, q6k_gemm_err = 0.0f;
+                const bool check_wdown = cl_.has_tensor(l0.w_down);
+                if (check_wdown) {
+                    std::vector<float> tff(static_cast<size_t>(cfg_.n_ff));
+                    for (int i = 0; i < cfg_.n_ff; ++i) tff[i] = static_cast<float>((i % 13) - 6) * 0.1f;
+                    std::vector<float> yd1(static_cast<size_t>(cfg_.n_embd), 0.0f);
+                    ok_d1 = cl_.matvec(l0.w_down, tff.data(), yd1.data(), cfg_.n_embd, cfg_.n_ff);
+
+                    std::vector<float> row_d0(static_cast<size_t>(cfg_.n_ff), 0.0f);
+                    dequantize_row(*l0.w_down, 0, row_d0.data(), cfg_.n_ff);
+                    double ref_d0 = 0.0;
+                    for (int i = 0; i < cfg_.n_ff; ++i) ref_d0 += static_cast<double>(row_d0[i]) * static_cast<double>(tff[i]);
+                    q6k_gemv_err = std::fabs(yd1[0] - static_cast<float>(ref_d0));
+
+                    std::vector<float> tff4(static_cast<size_t>(4) * cfg_.n_ff);
+                    for (int b = 0; b < 4; ++b) {
+                        for (int i = 0; i < cfg_.n_ff; ++i) {
+                            tff4[static_cast<size_t>(b) * cfg_.n_ff + i] = tff[i] * batch_scales[b];
+                        }
+                    }
+                    std::vector<float> yd4(static_cast<size_t>(4) * cfg_.n_embd, 0.0f);
+                    ok_d4 = cl_.matmul_batch(l0.w_down, tff4.data(), yd4.data(), 4, cfg_.n_embd, cfg_.n_ff);
+                    for (int b = 0; b < 4; ++b) {
+                        const float expected = static_cast<float>(ref_d0) * batch_scales[b];
+                        q6k_gemm_err = std::max(q6k_gemm_err, std::fabs(yd4[static_cast<size_t>(b) * cfg_.n_embd] - expected));
+                    }
+                }
+
+                char ms_buf[32];
+                std::snprintf(ms_buf, sizeof(ms_buf), "%.2f", wq_ms);
+                std::cerr << "[agy-engine] Parity check: q4k_err=" << q4k_gemv_err << "/" << q4k_gemm_err
+                          << " q6k_err=" << q6k_gemv_err << "/" << q6k_gemm_err
+                          << " wq_ms=" << ms_buf << "\n";
+                if (!ok_g || !ok_g4 || q4k_gemv_err > 0.05f || q4k_gemm_err > 0.05f ||
+                    (check_wdown && (!ok_d1 || !ok_d4 || q6k_gemv_err > 0.05f || q6k_gemm_err > 0.05f))) {
+                    std::cerr << "[agy-engine] WARNING: GPU parity mismatch (>0.05); disabling OpenCL fallback to CPU!\n";
                     cl_.shutdown();
                     gpu_layers_loaded_ = 0;
                 }
@@ -237,15 +281,15 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
 
-        // 1. Pre-attention RMSNorm + quantize if ANY of wq/wk/wv runs on CPU (critical for mixed Q6_K layers!)
+        // 1. Pre-attention RMSNorm + fused GPU QKV dispatch (single x upload + single sync!) or CPU fallback
         rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        if (!cl_.has_tensor(lw.wq) || !cl_.has_tensor(lw.wk) || !cl_.has_tensor(lw.wv)) {
+        if (!cl_.matvec_qkv(lw.wq, lw.wk, lw.wv, xb_.data(),
+                            q_.data(), q_dim, k_.data(), v_.data(), kv_dim_, cfg_.n_embd)) {
             quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+            linear(*lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
+            linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
+            linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
         }
-
-        linear(*lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
-        linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
-        linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
 
         // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + RoPE (floating-point pos for Gemma-3 global 1/8 scaling!)
         const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
@@ -315,13 +359,13 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         }
         for (int i = 0; i < cfg_.n_embd; ++i) x_[i] += xb2_[i];
 
-        // 6. FFN: RMSNorm -> Gate & Up -> SwiGLU/GeGLU -> Down -> optional Gemma-3 post-FFN norm -> residual
+        // 6. FFN: RMSNorm -> fused Gate+Up dispatch -> SwiGLU/GeGLU -> Down -> optional Gemma-3 post-FFN norm -> residual
         rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        if (!cl_.has_tensor(lw.w_gate) || !cl_.has_tensor(lw.w_up)) {
+        if (!cl_.matvec_dual(lw.w_gate, lw.w_up, xb_.data(), h1_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd)) {
             quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+            linear(*lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
+            linear(*lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
         }
-        linear(*lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
-        linear(*lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
 
         if (cfg_.use_geglu) {
             geglu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
