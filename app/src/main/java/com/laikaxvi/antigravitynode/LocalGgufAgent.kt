@@ -58,17 +58,25 @@ class LocalGgufAgent(
         return sb.toString()
     }
 
-    private fun buildSystemPrompt(includeTextToolSpec: Boolean = false): String {
+    private fun promptNeedsTools(prompt: String): Boolean {
+        return Regex(
+            "\\b(file|files|read|write|edit|code|run|python|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|fix|script|agent\\.md|tool|tools)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(prompt)
+    }
+
+    private fun buildSystemPrompt(includeTextToolSpec: Boolean = false, needsTools: Boolean = true): String {
+        if (!needsTools) {
+            return "You are Antigravity, a helpful and concise AI assistant running locally on Android."
+        }
         val skills = loadSkillsSummary()
         val rules = loadRulesSummary()
-        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         return buildString {
-            append("You are Antigravity running locally on $deviceName (Android ARM64). Workspace: ${agy.workspaceDir.absolutePath}. Python 3.14 is available via `run_command`.\n")
+            append("You are Antigravity on Android. Workspace: ${agy.workspaceDir.absolutePath}. Python 3.14 available via run_command.\n")
             if (includeTextToolSpec) {
-                append("To call a tool, output ONLY: <tool_call>{\"name\":\"tool\",\"arguments\":{...}}</tool_call>\n")
+                append("Tool syntax: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
                 append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
             }
-            append("Be concise and accurate.\n")
             if (rules.isNotBlank()) append("Rules:\n").append(rules)
             if (skills.isNotBlank()) append("Skills:\n").append(skills)
         }
@@ -531,19 +539,22 @@ class LocalGgufAgent(
         val modelKey = gguf.loadedModelPath ?: modelSpec
         // Default to compact <tool_call> mode (saves ~650 OpenAI JSON schema tokens per turn -> 3-5x faster prefill)
         var useCompat = compatModeModels[modelKey] ?: true
+        val needsTools = promptNeedsTools(prompt)
 
         val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
-            // Keep history compact (~3200 chars / last 6 msgs) so 2nd+ turns never overflow 2048 ctx or OOM 6GB phones
-            val startIdx = (priorMessages.length() - 6).coerceAtLeast(0)
+            // Keep prefix stable in 6-message epochs so llama-server's KV cache hits on every turn!
+            val total = priorMessages.length()
+            val epochStart = if (total > 8) ((total - 1) / 6) * 6 - 2 else 0
+            val startIdx = epochStart.coerceAtLeast(0)
             var totalChars = 0
-            for (i in startIdx until priorMessages.length()) {
+            for (i in startIdx until total) {
                 val pm = priorMessages.optJSONObject(i) ?: continue
                 val role = pm.optString("role")
                 val content = pm.optString("content")
-                if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…") {
-                    val clipped = content.take(900)
-                    if (totalChars + clipped.length > 3200) continue
+                if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ")) {
+                    val clipped = content.take(800)
+                    if (totalChars + clipped.length > 3000) continue
                     totalChars += clipped.length
                     rawHistory.add(JSONObject().put("role", role).put("content", clipped))
                 }
@@ -560,17 +571,21 @@ class LocalGgufAgent(
             onHeartbeat?.invoke()
 
             fun buildReq(compat: Boolean): JSONObject {
-                val msgs = buildNormalizedMessages(buildSystemPrompt(includeTextToolSpec = compat), rawHistory, compat)
+                val msgs = buildNormalizedMessages(
+                    buildSystemPrompt(includeTextToolSpec = compat, needsTools = needsTools || step > 0),
+                    rawHistory,
+                    compat
+                )
                 return JSONObject().apply {
                     put("model", gguf.loadedModelName ?: "local-gguf")
                     put("messages", msgs)
-                    if (!compat) {
+                    if (!compat && needsTools) {
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
                     put("temperature", 0.5)
                     put("repeat_penalty", 1.15)
-                    put("max_tokens", 512)
+                    put("max_tokens", 384)
                     put("cache_prompt", true)
                     put("stream", true)
                 }

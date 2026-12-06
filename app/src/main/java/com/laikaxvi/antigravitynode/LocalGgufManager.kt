@@ -181,10 +181,10 @@ class LocalGgufManager(
             }
         }
         return when (eff) {
-            // Keep prio=-1 and poll=0 across all profiles so BridgeHttpServer & cloudflared never starve
-            "turbo" -> PerfTuning("turbo", threadsGen = 3, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = -1)
-            "eco" -> PerfTuning("eco", threadsGen = 2, threadsBatch = 2, pollLevel = 0, batchSize = 128, ubatchSize = 64, ctxSize = 1536, prio = -1)
-            else -> PerfTuning("balanced", threadsGen = 2, threadsBatch = 3, pollLevel = 0, batchSize = 256, ubatchSize = 128, ctxSize = 2048, prio = -1)
+            // Keep prio=-1 and poll=0 so BridgeHttpServer & cloudflared stay responsive; use 512 batch for fast prefill
+            "turbo" -> PerfTuning("turbo", threadsGen = 4, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 512, ctxSize = 2048, prio = -1)
+            "eco" -> PerfTuning("eco", threadsGen = 2, threadsBatch = 3, pollLevel = 0, batchSize = 256, ubatchSize = 256, ctxSize = 1536, prio = -1)
+            else -> PerfTuning("balanced", threadsGen = 3, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = -1)
         }
     }
 
@@ -242,7 +242,8 @@ class LocalGgufManager(
         val coreMask = computePerfCoreMask(effBatchThreads)
 
         synchronized(lock) {
-            if (isRunning() && loadedModelPath == targetPath && lastEffectiveProfile == tuning.effectiveProfile && checkHealth()) {
+            // Never reload an already-loaded model just because Auto temp fluctuated by 1 degree
+            if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
                 return true to targetPath
             }
             val attempts = if (gpuLayers > 0) listOf(gpuLayers, 0) else listOf(0)
