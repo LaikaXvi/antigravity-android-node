@@ -4,6 +4,13 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.10] — Fix ARM64 ThreadPool Lost-Wakeup Deadlock
+
+### Fixed
+- **ARM64 Store-Load Deadlock (`src/kernels.cpp`):** Replaced lock-free `gen_`/`sleeping_` check in `ThreadPool` (which could miss a wakeup on ARM64's weak memory model and hang indefinitely) with a 100% deadlock-free mutex + `condition_variable` barrier while preserving 0.0% idle CPU.
+
+---
+
 ## [v2.0.0-agy-engine.9] — Thermal & UI-Freeze Hotfix (0% Idle CPU + Non-Blocking GPU Chunks)
 
 ### Fixed

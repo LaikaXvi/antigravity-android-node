@@ -28,34 +28,26 @@ ThreadPool::ThreadPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
         workers_.emplace_back([this, tid]() {
             uint64_t my_gen = 0;
             for (;;) {
-                int spins = 0;
-                while (gen_.load(std::memory_order_acquire) == my_gen) {
-                    if (stop_.load(std::memory_order_relaxed)) return;
-                    if (++spins < 300) {
-                        cpu_relax();
-                    } else {
-                        // Sleep cleanly on condition_variable -> 0.0% CPU when idle or waiting on GPU!
-                        std::unique_lock<std::mutex> lk(mu_);
-                        sleeping_.fetch_add(1, std::memory_order_relaxed);
-                        cv_start_.wait(lk, [&]() {
-                            return stop_.load(std::memory_order_relaxed) ||
-                                   gen_.load(std::memory_order_acquire) != my_gen;
-                        });
-                        sleeping_.fetch_sub(1, std::memory_order_relaxed);
-                        break;
-                    }
+                const std::function<void(int, int)>* fn = nullptr;
+                int items = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_start_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+                    if (stop_) return;
+                    my_gen = gen_;
+                    fn = cur_fn_;
+                    items = cur_items_;
                 }
-                if (stop_.load(std::memory_order_relaxed)) return;
-                my_gen = gen_.load(std::memory_order_acquire);
-                const int items = cur_items_;
-                const auto* fn = cur_fn_;
                 const int chunk = (items + n_threads_ - 1) / n_threads_;
                 const int start = tid * chunk;
                 const int end = std::min(items, start + chunk);
                 if (start < end && fn) {
                     (*fn)(start, end);
                 }
-                done_count_.fetch_add(1, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (--active_ == 0) cv_done_.notify_one();
+                }
             }
         });
     }
@@ -65,8 +57,8 @@ ThreadPool::~ThreadPool() {
     if (workers_.empty()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        stop_.store(true, std::memory_order_release);
-        gen_.fetch_add(1, std::memory_order_release);
+        stop_ = true;
+        ++gen_;
     }
     cv_start_.notify_all();
     for (auto& w : workers_) {
@@ -80,25 +72,21 @@ void ThreadPool::parallel_for(int n_items, const std::function<void(int, int)>& 
         fn(0, n_items);
         return;
     }
-    cur_fn_ = &fn;
-    cur_items_ = n_items;
-    done_count_.store(0, std::memory_order_relaxed);
-    gen_.fetch_add(1, std::memory_order_release);
-    if (sleeping_.load(std::memory_order_acquire) > 0) {
+    {
         std::lock_guard<std::mutex> lk(mu_);
-        cv_start_.notify_all();
+        cur_fn_ = &fn;
+        cur_items_ = n_items;
+        active_ = n_threads_ - 1;
+        ++gen_;
     }
+    cv_start_.notify_all();
 
     const int chunk = (n_items + n_threads_ - 1) / n_threads_;
     const int end0 = std::min(n_items, chunk);
     if (end0 > 0) fn(0, end0);
 
-    const int target = n_threads_ - 1;
-    int w_spins = 0;
-    while (done_count_.load(std::memory_order_acquire) < target) {
-        if (++w_spins < 400) cpu_relax();
-        else std::this_thread::yield();
-    }
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&]() { return active_ == 0; });
 }
 
 float fp16_to_fp32(uint16_t h) {

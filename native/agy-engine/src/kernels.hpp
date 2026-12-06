@@ -17,7 +17,7 @@ struct BlockQ8_0_F32 {
     int8_t qs[32];
 };
 
-// Hybrid spin-then-sleep thread pool: 0% CPU when idle, low latency during active tokens
+// Deadlock-free mutex+condvar thread pool: 0% idle CPU, zero ARM64 memory-ordering races
 class ThreadPool {
 public:
     explicit ThreadPool(int n_threads);
@@ -31,10 +31,10 @@ private:
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_start_;
-    std::atomic<uint64_t> gen_{0};
-    std::atomic<int> done_count_{0};
-    std::atomic<int> sleeping_{0};
-    std::atomic<bool> stop_{false};
+    std::condition_variable cv_done_;
+    uint64_t gen_ = 0;
+    int active_ = 0;
+    bool stop_ = false;
     const std::function<void(int, int)>* cur_fn_ = nullptr;
     int cur_items_ = 0;
 };
