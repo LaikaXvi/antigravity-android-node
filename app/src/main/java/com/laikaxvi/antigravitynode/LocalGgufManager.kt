@@ -540,7 +540,14 @@ class LocalGgufManager(
                         } catch (_: Exception) {}
                     }
 
-                    val deadline = System.currentTimeMillis() + 90_000L
+                    val loadTimeoutMs = when {
+                        hasRpcCluster -> 300_000L // Streaming ~2.4 GB of weights over Wi-Fi to RPC worker can take 90–180s
+                        isLargeSolo -> 180_000L
+                        else -> 90_000L
+                    }
+                    val startMs = System.currentTimeMillis()
+                    val deadline = startMs + loadTimeoutMs
+                    var lastProgressTick = startMs
                     var exitedEarly = false
                     while (System.currentTimeMillis() < deadline) {
                         if (!proc.isAlive) {
@@ -553,6 +560,17 @@ class LocalGgufManager(
                         if (checkHealth()) {
                             NodeLog.add("[gguf] Model ready on $modeLabel: ${file.name}")
                             return true to targetPath
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastProgressTick >= 10_000L) {
+                            val sec = ((now - startMs) / 1000L).toInt()
+                            val msg = if (hasRpcCluster) {
+                                "Streaming weights to $modeLabel (${sec}s)…"
+                            } else {
+                                "Loading ${file.name} on $modeLabel (${sec}s)…"
+                            }
+                            onProgress?.invoke(msg)
+                            lastProgressTick = now
                         }
                         Thread.sleep(450)
                     }
