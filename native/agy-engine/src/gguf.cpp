@@ -221,8 +221,8 @@ bool GgufFile::open(const std::string& path, std::string& err) {
         return false;
     }
     mmap_base_ = static_cast<uint8_t*>(ptr);
-    // Keep normal Linux page-cache retention (MADV_SEQUENTIAL evicts pages behind cursor and causes flash thrashing!)
-    ::madvise(mmap_base_, file_size_, MADV_NORMAL);
+    // Hint sequential for initial header read; kernel handles clean page-cache eviction automatically
+    ::madvise(mmap_base_, file_size_, MADV_RANDOM);
 
     Cursor c{mmap_base_, file_size_, 0};
     uint32_t magic = 0;

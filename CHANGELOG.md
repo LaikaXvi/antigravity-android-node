@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.16] — Revert Adreno OpenCL `vals[4]` Bug & Restore `.10` Speed + Clean English
+
+### Fixed
+- **Adreno OpenCL `vals[4]` Compiler Bug & `local=16` Regression (`src/opencl_backend.cpp`):** Reverted OpenCL kernels back to the proven `.10` 2D-grid `local=64` implementation. On Qualcomm Adreno's OpenCL compiler, dynamically indexing private array `vals[t]` across `barrier(CLK_LOCAL_MEM_FENCE)` miscompiled and spilled registers, corrupting the prefill KV cache into multilingual gibberish and throttling prefill/decode to `0.33 tok/s`.
+- **Page-Cache Retention (`src/gguf.cpp`, `src/model.cpp`):** Restored `MADV_RANDOM` (prevents 128 KB Linux readahead from evicting hot CPU hybrid layers under Android's 8 GB RAM budget) and `kChunk = 8`.
+- **Kept Verified Wins:** Floating-point Gemma-3 global-layer RoPE (`pos / 8.0f`), full-FP32 NEON `dot_q4_k_f32`, and compact 55-token default system prompt.
+
+---
+
 ## [v2.0.0-agy-engine.15] — Full-FP32 NEON Q4_K (Fix Gemma-3 Outlier Clipping) + Fix MADV_SEQUENTIAL Thrashing + 4x K-Quant GPU Occupancy
 
 ### Fixed
