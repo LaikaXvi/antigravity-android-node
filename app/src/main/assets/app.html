@@ -5368,7 +5368,13 @@
           if (rpcLine) {
             const addr = d.rpcWorkerAddr || "—";
             rpcLine.dataset.addr = addr;
-            rpcLine.textContent = d.rpcWorkerRunning ? `Worker ACTIVE: ${addr}` : `Worker address: ${addr}`;
+            if (d.rpcWorkerRunning) {
+              rpcLine.textContent = `Worker ACTIVE: ${addr}`;
+            } else if (d.lastRpcError) {
+              rpcLine.textContent = `Error: ${d.lastRpcError}`;
+            } else {
+              rpcLine.textContent = `Worker address: ${addr}`;
+            }
           }
           if (rpcPeersInp && typeof d.rpcPeers === "string" && document.activeElement !== rpcPeersInp) {
             rpcPeersInp.value = d.rpcPeers;
@@ -5511,18 +5517,28 @@
       };
       document.getElementById("toggleRpcWorkerBtn").onclick = async () => {
         const btn = document.getElementById("toggleRpcWorkerBtn");
+        const line = document.getElementById("rpcWorkerLine");
         const isRunning = btn?.classList.contains("btn-danger");
         if (btn) btn.textContent = isRunning ? "Stopping…" : "Starting…";
+        if (line) line.textContent = isRunning ? "Stopping GPU worker…" : "Starting GPU worker…";
         try {
           const res = await fetch(`${activeBaseUrl()}/gguf/rpc/worker`, {
             method: "POST",
             headers: authHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ enabled: !isRunning }),
           });
-          const d = await res.json();
-          const line = document.getElementById("rpcWorkerLine");
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (line) line.textContent = `Error (${res.status}): ${d.message || d.error || "Failed to start worker"}`;
+            if (btn) btn.textContent = "Start GPU Worker";
+            return;
+          }
           if (line && d.message) line.textContent = d.message;
-        } catch {}
+        } catch (err) {
+          if (line) line.textContent = `Node unreachable: ${err?.message || "Turn on Host Node above first"}`;
+          if (btn) btn.textContent = "Start GPU Worker";
+          return;
+        }
         loadLocalGgufModels();
       };
       document.getElementById("copyRpcAddrBtn").onclick = () => {

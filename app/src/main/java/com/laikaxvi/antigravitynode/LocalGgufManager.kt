@@ -37,6 +37,8 @@ class LocalGgufManager(
         private set
     @Volatile var lastError: String? = null
         private set
+    @Volatile var lastRpcError: String? = null
+        private set
 
     val port: Int = 8767
     val rpcPort: Int = 50052
@@ -93,11 +95,17 @@ class LocalGgufManager(
 
     fun startRpcWorker(): Pair<Boolean, String> {
         if (!isRpcAvailable()) {
-            return false to "librpc_server.so is not bundled in this build."
+            val msg = "librpc_server.so not found in ${context.applicationInfo.nativeLibraryDir}"
+            lastRpcError = msg
+            return false to msg
         }
         synchronized(rpcLock) {
-            if (isRpcWorkerRunning()) return true to "RPC worker already running at ${getRpcWorkerAddr()}"
+            if (isRpcWorkerRunning()) {
+                lastRpcError = null
+                return true to "Worker ACTIVE at ${getRpcWorkerAddr()}"
+            }
             stopRpcWorkerLocked()
+            lastRpcError = null
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val mi = ActivityManager.MemoryInfo()
             if (am != null) am.getMemoryInfo(mi)
@@ -105,45 +113,56 @@ class LocalGgufManager(
             val safeMb = if (mi.availMem > 0L) {
                 ((mi.availMem - 1_400_000_000L) / (1024L * 1024L)).coerceIn(1024L, 3200L)
             } else 2048L
-            return try {
-                val cmd = listOf(
-                    rpcBinaryFile.absolutePath,
-                    "--host", "0.0.0.0",
-                    "--port", rpcPort.toString(),
-                    "--mem", safeMb.toString()
-                )
-                val pb = ProcessBuilder(cmd)
-                pb.directory(workspaceDir)
-                pb.redirectErrorStream(true)
-                val env = pb.environment()
-                val nativeDir = context.applicationInfo.nativeLibraryDir
-                env["LD_LIBRARY_PATH"] = listOfNotNull(
-                    nativeDir, "/vendor/lib64", "/system/vendor/lib64", env["LD_LIBRARY_PATH"]
-                ).joinToString(":")
-                env["GGML_BACKEND_PATH"] = nativeDir
-                env["GGML_OPENCL_ADRENO_E17_QUIRKS"] = "1"
-                val proc = pb.start()
-                rpcWorkerProcess = proc
-                logExecutor.execute {
-                    try {
-                        proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
-                            if (line.isNotBlank()) NodeLog.add("[rpc] ${line.take(220)}")
-                        }
-                    } catch (_: Exception) {}
-                }
-                Thread.sleep(600)
-                if (!proc.isAlive) {
+
+            // Try with explicit memory budget (-m) first; if newer rpc-server rejects -m, retry with -H -p only
+            val attempts = listOf(
+                listOf(rpcBinaryFile.absolutePath, "-H", "0.0.0.0", "-p", rpcPort.toString(), "-m", safeMb.toString()),
+                listOf(rpcBinaryFile.absolutePath, "-H", "0.0.0.0", "-p", rpcPort.toString())
+            )
+            var lastDiag = ""
+            for (cmd in attempts) {
+                try {
+                    val pb = ProcessBuilder(cmd)
+                    pb.directory(workspaceDir)
+                    pb.redirectErrorStream(true)
+                    val env = pb.environment()
+                    val nativeDir = context.applicationInfo.nativeLibraryDir
+                    env["LD_LIBRARY_PATH"] = listOfNotNull(
+                        nativeDir, "/vendor/lib64", "/system/vendor/lib64", env["LD_LIBRARY_PATH"]
+                    ).joinToString(":")
+                    env["GGML_BACKEND_PATH"] = nativeDir
+                    env["GGML_OPENCL_ADRENO_E17_QUIRKS"] = "1"
+                    val proc = pb.start()
+                    rpcWorkerProcess = proc
+                    val outBuf = StringBuffer()
+                    logExecutor.execute {
+                        try {
+                            proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                                if (line.isNotBlank()) {
+                                    if (outBuf.length < 400) outBuf.append(line.take(140)).append(" | ")
+                                    NodeLog.add("[rpc] ${line.take(220)}")
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    Thread.sleep(700)
+                    if (proc.isAlive) {
+                        val addr = getRpcWorkerAddr()
+                        lastRpcError = null
+                        NodeLog.add("[rpc] GPU Cluster Worker ready at $addr (budget=${safeMb} MB)")
+                        return true to "Worker ACTIVE: $addr (${safeMb} MB)"
+                    }
                     val code = try { proc.exitValue() } catch (_: Exception) { -1 }
                     rpcWorkerProcess = null
-                    false to "RPC worker exited early (code $code)."
-                } else {
-                    val addr = getRpcWorkerAddr()
-                    NodeLog.add("[rpc] GPU Cluster Worker ready at $addr (budget=${safeMb} MB)")
-                    true to "Worker listening at $addr (${safeMb} MB)"
+                    lastDiag = "RPC worker exited (code $code): ${outBuf.toString().trim().take(200)}"
+                    NodeLog.add("[rpc] $lastDiag")
+                } catch (e: Exception) {
+                    rpcWorkerProcess = null
+                    lastDiag = "Failed to launch RPC worker: ${e.message}"
                 }
-            } catch (e: Exception) {
-                false to "Failed to start RPC worker: ${e.message}"
             }
+            lastRpcError = lastDiag.ifBlank { "RPC worker failed to start." }
+            return false to lastRpcError!!
         }
     }
 
@@ -340,6 +359,7 @@ class LocalGgufManager(
             put("rpcWorkerRunning", isRpcWorkerRunning())
             put("rpcWorkerAddr", getRpcWorkerAddr())
             put("rpcPeers", getRpcPeers())
+            put("lastRpcError", lastRpcError ?: JSONObject.NULL)
             put("lastError", lastError ?: JSONObject.NULL)
             put("models", models)
             put("searchDirs", dirs)
