@@ -34,9 +34,14 @@ class LocalGgufAgent(
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are Antigravity, an autonomous agentic AI assistant running locally on Android.\n" +
-            "Style: Be concise, direct, and technical. Format replies in clean GitHub-style Markdown (headings, bullet lists, fenced code blocks). Avoid filler, preambles, or repeating the user's prompt.\n" +
-            "Workflow: For coding or file tasks, inspect first, make clean targeted edits, and verify your work. If a request is genuinely ambiguous, ask one brief clarifying question instead of guessing. Be honest when you lack access or certainty."
+            "You are Antigravity, a helpful, concise, and direct AI assistant running locally on Android.\n" +
+            "Write naturally in plain conversational prose. Use Markdown formatting or code blocks only when showing actual code, commands, or structured lists. Avoid filler, preambles, or repeating the user's message.\n" +
+            "For coding, workspace, or file tasks, act immediately using your tools instead of just saying yes or describing what you will do."
+
+        private val KNOWN_TOOLS = setOf(
+            "read_file", "view_file", "write_file", "edit_file",
+            "list_dir", "search_files", "run_command", "write_skill", "propose_learning"
+        )
     }
 
     fun getSystemPrompt(): String {
@@ -99,11 +104,21 @@ class LocalGgufAgent(
         return sb.toString()
     }
 
-    private fun promptNeedsTools(prompt: String): Boolean {
-        return Regex(
-            "\\b(file|files|read|write|edit|code|run|python|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|fix|script|agent\\.md|tool|tools)\\b",
+    private fun promptNeedsTools(prompt: String, priorMessages: JSONArray? = null): Boolean {
+        val toolWordRegex = Regex(
+            "\\b(file|files|read|write|edit|code|run|python|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do it|go ahead|try it)\\b",
             RegexOption.IGNORE_CASE
-        ).containsMatchIn(prompt)
+        )
+        if (toolWordRegex.containsMatchIn(prompt)) return true
+        // If recent conversation already involved files/tools, keep tools enabled for follow-ups like "yes" or "do it"
+        if (priorMessages != null) {
+            val start = (priorMessages.length() - 4).coerceAtLeast(0)
+            for (i in start until priorMessages.length()) {
+                val c = priorMessages.optJSONObject(i)?.optString("content").orEmpty()
+                if (c.contains("<tool_call>") || toolWordRegex.containsMatchIn(c)) return true
+            }
+        }
+        return false
     }
 
     private fun buildSystemPrompt(includeTextToolSpec: Boolean = false, needsTools: Boolean = true): String {
@@ -115,10 +130,12 @@ class LocalGgufAgent(
         val rules = loadRulesSummary()
         return buildString {
             append(basePrompt).append("\n")
-            append("Workspace: ${agy.workspaceDir.absolutePath}. Python 3.14 available via run_command.\n")
+            append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 available via run_command).\n")
             if (includeTextToolSpec) {
-                append("Tool syntax: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
+                append("To perform an action, DO NOT just say yes or pretend you did it — immediately output a tool call like:\n")
+                append("<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\n")
                 append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
+                append("Stop after emitting <tool_call> and wait for [Tool result].\n")
             }
             if (rules.isNotBlank()) append("Rules:\n").append(rules)
             if (skills.isNotBlank()) append("Skills:\n").append(skills)
@@ -526,14 +543,31 @@ class LocalGgufAgent(
 
     private fun parseFallbackToolCalls(text: String): List<Pair<String, JSONObject>> {
         val out = mutableListOf<Pair<String, JSONObject>>()
-        val regex = Regex("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>")
-        for (m in regex.findAll(text)) {
+        fun tryAddJson(raw: String) {
             try {
-                val obj = JSONObject(m.groupValues[1])
+                val obj = JSONObject(raw.trim())
                 val name = obj.optString("name").trim()
                 val args = obj.optJSONObject("arguments") ?: obj.optJSONObject("args") ?: JSONObject()
-                if (name.isNotBlank()) out.add(name to args)
+                if (name in KNOWN_TOOLS) out.add(name to args)
             } catch (_: Exception) {}
+        }
+
+        // 1. Standard <tool_call>{...}</tool_call>
+        val xmlRegex = Regex("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>")
+        for (m in xmlRegex.findAll(text)) {
+            tryAddJson(m.groupValues[1])
+        }
+        if (out.isNotEmpty()) return out
+
+        // 2. Unclosed <tool_call>{...} (e.g. small model forgot closing tag)
+        val openXmlRegex = Regex("<tool_call>\\s*(\\{[\\s\\S]*\\})")
+        openXmlRegex.find(text)?.let { tryAddJson(it.groupValues[1]) }
+        if (out.isNotEmpty()) return out
+
+        // 3. Fenced ```tool_call or ```json blocks containing {"name": "<known_tool>", "arguments": {...}}
+        val fencedRegex = Regex("```(?:tool_call|json)?\\s*(\\{[\\s\\S]*?\\})\\s*```")
+        for (m in fencedRegex.findAll(text)) {
+            tryAddJson(m.groupValues[1])
         }
         return out
     }
@@ -582,7 +616,7 @@ class LocalGgufAgent(
         val modelKey = gguf.loadedModelPath ?: modelSpec
         // Default to compact <tool_call> mode (saves ~650 OpenAI JSON schema tokens per turn -> 3-5x faster prefill)
         var useCompat = compatModeModels[modelKey] ?: true
-        val needsTools = promptNeedsTools(prompt)
+        val needsTools = promptNeedsTools(prompt, priorMessages)
 
         val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
@@ -630,7 +664,7 @@ class LocalGgufAgent(
                     put("top_k", 64)
                     put("top_p", 0.95)
                     put("repeat_penalty", 1.0)
-                    put("max_tokens", 384)
+                    put("max_tokens", 768)
                     put("cache_prompt", true)
                     put("stream", true)
                 }
@@ -674,7 +708,7 @@ class LocalGgufAgent(
                     val argsObj = try { JSONObject(rawArgs) } catch (_: Exception) { JSONObject() }
                     if (fnName.isNotBlank()) callsToRun.add(Triple(callId, fnName, argsObj))
                 }
-            } else if (contentText.contains("<tool_call>")) {
+            } else if (contentText.contains("<tool_call>") || contentText.contains("\"name\"")) {
                 parseFallbackToolCalls(contentText).forEachIndexed { idx, (n, a) ->
                     callsToRun.add(Triple("xml_${step}_$idx", n, a))
                 }
