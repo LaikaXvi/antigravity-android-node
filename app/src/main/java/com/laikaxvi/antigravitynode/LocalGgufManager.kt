@@ -236,7 +236,10 @@ class LocalGgufManager(
         }
         val targetPath = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
         val tuning = resolveTuning(tempC, batteryPct, charging)
-        val effCtx = (ctxSize ?: tuning.ctxSize).coerceIn(1024, 8192)
+        val isLargeModel = file.length() > 3_200_000_000L
+        val effCtx = (ctxSize ?: if (isLargeModel) minOf(tuning.ctxSize, 1536) else tuning.ctxSize).coerceIn(1024, 8192)
+        val effBatch = if (isLargeModel) minOf(tuning.batchSize, 256) else tuning.batchSize
+        val effUbatch = if (isLargeModel) minOf(tuning.ubatchSize, 256) else tuning.ubatchSize
         val effGenThreads = (threads ?: tuning.threadsGen).coerceIn(1, 4)
         val effBatchThreads = tuning.threadsBatch.coerceIn(effGenThreads, 4)
         val coreMask = computePerfCoreMask(effBatchThreads)
@@ -246,13 +249,17 @@ class LocalGgufManager(
             if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
                 return true to targetPath
             }
-            val attempts = if (gpuLayers > 0) listOf(gpuLayers, 0) else listOf(0)
+            val attempts = when {
+                gpuLayers > 0 && isLargeModel -> listOf(gpuLayers, 18, 0)
+                gpuLayers > 0 -> listOf(gpuLayers, 0)
+                else -> listOf(0)
+            }
             for (ngl in attempts) {
                 stopLocked()
                 lastError = null
                 val modeLabel = if (ngl > 0) "Adreno OpenCL GPU" else "CPU (KleidiAI · ${tuning.effectiveProfile})"
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
-                NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, ctx=$effCtx, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
+                NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, large=$isLargeModel, ctx=$effCtx, batch=$effBatch/$effUbatch, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
 
                 try {
                     val isGemma3 = file.name.contains("gemma-3", ignoreCase = true) ||
@@ -265,8 +272,8 @@ class LocalGgufManager(
                         "--ctx-size", effCtx.toString(),
                         "--threads", effGenThreads.toString(),
                         "--threads-batch", effBatchThreads.toString(),
-                        "--batch-size", tuning.batchSize.toString(),
-                        "--ubatch-size", tuning.ubatchSize.toString(),
+                        "--batch-size", effBatch.toString(),
+                        "--ubatch-size", effUbatch.toString(),
                         "--poll", tuning.pollLevel.toString(),
                         "--n-gpu-layers", ngl.toString(),
                         "--prio", tuning.prio.toString(),
@@ -274,10 +281,17 @@ class LocalGgufManager(
                         "--parallel", "1",
                         "--jinja"
                     )
+                    if (isLargeModel) {
+                        // Avoid mmap page-cache + OpenCL buffer double-counting on 6-8 GB unified-RAM phones
+                        cmd.add("--no-mmap")
+                    }
                     if (isGemma3 && ngl > 0) {
                         // Gemma-3 was trained in BF16 (range 3.4e38) and overflows FP16 (max 65504) on Adreno OpenCL;
                         // force FP32 KV cache and disable FP16 flash-attn to prevent NaN/multilingual gibberish.
                         cmd.addAll(listOf("--cache-type-k", "f32", "--cache-type-v", "f32", "--flash-attn", "off"))
+                    } else if (isLargeModel) {
+                        // Cut KV cache RAM in half on 7B-8B models to avoid Android lmkd OOM kills
+                        cmd.addAll(listOf("--cache-type-k", "q8_0", "--cache-type-v", "q8_0"))
                     }
                     if (coreMask != null) {
                         cmd.add("--cpu-mask")
