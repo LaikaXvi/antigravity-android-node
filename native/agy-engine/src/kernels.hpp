@@ -17,7 +17,7 @@ struct BlockQ8_0_F32 {
     int8_t qs[32];
 };
 
-// Low-latency spin-then-sleep thread pool (eliminates 250+ futex wakes per token)
+// Hybrid spin-then-sleep thread pool: 0% CPU when idle, low latency during active tokens
 class ThreadPool {
 public:
     explicit ThreadPool(int n_threads);
@@ -29,8 +29,11 @@ public:
 private:
     int n_threads_ = 1;
     std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
     std::atomic<uint64_t> gen_{0};
     std::atomic<int> done_count_{0};
+    std::atomic<int> sleeping_{0};
     std::atomic<bool> stop_{false};
     const std::function<void(int, int)>* cur_fn_ = nullptr;
     int cur_items_ = 0;

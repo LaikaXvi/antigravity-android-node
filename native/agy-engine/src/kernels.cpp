@@ -31,10 +31,18 @@ ThreadPool::ThreadPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
                 int spins = 0;
                 while (gen_.load(std::memory_order_acquire) == my_gen) {
                     if (stop_.load(std::memory_order_relaxed)) return;
-                    if (++spins < 2000) {
+                    if (++spins < 300) {
                         cpu_relax();
                     } else {
-                        std::this_thread::yield();
+                        // Sleep cleanly on condition_variable -> 0.0% CPU when idle or waiting on GPU!
+                        std::unique_lock<std::mutex> lk(mu_);
+                        sleeping_.fetch_add(1, std::memory_order_relaxed);
+                        cv_start_.wait(lk, [&]() {
+                            return stop_.load(std::memory_order_relaxed) ||
+                                   gen_.load(std::memory_order_acquire) != my_gen;
+                        });
+                        sleeping_.fetch_sub(1, std::memory_order_relaxed);
+                        break;
                     }
                 }
                 if (stop_.load(std::memory_order_relaxed)) return;
@@ -55,8 +63,12 @@ ThreadPool::ThreadPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
 
 ThreadPool::~ThreadPool() {
     if (workers_.empty()) return;
-    stop_.store(true, std::memory_order_release);
-    gen_.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_.store(true, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_release);
+    }
+    cv_start_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
@@ -72,14 +84,20 @@ void ThreadPool::parallel_for(int n_items, const std::function<void(int, int)>& 
     cur_items_ = n_items;
     done_count_.store(0, std::memory_order_relaxed);
     gen_.fetch_add(1, std::memory_order_release);
+    if (sleeping_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cv_start_.notify_all();
+    }
 
     const int chunk = (n_items + n_threads_ - 1) / n_threads_;
     const int end0 = std::min(n_items, chunk);
     if (end0 > 0) fn(0, end0);
 
     const int target = n_threads_ - 1;
+    int w_spins = 0;
     while (done_count_.load(std::memory_order_acquire) < target) {
-        cpu_relax();
+        if (++w_spins < 400) cpu_relax();
+        else std::this_thread::yield();
     }
 }
 

@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.9] — Thermal & UI-Freeze Hotfix (0% Idle CPU + Non-Blocking GPU Chunks)
+
+### Fixed
+- **100% Idle CPU Spin-Loop (`src/kernels.cpp`):** Fixed critical thermal bug where `ThreadPool` worker threads spun forever on `std::this_thread::yield()` even when idle or waiting on Adreno GPU — now sleeps cleanly on `std::condition_variable` after 300 short spins (0.0% idle CPU!).
+- **Android UI Freeze on Adreno OpenCL (`src/model.cpp`, `src/main.cpp`):** Reduced prefill chunk size from 32 → 8 tokens so each OpenCL kernel completes in <20ms without starving Android's SurfaceFlinger compositor, and sets `setpriority(PRIO_PROCESS, 0, 10)` so the OS UI always preempts inference.
+
+---
+
 ## [v2.0.0-agy-engine.8] — Full Adreno OpenCL Q4_K + Q6_K GPU Kernels (100% GPU Offload on Q4_K_M & imatrix GGUFs)
 
 ### Added

@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -247,6 +248,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Run at background nice priority (+10) so Android UI & touchscreen always preempt inference
+    ::setpriority(PRIO_PROCESS, 0, 10);
     pin_cpu_mask(cpu_mask);
 
     std::cerr << "[agy-engine] v0.2.0 (Phase 2: Hybrid Adreno OpenCL + Batched NEON sdot) loading " << model_path << "...\n";
