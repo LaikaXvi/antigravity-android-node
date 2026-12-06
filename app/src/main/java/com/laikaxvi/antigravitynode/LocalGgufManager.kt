@@ -281,10 +281,6 @@ class LocalGgufManager(
                         "--parallel", "1",
                         "--jinja"
                     )
-                    if (isLargeModel) {
-                        // Avoid mmap page-cache + OpenCL buffer double-counting on 6-8 GB unified-RAM phones
-                        cmd.add("--no-mmap")
-                    }
                     if (isGemma3 && ngl > 0) {
                         // Gemma-3 was trained in BF16 (range 3.4e38) and overflows FP16 (max 65504) on Adreno OpenCL;
                         // force FP32 KV cache and disable FP16 flash-attn to prevent NaN/multilingual gibberish.
