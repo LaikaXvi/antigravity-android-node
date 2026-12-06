@@ -620,18 +620,23 @@ class LocalGgufAgent(
 
         val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
-            // Keep prefix stable in 6-message epochs so llama-server's KV cache hits on every turn!
+            // Keep prefix stable in epochs so KV cache hits, while capping cold-start prefill size on 8B models
             val total = priorMessages.length()
-            val epochStart = if (total > 8) ((total - 1) / 6) * 6 - 2 else 0
-            val startIdx = epochStart.coerceAtLeast(0)
+            val isLarge = (gguf.loadedModelPath?.let { File(it).length() } ?: 0L) > 3_200_000_000L
+            val maxChars = if (isLarge) 900 else 2400
+            val startIdx = if (isLarge) {
+                (total - 4).coerceAtLeast(0)
+            } else {
+                (if (total > 8) ((total - 1) / 6) * 6 - 2 else 0).coerceAtLeast(0)
+            }
             var totalChars = 0
             for (i in startIdx until total) {
                 val pm = priorMessages.optJSONObject(i) ?: continue
                 val role = pm.optString("role")
                 val content = pm.optString("content")
-                if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ")) {
-                    val clipped = content.take(800)
-                    if (totalChars + clipped.length > 3000) continue
+                if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
+                    val clipped = content.take(if (isLarge) 320 else 800)
+                    if (totalChars + clipped.length > maxChars) continue
                     totalChars += clipped.length
                     rawHistory.add(JSONObject().put("role", role).put("content", clipped))
                 }

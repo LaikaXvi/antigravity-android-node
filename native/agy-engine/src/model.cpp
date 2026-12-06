@@ -313,15 +313,22 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
 
+        auto batch_lin = [&](const TensorView& W, const float* Xin, const BlockQ8_0_F32* Xq, float* Yout, int rows, int cols) {
+            if (cl_.has_tensor(&W) && cl_.matmul_batch(&W, Xin, Yout, B, rows, cols)) return;
+            matmul_batch(*pool_, W, Xin, Xq, Yout, B, rows, cols);
+        };
+
         for (int b = 0; b < B; ++b) {
             rms_norm(Xb.data() + static_cast<size_t>(b) * E, X.data() + static_cast<size_t>(b) * E,
                      lw.attn_norm.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
-            quantize_row_q8_0(Xb.data() + static_cast<size_t>(b) * E,
-                              Xq8.data() + static_cast<size_t>(b) * (E / 32), E);
+            if (!cl_.has_tensor(lw.wq) || !cl_.has_tensor(lw.wk) || !cl_.has_tensor(lw.wv)) {
+                quantize_row_q8_0(Xb.data() + static_cast<size_t>(b) * E,
+                                  Xq8.data() + static_cast<size_t>(b) * (E / 32), E);
+            }
         }
-        matmul_batch(*pool_, *lw.wq, Xb.data(), Xq8.data(), Q.data(), B, q_dim, E);
-        matmul_batch(*pool_, *lw.wk, Xb.data(), Xq8.data(), K.data(), B, kv_dim_, E);
-        matmul_batch(*pool_, *lw.wv, Xb.data(), Xq8.data(), V.data(), B, kv_dim_, E);
+        batch_lin(*lw.wq, Xb.data(), Xq8.data(), Q.data(), q_dim, E);
+        batch_lin(*lw.wk, Xb.data(), Xq8.data(), K.data(), kv_dim_, E);
+        batch_lin(*lw.wv, Xb.data(), Xq8.data(), V.data(), kv_dim_, E);
 
         for (int b = 0; b < B; ++b) {
             const int pos = start_pos + b;
@@ -381,10 +388,12 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
                     }
                 }
             });
-            quantize_row_q8_0(out_b, Xq8.data() + static_cast<size_t>(b) * (q_dim / 32), q_dim);
+            if (!cl_.has_tensor(lw.wo)) {
+                quantize_row_q8_0(out_b, Xq8.data() + static_cast<size_t>(b) * (q_dim / 32), q_dim);
+            }
         }
 
-        matmul_batch(*pool_, *lw.wo, Xb.data(), Xq8.data(), Xb2.data(), B, E, q_dim);
+        batch_lin(*lw.wo, Xb.data(), Xq8.data(), Xb2.data(), E, q_dim);
         for (int b = 0; b < B; ++b) {
             float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;
             float* x_b = X.data() + static_cast<size_t>(b) * E;
@@ -393,20 +402,24 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
             }
             for (int i = 0; i < E; ++i) x_b[i] += xb2_b[i];
             rms_norm(Xb.data() + static_cast<size_t>(b) * E, x_b, lw.ffn_norm.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
-            quantize_row_q8_0(Xb.data() + static_cast<size_t>(b) * E,
-                              Xq8.data() + static_cast<size_t>(b) * (E / 32), E);
+            if (!cl_.has_tensor(lw.w_gate) || !cl_.has_tensor(lw.w_up)) {
+                quantize_row_q8_0(Xb.data() + static_cast<size_t>(b) * E,
+                                  Xq8.data() + static_cast<size_t>(b) * (E / 32), E);
+            }
         }
 
-        matmul_batch(*pool_, *lw.w_gate, Xb.data(), Xq8.data(), H1.data(), B, cfg_.n_ff, E);
-        matmul_batch(*pool_, *lw.w_up,   Xb.data(), Xq8.data(), H2.data(), B, cfg_.n_ff, E);
+        batch_lin(*lw.w_gate, Xb.data(), Xq8.data(), H1.data(), cfg_.n_ff, E);
+        batch_lin(*lw.w_up,   Xb.data(), Xq8.data(), H2.data(), cfg_.n_ff, E);
         for (int b = 0; b < B; ++b) {
             float* g_b = H1.data() + static_cast<size_t>(b) * cfg_.n_ff;
             const float* u_b = H2.data() + static_cast<size_t>(b) * cfg_.n_ff;
             if (cfg_.use_geglu) geglu_mul(g_b, u_b, cfg_.n_ff);
             else silu_mul(g_b, u_b, cfg_.n_ff);
-            quantize_row_q8_0(g_b, Xq8.data() + static_cast<size_t>(b) * (cfg_.n_ff / 32), cfg_.n_ff);
+            if (!cl_.has_tensor(lw.w_down)) {
+                quantize_row_q8_0(g_b, Xq8.data() + static_cast<size_t>(b) * (cfg_.n_ff / 32), cfg_.n_ff);
+            }
         }
-        matmul_batch(*pool_, *lw.w_down, H1.data(), Xq8.data(), Xb2.data(), B, E, cfg_.n_ff);
+        batch_lin(*lw.w_down, H1.data(), Xq8.data(), Xb2.data(), E, cfg_.n_ff);
         for (int b = 0; b < B; ++b) {
             float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;
             float* x_b = X.data() + static_cast<size_t>(b) * E;

@@ -166,6 +166,93 @@ __kernel void q8_0_gemv_f32(
     }
     if (lid == 0) Y[row] = lmem[0];
 }
+
+// Batched Q4_0 GEMM: 2D grid (row, token_b) — loads weights across Adreno's L2 cache for all B tokens
+__kernel void q4_0_gemm_f32(
+    __global const uchar* W,
+    __global const float* X,
+    __global float* Y,
+    const int B,
+    const int rows,
+    const int nb)
+{
+    const int row = get_group_id(0);
+    const int tok = get_group_id(1);
+    const int lid = get_local_id(0);
+    const int lsz = get_local_size(0);
+    if (row >= rows || tok >= B) return;
+
+    const ulong row_off = (ulong)row * (ulong)nb * 18UL;
+    __global const float* x_tok = X + (ulong)tok * (ulong)(nb * 32);
+    float sum = 0.0f;
+
+    for (int b = lid; b < nb; b += lsz) {
+        __global const uchar* blk = W + row_off + (ulong)b * 18UL;
+        const float d = load_fp16_as_f32(blk);
+        __global const uchar* qs = blk + 2;
+        __global const float* xb = x_tok + b * 32;
+
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (int j = 0; j < 16; ++j) {
+            uchar q = qs[j];
+            acc = fma((float)((int)(q & 0x0Fu) - 8), xb[j], acc);
+            acc = fma((float)((int)(q >> 4) - 8), xb[j + 16], acc);
+        }
+        sum = fma(acc, d, sum);
+    }
+
+    __local float lmem[64];
+    lmem[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = lsz >> 1; s > 0; s >>= 1) {
+        if (lid < s) lmem[lid] += lmem[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) Y[(ulong)tok * (ulong)rows + (ulong)row] = lmem[0];
+}
+
+__kernel void q8_0_gemm_f32(
+    __global const uchar* W,
+    __global const float* X,
+    __global float* Y,
+    const int B,
+    const int rows,
+    const int nb)
+{
+    const int row = get_group_id(0);
+    const int tok = get_group_id(1);
+    const int lid = get_local_id(0);
+    const int lsz = get_local_size(0);
+    if (row >= rows || tok >= B) return;
+
+    const ulong row_off = (ulong)row * (ulong)nb * 34UL;
+    __global const float* x_tok = X + (ulong)tok * (ulong)(nb * 32);
+    float sum = 0.0f;
+
+    for (int b = lid; b < nb; b += lsz) {
+        __global const uchar* blk = W + row_off + (ulong)b * 34UL;
+        const float d = load_fp16_as_f32(blk);
+        __global const char* qs = (__global const char*)(blk + 2);
+        __global const float* xb = x_tok + b * 32;
+
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (int j = 0; j < 32; ++j) {
+            acc = fma((float)qs[j], xb[j], acc);
+        }
+        sum = fma(acc, d, sum);
+    }
+
+    __local float lmem[64];
+    lmem[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = lsz >> 1; s > 0; s >>= 1) {
+        if (lid < s) lmem[lid] += lmem[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) Y[(ulong)tok * (ulong)rows + (ulong)row] = lmem[0];
+}
 )CL";
 
 } // namespace
@@ -265,7 +352,9 @@ bool OpenClBackend::init(std::string& info_out) {
     }
     k_q4_0_ = g_cl.createKernel(program_, "q4_0_gemv_f32", &err);
     k_q8_0_ = g_cl.createKernel(program_, "q8_0_gemv_f32", &err);
-    if (!k_q4_0_ || !k_q8_0_) {
+    k_q4_0_gemm_ = g_cl.createKernel(program_, "q4_0_gemm_f32", &err);
+    k_q8_0_gemm_ = g_cl.createKernel(program_, "q8_0_gemm_f32", &err);
+    if (!k_q4_0_ || !k_q8_0_ || !k_q4_0_gemm_ || !k_q8_0_gemm_) {
         info_out = "clCreateKernel failed";
         shutdown();
         return false;
@@ -293,10 +382,12 @@ void OpenClBackend::shutdown() {
 
     if (k_q4_0_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q4_0_);
     if (k_q8_0_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q8_0_);
+    if (k_q4_0_gemm_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q4_0_gemm_);
+    if (k_q8_0_gemm_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q8_0_gemm_);
     if (program_ && g_cl.releaseProgram) g_cl.releaseProgram(program_);
     if (queue_ && g_cl.releaseCommandQueue) g_cl.releaseCommandQueue(queue_);
     if (ctx_ && g_cl.releaseContext) g_cl.releaseContext(ctx_);
-    k_q4_0_ = k_q8_0_ = program_ = queue_ = ctx_ = nullptr;
+    k_q4_0_ = k_q8_0_ = k_q4_0_gemm_ = k_q8_0_gemm_ = program_ = queue_ = ctx_ = nullptr;
     ready_ = false;
     if (lib_) {
         ::dlclose(lib_);
@@ -371,6 +462,37 @@ bool OpenClBackend::matvec(const TensorView* tv, const float* x, float* y, int r
         return false;
     }
     return g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, y_bytes, y, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+
+bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y, int B, int rows, int cols) {
+    if (B == 1) return matvec(tv, X, Y, rows, cols);
+    if (!ready_ || !tv) return false;
+    auto it = buffers_.find(tv);
+    if (it == buffers_.end()) return false;
+
+    cl_kernel kern = (tv->type == GgmlType::Q4_0) ? k_q4_0_gemm_ : k_q8_0_gemm_;
+    const size_t x_bytes = static_cast<size_t>(B) * static_cast<size_t>(cols) * sizeof(float);
+    const size_t y_bytes = static_cast<size_t>(B) * static_cast<size_t>(rows) * sizeof(float);
+    if (!ensure_io_buffers(x_bytes, y_bytes)) return false;
+
+    if (g_cl.enqueueWriteBuffer(queue_, x_buf_, CL_FALSE, 0, x_bytes, X, 0, nullptr, nullptr) != CL_SUCCESS) {
+        return false;
+    }
+    cl_mem w_buf = it->second;
+    const int nb = cols / 32;
+    g_cl.setKernelArg(kern, 0, sizeof(cl_mem), &w_buf);
+    g_cl.setKernelArg(kern, 1, sizeof(cl_mem), &x_buf_);
+    g_cl.setKernelArg(kern, 2, sizeof(cl_mem), &y_buf_);
+    g_cl.setKernelArg(kern, 3, sizeof(int), &B);
+    g_cl.setKernelArg(kern, 4, sizeof(int), &rows);
+    g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
+
+    const size_t local[2] = {64, 1};
+    const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(B)};
+    if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
+        return false;
+    }
+    return g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, y_bytes, Y, 0, nullptr, nullptr) == CL_SUCCESS;
 }
 
 } // namespace agy

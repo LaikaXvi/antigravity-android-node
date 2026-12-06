@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.4] — Batched Adreno OpenCL Prefill + Compact 8B History Cap
+
+### Added
+- **Batched Adreno OpenCL GEMM (`q4_0_gemm_f32` & `q8_0_gemm_f32`):** Prompt prefill now runs on the Adreno OpenCL GPU for all GPU-offloaded layers instead of falling back to CPU during prefill.
+- **Compact 8B History Cap (`LocalGgufAgent.kt`):** Caps cold-start history on >3.2 GB models to the last 2 turns (~900 chars) and strips stale error bubbles (`(Empty response...)` / `Local GGUF error:`) so cold prefill drops from 332 tokens (~90s) to ~60 tokens.
+
+---
+
 ## [v2.0.0-agy-engine.3] — Hybrid GPU Layer Upload Fix + Live Token Telemetry
 
 ### Fixed

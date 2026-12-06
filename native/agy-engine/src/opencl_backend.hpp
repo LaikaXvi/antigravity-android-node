@@ -31,6 +31,9 @@ public:
     // GPU GEMV: y[0..rows) = W[rows, cols] * x[0..cols) (FP32 accumulation for Gemma-3 safety)
     bool matvec(const TensorView* tv, const float* x, float* y, int rows, int cols);
 
+    // Batched GPU GEMM for fast prompt prefill: Y[B, rows] = X[B, cols] * W^T
+    bool matmul_batch(const TensorView* tv, const float* X, float* Y, int B, int rows, int cols);
+
 private:
     void* lib_ = nullptr;
     void* ctx_ = nullptr;
@@ -38,6 +41,8 @@ private:
     void* program_ = nullptr;
     void* k_q4_0_ = nullptr;
     void* k_q8_0_ = nullptr;
+    void* k_q4_0_gemm_ = nullptr;
+    void* k_q8_0_gemm_ = nullptr;
     void* x_buf_ = nullptr;
     void* y_buf_ = nullptr;
     size_t x_buf_bytes_ = 0;
