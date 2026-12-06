@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.11] — Fix Gemma-3 Floating-Point Global RoPE Scaling + Natural Conversational Prompt
+
+### Fixed
+- **Gemma-3 Global RoPE Precision (`src/kernels.cpp`, `src/model.cpp`):** Changed `apply_rope_neox` position parameter from `int` to `float` so Gemma-3's `pos / 8.0f` linear scaling on global attention layers no longer truncates every 8 consecutive tokens to the same integer position (restoring sharp multi-turn comprehension).
+- **Natural Conversational Default Prompt (`LocalGgufAgent.kt`):** Tuned default local persona to answer in complete, helpful sentences instead of overly terse 1-word replies.
+
+---
+
 ## [v2.0.0-agy-engine.10] — Fix ARM64 ThreadPool Lost-Wakeup Deadlock
 
 ### Fixed

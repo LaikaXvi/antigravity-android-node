@@ -195,9 +195,10 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
         linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
 
-        // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + RoPE
-        const int rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
-                             ? static_cast<int>(static_cast<float>(pos) / cfg_.rope_global_scale) : pos;
+        // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + RoPE (floating-point pos for Gemma-3 global 1/8 scaling!)
+        const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
+                               ? (static_cast<float>(pos) / cfg_.rope_global_scale)
+                               : static_cast<float>(pos);
         for (int h = 0; h < cfg_.n_heads; ++h) {
             float* qh = q_.data() + h * cfg_.head_dim;
             if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
@@ -347,8 +348,9 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
 
         for (int b = 0; b < B; ++b) {
             const int pos = start_pos + b;
-            const int rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
-                                 ? static_cast<int>(static_cast<float>(pos) / cfg_.rope_global_scale) : pos;
+            const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
+                                   ? (static_cast<float>(pos) / cfg_.rope_global_scale)
+                                   : static_cast<float>(pos);
             float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
             float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
             float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;

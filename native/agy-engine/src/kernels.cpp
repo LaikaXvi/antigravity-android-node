@@ -557,11 +557,11 @@ void rms_norm(float* out, const float* x, const float* w, int n, float eps, bool
     }
 }
 
-void apply_rope_neox(float* vec, int head_dim, int pos, float freq_base) {
+void apply_rope_neox(float* vec, int head_dim, float pos, float freq_base) {
     const int half = head_dim / 2;
     for (int i = 0; i < half; ++i) {
         const float freq = 1.0f / std::pow(freq_base, static_cast<float>(2 * i) / static_cast<float>(head_dim));
-        const float ang = static_cast<float>(pos) * freq;
+        const float ang = pos * freq;
         const float c = std::cos(ang);
         const float s = std::sin(ang);
         const float x0 = vec[i];
