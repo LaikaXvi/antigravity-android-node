@@ -485,6 +485,9 @@ class LocalGgufAgent(
         modelSpec: String,
         requestedConversationId: String? = null,
         priorMessages: JSONArray? = null,
+        tempC: Double? = null,
+        batteryPct: Int? = null,
+        charging: Boolean = false,
         isCancelled: () -> Boolean = { false },
         onHeartbeat: (() -> Unit)? = null,
         onEvent: (JSONObject) -> Unit
@@ -493,7 +496,12 @@ class LocalGgufAgent(
         val toolsLog = JSONArray()
 
         onEvent(JSONObject().put("status", "Preparing local GGUF model…"))
-        val (loaded, loadMsg) = gguf.ensureModelLoaded(modelSpec) { st ->
+        val (loaded, loadMsg) = gguf.ensureModelLoaded(
+            modelSpec = modelSpec,
+            tempC = tempC,
+            batteryPct = batteryPct,
+            charging = charging
+        ) { st ->
             onEvent(JSONObject().put("status", st))
         }
         if (!loaded) {

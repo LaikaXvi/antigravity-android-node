@@ -393,17 +393,50 @@ class BridgeHttpServer(
                     path == "/gguf/load" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val spec = body.optString("path").ifBlank { body.optString("id") }
-                        val ctx = body.optInt("ctxSize", 2048)
-                        val threads = body.optInt("threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 3))
+                        val ctx = if (body.has("ctxSize")) body.optInt("ctxSize") else null
+                        val threads = if (body.has("threads")) body.optInt("threads") else null
                         if (body.has("gpuOffload")) {
                             localGguf.gpuOffloadEnabled = body.optBoolean("gpuOffload", false)
                         }
-                        val (ok, msg) = localGguf.ensureModelLoaded(spec, ctxSize = ctx, threads = threads)
+                        if (body.has("perfProfile")) {
+                            localGguf.perfProfile = body.optString("perfProfile", "auto").lowercase()
+                        }
+                        val tel = hardware.getTelemetry()
+                        val (ok, msg) = localGguf.ensureModelLoaded(
+                            modelSpec = spec,
+                            ctxSize = ctx,
+                            threads = threads,
+                            tempC = tel.optDouble("tempC", 34.0),
+                            batteryPct = tel.optInt("batteryPct", 80),
+                            charging = tel.optBoolean("charging", false)
+                        )
                         writeJson(
                             out,
                             if (ok) 200 else 400,
                             localGguf.statusJson().put("ok", ok).put("message", msg)
                         )
+                    }
+                    path == "/gguf/profile" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val prof = body.optString("perfProfile", "auto").lowercase()
+                        if (prof in setOf("auto", "eco", "balanced", "turbo")) {
+                            localGguf.perfProfile = prof
+                        }
+                        if (body.has("gpuOffload")) {
+                            localGguf.gpuOffloadEnabled = body.optBoolean("gpuOffload", false)
+                        }
+                        // If a model is currently loaded, reload with the new profile immediately
+                        val curPath = localGguf.loadedModelPath
+                        if (!curPath.isNullOrBlank()) {
+                            val tel = hardware.getTelemetry()
+                            localGguf.ensureModelLoaded(
+                                modelSpec = curPath,
+                                tempC = tel.optDouble("tempC", 34.0),
+                                batteryPct = tel.optInt("batteryPct", 80),
+                                charging = tel.optBoolean("charging", false)
+                            )
+                        }
+                        writeJson(out, 200, localGguf.statusJson())
                     }
                     path == "/gguf/unload" && method == "POST" -> {
                         localGguf.unload()
@@ -960,11 +993,15 @@ class BridgeHttpServer(
 
             val useLocalGguf = model != null && model.startsWith("gguf:")
             val result = if (useLocalGguf) {
+                val tel = hardware.getTelemetry()
                 ggufAgent.runTurn(
                     prompt = promptWithSender,
                     modelSpec = model!!,
                     requestedConversationId = reqCid,
                     priorMessages = priorMessages,
+                    tempC = tel.optDouble("tempC", 34.0),
+                    batteryPct = tel.optInt("batteryPct", 80),
+                    charging = tel.optBoolean("charging", false),
                     isCancelled = { disconnected.get() },
                     onHeartbeat = { writeSseRaw(": keepalive\n\n") },
                     onEvent = { ev ->

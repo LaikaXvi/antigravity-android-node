@@ -1924,6 +1924,15 @@
               <button class="btn btn-danger" style="flex:0 0 auto;padding:4px 10px;font-size:11.5px;display:none" id="unloadGgufBtn">Unload</button>
             </div>
           </div>
+          <div class="field">
+            <label>Performance &amp; Thermal Throttling</label>
+            <div class="seg-row" id="ggufPerfRow">
+              <button type="button" class="seg-btn active" data-gguf-perf="auto">Auto</button>
+              <button type="button" class="seg-btn" data-gguf-perf="eco">Eco</button>
+              <button type="button" class="seg-btn" data-gguf-perf="balanced">Balanced</button>
+              <button type="button" class="seg-btn" data-gguf-perf="turbo">Turbo</button>
+            </div>
+          </div>
           <div id="ggufStatusLine" style="font-size:12px;color:var(--muted)">Place .gguf files in Download/, Models/, or workspace/models/ and tap Scan.</div>
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
@@ -4298,9 +4307,10 @@
                 if (!bodyEl) {
                   bodyEl = document.createElement("div");
                   bodyEl.className = "msg-body";
+                  bodyEl.style.whiteSpace = "pre-wrap";
                   bubble.appendChild(bodyEl);
                 }
-                bodyEl.innerHTML = renderMd(aMsg.content);
+                bodyEl.textContent = aMsg.content;
                 chatEl.scrollTop = chatEl.scrollHeight;
                 return true;
               };
@@ -4314,7 +4324,7 @@
                   streamRenderTimer = setTimeout(() => {
                     streamRenderTimer = null;
                     if (!patchStreamingBodyInPlace()) renderChat();
-                  }, 110);
+                  }, 150);
                 }
               };
               while (true) {
@@ -5287,13 +5297,20 @@
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const d = await res.json();
           if (unloadBtn) unloadBtn.style.display = d.running ? "inline-flex" : "none";
+          const perfRow = document.getElementById("ggufPerfRow");
+          if (perfRow && d.perfProfile) {
+            perfRow.querySelectorAll("[data-gguf-perf]").forEach((b) => {
+              b.classList.toggle("active", b.dataset.ggufPerf === d.perfProfile);
+            });
+          }
           if (stEl) {
             if (!d.binaryAvailable) {
               stEl.textContent = "Engine binary not found in this build.";
             } else if (d.running && d.loadedModelName) {
-              stEl.textContent = `Loaded in RAM: ${d.loadedModelName}`;
+              const maskTxt = d.coreMask ? ` · cores ${d.coreMask}` : "";
+              stEl.textContent = `Loaded: ${d.loadedModelName} (${d.loadedBackend || d.effectiveProfile || "CPU"}${maskTxt})`;
             } else {
-              stEl.textContent = "Engine idle · Select any discovered .gguf in chat or pre-load below.";
+              stEl.textContent = `Engine idle (${(d.perfProfile || "auto").toUpperCase()}) · Select any .gguf in chat or pre-load below.`;
             }
           }
           const models = Array.isArray(d.models) ? d.models : [];
@@ -5355,6 +5372,22 @@
       }
 
       document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
+      document.getElementById("ggufPerfRow").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-gguf-perf]");
+        if (!btn) return;
+        const prof = btn.dataset.ggufPerf;
+        document.querySelectorAll("#ggufPerfRow [data-gguf-perf]").forEach((b) => b.classList.toggle("active", b === btn));
+        const stEl = document.getElementById("ggufStatusLine");
+        if (stEl) stEl.textContent = `Applying ${prof.toUpperCase()} performance profile…`;
+        try {
+          await fetch(`${activeBaseUrl()}/gguf/profile`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ perfProfile: prof }),
+          });
+        } catch {}
+        loadLocalGgufModels();
+      });
       document.getElementById("unloadGgufBtn").onclick = async () => {
         try {
           await fetch(`${activeBaseUrl()}/gguf/unload`, { method: "POST", headers: authHeaders() });

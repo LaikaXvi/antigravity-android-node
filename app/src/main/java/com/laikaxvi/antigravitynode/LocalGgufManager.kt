@@ -112,8 +112,75 @@ class LocalGgufManager(
     }
 
     @Volatile var gpuOffloadEnabled: Boolean = false
+    @Volatile var perfProfile: String = "auto" // auto | eco | balanced | turbo
     @Volatile var loadedBackend: String = "CPU (KleidiAI)"
         private set
+    @Volatile var lastCoreMask: String = ""
+        private set
+    @Volatile var lastEffectiveProfile: String = "balanced"
+        private set
+
+    data class PerfTuning(
+        val effectiveProfile: String,
+        val threadsGen: Int,
+        val threadsBatch: Int,
+        val pollLevel: Int,
+        val batchSize: Int,
+        val ubatchSize: Int,
+        val ctxSize: Int,
+        val prio: Int
+    )
+
+    /**
+     * Reads /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq to find the fastest
+     * performance/prime cores on big.LITTLE Android SoCs (Snapdragon 865/888, Tensor, Dimensity)
+     * and returns a hex bitmask pinning llama-server to the top [count] cores while leaving
+     * efficiency cores (and 1 fast core when possible) free for Android UI.
+     */
+    private fun computePerfCoreMask(count: Int): String? {
+        return try {
+            val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+            val freqs = (0 until totalCores).map { idx ->
+                val f = File("/sys/devices/system/cpu/cpu$idx/cpufreq/cpuinfo_max_freq")
+                val khz = if (f.exists()) f.readText().trim().toLongOrNull() ?: 0L else 0L
+                idx to khz
+            }
+            if (freqs.all { it.second == 0L }) return null
+            // Sort fastest cores first; skip the single fastest prime core only if we have >= 4 perf cores and eco/balanced
+            val sorted = freqs.sortedByDescending { it.second }
+            val chosen = sorted.take(count.coerceIn(1, totalCores))
+            var mask = 0L
+            for ((idx, _) in chosen) {
+                mask = mask or (1L shl idx)
+            }
+            if (mask == 0L) null else "0x" + mask.toString(16)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun resolveTuning(tempC: Double? = null, batteryPct: Int? = null, charging: Boolean = false): PerfTuning {
+        val eff = when (perfProfile.lowercase()) {
+            "turbo" -> "turbo"
+            "eco" -> "eco"
+            "balanced" -> "balanced"
+            else -> {
+                val hot = (tempC ?: 34.0) >= 41.0
+                val warm = (tempC ?: 34.0) >= 38.0
+                val lowBat = !charging && (batteryPct ?: 80) <= 20
+                when {
+                    hot || lowBat -> "eco"
+                    warm -> "balanced"
+                    else -> "turbo"
+                }
+            }
+        }
+        return when (eff) {
+            "turbo" -> PerfTuning("turbo", threadsGen = 4, threadsBatch = 4, pollLevel = 85, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = 0)
+            "eco" -> PerfTuning("eco", threadsGen = 2, threadsBatch = 3, pollLevel = 0, batchSize = 128, ubatchSize = 64, ctxSize = 1536, prio = -1)
+            else -> PerfTuning("balanced", threadsGen = 3, threadsBatch = 4, pollLevel = 35, batchSize = 256, ubatchSize = 128, ctxSize = 2048, prio = -1)
+        }
+    }
 
     fun statusJson(): JSONObject {
         val models = JSONArray()
@@ -136,6 +203,9 @@ class LocalGgufManager(
             put("loadedModelPath", loadedModelPath ?: JSONObject.NULL)
             put("loadedModelName", loadedModelName ?: JSONObject.NULL)
             put("loadedBackend", loadedBackend)
+            put("perfProfile", perfProfile)
+            put("effectiveProfile", lastEffectiveProfile)
+            put("coreMask", lastCoreMask)
             put("gpuOffloadEnabled", gpuOffloadEnabled)
             put("lastError", lastError ?: JSONObject.NULL)
             put("models", models)
@@ -145,9 +215,12 @@ class LocalGgufManager(
 
     fun ensureModelLoaded(
         modelSpec: String,
-        ctxSize: Int = 2048,
-        threads: Int = (Runtime.getRuntime().availableProcessors().coerceIn(2, 3)),
+        ctxSize: Int? = null,
+        threads: Int? = null,
         gpuLayers: Int = if (gpuOffloadEnabled) 16 else 0,
+        tempC: Double? = null,
+        batteryPct: Int? = null,
+        charging: Boolean = false,
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
         val file = resolveModelPath(modelSpec)
@@ -156,38 +229,48 @@ class LocalGgufManager(
             return false to "Local GGUF engine binary (libllama_server.so) is not bundled in this build."
         }
         val targetPath = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+        val tuning = resolveTuning(tempC, batteryPct, charging)
+        val effCtx = (ctxSize ?: tuning.ctxSize).coerceIn(1024, 8192)
+        val effGenThreads = (threads ?: tuning.threadsGen).coerceIn(1, 4)
+        val effBatchThreads = tuning.threadsBatch.coerceIn(effGenThreads, 4)
+        val coreMask = computePerfCoreMask(effBatchThreads)
 
         synchronized(lock) {
-            if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
+            if (isRunning() && loadedModelPath == targetPath && lastEffectiveProfile == tuning.effectiveProfile && checkHealth()) {
                 return true to targetPath
             }
             val attempts = if (gpuLayers > 0) listOf(gpuLayers, 0) else listOf(0)
             for (ngl in attempts) {
                 stopLocked()
                 lastError = null
-                val modeLabel = if (ngl > 0) "Vulkan GPU ($ngl layers)" else "CPU (KleidiAI)"
+                val modeLabel = if (ngl > 0) "Vulkan GPU ($ngl layers)" else "CPU (KleidiAI · ${tuning.effectiveProfile})"
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
-                NodeLog.add("[gguf] Starting llama-server for ${file.name} (ctx=$ctxSize, threads=$threads, ngl=$ngl)")
+                NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, ctx=$effCtx, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
 
                 try {
-                    val tGen = threads.coerceIn(1, 4).toString()
-                    val tBatch = (threads + 1).coerceIn(2, 4).toString()
                     val cmd = mutableListOf(
                         binaryFile.absolutePath,
                         "--model", targetPath,
                         "--host", "127.0.0.1",
                         "--port", port.toString(),
-                        "--ctx-size", ctxSize.coerceIn(1024, 8192).toString(),
-                        "--threads", tGen,
-                        "--threads-batch", tBatch,
-                        "--batch-size", "256",
-                        "--ubatch-size", "128",
+                        "--ctx-size", effCtx.toString(),
+                        "--threads", effGenThreads.toString(),
+                        "--threads-batch", effBatchThreads.toString(),
+                        "--batch-size", tuning.batchSize.toString(),
+                        "--ubatch-size", tuning.ubatchSize.toString(),
+                        "--poll", tuning.pollLevel.toString(),
                         "--n-gpu-layers", ngl.toString(),
-                        "--prio", "-1",
+                        "--prio", tuning.prio.toString(),
                         "--no-warmup",
                         "--parallel", "1",
                         "--jinja"
                     )
+                    if (coreMask != null) {
+                        cmd.add("--cpu-mask")
+                        cmd.add(coreMask)
+                        cmd.add("--cpu-strict")
+                        cmd.add("1")
+                    }
                     if (ngl == 0) {
                         cmd.add("--device")
                         cmd.add("none")
@@ -210,6 +293,8 @@ class LocalGgufManager(
                     loadedModelPath = targetPath
                     loadedModelName = file.name
                     loadedBackend = modeLabel
+                    lastEffectiveProfile = tuning.effectiveProfile
+                    lastCoreMask = coreMask ?: "auto"
 
                     logExecutor.execute {
                         try {
