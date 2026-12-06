@@ -111,10 +111,15 @@ class LocalGgufManager(
         return String.format("%.0f MB", mb)
     }
 
-    @Volatile var gpuOffloadEnabled: Boolean = false
+    @Volatile var gpuOffloadEnabled: Boolean = true
     @Volatile var perfProfile: String = "auto" // auto | eco | balanced | turbo
     @Volatile var loadedBackend: String = "CPU (KleidiAI)"
         private set
+
+    fun hasAdrenoOpenCL(): Boolean {
+        return File("/vendor/lib64/libOpenCL.so").exists() ||
+            File("/system/vendor/lib64/libOpenCL.so").exists()
+    }
     @Volatile var lastCoreMask: String = ""
         private set
     @Volatile var lastEffectiveProfile: String = "balanced"
@@ -217,7 +222,7 @@ class LocalGgufManager(
         modelSpec: String,
         ctxSize: Int? = null,
         threads: Int? = null,
-        gpuLayers: Int = if (gpuOffloadEnabled) 16 else 0,
+        gpuLayers: Int = if (gpuOffloadEnabled && hasAdrenoOpenCL()) 99 else 0,
         tempC: Double? = null,
         batteryPct: Int? = null,
         charging: Boolean = false,
@@ -243,7 +248,7 @@ class LocalGgufManager(
             for (ngl in attempts) {
                 stopLocked()
                 lastError = null
-                val modeLabel = if (ngl > 0) "Vulkan GPU ($ngl layers)" else "CPU (KleidiAI · ${tuning.effectiveProfile})"
+                val modeLabel = if (ngl > 0) "Adreno OpenCL GPU" else "CPU (KleidiAI · ${tuning.effectiveProfile})"
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
                 NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, ctx=$effCtx, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
 
@@ -280,14 +285,13 @@ class LocalGgufManager(
                     pb.redirectErrorStream(true)
                     val env = pb.environment()
                     val nativeDir = context.applicationInfo.nativeLibraryDir
-                    env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
-                    if (ngl == 0) {
-                        env["GGML_VK_VISIBLE_DEVICES"] = ""
-                    } else {
-                        // Prevent Adreno 650/660 Vulkan driver SIGSEGV on cooperative matrix extensions
-                        env["GGML_VK_DISABLE_COOPMAT"] = "1"
-                        env["GGML_VK_DISABLE_COOPMAT2"] = "1"
-                    }
+                    env["LD_LIBRARY_PATH"] = listOfNotNull(
+                        nativeDir,
+                        "/vendor/lib64",
+                        "/system/vendor/lib64",
+                        env["LD_LIBRARY_PATH"]
+                    ).joinToString(":")
+                    env["GGML_BACKEND_PATH"] = nativeDir
                     val proc = pb.start()
                     serverProcess = proc
                     loadedModelPath = targetPath

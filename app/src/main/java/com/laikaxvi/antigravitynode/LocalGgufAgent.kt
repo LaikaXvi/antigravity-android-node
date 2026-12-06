@@ -511,7 +511,8 @@ class LocalGgufAgent(
         }
 
         val modelKey = gguf.loadedModelPath ?: modelSpec
-        var useCompat = compatModeModels[modelKey] == true
+        // Default to compact <tool_call> mode (saves ~650 OpenAI JSON schema tokens per turn -> 3-5x faster prefill)
+        var useCompat = compatModeModels[modelKey] ?: true
 
         val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
@@ -551,7 +552,7 @@ class LocalGgufAgent(
                     }
                     put("temperature", 0.4)
                     put("max_tokens", 512)
-                    put("cache_prompt", false)
+                    put("cache_prompt", true)
                     put("stream", true)
                 }
             }
