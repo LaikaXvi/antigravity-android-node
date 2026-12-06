@@ -34,9 +34,7 @@ class LocalGgufAgent(
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are Antigravity, a capable, friendly, and clear AI assistant running locally on Android.\n" +
-            "Respond naturally in complete, helpful sentences — explain your answers clearly rather than replying with single words. Use code blocks only when showing actual code or commands.\n" +
-            "For coding, workspace, or file tasks, act immediately using your tools instead of just saying yes or describing what you will do."
+            "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks."
 
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",

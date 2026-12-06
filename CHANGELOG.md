@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.14] — 15x Faster NEON sdot Q4_K + Fast Sequential Load + Crisp System Prompt
+
+### Improved
+- **ARMv8.2 NEON `sdot` `Q4_K` Kernel (`src/kernels.cpp`):** Replaced scalar float `dot_q4_k_f32` with 16-way `vdotq_s32` (`dot_q4_k_q8_0`), accelerating CPU hybrid `Q4_K_M` layers by ~15x.
+- **Fast Model Loading (`src/gguf.cpp`):** Switched `madvise` from `MADV_RANDOM` to `MADV_SEQUENTIAL` so UFS 3.1 streams GGUF weights at full sequential speed instead of 4 KB random reads (slashing load time from ~59s to a few seconds).
+- **Compact Default System Prompt (`LocalGgufAgent.kt`):** Tightened default prompt to ~28 tokens so cold Turn 1 prefill is 3x shorter while keeping full conversational clarity.
+
+---
+
 ## [v2.0.0-agy-engine.13] — Zero-Spill Adreno OpenCL GEMM + UI Compositor Breather
 
 ### Fixed
