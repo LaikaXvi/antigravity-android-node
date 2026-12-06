@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -112,14 +113,14 @@ class LocalGgufAgent(
             if (content.isBlank() && !m.has("tool_calls")) continue
 
             if (pendingSystem.isNotBlank() && role == "user") {
-                content = "[System Instructions]\n$pendingSystem\n\n[User]\n$content"
+                content = "$pendingSystem\n\n$content"
                 pendingSystem = ""
             }
 
             // Ensure first non-system turn is always `user`
             if (out.none { it.optString("role") != "system" } && role == "assistant") {
                 val seed = if (pendingSystem.isNotBlank()) {
-                    val s = "[System Instructions]\n$pendingSystem"
+                    val s = pendingSystem
                     pendingSystem = ""
                     s
                 } else {
@@ -192,7 +193,7 @@ class LocalGgufAgent(
                     val chunk = try { JSONObject(payload) } catch (_: Exception) { continue }
                     val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
 
-                    val textDelta = delta.optString("content", "")
+                    val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
                     if (textDelta.isNotEmpty()) {
                         contentBuf.append(textDelta)
                         if (contentBuf.contains("<tool_call>")) {
@@ -213,11 +214,17 @@ class LocalGgufAgent(
                             val entry = toolCallBuilders.getOrPut(idx) {
                                 Triple(StringBuilder(), StringBuilder(), StringBuilder())
                             }
-                            tc.optString("id").takeIf { it.isNotEmpty() }?.let { entry.first.append(it) }
+                            if (!tc.isNull("id")) {
+                                tc.optString("id", "").takeIf { it.isNotEmpty() }?.let { entry.first.append(it) }
+                            }
                             val fn = tc.optJSONObject("function")
                             if (fn != null) {
-                                fn.optString("name").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
-                                fn.optString("arguments").takeIf { it.isNotEmpty() }?.let { entry.third.append(it) }
+                                if (!fn.isNull("name")) {
+                                    fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
+                                }
+                                if (!fn.isNull("arguments")) {
+                                    fn.optString("arguments", "").takeIf { it.isNotEmpty() }?.let { entry.third.append(it) }
+                                }
                             }
                         }
                     }
@@ -495,6 +502,17 @@ class LocalGgufAgent(
         val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: ("gguf_" + UUID.randomUUID().toString().take(12))
         val toolsLog = JSONArray()
 
+        // Keep Cloudflare / remote SSE streams alive during model load and long prompt prefill
+        val hbExec = Executors.newSingleThreadScheduledExecutor()
+        val hbTask = if (onHeartbeat != null) {
+            hbExec.scheduleAtFixedRate({
+                if (!isCancelled()) {
+                    try { onHeartbeat.invoke() } catch (_: Exception) {}
+                }
+            }, 5, 5, TimeUnit.SECONDS)
+        } else null
+
+        try {
         onEvent(JSONObject().put("status", "Preparing local GGUF model…"))
         val (loaded, loadMsg) = gguf.ensureModelLoaded(
             modelSpec = modelSpec,
@@ -550,7 +568,8 @@ class LocalGgufAgent(
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
-                    put("temperature", 0.4)
+                    put("temperature", 0.5)
+                    put("repeat_penalty", 1.15)
                     put("max_tokens", 512)
                     put("cache_prompt", true)
                     put("stream", true)
@@ -658,6 +677,10 @@ class LocalGgufAgent(
             put("reply", finalReply)
             put("conversationId", cid)
             put("tools", toolsLog)
+        }
+        } finally {
+            hbTask?.cancel(true)
+            hbExec.shutdownNow()
         }
     }
 }

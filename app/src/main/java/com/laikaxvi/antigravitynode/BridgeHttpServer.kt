@@ -962,7 +962,7 @@ class BridgeHttpServer(
             return
         }
 
-        val promptWithSender = if (sender != null && sender.name.isNotBlank()) {
+        val promptWithSender = if (isGroup && sender != null && sender.name.isNotBlank()) {
             "[From ${sender.name}]: $prompt"
         } else {
             prompt
