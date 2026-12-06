@@ -388,7 +388,27 @@ class BridgeHttpServer(
                         writeJson(out, 200, JSONObject().put("ok", true).put("models", arr))
                     }
                     path == "/gguf/models" && method == "GET" -> {
-                        writeJson(out, 200, localGguf.statusJson())
+                        writeJson(
+                            out,
+                            200,
+                            localGguf.statusJson()
+                                .put("systemPrompt", ggufAgent.getSystemPrompt())
+                                .put("defaultSystemPrompt", LocalGgufAgent.DEFAULT_SYSTEM_PROMPT)
+                                .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
+                        )
+                    }
+                    path == "/gguf/prompt" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        ggufAgent.setSystemPrompt(body.optString("systemPrompt", ""))
+                        writeJson(
+                            out,
+                            200,
+                            JSONObject()
+                                .put("ok", true)
+                                .put("systemPrompt", ggufAgent.getSystemPrompt())
+                                .put("defaultSystemPrompt", LocalGgufAgent.DEFAULT_SYSTEM_PROMPT)
+                                .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
+                        )
                     }
                     path == "/gguf/load" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })

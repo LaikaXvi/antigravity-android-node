@@ -1939,6 +1939,19 @@
           </label>
           <div id="ggufStatusLine" style="font-size:12px;color:var(--muted)">Place .gguf files in Download/, Models/, or workspace/models/ and tap Scan.</div>
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
+          <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
+              <span>System Prompt (Local Persona)</span>
+              <span id="ggufPromptStatus" style="font-size:11px;font-weight:500;color:var(--muted)">Default</span>
+            </summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+              <textarea id="ggufSystemPromptInput" rows="5" style="width:100%;resize:vertical;font-family:inherit;font-size:12px;line-height:1.45;padding:9px 10px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--text)" placeholder="Custom instructions for local GGUF models…"></textarea>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="saveGgufPromptBtn">Save Prompt</button>
+                <button type="button" class="btn" id="resetGgufPromptBtn">Reset Default</button>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="card">
@@ -5311,6 +5324,14 @@
           if (gpuChk && typeof d.gpuOffloadEnabled === "boolean") {
             gpuChk.checked = d.gpuOffloadEnabled;
           }
+          const promptInp = document.getElementById("ggufSystemPromptInput");
+          const promptSt = document.getElementById("ggufPromptStatus");
+          if (promptInp && typeof d.systemPrompt === "string" && document.activeElement !== promptInp) {
+            promptInp.value = d.systemPrompt;
+          }
+          if (promptSt && typeof d.isCustomSystemPrompt === "boolean") {
+            promptSt.textContent = d.isCustomSystemPrompt ? "Custom" : "Default (Antigravity)";
+          }
           if (stEl) {
             if (!d.binaryAvailable) {
               stEl.textContent = "Engine binary not found in this build.";
@@ -5413,6 +5434,34 @@
           await fetch(`${activeBaseUrl()}/gguf/unload`, { method: "POST", headers: authHeaders() });
           loadLocalGgufModels();
         } catch {}
+      };
+      async function saveGgufSystemPrompt(promptText) {
+        const st = document.getElementById("ggufPromptStatus");
+        const inp = document.getElementById("ggufSystemPromptInput");
+        if (st) st.textContent = "Saving…";
+        try {
+          const res = await fetch(`${activeBaseUrl()}/gguf/prompt`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ systemPrompt: promptText }),
+          });
+          const d = await res.json();
+          if (res.ok && d.ok) {
+            if (inp && typeof d.systemPrompt === "string") inp.value = d.systemPrompt;
+            if (st) st.textContent = d.isCustomSystemPrompt ? "Saved (Custom)" : "Default (Antigravity)";
+          } else if (st) {
+            st.textContent = "Save failed";
+          }
+        } catch {
+          if (st) st.textContent = "Node offline";
+        }
+      }
+      document.getElementById("saveGgufPromptBtn").onclick = () => {
+        const inp = document.getElementById("ggufSystemPromptInput");
+        saveGgufSystemPrompt(inp ? inp.value : "");
+      };
+      document.getElementById("resetGgufPromptBtn").onclick = () => {
+        saveGgufSystemPrompt("");
       };
       document.getElementById("ggufModelList").addEventListener("click", async (e) => {
         const loadBtn = e.target.closest("[data-gguf-load]");

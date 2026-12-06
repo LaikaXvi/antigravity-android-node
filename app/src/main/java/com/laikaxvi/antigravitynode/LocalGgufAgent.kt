@@ -28,8 +28,49 @@ class LocalGgufAgent(
     private val skillsDir: File get() = File(agy.workspaceDir, ".agents/skills").apply { mkdirs() }
     private val rulesDir: File get() = File(agy.workspaceDir, ".agents/rules").apply { mkdirs() }
     private val proposalsDir: File get() = File(agy.workspaceDir, ".agents/proposals").apply { mkdirs() }
+    private val systemPromptFile: File get() = File(agy.workspaceDir, ".agents/system_prompt.txt")
     // Cache models whose Jinja template rejects native OpenAI `tools` or `system` role
     private val compatModeModels = ConcurrentHashMap<String, Boolean>()
+
+    companion object {
+        const val DEFAULT_SYSTEM_PROMPT =
+            "You are Antigravity, an autonomous agentic AI assistant running locally on Android.\n" +
+            "Style: Be concise, direct, and technical. Format replies in clean GitHub-style Markdown (headings, bullet lists, fenced code blocks). Avoid filler, preambles, or repeating the user's prompt.\n" +
+            "Workflow: For coding or file tasks, inspect first, make clean targeted edits, and verify your work. If a request is genuinely ambiguous, ask one brief clarifying question instead of guessing. Be honest when you lack access or certainty."
+    }
+
+    fun getSystemPrompt(): String {
+        return try {
+            if (systemPromptFile.exists()) {
+                systemPromptFile.readText(Charsets.UTF_8).trim().ifBlank { DEFAULT_SYSTEM_PROMPT }
+            } else {
+                DEFAULT_SYSTEM_PROMPT
+            }
+        } catch (_: Exception) {
+            DEFAULT_SYSTEM_PROMPT
+        }
+    }
+
+    fun hasCustomSystemPrompt(): Boolean {
+        return try {
+            systemPromptFile.exists() && systemPromptFile.readText(Charsets.UTF_8).isNotBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setSystemPrompt(prompt: String) {
+        try {
+            val trimmed = prompt.trim()
+            if (trimmed.isBlank() || trimmed == DEFAULT_SYSTEM_PROMPT) {
+                if (systemPromptFile.exists()) systemPromptFile.delete()
+            } else {
+                systemPromptFile.parentFile?.mkdirs()
+                systemPromptFile.writeText(trimmed, Charsets.UTF_8)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     private fun loadSkillsSummary(): String {
         val sb = StringBuilder()
@@ -66,13 +107,15 @@ class LocalGgufAgent(
     }
 
     private fun buildSystemPrompt(includeTextToolSpec: Boolean = false, needsTools: Boolean = true): String {
+        val basePrompt = getSystemPrompt()
         if (!needsTools) {
-            return "You are Antigravity, a helpful and concise AI assistant running locally on Android."
+            return basePrompt
         }
         val skills = loadSkillsSummary()
         val rules = loadRulesSummary()
         return buildString {
-            append("You are Antigravity on Android. Workspace: ${agy.workspaceDir.absolutePath}. Python 3.14 available via run_command.\n")
+            append(basePrompt).append("\n")
+            append("Workspace: ${agy.workspaceDir.absolutePath}. Python 3.14 available via run_command.\n")
             if (includeTextToolSpec) {
                 append("Tool syntax: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
                 append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
