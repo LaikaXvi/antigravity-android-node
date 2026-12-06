@@ -4,6 +4,13 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.8] — Full Adreno OpenCL Q4_K + Q6_K GPU Kernels (100% GPU Offload on Q4_K_M & imatrix GGUFs)
+
+### Added
+- **Adreno OpenCL `Q4_K` & `Q6_K` GEMV + Batched GEMM Kernels (`src/opencl_backend.cpp`):** Extends `agy-engine`'s GPU backend from `Q4_0`/`Q8_0` to full **`Q4_0` + `Q8_0` + `Q4_K` + `Q6_K`** support (all with pure FP32 accumulators for Gemma-3 stability), so `Q4_K_M` models like `gemma-3-4b-it-abliterated-v2.q4_k_m.gguf` and mixed Bartowski imatrix GGUFs run 100% on Adreno GPU instead of falling back to scalar CPU.
+
+---
+
 ## [v2.0.0-agy-engine.7] — Fix Mixed-Quant Stale Q8 Activation Bug + Gemma-3 Global RoPE Scaling
 
 ### Fixed

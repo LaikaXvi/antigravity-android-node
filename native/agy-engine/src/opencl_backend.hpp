@@ -41,8 +41,12 @@ private:
     void* program_ = nullptr;
     void* k_q4_0_ = nullptr;
     void* k_q8_0_ = nullptr;
+    void* k_q4_k_ = nullptr;
+    void* k_q6_k_ = nullptr;
     void* k_q4_0_gemm_ = nullptr;
     void* k_q8_0_gemm_ = nullptr;
+    void* k_q4_k_gemm_ = nullptr;
+    void* k_q6_k_gemm_ = nullptr;
     void* x_buf_ = nullptr;
     void* y_buf_ = nullptr;
     size_t x_buf_bytes_ = 0;
