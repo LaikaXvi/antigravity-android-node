@@ -459,9 +459,15 @@ class LocalGgufManager(
             if (useAgyEngine) {
                 stopLocked()
                 lastError = null
-                val modeLabel = "agy-engine v0.1 (Zero-Copy NEON · ${tuning.effectiveProfile})"
+                val (gpuPlan, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
+                val agyNgl = gpuPlan.firstOrNull() ?: 0
+                val modeLabel = if (agyNgl > 0) {
+                    "agy-engine v0.2 (Hybrid Adreno ${agyNgl}L + NEON)"
+                } else {
+                    "agy-engine v0.2 (Zero-Copy NEON · ${tuning.effectiveProfile})"
+                }
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
-                NodeLog.add("[agy-engine] Starting libagy_engine.so for ${file.name} (ctx=$effCtx, t=$effGenThreads, mask=${coreMask ?: "auto"})")
+                NodeLog.add("[agy-engine] Starting libagy_engine.so for ${file.name} (ctx=$effCtx, t=$effGenThreads, ngl=$agyNgl, plan=$planNote, mask=${coreMask ?: "auto"})")
                 try {
                     val cmd = mutableListOf(
                         agyEngineFile.absolutePath,
@@ -469,7 +475,8 @@ class LocalGgufManager(
                         "--host", "127.0.0.1",
                         "--port", port.toString(),
                         "--ctx-size", effCtx.toString(),
-                        "--threads", effGenThreads.toString()
+                        "--threads", effGenThreads.toString(),
+                        "--gpu-layers", agyNgl.toString()
                     )
                     if (coreMask != null) {
                         cmd.add("--cpu-mask")
@@ -478,6 +485,11 @@ class LocalGgufManager(
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workspaceDir)
                     pb.redirectErrorStream(true)
+                    val env = pb.environment()
+                    val nativeDir = context.applicationInfo.nativeLibraryDir
+                    env["LD_LIBRARY_PATH"] = listOfNotNull(
+                        nativeDir, "/vendor/lib64", "/system/vendor/lib64", env["LD_LIBRARY_PATH"]
+                    ).joinToString(":")
                     val proc = pb.start()
                     serverProcess = proc
                     loadedModelPath = targetPath

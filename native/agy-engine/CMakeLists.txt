@@ -9,6 +9,7 @@ add_executable(agy-engine
     src/gguf.cpp
     src/tokenizer.cpp
     src/kernels.cpp
+    src/opencl_backend.cpp
     src/model.cpp
     src/main.cpp
 )
@@ -34,5 +35,5 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(agy-engine PRIVATE Threads::Threads)
 if(ANDROID)
-    target_link_libraries(agy-engine PRIVATE m)
+    target_link_libraries(agy-engine PRIVATE m dl)
 endif()

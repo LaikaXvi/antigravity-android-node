@@ -354,10 +354,19 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
     }
 
     // Qwen2 / Qwen3 / ChatML default
+    bool want_think = false;
+    if (!msgs.empty()) {
+        const auto& last = msgs.back().content;
+        if (last.find("/think") != std::string::npos) want_think = true;
+    }
     for (const auto& m : msgs) {
         ss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
     }
     ss << "<|im_start|>assistant\n";
+    // Skip Qwen3's 200-token hidden monologue by default so replies stream immediately
+    if (arch.find("qwen3") != std::string::npos && !want_think) {
+        ss << "<think>\n\n</think>\n";
+    }
     return encode(ss.str(), add_bos_default_);
 }
 

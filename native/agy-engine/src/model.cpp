@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <random>
 
 namespace agy {
@@ -20,7 +21,7 @@ bool load_norm_vec(const GgufFile& gguf, const std::string& name, int expected, 
 
 } // namespace
 
-bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_threads, std::string& err) {
+bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err) {
     if (!gguf_.open(gguf_path, err)) return false;
 
     cfg_.arch = gguf_.get_str("general.architecture", "qwen3");
@@ -118,7 +119,37 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     q8_buf_.resize(static_cast<size_t>(std::max({cfg_.n_embd, q_dim, cfg_.n_ff}) / 32 + 1));
 
     pool_ = std::make_unique<ThreadPool>(n_threads);
+
+    // Phase 2: Hybrid Adreno OpenCL GPU Offloading (FP32 accumulators — Gemma-3 safe!)
+    gpu_layers_loaded_ = 0;
+    if (gpu_layers > 0) {
+        std::string cl_info;
+        if (cl_.init(cl_info)) {
+            const int target_layers = std::min(gpu_layers, cfg_.n_layers);
+            for (int l = 0; l < target_layers; ++l) {
+                const auto& lw = layers_[l];
+                bool ok = cl_.upload_tensor(lw.wq) && cl_.upload_tensor(lw.wk) &&
+                          cl_.upload_tensor(lw.wv) && cl_.upload_tensor(lw.wo) &&
+                          cl_.upload_tensor(lw.w_gate) && cl_.upload_tensor(lw.w_up) &&
+                          cl_.upload_tensor(lw.w_down);
+                if (!ok) break;
+                ++gpu_layers_loaded_;
+            }
+            std::cerr << "[agy-engine] Hybrid Adreno OpenCL active (" << cl_info << "): "
+                      << gpu_layers_loaded_ << "/" << cfg_.n_layers << " layers on GPU ("
+                      << (cl_.uploaded_bytes() / (1024 * 1024)) << " MB), rest zero-copy NEON mmap\n";
+        } else {
+            std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
+        }
+    }
     return true;
+}
+
+void TransformerModel::linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, float* y, int rows, int cols) {
+    if (cl_.has_tensor(&W)) {
+        if (cl_.matvec(&W, x, y, rows, cols)) return;
+    }
+    matvec(*pool_, W, x, x_q8, y, rows, cols);
 }
 
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
@@ -140,11 +171,11 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
 
         // 1. Pre-attention RMSNorm + quantize once for Q, K, V
         rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        if (!cl_.has_tensor(lw.wq)) quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
 
-        matvec(*pool_, *lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
-        matvec(*pool_, *lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
-        matvec(*pool_, *lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
+        linear(*lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
+        linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
+        linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
 
         // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + RoPE
         for (int h = 0; h < cfg_.n_heads; ++h) {
@@ -204,8 +235,8 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         });
 
         // 5. Output projection + optional Gemma-3 post-attention norm + residual
-        quantize_row_q8_0(xb_.data(), q8_buf_.data(), q_dim);
-        matvec(*pool_, *lw.wo, xb_.data(), q8_buf_.data(), xb2_.data(), cfg_.n_embd, q_dim);
+        if (!cl_.has_tensor(lw.wo)) quantize_row_q8_0(xb_.data(), q8_buf_.data(), q_dim);
+        linear(*lw.wo, xb_.data(), q8_buf_.data(), xb2_.data(), cfg_.n_embd, q_dim);
         if (!lw.post_attn_norm.empty()) {
             rms_norm(xb2_.data(), xb2_.data(), lw.post_attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         }
@@ -213,9 +244,9 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
 
         // 6. FFN: RMSNorm -> Gate & Up -> SwiGLU/GeGLU -> Down -> optional Gemma-3 post-FFN norm -> residual
         rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
-        matvec(*pool_, *lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
-        matvec(*pool_, *lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
+        if (!cl_.has_tensor(lw.w_gate)) quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        linear(*lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
+        linear(*lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
 
         if (cfg_.use_geglu) {
             geglu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
@@ -223,8 +254,8 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             silu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
         }
 
-        quantize_row_q8_0(h1_.data(), q8_buf_.data(), cfg_.n_ff);
-        matvec(*pool_, *lw.w_down, h1_.data(), q8_buf_.data(), xb2_.data(), cfg_.n_embd, cfg_.n_ff);
+        if (!cl_.has_tensor(lw.w_down)) quantize_row_q8_0(h1_.data(), q8_buf_.data(), cfg_.n_ff);
+        linear(*lw.w_down, h1_.data(), q8_buf_.data(), xb2_.data(), cfg_.n_embd, cfg_.n_ff);
         if (!lw.post_ffn_norm.empty()) {
             rms_norm(xb2_.data(), xb2_.data(), lw.post_ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         }
@@ -235,6 +266,155 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         rms_norm(xb_.data(), x_.data(), output_norm_.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
         matvec(*pool_, *output_weight_, xb_.data(), q8_buf_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd);
+    }
+}
+
+void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, int B, bool compute_last_logits) {
+    if (B <= 1) {
+        if (B == 1) forward_token(token_ids[0], start_pos, compute_last_logits);
+        return;
+    }
+    const int E = cfg_.n_embd;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+    const int head_blocks = cfg_.head_dim / 32;
+
+    std::vector<float> X(static_cast<size_t>(B) * E);
+    std::vector<float> Xb(static_cast<size_t>(B) * std::max(E, q_dim));
+    std::vector<float> Xb2(static_cast<size_t>(B) * E);
+    std::vector<float> Q(static_cast<size_t>(B) * q_dim);
+    std::vector<float> K(static_cast<size_t>(B) * kv_dim_);
+    std::vector<float> V(static_cast<size_t>(B) * kv_dim_);
+    std::vector<float> H1(static_cast<size_t>(B) * cfg_.n_ff);
+    std::vector<float> H2(static_cast<size_t>(B) * cfg_.n_ff);
+    const int max_q8_stride = std::max({E, q_dim, cfg_.n_ff}) / 32;
+    std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * max_q8_stride);
+
+    for (int b = 0; b < B; ++b) {
+        int32_t tid = token_ids[b];
+        if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+        float* row = X.data() + static_cast<size_t>(b) * E;
+        dequantize_row(*tok_embd_, tid, row, E);
+        if (cfg_.embd_scale != 1.0f) {
+            for (int i = 0; i < E; ++i) row[i] *= cfg_.embd_scale;
+        }
+    }
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[l];
+        const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
+        const float rope_base = (cfg_.is_gemma3 && !is_global) ? cfg_.rope_local_freq_base : cfg_.rope_freq_base;
+
+        for (int b = 0; b < B; ++b) {
+            rms_norm(Xb.data() + static_cast<size_t>(b) * E, X.data() + static_cast<size_t>(b) * E,
+                     lw.attn_norm.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
+            quantize_row_q8_0(Xb.data() + static_cast<size_t>(b) * E,
+                              Xq8.data() + static_cast<size_t>(b) * (E / 32), E);
+        }
+        matmul_batch(*pool_, *lw.wq, Xb.data(), Xq8.data(), Q.data(), B, q_dim, E);
+        matmul_batch(*pool_, *lw.wk, Xb.data(), Xq8.data(), K.data(), B, kv_dim_, E);
+        matmul_batch(*pool_, *lw.wv, Xb.data(), Xq8.data(), V.data(), B, kv_dim_, E);
+
+        for (int b = 0; b < B; ++b) {
+            const int pos = start_pos + b;
+            float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
+            float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
+            float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;
+            for (int h = 0; h < cfg_.n_heads; ++h) {
+                float* qh = qb + h * cfg_.head_dim;
+                if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
+                apply_rope_neox(qh, cfg_.head_dim, pos, rope_base);
+            }
+            for (int h = 0; h < cfg_.n_kv_heads; ++h) {
+                float* kh = kb + h * cfg_.head_dim;
+                if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
+                apply_rope_neox(kh, cfg_.head_dim, pos, rope_base);
+            }
+            quantize_row_q8_0(kb, k_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
+            quantize_row_q8_0(vb, v_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
+        }
+
+        // Causal attention for each token in the batch
+        for (int b = 0; b < B; ++b) {
+            const int pos = start_pos + b;
+            const int t_start = (!is_global && cfg_.sliding_window > 0 && pos >= cfg_.sliding_window)
+                                ? (pos - cfg_.sliding_window + 1) : 0;
+            const int t_len = pos - t_start + 1;
+            const float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
+            float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
+
+            pool_->parallel_for(cfg_.n_heads, [&](int h0, int h1) {
+                for (int h = h0; h < h1; ++h) {
+                    const float* qh = qb + h * cfg_.head_dim;
+                    const int kvh = h / gqa_ratio;
+                    float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
+                    for (int t = t_start; t <= pos; ++t) {
+                        const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                        float dot = 0.0f;
+                        for (int bi = 0; bi < head_blocks; ++bi) {
+                            const float* qblk = qh + bi * 32;
+                            float bs = 0.0f;
+                            for (int j = 0; j < 32; ++j) bs += qblk[j] * static_cast<float>(kt[bi].qs[j]);
+                            dot += bs * kt[bi].d;
+                        }
+                        att_h[t - t_start] = dot * attn_scale;
+                    }
+                    softmax_inplace(att_h, t_len);
+                    float* oh = out_b + h * cfg_.head_dim;
+                    std::memset(oh, 0, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+                    for (int t = t_start; t <= pos; ++t) {
+                        const float a = att_h[t - t_start];
+                        const BlockQ8_0_F32* vt = v_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                        for (int bi = 0; bi < head_blocks; ++bi) {
+                            const float ad = a * vt[bi].d;
+                            float* oblk = oh + bi * 32;
+                            for (int j = 0; j < 32; ++j) oblk[j] += ad * static_cast<float>(vt[bi].qs[j]);
+                        }
+                    }
+                }
+            });
+            quantize_row_q8_0(out_b, Xq8.data() + static_cast<size_t>(b) * (q_dim / 32), q_dim);
+        }
+
+        matmul_batch(*pool_, *lw.wo, Xb.data(), Xq8.data(), Xb2.data(), B, E, q_dim);
+        for (int b = 0; b < B; ++b) {
+            float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;
+            float* x_b = X.data() + static_cast<size_t>(b) * E;
+            if (!lw.post_attn_norm.empty()) {
+                rms_norm(xb2_b, xb2_b, lw.post_attn_norm.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
+            }
+            for (int i = 0; i < E; ++i) x_b[i] += xb2_b[i];
+            rms_norm(Xb.data() + static_cast<size_t>(b) * E, x_b, lw.ffn_norm.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
+            quantize_row_q8_0(Xb.data() + static_cast<size_t>(b) * E,
+                              Xq8.data() + static_cast<size_t>(b) * (E / 32), E);
+        }
+
+        matmul_batch(*pool_, *lw.w_gate, Xb.data(), Xq8.data(), H1.data(), B, cfg_.n_ff, E);
+        matmul_batch(*pool_, *lw.w_up,   Xb.data(), Xq8.data(), H2.data(), B, cfg_.n_ff, E);
+        for (int b = 0; b < B; ++b) {
+            float* g_b = H1.data() + static_cast<size_t>(b) * cfg_.n_ff;
+            const float* u_b = H2.data() + static_cast<size_t>(b) * cfg_.n_ff;
+            if (cfg_.use_geglu) geglu_mul(g_b, u_b, cfg_.n_ff);
+            else silu_mul(g_b, u_b, cfg_.n_ff);
+            quantize_row_q8_0(g_b, Xq8.data() + static_cast<size_t>(b) * (cfg_.n_ff / 32), cfg_.n_ff);
+        }
+        matmul_batch(*pool_, *lw.w_down, H1.data(), Xq8.data(), Xb2.data(), B, E, cfg_.n_ff);
+        for (int b = 0; b < B; ++b) {
+            float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;
+            float* x_b = X.data() + static_cast<size_t>(b) * E;
+            if (!lw.post_ffn_norm.empty()) {
+                rms_norm(xb2_b, xb2_b, lw.post_ffn_norm.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
+            }
+            for (int i = 0; i < E; ++i) x_b[i] += xb2_b[i];
+        }
+    }
+
+    if (compute_last_logits) {
+        const float* last_x = X.data() + static_cast<size_t>(B - 1) * E;
+        rms_norm(xb_.data(), last_x, output_norm_.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
+        quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+        matvec(*pool_, *output_weight_, xb_.data(), q8_buf_.data(), logits_.data(), cfg_.vocab_size, E);
     }
 }
 
@@ -311,11 +491,22 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     if (common == prompt.size() && common > 0) --common;
 
     cached_tokens_.resize(common);
-    for (size_t i = common; i < prompt.size(); ++i) {
-        const bool need_logits = (i + 1 == prompt.size());
-        forward_token(prompt[i], static_cast<int>(i), need_logits);
-        cached_tokens_.push_back(prompt[i]);
+    const size_t n_prefill = prompt.size() - common;
+    auto tp0 = std::chrono::steady_clock::now();
+    constexpr size_t kChunk = 32;
+    size_t idx = common;
+    while (idx < prompt.size()) {
+        const size_t chunk = std::min(kChunk, prompt.size() - idx);
+        const bool is_last = (idx + chunk == prompt.size());
+        forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last);
+        for (size_t k = 0; k < chunk; ++k) cached_tokens_.push_back(prompt[idx + k]);
+        idx += chunk;
     }
+    auto tp1 = std::chrono::steady_clock::now();
+    double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    std::cerr << "[agy-engine] Prefill " << n_prefill << " tok (cached=" << common << ") in "
+              << static_cast<int>(prefill_ms) << " ms ("
+              << (prefill_ms > 0.1 ? (n_prefill * 1000.0 / prefill_ms) : 0.0) << " tok/s)\n";
 
     int pos = static_cast<int>(prompt.size());
     int generated = 0;

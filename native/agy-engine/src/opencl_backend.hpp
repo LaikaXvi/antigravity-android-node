@@ -1,0 +1,54 @@
+#pragma once
+
+#include "gguf.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+namespace agy {
+
+class OpenClBackend {
+public:
+    OpenClBackend() = default;
+    ~OpenClBackend();
+
+    OpenClBackend(const OpenClBackend&) = delete;
+    OpenClBackend& operator=(const OpenClBackend&) = delete;
+
+    bool init(std::string& info_out);
+    void shutdown();
+
+    bool is_ready() const { return ready_; }
+    const std::string& device_name() const { return device_name_; }
+
+    // Upload a GGUF weight tensor (Q4_0 or Q8_0) to Adreno GPU memory
+    bool upload_tensor(const TensorView* tv);
+    bool has_tensor(const TensorView* tv) const;
+    size_t uploaded_bytes() const { return uploaded_bytes_; }
+
+    // GPU GEMV: y[0..rows) = W[rows, cols] * x[0..cols) (FP32 accumulation for Gemma-3 safety)
+    bool matvec(const TensorView* tv, const float* x, float* y, int rows, int cols);
+
+private:
+    void* lib_ = nullptr;
+    void* ctx_ = nullptr;
+    void* queue_ = nullptr;
+    void* program_ = nullptr;
+    void* k_q4_0_ = nullptr;
+    void* k_q8_0_ = nullptr;
+    void* x_buf_ = nullptr;
+    void* y_buf_ = nullptr;
+    size_t x_buf_bytes_ = 0;
+    size_t y_buf_bytes_ = 0;
+
+    bool ready_ = false;
+    std::string device_name_;
+    size_t uploaded_bytes_ = 0;
+    std::unordered_map<const TensorView*, void*> buffers_;
+
+    bool ensure_io_buffers(size_t x_bytes, size_t y_bytes);
+};
+
+} // namespace agy

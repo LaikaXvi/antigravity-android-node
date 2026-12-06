@@ -2,6 +2,7 @@
 
 #include "gguf.hpp"
 #include "kernels.hpp"
+#include "opencl_backend.hpp"
 #include "tokenizer.hpp"
 
 #include <functional>
@@ -61,22 +62,24 @@ struct LayerWeights {
 
 class TransformerModel {
 public:
-    bool load(const std::string& gguf_path, int max_ctx, int n_threads, std::string& err);
+    bool load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err);
 
-    // Run chat completion with prefix KV-cache reuse and streaming token callback
-    // Returns generated token count and updates last_tok_per_sec_
     int generate(const std::vector<ChatMessage>& messages,
                  const SamplerConfig& sampler,
                  const std::function<bool(const std::string& piece)>& on_token);
 
     const ModelConfig& config() const { return cfg_; }
     double last_tok_per_sec() const { return last_tok_per_sec_; }
+    int gpu_layers_loaded() const { return gpu_layers_loaded_; }
+    std::string gpu_device_name() const { return cl_.is_ready() ? cl_.device_name() : ""; }
 
 private:
     GgufFile gguf_;
     Tokenizer tokenizer_;
     ModelConfig cfg_;
     std::unique_ptr<ThreadPool> pool_;
+    OpenClBackend cl_;
+    int gpu_layers_loaded_ = 0;
 
     const TensorView* tok_embd_ = nullptr;
     const TensorView* output_weight_ = nullptr;
@@ -105,7 +108,9 @@ private:
 
     double last_tok_per_sec_ = 0.0;
 
+    void linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, float* y, int rows, int cols);
     void forward_token(int32_t token_id, int pos, bool compute_logits);
+    void forward_batch(const int32_t* token_ids, int start_pos, int count, bool compute_last_logits);
     int32_t sample_logits(const SamplerConfig& sc);
 };
 

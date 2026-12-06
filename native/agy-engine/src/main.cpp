@@ -202,6 +202,7 @@ int main(int argc, char** argv) {
     int port = 8767;
     int ctx_size = 2048;
     int threads = 4;
+    int gpu_layers = 0;
     std::string cpu_mask;
 
     for (int i = 1; i < argc; ++i) {
@@ -212,20 +213,21 @@ int main(int argc, char** argv) {
         else if (a == "--port" || a == "-p") port = std::atoi(next().c_str());
         else if (a == "--ctx-size" || a == "-c") ctx_size = std::atoi(next().c_str());
         else if (a == "--threads" || a == "-t") threads = std::atoi(next().c_str());
+        else if (a == "--gpu-layers" || a == "-ngl") gpu_layers = std::atoi(next().c_str());
         else if (a == "--cpu-mask") cpu_mask = next();
     }
 
     if (model_path.empty()) {
-        std::cerr << "[agy-engine] Usage: agy-engine --model <path.gguf> [--port 8767] [--ctx-size 2048] [--threads 4]\n";
+        std::cerr << "[agy-engine] Usage: agy-engine --model <path.gguf> [--port 8767] [--ctx-size 2048] [--threads 4] [--gpu-layers 0]\n";
         return 1;
     }
 
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.1.0 (Phase 1: Zero-Copy mmap + ARMv8.2 NEON sdot) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.0 (Phase 2: Hybrid Adreno OpenCL + Batched NEON sdot) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
-    if (!model.load(model_path, ctx_size, threads, err)) {
+    if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
         std::cerr << "[agy-engine] Load failed: " << err << "\n";
         return 2;
     }
@@ -303,8 +305,9 @@ int main(int argc, char** argv) {
 
         if (method == "GET" && path == "/health") {
             std::ostringstream js;
-            js << "{\"status\":\"ok\",\"engine\":\"agy-engine\",\"version\":\"0.1.0\",\"arch\":\""
-               << json_escape(cfg.arch) << "\",\"tok_per_sec\":" << model.last_tok_per_sec() << "}";
+            js << "{\"status\":\"ok\",\"engine\":\"agy-engine\",\"version\":\"0.2.0\",\"arch\":\""
+               << json_escape(cfg.arch) << "\",\"gpu_layers\":" << model.gpu_layers_loaded()
+               << ",\"tok_per_sec\":" << model.last_tok_per_sec() << "}";
             std::string payload = js.str();
             std::ostringstream resp;
             resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
