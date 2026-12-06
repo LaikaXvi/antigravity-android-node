@@ -1,5 +1,6 @@
 package com.laikaxvi.antigravitynode
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Environment
 import org.json.JSONArray
@@ -219,6 +220,48 @@ class LocalGgufManager(
         }
     }
 
+    /**
+     * Reads live Android RAM and computes a safe OpenCL GPU layer offload plan.
+     * On unified-RAM Android phones, OpenCL allocates pinned, unswappable DMA-BUF memory;
+     * blindly requesting ngl=99 for a 4.8 GB 8B model on an 8 GB phone trips Android lmkd
+     * and kills the entire app before llama-server can fall back. Hybrid offload keeps pinned
+     * GPU buffers within budget while leaving remaining layers in reclaimable CPU mmap cache.
+     */
+    private fun computeGpuLayerPlan(modelBytes: Long, requestedNgl: Int): Pair<List<Int>, String> {
+        if (requestedNgl <= 0) return listOf(0) to "cpu-only"
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        if (am != null) am.getMemoryInfo(mi)
+        val availBytes = mi.availMem
+        val totalBytes = mi.totalMem
+        if (availBytes <= 0L || totalBytes <= 0L) {
+            return if (modelBytes > 3_500_000_000L) listOf(14, 0) to "hybrid-default"
+            else listOf(requestedNgl, 0) to "full-default"
+        }
+
+        // Reserve 1.5 GB headroom for Android + WebView + KV cache + OpenCL scratchpad,
+        // and never pin more than 38% of total physical RAM in unswappable OpenCL DMA-BUF.
+        val reserveBytes = 1_500_000_000L
+        val maxPinnedByTotal = (totalBytes * 0.38).toLong()
+        val safeGpuBytes = minOf((availBytes - reserveBytes).coerceAtLeast(0L), maxPinnedByTotal)
+        val availGb = String.format("%.2f", availBytes / 1_073_741_824.0)
+        val totalGb = String.format("%.1f", totalBytes / 1_073_741_824.0)
+        val budgetGb = String.format("%.2f", safeGpuBytes / 1_073_741_824.0)
+
+        if (modelBytes <= safeGpuBytes) {
+            return listOf(requestedNgl, 0) to "full (avail=${availGb}G/${totalGb}G, gpuBudget=${budgetGb}G)"
+        }
+        if (safeGpuBytes >= 900_000_000L) {
+            // Estimate layer count (7B-9B ≈ 36 layers, 3B-4B ≈ 28 layers) and offload only what fits safely
+            val estLayers = if (modelBytes >= 3_800_000_000L) 36 else 28
+            val hybridNgl = ((safeGpuBytes.toDouble() / modelBytes.toDouble()) * estLayers)
+                .toInt()
+                .coerceIn(6, estLayers - 6)
+            return listOf(hybridNgl, 0) to "hybrid ${hybridNgl}L (avail=${availGb}G/${totalGb}G, gpuBudget=${budgetGb}G)"
+        }
+        return listOf(0) to "cpu-mmap (avail=${availGb}G/${totalGb}G, gpuBudget=${budgetGb}G)"
+    }
+
     fun ensureModelLoaded(
         modelSpec: String,
         ctxSize: Int? = null,
@@ -249,15 +292,16 @@ class LocalGgufManager(
             if (isRunning() && loadedModelPath == targetPath && checkHealth()) {
                 return true to targetPath
             }
-            val attempts = when {
-                gpuLayers > 0 && isLargeModel -> listOf(gpuLayers, 18, 0)
-                gpuLayers > 0 -> listOf(gpuLayers, 0)
-                else -> listOf(0)
-            }
+            val (attempts, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
+            NodeLog.add("[gguf] RAM-aware GPU plan for ${file.name} (${formatSize(file.length())}): $planNote -> attempts=$attempts")
             for (ngl in attempts) {
                 stopLocked()
                 lastError = null
-                val modeLabel = if (ngl > 0) "Adreno OpenCL GPU" else "CPU (KleidiAI · ${tuning.effectiveProfile})"
+                val modeLabel = when {
+                    ngl >= 99 -> "Adreno OpenCL GPU"
+                    ngl > 0 -> "Adreno OpenCL (${ngl}L hybrid) + KleidiAI"
+                    else -> "CPU (KleidiAI · ${tuning.effectiveProfile})"
+                }
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
                 NodeLog.add("[gguf] Starting llama-server for ${file.name} (profile=${tuning.effectiveProfile}, large=$isLargeModel, ctx=$effCtx, batch=$effBatch/$effUbatch, t=$effGenThreads/$effBatchThreads, mask=${coreMask ?: "auto"}, poll=${tuning.pollLevel}, ngl=$ngl)")
 
