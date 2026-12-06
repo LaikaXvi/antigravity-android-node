@@ -607,7 +607,7 @@ void matmul_batch(ThreadPool& pool,
                     W.type,
                     row_ptr,
                     X_f32 + static_cast<size_t>(b) * cols,
-                    X_q8 + static_cast<size_t>(b) * q8_stride,
+                    X_q8 ? (X_q8 + static_cast<size_t>(b) * q8_stride) : nullptr,
                     cols,
                     nb
                 );

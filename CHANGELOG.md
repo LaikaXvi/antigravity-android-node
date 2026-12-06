@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.18] — Fix Adreno OpenCL `Q4_K` Scale-Pointer Miscompilation & `matmul_batch` Null-Pointer Crash
+
+### Fixed
+- **Root Cause of Multilingual Gibberish (`src/opencl_backend.cpp`):** Startup parity check caught `max_err=4.61867` (`g0=+0.291623` vs `c0=-0.605563`) on `Q4_K`! Inlined `cl_get_scale_min_k4` directly as pure `uint` expressions (eliminating `&uchar` private-pointer helper arguments & `#pragma unroll 4` that Qualcomm Adreno's OpenCL compiler miscompiled) and removed `-cl-mad-enable`.
+- **`matmul_batch` Null-Pointer SIGSEGV (`src/kernels.cpp`):** Fixed `X_q8 + b * q8_stride` pointer arithmetic when `X_q8 == nullptr` on Gemma-3, which caused `.17` to crash during prefill and return an empty response.
+- **Ground-Truth `ref0` Parity Guard (`src/model.cpp`):** Startup self-test now compares both GPU (`g0`) and CPU (`c0`) against exact `dequantize_row` (`ref0`) and auto-falls back if GPU ever disagrees.
+
+---
+
 ## [v2.0.0-agy-engine.17] — Full-FP32 Gemma-3 `Q6_K` + GPU/CPU Parity Self-Test & Per-Stage Timing Telemetry
 
 ### Fixed

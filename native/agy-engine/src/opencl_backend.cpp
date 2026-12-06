@@ -306,14 +306,22 @@ __kernel void q4_k_gemv_f32(
 
         int is = 0;
         for (int j = 0; j < 256; j += 64) {
-            uchar sc1, m1, sc2, m2;
-            cl_get_scale_min_k4(is + 0, scales, &sc1, &m1);
-            cl_get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            uint sc1, m1, sc2, m2;
+            if (is < 4) {
+                sc1 = (uint)(scales[is + 0] & 63u);
+                m1  = (uint)(scales[is + 4] & 63u);
+                sc2 = (uint)(scales[is + 1] & 63u);
+                m2  = (uint)(scales[is + 5] & 63u);
+            } else {
+                sc1 = (uint)((scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4));
+                m1  = (uint)((scales[is + 4] >> 4)    | ((scales[is + 0] >> 6) << 4));
+                sc2 = (uint)((scales[is + 5] & 0x0Fu) | ((scales[is - 3] >> 6) << 4));
+                m2  = (uint)((scales[is + 5] >> 4)    | ((scales[is + 1] >> 6) << 4));
+            }
             const float d1 = d * (float)sc1, min1 = dmin * (float)m1;
             const float d2 = d * (float)sc2, min2 = dmin * (float)m2;
             float a1 = 0.0f, a2 = 0.0f;
             float sx1 = 0.0f, sx2 = 0.0f;
-            #pragma unroll 4
             for (int l = 0; l < 32; ++l) {
                 uchar qv = q[l];
                 float x0 = xp[j + l];
@@ -370,13 +378,21 @@ __kernel void q4_k_gemm_f32(
 
         int is = 0;
         for (int j = 0; j < 256; j += 64) {
-            uchar sc1, m1, sc2, m2;
-            cl_get_scale_min_k4(is + 0, scales, &sc1, &m1);
-            cl_get_scale_min_k4(is + 1, scales, &sc2, &m2);
+            uint sc1, m1, sc2, m2;
+            if (is < 4) {
+                sc1 = (uint)(scales[is + 0] & 63u);
+                m1  = (uint)(scales[is + 4] & 63u);
+                sc2 = (uint)(scales[is + 1] & 63u);
+                m2  = (uint)(scales[is + 5] & 63u);
+            } else {
+                sc1 = (uint)((scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4));
+                m1  = (uint)((scales[is + 4] >> 4)    | ((scales[is + 0] >> 6) << 4));
+                sc2 = (uint)((scales[is + 5] & 0x0Fu) | ((scales[is - 3] >> 6) << 4));
+                m2  = (uint)((scales[is + 5] >> 4)    | ((scales[is + 1] >> 6) << 4));
+            }
             const float d1 = d * (float)sc1, min1 = dmin * (float)m1;
             const float d2 = d * (float)sc2, min2 = dmin * (float)m2;
             float a1 = 0.0f, a2 = 0.0f, sx1 = 0.0f, sx2 = 0.0f;
-            #pragma unroll 4
             for (int l = 0; l < 32; ++l) {
                 uchar qv = q[l];
                 float x0 = xp[j + l];
@@ -597,7 +613,7 @@ bool OpenClBackend::init(std::string& info_out) {
         shutdown();
         return false;
     }
-    err = g_cl.buildProgram(program_, 1, &dev, "-cl-mad-enable", nullptr, nullptr);
+    err = g_cl.buildProgram(program_, 1, &dev, "", nullptr, nullptr);
     if (err != CL_SUCCESS) {
         info_out = "clBuildProgram failed (code " + std::to_string(err) + ")";
         shutdown();

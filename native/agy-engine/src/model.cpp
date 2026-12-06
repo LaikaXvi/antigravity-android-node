@@ -165,6 +165,10 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
                 if (!cfg_.is_gemma3) quantize_row_q8_0(tx.data(), q8_buf_.data(), cfg_.n_embd);
                 matvec(*pool_, *l0.wq, tx.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), yc.data(), q_dim, cfg_.n_embd);
+                std::vector<float> row0(static_cast<size_t>(cfg_.n_embd), 0.0f);
+                dequantize_row(*l0.wq, 0, row0.data(), cfg_.n_embd);
+                double ref0 = 0.0;
+                for (int i = 0; i < cfg_.n_embd; ++i) ref0 += static_cast<double>(row0[i]) * static_cast<double>(tx[i]);
                 float max_err = 0.0f;
                 for (int i = 0; i < q_dim; ++i) max_err = std::max(max_err, std::fabs(yg[i] - yc[i]));
                 std::cerr << "[agy-engine] Parity check: wq(type=" << static_cast<int>(l0.wq->type)
@@ -172,7 +176,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                           << ") head(type=" << static_cast<int>(output_weight_->type)
                           << ") gpu_ok=" << (ok_g ? 1 : 0)
                           << " max_err=" << max_err
+                          << " ref0=" << ref0
                           << " g0=" << yg[0] << " c0=" << yc[0] << "\n";
+                if (!ok_g || std::fabs(yg[0] - static_cast<float>(ref0)) > 0.05f) {
+                    std::cerr << "[agy-engine] WARNING: GPU Q4_K parity mismatch (|g0-ref0|>0.05); disabling OpenCL fallback to CPU!\n";
+                    cl_.shutdown();
+                    gpu_layers_loaded_ = 0;
+                }
             }
         } else {
             std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
