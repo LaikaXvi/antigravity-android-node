@@ -1395,7 +1395,10 @@ inline float32x4_t fast_tanh_f32x4(float32x4_t x) {
         vfmaq_f32(vdupq_n_f32(62370.0f), z2,
                   vfmaq_f32(vdupq_n_f32(3150.0f), z2, vdupq_n_f32(28.0f)))
     );
-    return vminq_f32(vmaxq_f32(vdivq_f32(num, den), vdupq_n_f32(-1.0f)), vdupq_n_f32(1.0f));
+    const float32x4_t pade = vminq_f32(vmaxq_f32(vdivq_f32(num, den), vdupq_n_f32(-1.0f)), vdupq_n_f32(1.0f));
+    const uint32x4_t sat = vcgeq_f32(vabsq_f32(x), vdupq_n_f32(4.95f));
+    const float32x4_t sign1 = vbslq_f32(vcltq_f32(x, vdupq_n_f32(0.0f)), vdupq_n_f32(-1.0f), vdupq_n_f32(1.0f));
+    return vbslq_f32(sat, sign1, pade);
 }
 #endif
 

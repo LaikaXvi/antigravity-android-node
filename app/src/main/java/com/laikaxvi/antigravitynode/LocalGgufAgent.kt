@@ -34,9 +34,11 @@ class LocalGgufAgent(
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
+            "You are Antigravity, a knowledgeable and friendly AI assistant running locally on this Android device. Give natural, helpful, complete answers in full sentences."
+        private val LEGACY_SYSTEM_PROMPTS = setOf(
+            "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks.",
             "You are Antigravity, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely."
-        private const val LEGACY_DEFAULT_SYSTEM_PROMPT =
-            "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks."
+        )
 
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
@@ -48,7 +50,7 @@ class LocalGgufAgent(
         return try {
             if (systemPromptFile.exists()) {
                 val raw = systemPromptFile.readText(Charsets.UTF_8).trim()
-                if (raw.isBlank() || raw == LEGACY_DEFAULT_SYSTEM_PROMPT) DEFAULT_SYSTEM_PROMPT else raw
+                if (raw.isBlank() || raw in LEGACY_SYSTEM_PROMPTS) DEFAULT_SYSTEM_PROMPT else raw
             } else {
                 DEFAULT_SYSTEM_PROMPT
             }
@@ -129,10 +131,10 @@ class LocalGgufAgent(
         val rules = loadRulesSummary()
         return buildString {
             append(basePrompt).append("\n")
-            append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 via run_command).\n")
+            append("Workspace directory: ${agy.workspaceDir.absolutePath} (includes Python 3.14).\n")
             if (includeTextToolSpec) {
-                append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
-                append("Answer greetings, general chat, and questions about your tools or capabilities directly in plain text WITHOUT calling any tool. Only output <tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call> when asked to inspect/edit files or run commands.\n")
+                append("Your 8 workspace tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
+                append("For greetings, conversation, or questions about yourself and your tools, reply naturally in helpful full sentences without calling any tool. Only output <tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call> when asked to read/edit files, inspect folders, or run a command.\n")
             }
             if (skillNames.isNotEmpty()) {
                 append("Skills (.agents/skills/<name>/SKILL.md): ").append(skillNames.take(10).joinToString(", ")).append("\n")
@@ -654,7 +656,7 @@ class LocalGgufAgent(
         ).containsMatchIn(cleanUserText) &&
             !Regex("\\b(read|write|edit|run|execute|file|dir|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
         val effectiveUserPrompt = if (isPureCapabilitiesQuestion) {
-            "${prompt.take(2250)}\n(Answer directly in plain text listing your tools; do not emit <tool_call>.)"
+            "${prompt.take(2200)}\n(Reply in friendly complete sentences listing all 8 of your workspace tools and briefly what each one does, without emitting <tool_call>.)"
         } else {
             prompt.take(2400)
         }
@@ -687,7 +689,7 @@ class LocalGgufAgent(
                     put("temperature", 0.7)
                     put("top_k", 64)
                     put("top_p", 0.95)
-                    put("repeat_penalty", 1.0)
+                    put("repeat_penalty", 1.08)
                     put("max_tokens", 768)
                     put("cache_prompt", true)
                     put("stream", true)

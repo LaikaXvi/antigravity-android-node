@@ -697,8 +697,34 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
 
 int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
     const int V = cfg_.vocab_size;
+
+    // Zero-allocation O(64) repetition penalty over the last 64 tokens
+    std::pair<int32_t, float> saved_pen[64];
+    int n_saved = 0;
+    if (sc.repeat_penalty > 1.001f && !cached_tokens_.empty()) {
+        const size_t total = cached_tokens_.size();
+        const size_t start = (total > 64) ? (total - 64) : 0;
+        for (size_t idx = start; idx < total && n_saved < 64; ++idx) {
+            const int32_t tid = cached_tokens_[idx];
+            if (tid < 4 || tid >= V || tokenizer_.is_eos(tid)) continue;
+            bool dup = false;
+            for (int s = 0; s < n_saved; ++s) {
+                if (saved_pen[s].first == tid) { dup = true; break; }
+            }
+            if (dup) continue;
+            const float orig = logits_[tid];
+            saved_pen[n_saved++] = {tid, orig};
+            logits_[tid] = (orig > 0.0f) ? (orig / sc.repeat_penalty) : (orig * sc.repeat_penalty);
+        }
+    }
+    auto restore_logits = [&]() {
+        for (int s = 0; s < n_saved; ++s) logits_[saved_pen[s].first] = saved_pen[s].second;
+    };
+
     if (sc.temperature <= 1e-4f) {
-        return static_cast<int32_t>(std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
+        const int32_t best = static_cast<int32_t>(std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
+        restore_logits();
+        return best;
     }
 
     // Zero-waste bounded min-heap Top-K selection (avoids allocating 2.1 MB on 262k vocabs per token)
@@ -724,7 +750,10 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
             std::push_heap(cand.begin(), cand.end(), min_cmp);
         }
     }
-    if (cand.empty()) return 0;
+    if (cand.empty()) {
+        restore_logits();
+        return 0;
+    }
     std::sort(cand.begin(), cand.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
 
@@ -752,9 +781,15 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
     float acc = 0.0f;
     for (size_t i = 0; i < cutoff; ++i) {
         acc += probs[i];
-        if (r <= acc) return cand[i].second;
+        if (r <= acc) {
+            const int32_t picked = cand[i].second;
+            restore_logits();
+            return picked;
+        }
     }
-    return cand[0].second;
+    const int32_t fallback = cand[0].second;
+    restore_logits();
+    return fallback;
 }
 
 int TransformerModel::generate(const std::vector<ChatMessage>& messages,

@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 10);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.25 (Zero-Spill Q6_K/Q8_0 + NEON GeGLU/RoPE + Prefix-Pure Agent) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.26 (Natural Multi-Sentence Persona + Repeat Penalty + Exact GeGLU) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
@@ -357,10 +357,11 @@ int main(int argc, char** argv) {
                 active_conv_id = req_cid;
             }
             agy::SamplerConfig sc;
-            sc.temperature = static_cast<float>(extract_json_number(body, "temperature", 0.7));
-            sc.top_k       = static_cast<int>(extract_json_number(body, "top_k", 64));
-            sc.top_p       = static_cast<float>(extract_json_number(body, "top_p", 0.95));
-            sc.max_tokens  = static_cast<int>(extract_json_number(body, "max_tokens", 512));
+            sc.temperature    = static_cast<float>(extract_json_number(body, "temperature", 0.7));
+            sc.top_k          = static_cast<int>(extract_json_number(body, "top_k", 64));
+            sc.top_p          = static_cast<float>(extract_json_number(body, "top_p", 0.95));
+            sc.repeat_penalty = static_cast<float>(extract_json_number(body, "repeat_penalty", 1.08));
+            sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
 
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"

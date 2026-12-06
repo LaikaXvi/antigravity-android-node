@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.26] — Natural Full-Sentence Responses + Full 8-Tool Listing + Repetition Penalty (`1.08`) + Exact `tanh` Saturation
+
+### Improved
+- **Natural Full-Sentence Replies & Full 8-Tool Explanations (`LocalGgufAgent.kt`):** Replaced terse `"concisely"` / `"fast"` wording in `DEFAULT_SYSTEM_PROMPT` (auto-upgrading legacy `.agents/system_prompt.txt` entries), clarified `"Your 8 workspace tools: ..."` in `buildSystemPrompt`, and guided capabilities questions to describe all 8 tools in complete sentences without triggering tool calls.
+- **Zero-Allocation `O(64)` Repetition Penalty (`src/model.hpp`, `src/model.cpp`, `src/main.cpp`, `LocalGgufAgent.kt`):** Added `repeat_penalty = 1.08f` (parsed from `/v1/chat/completions`) over the last 64 non-EOS tokens using a 64-entry stack save/restore array in `sample_logits()`, stopping 1–3 word phrase echoing without touching hot-loop memory allocation.
+- **Exact `±1.0` Asymptotic Saturation in `fast_tanh_f32x4` (`src/kernels.cpp`):** Clamped `|x| >= 4.95f` cleanly to `±1.0f` via NEON `vcgeq_f32` + `vbslq_f32` so `1 + tanh(x)` is bit-exact `0.0f` on large negative Gemma-3 outliers.
+
+---
+
 ## [v2.0.0-agy-engine.25] — Zero-Spill `Q6_K`/`Q8_0` + NEON `geglu`/`silu` & Shared RoPE + Clean Self-Chat Prompting
 
 ### Improved

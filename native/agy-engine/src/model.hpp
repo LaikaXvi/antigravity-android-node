@@ -16,6 +16,7 @@ struct SamplerConfig {
     float temperature = 0.7f;
     int top_k = 64;
     float top_p = 0.95f;
+    float repeat_penalty = 1.08f;
     int max_tokens = 512;
 };
 
