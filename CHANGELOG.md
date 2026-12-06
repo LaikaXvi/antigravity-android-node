@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.15] — Full-FP32 NEON Q4_K (Fix Gemma-3 Outlier Clipping) + Fix MADV_SEQUENTIAL Thrashing + 4x K-Quant GPU Occupancy
+
+### Fixed
+- **Gemma-3 Multilingual Gibberish Regression (`src/kernels.cpp`):** Replaced `Q8_0`-quantized `dot_q4_k_q8_0` (which clipped Gemma-3's BF16 outlier activations) with **full-FP32 ARMv8.2 NEON (`vfmaq_f32`) `dot_q4_k_f32`**, restoring 100% clean English.
+- **10x Page-Cache Thrashing Regression (`src/gguf.cpp`):** Reverted `MADV_SEQUENTIAL` (which told Linux to evict pages immediately after reading, causing 0.23 tok/s flash thrashing) back to `MADV_NORMAL`.
+- **Adreno OpenCL K-Quant Occupancy (`src/opencl_backend.cpp`):** Reduced `Q4_K`/`Q6_K` work-group size from 64 → 16 (matching `nb=10` 256-element super-blocks so 54/64 threads aren't sitting idle!).
+
+---
+
 ## [v2.0.0-agy-engine.14] — 15x Faster NEON sdot Q4_K + Fast Sequential Load + Crisp System Prompt
 
 ### Improved

@@ -741,7 +741,7 @@ bool OpenClBackend::matvec(const TensorView* tv, const float* x, float* y, int r
     g_cl.setKernelArg(kern, 3, sizeof(int), &rows);
     g_cl.setKernelArg(kern, 4, sizeof(int), &nb);
 
-    const size_t local = 64;
+    const size_t local = (tv->type == GgmlType::Q4_K || tv->type == GgmlType::Q6_K) ? 16 : 64;
     const size_t global = static_cast<size_t>(rows) * local;
     if (g_cl.enqueueNDRangeKernel(queue_, kern, 1, nullptr, &global, &local, 0, nullptr, nullptr) != CL_SUCCESS) {
         return false;
@@ -779,16 +779,16 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
     g_cl.setKernelArg(kern, 4, sizeof(int), &rows);
     g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
 
-    // For Q4_0 / Q8_0 / Q4_K (single-pass B<=8 kernels), launch 1D grid (rows * 64); Q6_K uses 2D grid.
+    // For Q4_0 / Q8_0 / Q4_K (single-pass B<=4 kernels), launch 1D grid; use local=16 for 256-elem K-quants!
     if (tv->type == GgmlType::Q6_K) {
-        const size_t local[2] = {64, 1};
-        const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(B)};
+        const size_t local[2] = {16, 1};
+        const size_t global[2] = {static_cast<size_t>(rows) * 16, static_cast<size_t>(B)};
         if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
             return false;
         }
     } else {
-        const size_t local = 64;
-        const size_t global = static_cast<size_t>(rows) * 64;
+        const size_t local = (tv->type == GgmlType::Q4_K) ? 16 : 64;
+        const size_t global = static_cast<size_t>(rows) * local;
         if (g_cl.enqueueNDRangeKernel(queue_, kern, 1, nullptr, &global, &local, 0, nullptr, nullptr) != CL_SUCCESS) {
             return false;
         }
