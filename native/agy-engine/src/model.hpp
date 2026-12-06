@@ -63,11 +63,15 @@ struct LayerWeights {
 
 class TransformerModel {
 public:
+    TransformerModel() = default;
+    ~TransformerModel();
+
     bool load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err);
 
     int generate(const std::vector<ChatMessage>& messages,
                  const SamplerConfig& sampler,
-                 const std::function<bool(const std::string& piece)>& on_token);
+                 const std::function<bool(const std::string& piece)>& on_token,
+                 const std::function<bool()>& should_abort = nullptr);
 
     const ModelConfig& config() const { return cfg_; }
     double last_tok_per_sec() const { return last_tok_per_sec_; }
@@ -112,8 +116,24 @@ private:
     std::vector<float> logits_;
     std::vector<BlockQ8_0_F32> q8_buf_;
 
+    // Pre-allocated batch scratchpads (zero per-chunk heap churn)
+    static constexpr int kBatchChunk = 32;
+    std::vector<float> b_x_;
+    std::vector<float> b_xb_;
+    std::vector<float> b_xb2_;
+    std::vector<float> b_q_;
+    std::vector<float> b_k_;
+    std::vector<float> b_v_;
+    std::vector<float> b_h1_;
+    std::vector<float> b_h2_;
+    std::vector<BlockQ8_0_F32> b_xq8_;
+
+    int meminfo_fd_ = -1;
+    bool ram_guard_logged_ = false;
     double last_tok_per_sec_ = 0.0;
 
+    size_t avail_ram_mb() const;
+    void maybe_trim_layer_cache(int layer_idx);
     void linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, float* y, int rows, int cols);
     void forward_token(int32_t token_id, int pos, bool compute_logits);
     void forward_batch(const int32_t* token_ids, int start_pos, int count, bool compute_last_logits);

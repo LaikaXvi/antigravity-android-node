@@ -4,6 +4,16 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.23] — Fix Phone Hard-Freeze (`MADV_SEQUENTIAL` + 950 MB RAM Guard + UI/FUSE Core Reserve)
+
+### Fixed
+- **UI & Screenshot Hard-Freeze (`LocalGgufManager.kt`, `src/main.cpp`):** `.22` pinned `agy-engine` onto 6 of 8 CPU cores (`0xfc` — every Big+Prime core plus 2 LITTLE cores), starving Android `SurfaceFlinger`, `SystemUI`, `kswapd0`, and `MediaProvider` (Android's FUSE daemon handling both `/storage/emulated/0/*.gguf` and screenshots). Reserved the highest-clocked **Prime core (Cortex-X1)** + all **4 LITTLE cores (Cortex-A55)** exclusively for Android UI & FUSE, running `agy-engine` cleanly on **3 homogeneous Big cores (Cortex-A78, `0x70`, or 2 in `eco`)** with `SCHED_BATCH` and `nice +15`.
+- **FUSE IPC Page-Fault Storm (`src/gguf.cpp`, `src/kernels.cpp`):** Replaced `MADV_RANDOM` with `MADV_SEQUENTIAL` + larger contiguous work-stealing tiles (`>= 64` rows) so Linux issues 256 KB+ bulk FUSE readaheads instead of hundreds of thousands of synchronous 4 KB `/dev/fuse` stalls, while keeping GGUF pages easily reclaimable ahead of app swap/`zram`.
+- **`kswapd0` / Direct-Reclaim UI Hitching (`src/model.hpp`, `src/model.cpp`):** Added a live `/proc/meminfo` `MemAvailable` guard (`< 950 MB` evicts trailing layers via `MADV_DONTNEED` to preserve Android system headroom), pre-allocated batch scratchpads (`kBatchChunk=32`) to stop per-chunk heap churn, and added non-blocking socket disconnect abort checks (`MSG_PEEK | MSG_DONTWAIT`).
+- **OpenCL Startup RAM Spike & Safe Teardown (`LocalGgufManager.kt`, `src/opencl_backend.cpp`):** Set `gpuOffloadEnabled = false` by default on pure NEON `sdot` phones (still toggleable in settings) and kept `libOpenCL.so` mapped once opened so Qualcomm `libCB.so` worker threads cannot fault after `shutdown()`.
+
+---
+
 ## [v2.0.0-agy-engine.22] — Auto GPU/CPU Benchmark Gate + Tiled 4-Row/4-Token NEON `sdot` + Work-Stealing Pool
 
 ### Improved

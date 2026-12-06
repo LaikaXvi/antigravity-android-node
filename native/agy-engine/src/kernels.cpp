@@ -60,12 +60,17 @@ ThreadPool::~ThreadPool() {
 
 void ThreadPool::parallel_for(int n_items, const std::function<void(int, int)>& fn) {
     if (n_items <= 0) return;
-    if (n_threads_ <= 1 || n_items < n_threads_ * 4) {
+    if (n_threads_ <= 1 || n_items < 4) {
         fn(0, n_items);
         return;
     }
-    const int raw_tile = std::max(4, std::min(256, n_items / (n_threads_ * 8)));
-    const int tile = (raw_tile + 3) & ~3;
+    int tile = 4;
+    if (n_items < 64) {
+        tile = std::max(1, n_items / (n_threads_ * 2));
+    } else {
+        const int raw_tile = std::max(64, n_items / (n_threads_ * 4));
+        tile = (raw_tile + 3) & ~3;
+    }
 
     next_idx_.store(0, std::memory_order_relaxed);
     {

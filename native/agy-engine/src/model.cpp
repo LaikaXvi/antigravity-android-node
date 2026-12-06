@@ -4,10 +4,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <unistd.h>
 
 namespace agy {
 
@@ -22,6 +25,46 @@ bool load_norm_vec(const GgufFile& gguf, const std::string& name, int expected, 
 }
 
 } // namespace
+
+TransformerModel::~TransformerModel() {
+    if (meminfo_fd_ >= 0) {
+        ::close(meminfo_fd_);
+        meminfo_fd_ = -1;
+    }
+}
+
+size_t TransformerModel::avail_ram_mb() const {
+    if (meminfo_fd_ < 0) return 0;
+    char buf[512];
+    const ssize_t n = ::pread(meminfo_fd_, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char* p = std::strstr(buf, "MemAvailable:");
+    if (!p) return 0;
+    p += 13;
+    while (*p == ' ' || *p == '\t') ++p;
+    const unsigned long long kb = std::strtoull(p, nullptr, 10);
+    return static_cast<size_t>(kb / 1024ULL);
+}
+
+void TransformerModel::maybe_trim_layer_cache(int layer_idx) {
+    if (layer_idx < 4 || layer_idx >= cfg_.n_layers) return;
+    const size_t avail = avail_ram_mb();
+    if (avail == 0 || avail >= 950) return;
+
+    const auto& lw = layers_[layer_idx];
+    const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
+    for (const TensorView* tv : list) {
+        if (tv && !cl_.has_tensor(tv)) {
+            gguf_.release_pages(tv);
+        }
+    }
+    if (!ram_guard_logged_) {
+        ram_guard_logged_ = true;
+        std::cerr << "[agy-engine] RAM headroom guard active (MemAvailable=" << avail
+                  << " MB < 950 MB): evicting overflow layer pages to protect Android UI\n";
+    }
+}
 
 bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err) {
     if (!gguf_.open(gguf_path, err)) return false;
@@ -127,6 +170,22 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     h2_.resize(static_cast<size_t>(cfg_.n_ff));
     logits_.resize(static_cast<size_t>(cfg_.vocab_size));
     q8_buf_.resize(static_cast<size_t>(std::max({cfg_.n_embd, q_dim, cfg_.n_ff}) / 32 + 1));
+
+    // Pre-allocate batch scratchpads once for kBatchChunk tokens (zero prefill heap churn)
+    const size_t b_chunk = static_cast<size_t>(kBatchChunk);
+    b_x_.resize(b_chunk * static_cast<size_t>(cfg_.n_embd));
+    b_xb_.resize(b_chunk * static_cast<size_t>(std::max(cfg_.n_embd, q_dim)));
+    b_xb2_.resize(b_chunk * static_cast<size_t>(cfg_.n_embd));
+    b_q_.resize(b_chunk * static_cast<size_t>(q_dim));
+    b_k_.resize(b_chunk * static_cast<size_t>(kv_dim_));
+    b_v_.resize(b_chunk * static_cast<size_t>(kv_dim_));
+    b_h1_.resize(b_chunk * static_cast<size_t>(cfg_.n_ff));
+    b_h2_.resize(b_chunk * static_cast<size_t>(cfg_.n_ff));
+    b_xq8_.resize(b_chunk * static_cast<size_t>(std::max({cfg_.n_embd, q_dim, cfg_.n_ff}) / 32 + 1));
+
+    if (meminfo_fd_ >= 0) ::close(meminfo_fd_);
+    meminfo_fd_ = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    ram_guard_logged_ = false;
 
     pool_ = std::make_unique<ThreadPool>(n_threads);
 
@@ -286,7 +345,12 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
         }
     }
-    gguf_.set_random_access();
+    gguf_.set_sequential_access();
+    const size_t init_avail = avail_ram_mb();
+    if (init_avail > 0) {
+        std::cerr << "[agy-engine] Sequential mmap active; MemAvailable=" << init_avail
+                  << " MB (RAM floor=950 MB)\n";
+    }
     return true;
 }
 
@@ -410,6 +474,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             if (cl_.has_tensor(lw.wq)) gpu_ms += ms;
             else cpu_ms += ms;
         }
+        if ((l & 1) == 1) maybe_trim_layer_cache(l);
     }
 
     if (compute_logits) {
@@ -438,16 +503,32 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
     const int head_blocks = cfg_.head_dim / 32;
 
-    std::vector<float> X(static_cast<size_t>(B) * E);
-    std::vector<float> Xb(static_cast<size_t>(B) * std::max(E, q_dim));
-    std::vector<float> Xb2(static_cast<size_t>(B) * E);
-    std::vector<float> Q(static_cast<size_t>(B) * q_dim);
-    std::vector<float> K(static_cast<size_t>(B) * kv_dim_);
-    std::vector<float> V(static_cast<size_t>(B) * kv_dim_);
-    std::vector<float> H1(static_cast<size_t>(B) * cfg_.n_ff);
-    std::vector<float> H2(static_cast<size_t>(B) * cfg_.n_ff);
     const int max_q8_stride = std::max({E, q_dim, cfg_.n_ff}) / 32;
-    std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * max_q8_stride);
+    const size_t need_x   = static_cast<size_t>(B) * E;
+    const size_t need_xb  = static_cast<size_t>(B) * std::max(E, q_dim);
+    const size_t need_q   = static_cast<size_t>(B) * q_dim;
+    const size_t need_kv  = static_cast<size_t>(B) * kv_dim_;
+    const size_t need_ff  = static_cast<size_t>(B) * cfg_.n_ff;
+    const size_t need_xq8 = static_cast<size_t>(B) * max_q8_stride;
+    if (b_x_.size()   < need_x)   b_x_.resize(need_x);
+    if (b_xb_.size()  < need_xb)  b_xb_.resize(need_xb);
+    if (b_xb2_.size() < need_x)   b_xb2_.resize(need_x);
+    if (b_q_.size()   < need_q)   b_q_.resize(need_q);
+    if (b_k_.size()   < need_kv)  b_k_.resize(need_kv);
+    if (b_v_.size()   < need_kv)  b_v_.resize(need_kv);
+    if (b_h1_.size()  < need_ff)  b_h1_.resize(need_ff);
+    if (b_h2_.size()  < need_ff)  b_h2_.resize(need_ff);
+    if (b_xq8_.size() < need_xq8) b_xq8_.resize(need_xq8);
+
+    auto& X   = b_x_;
+    auto& Xb  = b_xb_;
+    auto& Xb2 = b_xb2_;
+    auto& Q   = b_q_;
+    auto& K   = b_k_;
+    auto& V   = b_v_;
+    auto& H1  = b_h1_;
+    auto& H2  = b_h2_;
+    auto& Xq8 = b_xq8_;
 
     for (int b = 0; b < B; ++b) {
         int32_t tid = token_ids[b];
@@ -571,6 +652,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
             }
             for (int i = 0; i < E; ++i) x_b[i] += xb2_b[i];
         }
+        maybe_trim_layer_cache(l);
     }
 
     if (compute_last_logits) {
@@ -645,7 +727,8 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
 
 int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                const SamplerConfig& sampler,
-                               const std::function<bool(const std::string& piece)>& on_token) {
+                               const std::function<bool(const std::string& piece)>& on_token,
+                               const std::function<bool()>& should_abort) {
     std::vector<int32_t> prompt = tokenizer_.format_chat(messages, cfg_.arch);
     if (prompt.empty()) return 0;
     const int max_prompt = std::max(1, cfg_.max_ctx - 64);
@@ -668,10 +751,11 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
               << " prompt_tok=" << prompt.size() << " cached=" << common
               << " to_prefill=" << n_prefill << "\n";
     auto tp0 = std::chrono::steady_clock::now();
-    // Stream CPU weight layers once per 64-token chunk (OpenCL backend sub-batches GPU at <=8 tokens!)
-    constexpr size_t kChunk = 64;
+    // Keep chunks at 32 tokens so prefill stays responsive and respects client aborts cleanly
+    constexpr size_t kChunk = static_cast<size_t>(kBatchChunk);
     size_t idx = common;
     while (idx < prompt.size()) {
+        if (should_abort && should_abort()) return 0;
         const size_t chunk = std::min(kChunk, prompt.size() - idx);
         const bool is_last = (idx + chunk == prompt.size());
         forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last);
@@ -689,6 +773,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     auto t0 = std::chrono::steady_clock::now();
 
     for (int step = 0; step < sampler.max_tokens && pos < cfg_.max_ctx; ++step) {
+        if (should_abort && should_abort()) break;
         int32_t next_id = sample_logits(sampler);
         if (step < 3) {
             std::cerr << "[agy-engine] tok[" << step << "] id=" << next_id

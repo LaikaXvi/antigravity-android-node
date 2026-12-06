@@ -264,7 +264,7 @@ class LocalGgufManager(
         return String.format("%.0f MB", mb)
     }
 
-    @Volatile var gpuOffloadEnabled: Boolean = true
+    @Volatile var gpuOffloadEnabled: Boolean = false
     @Volatile var perfProfile: String = "auto" // auto | eco | balanced | turbo
     @Volatile var loadedBackend: String = "CPU (KleidiAI)"
         private set
@@ -295,7 +295,7 @@ class LocalGgufManager(
      * and returns a hex bitmask pinning llama-server to the top [count] cores while leaving
      * efficiency cores (and 1 fast core when possible) free for Android UI.
      */
-    private fun computePerfCoreMask(count: Int): String? {
+    private fun computePerfCoreMask(count: Int, reservePrimeForUi: Boolean = true): String? {
         return try {
             val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
             val freqs = (0 until totalCores).map { idx ->
@@ -304,9 +304,17 @@ class LocalGgufManager(
                 idx to khz
             }
             if (freqs.all { it.second == 0L }) return null
-            // Sort fastest cores first; skip the single fastest prime core only if we have >= 4 perf cores and eco/balanced
-            val sorted = freqs.sortedByDescending { it.second }
-            val chosen = sorted.take(count.coerceIn(1, totalCores))
+            val minKhz = freqs.minOf { it.second }
+            val maxKhz = freqs.maxOf { it.second }
+            // Never pin background inference onto LITTLE cores when big/prime cores exist:
+            // keep LITTLE cores free for Android FUSE MediaProvider & kswapd0, and reserve the Prime core for UI.
+            val perfOnly = if (maxKhz > minKhz) {
+                freqs.filter { it.second > minKhz }.sortedByDescending { it.second }
+            } else {
+                freqs.sortedByDescending { it.second }
+            }
+            val pool = if (reservePrimeForUi && perfOnly.size >= 4) perfOnly.drop(1) else perfOnly
+            val chosen = pool.take(count.coerceIn(1, pool.size))
             var mask = 0L
             for ((idx, _) in chosen) {
                 mask = mask or (1L shl idx)
@@ -461,9 +469,8 @@ class LocalGgufManager(
                 lastError = null
                 val (gpuPlan, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
                 val agyNgl = gpuPlan.firstOrNull() ?: 0
-                val totalCores = Runtime.getRuntime().availableProcessors()
-                val agyThreads = if (tuning.effectiveProfile == "eco") 4 else (totalCores - 2).coerceIn(4, 6)
-                val agyMask = computePerfCoreMask(agyThreads) ?: coreMask
+                val agyThreads = if (tuning.effectiveProfile == "eco") 2 else 3
+                val agyMask = computePerfCoreMask(agyThreads, reservePrimeForUi = true) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {
                     "agy-engine v0.3 (Hybrid Adreno ${agyNgl}L + NEON)"
                 } else {

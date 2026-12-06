@@ -397,9 +397,9 @@ void GgufFile::release_pages(const TensorView* tv) {
     }
 }
 
-void GgufFile::set_random_access() {
+void GgufFile::set_sequential_access() {
     if (mmap_base_ && file_size_ > 0) {
-        ::madvise(mmap_base_, file_size_, MADV_RANDOM);
+        ::madvise(mmap_base_, file_size_, MADV_SEQUENTIAL);
     }
 }
 

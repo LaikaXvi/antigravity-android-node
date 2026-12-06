@@ -248,11 +248,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Run at background nice priority (+10) so Android UI & touchscreen always preempt inference
-    ::setpriority(PRIO_PROCESS, 0, 10);
+    // Run at low CPU scheduling weight (SCHED_BATCH + nice +15) so Android UI, SurfaceFlinger & FUSE never stall
+    ::setpriority(PRIO_PROCESS, 0, 15);
+#ifdef SCHED_BATCH
+    {
+        struct sched_param sp{};
+        sp.sched_priority = 0;
+        ::sched_setscheduler(0, SCHED_BATCH, &sp);
+    }
+#endif
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.22 (Tiled 4-Row/4-Tok NEON sdot + Work-Stealing + Auto GPU/CPU Gate) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.23 (Freeze-Proof Sequential mmap + 950MB RAM Guard + UI Core Reserve) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
@@ -372,10 +379,15 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            auto client_gone = [&]() -> bool {
+                char c = 0;
+                ssize_t r = ::recv(cli, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                return r == 0;
+            };
             int n_gen = model.generate(msgs, sc, [&](const std::string& piece) {
                 std::string ev = "data: {\"choices\":[{\"delta\":{\"content\":\"" + json_escape(piece) + "\"}}]}\n\n";
                 return send_str(cli, ev);
-            });
+            }, client_gone);
             send_str(cli, "data: [DONE]\n\n");
             ::close(cli);
             // Persist updated KV cache snapshot AFTER closing client socket -> zero user-facing latency!

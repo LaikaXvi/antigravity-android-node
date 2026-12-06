@@ -260,7 +260,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: "Antigravity Android Node (Latest — v2.0.0-agy-engine.22+${{ github.run_number }})"
+          name: "Antigravity Android Node (Latest — v2.0.0-agy-engine.23+${{ github.run_number }})"
           body_path: CHANGELOG.md
           make_latest: true
           files: |

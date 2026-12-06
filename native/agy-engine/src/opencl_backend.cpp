@@ -436,39 +436,41 @@ OpenClBackend::~OpenClBackend() { shutdown(); }
 
 bool OpenClBackend::init(std::string& info_out) {
     shutdown();
-    static const char* kPaths[] = {
-        "/vendor/lib64/libOpenCL.so",
-        "/system/vendor/lib64/libOpenCL.so",
-        "libOpenCL.so"
-    };
-    for (const char* p : kPaths) {
-        lib_ = ::dlopen(p, RTLD_LAZY);
-        if (lib_) break;
-    }
     if (!lib_) {
-        info_out = "libOpenCL.so not available on this device";
-        return false;
-    }
+        static const char* kPaths[] = {
+            "/vendor/lib64/libOpenCL.so",
+            "/system/vendor/lib64/libOpenCL.so",
+            "libOpenCL.so"
+        };
+        for (const char* p : kPaths) {
+            lib_ = ::dlopen(p, RTLD_LAZY);
+            if (lib_) break;
+        }
+        if (!lib_) {
+            info_out = "libOpenCL.so not available on this device";
+            return false;
+        }
 
-    auto sym = [&](const char* name) -> void* { return ::dlsym(lib_, name); };
-    g_cl.getPlatformIDs          = reinterpret_cast<fn_clGetPlatformIDs>(sym("clGetPlatformIDs"));
-    g_cl.getDeviceIDs            = reinterpret_cast<fn_clGetDeviceIDs>(sym("clGetDeviceIDs"));
-    g_cl.getDeviceInfo           = reinterpret_cast<fn_clGetDeviceInfo>(sym("clGetDeviceInfo"));
-    g_cl.createContext           = reinterpret_cast<fn_clCreateContext>(sym("clCreateContext"));
-    g_cl.createCommandQueue      = reinterpret_cast<fn_clCreateCommandQueue>(sym("clCreateCommandQueue"));
-    g_cl.createProgramWithSource = reinterpret_cast<fn_clCreateProgramWithSource>(sym("clCreateProgramWithSource"));
-    g_cl.buildProgram            = reinterpret_cast<fn_clBuildProgram>(sym("clBuildProgram"));
-    g_cl.createKernel            = reinterpret_cast<fn_clCreateKernel>(sym("clCreateKernel"));
-    g_cl.createBuffer            = reinterpret_cast<fn_clCreateBuffer>(sym("clCreateBuffer"));
-    g_cl.setKernelArg            = reinterpret_cast<fn_clSetKernelArg>(sym("clSetKernelArg"));
-    g_cl.enqueueWriteBuffer      = reinterpret_cast<fn_clEnqueueWriteBuffer>(sym("clEnqueueWriteBuffer"));
-    g_cl.enqueueReadBuffer       = reinterpret_cast<fn_clEnqueueReadBuffer>(sym("clEnqueueReadBuffer"));
-    g_cl.enqueueNDRangeKernel    = reinterpret_cast<fn_clEnqueueNDRangeKernel>(sym("clEnqueueNDRangeKernel"));
-    g_cl.releaseMemObject        = reinterpret_cast<fn_clReleaseMemObject>(sym("clReleaseMemObject"));
-    g_cl.releaseKernel           = reinterpret_cast<fn_clReleaseKernel>(sym("clReleaseKernel"));
-    g_cl.releaseProgram          = reinterpret_cast<fn_clReleaseProgram>(sym("clReleaseProgram"));
-    g_cl.releaseCommandQueue     = reinterpret_cast<fn_clReleaseCommandQueue>(sym("clReleaseCommandQueue"));
-    g_cl.releaseContext          = reinterpret_cast<fn_clReleaseContext>(sym("clReleaseContext"));
+        auto sym = [&](const char* name) -> void* { return ::dlsym(lib_, name); };
+        g_cl.getPlatformIDs          = reinterpret_cast<fn_clGetPlatformIDs>(sym("clGetPlatformIDs"));
+        g_cl.getDeviceIDs            = reinterpret_cast<fn_clGetDeviceIDs>(sym("clGetDeviceIDs"));
+        g_cl.getDeviceInfo           = reinterpret_cast<fn_clGetDeviceInfo>(sym("clGetDeviceInfo"));
+        g_cl.createContext           = reinterpret_cast<fn_clCreateContext>(sym("clCreateContext"));
+        g_cl.createCommandQueue      = reinterpret_cast<fn_clCreateCommandQueue>(sym("clCreateCommandQueue"));
+        g_cl.createProgramWithSource = reinterpret_cast<fn_clCreateProgramWithSource>(sym("clCreateProgramWithSource"));
+        g_cl.buildProgram            = reinterpret_cast<fn_clBuildProgram>(sym("clBuildProgram"));
+        g_cl.createKernel            = reinterpret_cast<fn_clCreateKernel>(sym("clCreateKernel"));
+        g_cl.createBuffer            = reinterpret_cast<fn_clCreateBuffer>(sym("clCreateBuffer"));
+        g_cl.setKernelArg            = reinterpret_cast<fn_clSetKernelArg>(sym("clSetKernelArg"));
+        g_cl.enqueueWriteBuffer      = reinterpret_cast<fn_clEnqueueWriteBuffer>(sym("clEnqueueWriteBuffer"));
+        g_cl.enqueueReadBuffer       = reinterpret_cast<fn_clEnqueueReadBuffer>(sym("clEnqueueReadBuffer"));
+        g_cl.enqueueNDRangeKernel    = reinterpret_cast<fn_clEnqueueNDRangeKernel>(sym("clEnqueueNDRangeKernel"));
+        g_cl.releaseMemObject        = reinterpret_cast<fn_clReleaseMemObject>(sym("clReleaseMemObject"));
+        g_cl.releaseKernel           = reinterpret_cast<fn_clReleaseKernel>(sym("clReleaseKernel"));
+        g_cl.releaseProgram          = reinterpret_cast<fn_clReleaseProgram>(sym("clReleaseProgram"));
+        g_cl.releaseCommandQueue     = reinterpret_cast<fn_clReleaseCommandQueue>(sym("clReleaseCommandQueue"));
+        g_cl.releaseContext          = reinterpret_cast<fn_clReleaseContext>(sym("clReleaseContext"));
+    }
 
     if (!g_cl.getPlatformIDs || !g_cl.getDeviceIDs || !g_cl.createContext || !g_cl.createCommandQueue ||
         !g_cl.createProgramWithSource || !g_cl.buildProgram || !g_cl.createKernel || !g_cl.createBuffer ||
@@ -580,10 +582,7 @@ void OpenClBackend::shutdown() {
     k_q4_0_ = k_q8_0_ = k_q4_k_ = k_q6_k_ = nullptr;
     k_q4_0_gemm_ = k_q8_0_gemm_ = k_q4_k_gemm_ = k_q6_k_gemm_ = program_ = queue_ = ctx_ = nullptr;
     ready_ = false;
-    if (lib_) {
-        ::dlclose(lib_);
-        lib_ = nullptr;
-    }
+    // Keep libOpenCL.so mapped for process lifetime so Qualcomm libCB background threads never fault.
 }
 
 bool OpenClBackend::upload_tensor(const TensorView* tv) {
