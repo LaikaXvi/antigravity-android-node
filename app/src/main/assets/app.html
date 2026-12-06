@@ -1933,6 +1933,10 @@
               <button type="button" class="seg-btn" data-gguf-perf="turbo">Turbo</button>
             </div>
           </div>
+          <label class="check-row">
+            <input type="checkbox" id="ggufGpuCheck" checked />
+            <span>Adreno OpenCL GPU Offload (turn off for KleidiAI CPU if output glitches)</span>
+          </label>
           <div id="ggufStatusLine" style="font-size:12px;color:var(--muted)">Place .gguf files in Download/, Models/, or workspace/models/ and tap Scan.</div>
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
@@ -5303,6 +5307,10 @@
               b.classList.toggle("active", b.dataset.ggufPerf === d.perfProfile);
             });
           }
+          const gpuChk = document.getElementById("ggufGpuCheck");
+          if (gpuChk && typeof d.gpuOffloadEnabled === "boolean") {
+            gpuChk.checked = d.gpuOffloadEnabled;
+          }
           if (stEl) {
             if (!d.binaryAvailable) {
               stEl.textContent = "Engine binary not found in this build.";
@@ -5388,6 +5396,18 @@
         } catch {}
         loadLocalGgufModels();
       });
+      document.getElementById("ggufGpuCheck").onchange = async (e) => {
+        const stEl = document.getElementById("ggufStatusLine");
+        if (stEl) stEl.textContent = e.target.checked ? "Enabling Adreno OpenCL GPU…" : "Switching to Arm KleidiAI CPU…";
+        try {
+          await fetch(`${activeBaseUrl()}/gguf/profile`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ gpuOffload: e.target.checked }),
+          });
+        } catch {}
+        loadLocalGgufModels();
+      };
       document.getElementById("unloadGgufBtn").onclick = async () => {
         try {
           await fetch(`${activeBaseUrl()}/gguf/unload`, { method: "POST", headers: authHeaders() });

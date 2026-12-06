@@ -425,9 +425,10 @@ class BridgeHttpServer(
                         if (body.has("gpuOffload")) {
                             localGguf.gpuOffloadEnabled = body.optBoolean("gpuOffload", false)
                         }
-                        // If a model is currently loaded, reload with the new profile immediately
+                        // If a model is currently loaded, reload with the new profile/GPU setting immediately
                         val curPath = localGguf.loadedModelPath
                         if (!curPath.isNullOrBlank()) {
+                            localGguf.unload()
                             val tel = hardware.getTelemetry()
                             localGguf.ensureModelLoaded(
                                 modelSpec = curPath,

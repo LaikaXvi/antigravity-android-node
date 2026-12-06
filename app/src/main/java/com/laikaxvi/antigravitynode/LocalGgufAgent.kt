@@ -583,8 +583,10 @@ class LocalGgufAgent(
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
-                    put("temperature", 0.5)
-                    put("repeat_penalty", 1.15)
+                    put("temperature", 0.7)
+                    put("top_k", 64)
+                    put("top_p", 0.95)
+                    put("repeat_penalty", 1.0)
                     put("max_tokens", 384)
                     put("cache_prompt", true)
                     put("stream", true)
