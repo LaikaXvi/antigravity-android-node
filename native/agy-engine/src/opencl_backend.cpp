@@ -76,13 +76,29 @@ struct ClApi {
 ClApi g_cl;
 
 // Embedded Adreno-optimized OpenCL kernels with PURE FP32 accumulators (Gemma-3 overflow-proof!)
-// 1 work-group of 64 threads computes 1 output row cooperatively across K blocks.
+// Exact IEEE-754 FP16->FP32 bit conversion avoids Adreno vload_half(ushort*) aliasing bugs.
 const char* kOpenClSource = R"CL(
-#pragma OPENCL EXTENSION cl_khr_fp16 : enable
-
 inline float load_fp16_as_f32(__global const uchar* p) {
-    ushort h = (ushort)p[0] | ((ushort)p[1] << 8);
-    return vload_half(0, (__private const half*)&h);
+    uint h = (uint)p[0] | ((uint)p[1] << 8);
+    uint sign = (h & 0x8000u) << 16;
+    uint exp  = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x03FFu;
+    uint bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return as_float(bits);
 }
 
 __kernel void q4_0_gemv_f32(

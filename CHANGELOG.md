@@ -4,6 +4,13 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.6] — Fix Adreno OpenCL FP16 Scale Decoding Bug
+
+### Fixed
+- **OpenCL `load_fp16_as_f32` (`src/opencl_backend.cpp`):** Replaced `vload_half(0, (__private const half*)&h)` (which violated strict aliasing on Qualcomm Adreno's OpenCL compiler and corrupted GPU outputs to NaN/0/empty responses) with exact IEEE-754 integer bit conversion (`as_float`).
+
+---
+
 ## [v2.0.0-agy-engine.5] — Persistent Flash KV-Cache Snapshots + Full Context Preservation
 
 ### Added
