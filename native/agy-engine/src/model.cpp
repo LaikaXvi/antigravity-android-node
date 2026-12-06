@@ -163,31 +163,48 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 for (int i = 0; i < cfg_.n_embd; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
                 std::vector<float> yg(static_cast<size_t>(q_dim), 0.0f), yc(static_cast<size_t>(q_dim), 0.0f);
                 bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
-                if (!cfg_.is_gemma3) quantize_row_q8_0(tx.data(), q8_buf_.data(), cfg_.n_embd);
-                matvec(*pool_, *l0.wq, tx.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), yc.data(), q_dim, cfg_.n_embd);
+                quantize_row_q8_0(tx.data(), q8_buf_.data(), cfg_.n_embd);
+                matvec(*pool_, *l0.wq, tx.data(), q8_buf_.data(), yc.data(), q_dim, cfg_.n_embd);
                 std::vector<float> row0(static_cast<size_t>(cfg_.n_embd), 0.0f);
                 dequantize_row(*l0.wq, 0, row0.data(), cfg_.n_embd);
                 double ref0 = 0.0;
                 for (int i = 0; i < cfg_.n_embd; ++i) ref0 += static_cast<double>(row0[i]) * static_cast<double>(tx[i]);
-                float max_err = 0.0f;
-                for (int i = 0; i < q_dim; ++i) max_err = std::max(max_err, std::fabs(yg[i] - yc[i]));
+                const float gpu_err = std::fabs(yg[0] - static_cast<float>(ref0));
+                const float cpu_err = std::fabs(yc[0] - static_cast<float>(ref0));
                 std::cerr << "[agy-engine] Parity check: wq(type=" << static_cast<int>(l0.wq->type)
                           << ") w_down(type=" << static_cast<int>(l0.w_down->type)
                           << ") head(type=" << static_cast<int>(output_weight_->type)
                           << ") gpu_ok=" << (ok_g ? 1 : 0)
-                          << " max_err=" << max_err
+                          << " gpu_err=" << gpu_err
+                          << " cpu_err=" << cpu_err
                           << " ref0=" << ref0
                           << " g0=" << yg[0] << " c0=" << yc[0] << "\n";
-                if (!ok_g || std::fabs(yg[0] - static_cast<float>(ref0)) > 0.05f) {
+                if (!ok_g || gpu_err > 0.05f) {
                     std::cerr << "[agy-engine] WARNING: GPU Q4_K parity mismatch (|g0-ref0|>0.05); disabling OpenCL fallback to CPU!\n";
                     cl_.shutdown();
                     gpu_layers_loaded_ = 0;
+                }
+                if (gpu_layers_loaded_ > 0) {
+                    size_t released_bytes = 0;
+                    for (int l = 0; l < target_layers; ++l) {
+                        const auto& lw = layers_[l];
+                        const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
+                        for (const TensorView* tv : list) {
+                            if (cl_.has_tensor(tv)) {
+                                gguf_.release_pages(tv);
+                                released_bytes += tv->nbytes;
+                            }
+                        }
+                    }
+                    std::cerr << "[agy-engine] Released ~" << (released_bytes / (1024 * 1024))
+                              << " MB of duplicate mmap page cache for GPU-resident tensors\n";
                 }
             }
         } else {
             std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
         }
     }
+    gguf_.set_random_access();
     return true;
 }
 
@@ -195,7 +212,7 @@ void TransformerModel::linear(const TensorView& W, const float* x, const BlockQ8
     if (cl_.has_tensor(&W)) {
         if (cl_.matvec(&W, x, y, rows, cols)) return;
     }
-    matvec(*pool_, W, x, cfg_.is_gemma3 ? nullptr : x_q8, y, rows, cols);
+    matvec(*pool_, W, x, x_q8, y, rows, cols);
 }
 
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
@@ -328,8 +345,8 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     if (compute_logits) {
         auto th0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         rms_norm(xb_.data(), x_.data(), output_norm_.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        if (!cfg_.is_gemma3) quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
-        matvec(*pool_, *output_weight_, xb_.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd);
+        quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+        matvec(*pool_, *output_weight_, xb_.data(), q8_buf_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd);
         if (do_time) {
             head_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
             ++s_tok_timings;
@@ -379,7 +396,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
 
         auto batch_lin = [&](const TensorView& W, const float* Xin, const BlockQ8_0_F32* Xq, float* Yout, int rows, int cols) {
             if (cl_.has_tensor(&W) && cl_.matmul_batch(&W, Xin, Yout, B, rows, cols)) return;
-            matmul_batch(*pool_, W, Xin, cfg_.is_gemma3 ? nullptr : Xq, Yout, B, rows, cols);
+            matmul_batch(*pool_, W, Xin, Xq, Yout, B, rows, cols);
         };
 
         for (int b = 0; b < B; ++b) {
@@ -500,8 +517,8 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
     if (compute_last_logits) {
         const float* last_x = X.data() + static_cast<size_t>(B - 1) * E;
         rms_norm(xb_.data(), last_x, output_norm_.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
-        if (!cfg_.is_gemma3) quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
-        matvec(*pool_, *output_weight_, xb_.data(), cfg_.is_gemma3 ? nullptr : q8_buf_.data(), logits_.data(), cfg_.vocab_size, E);
+        quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+        matvec(*pool_, *output_weight_, xb_.data(), q8_buf_.data(), logits_.data(), cfg_.vocab_size, E);
     }
 }
 
@@ -583,8 +600,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
               << " prompt_tok=" << prompt.size() << " cached=" << common
               << " to_prefill=" << n_prefill << "\n";
     auto tp0 = std::chrono::steady_clock::now();
-    // Keep GPU GEMM prefill chunks at 8 tokens (proven fast & UI-smooth on Adreno 660)
-    constexpr size_t kChunk = 8;
+    // Stream CPU weight layers once per 64-token chunk (OpenCL backend sub-batches GPU at <=8 tokens!)
+    constexpr size_t kChunk = 64;
     size_t idx = common;
     while (idx < prompt.size()) {
         const size_t chunk = std::min(kChunk, prompt.size() - idx);

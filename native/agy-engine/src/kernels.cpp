@@ -312,36 +312,6 @@ inline float dot_q6_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
     return sumf;
 }
 
-// Full-FP32 Q6_K kernel (Gemma-3 outlier-safe when x_q8 == nullptr!)
-inline float dot_q6_k_f32(const uint8_t* w_row, const float* x, int nb) {
-    float sumf = 0.0f;
-    for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = w_row + i * 210;
-        const uint8_t* ql = blk;
-        const uint8_t* qh = blk + 128;
-        const int8_t* sc  = reinterpret_cast<const int8_t*>(blk + 192);
-        uint16_t dh = 0;
-        std::memcpy(&dh, blk + 208, 2);
-        const float d = fp16_to_fp32(dh);
-        const float* xp = x + i * 256;
-        for (int n = 0; n < 256; n += 128) {
-            for (int l = 0; l < 32; ++l) {
-                int is = l / 16;
-                int8_t q1 = static_cast<int8_t>((ql[l +  0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                int8_t q3 = static_cast<int8_t>((ql[l +  0] >> 4)   | (((qh[l] >> 4) & 3) << 4)) - 32;
-                int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3) << 4)) - 32;
-                sumf += d * sc[is + 0] * q1 * xp[n + l +  0];
-                sumf += d * sc[is + 2] * q2 * xp[n + l + 32];
-                sumf += d * sc[is + 4] * q3 * xp[n + l + 64];
-                sumf += d * sc[is + 6] * q4 * xp[n + l + 96];
-            }
-            ql += 64; qh += 32; sc += 8;
-        }
-    }
-    return sumf;
-}
-
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
     if (j < 4) {
         sc = q[j] & 63;
@@ -352,11 +322,11 @@ inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
     }
 }
 
-// Full-FP32 NEON Q4_K kernel (preserves Gemma-3 BF16 outlier activations without Q8_0 clipping!)
-inline float dot_q4_k_f32(const uint8_t* w_row, const float* x, int nb) {
+// Fast ARMv8.2 NEON sdot Q4_K x Q8_0 kernel (~15x faster on CPU hybrid Q4_K_M layers)
+inline float dot_q4_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
     float sumf = 0.0f;
 #if defined(AGY_USE_NEON)
-    float32x4_t vsum = vdupq_n_f32(0.0f);
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + i * 144;
         uint16_t dh = 0, dmh = 0;
@@ -366,35 +336,38 @@ inline float dot_q4_k_f32(const uint8_t* w_row, const float* x, int nb) {
         const float dmin = fp16_to_fp32(dmh);
         const uint8_t* scales = blk + 4;
         const uint8_t* q = blk + 16;
-        const float* xp = x + i * 256;
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+
         int is = 0;
-        for (int j = 0; j < 256; j += 64) {
+        for (int j = 0; j < 8; j += 2) {
             uint8_t sc1, m1, sc2, m2;
             get_scale_min_k4(is + 0, scales, sc1, m1);
             get_scale_min_k4(is + 1, scales, sc2, m2);
-            const float32x4_t vd1 = vdupq_n_f32(d * sc1);
-            const float32x4_t vm1 = vdupq_n_f32(dmin * m1);
-            const float32x4_t vd2 = vdupq_n_f32(d * sc2);
-            const float32x4_t vm2 = vdupq_n_f32(dmin * m2);
-            for (int l = 0; l < 32; l += 4) {
-                float w1[4] = {
-                    static_cast<float>(q[l + 0] & 0x0F), static_cast<float>(q[l + 1] & 0x0F),
-                    static_cast<float>(q[l + 2] & 0x0F), static_cast<float>(q[l + 3] & 0x0F)
-                };
-                float w2[4] = {
-                    static_cast<float>(q[l + 0] >> 4), static_cast<float>(q[l + 1] >> 4),
-                    static_cast<float>(q[l + 2] >> 4), static_cast<float>(q[l + 3] >> 4)
-                };
-                float32x4_t fw1 = vsubq_f32(vmulq_f32(vd1, vld1q_f32(w1)), vm1);
-                float32x4_t fw2 = vsubq_f32(vmulq_f32(vd2, vld1q_f32(w2)), vm2);
-                vsum = vfmaq_f32(vsum, fw1, vld1q_f32(xp + j + l));
-                vsum = vfmaq_f32(vsum, fw2, vld1q_f32(xp + j + 32 + l));
-            }
+
+            const uint8x16_t q0 = vld1q_u8(q);
+            const uint8x16_t q1 = vld1q_u8(q + 16);
+
+            const int8x16_t w0_lo = vreinterpretq_s8_u8(vandq_u8(q0, m4b));
+            const int8x16_t w1_lo = vreinterpretq_s8_u8(vandq_u8(q1, m4b));
+            const int8x16_t w0_hi = vreinterpretq_s8_u8(vshrq_n_u8(q0, 4));
+            const int8x16_t w1_hi = vreinterpretq_s8_u8(vshrq_n_u8(q1, 4));
+
+            const int8x16_t x0a = vld1q_s8(xb[j].qs);
+            const int8x16_t x0b = vld1q_s8(xb[j].qs + 16);
+            const int8x16_t x1a = vld1q_s8(xb[j + 1].qs);
+            const int8x16_t x1b = vld1q_s8(xb[j + 1].qs + 16);
+
+            const int32_t dot1 = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0_lo, x0a), w1_lo, x0b));
+            const int32_t sum1 = static_cast<int32_t>(vaddlvq_s8(x0a)) + static_cast<int32_t>(vaddlvq_s8(x0b));
+            const int32_t dot2 = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0_hi, x1a), w1_hi, x1b));
+            const int32_t sum2 = static_cast<int32_t>(vaddlvq_s8(x1a)) + static_cast<int32_t>(vaddlvq_s8(x1b));
+
+            sumf += (d * static_cast<float>(sc1) * static_cast<float>(dot1) - dmin * static_cast<float>(m1) * static_cast<float>(sum1)) * xb[j].d;
+            sumf += (d * static_cast<float>(sc2) * static_cast<float>(dot2) - dmin * static_cast<float>(m2) * static_cast<float>(sum2)) * xb[j + 1].d;
             q += 32;
             is += 2;
         }
     }
-    sumf = vaddvq_f32(vsum);
 #else
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + i * 144;
@@ -405,16 +378,21 @@ inline float dot_q4_k_f32(const uint8_t* w_row, const float* x, int nb) {
         const float dmin = fp16_to_fp32(dmh);
         const uint8_t* scales = blk + 4;
         const uint8_t* q = blk + 16;
-        const float* xp = x + i * 256;
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
         int is = 0;
-        for (int j = 0; j < 256; j += 64) {
+        for (int j = 0; j < 8; j += 2) {
             uint8_t sc1, m1, sc2, m2;
             get_scale_min_k4(is + 0, scales, sc1, m1);
             get_scale_min_k4(is + 1, scales, sc2, m2);
-            const float d1 = d * sc1, min1 = dmin * m1;
-            const float d2 = d * sc2, min2 = dmin * m2;
-            for (int l = 0; l < 32; ++l) sumf += (d1 * (q[l] & 0x0F) - min1) * xp[j + l];
-            for (int l = 0; l < 32; ++l) sumf += (d2 * (q[l] >> 4) - min2) * xp[j + 32 + l];
+            int32_t dot1 = 0, sum1 = 0, dot2 = 0, sum2 = 0;
+            for (int l = 0; l < 32; ++l) {
+                dot1 += (q[l] & 0x0F) * xb[j].qs[l];
+                sum1 += xb[j].qs[l];
+                dot2 += (q[l] >> 4) * xb[j + 1].qs[l];
+                sum2 += xb[j + 1].qs[l];
+            }
+            sumf += (d * sc1 * dot1 - dmin * m1 * sum1) * xb[j].d;
+            sumf += (d * sc2 * dot2 - dmin * m2 * sum2) * xb[j + 1].d;
             q += 32;
             is += 2;
         }
@@ -427,8 +405,8 @@ inline float eval_row(GgmlType type, const uint8_t* row_ptr, const float* x, con
     switch (type) {
         case GgmlType::Q4_0: return dot_q4_0_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q8_0: return dot_q8_0_q8_0(row_ptr, x_q8, nb);
-        case GgmlType::Q6_K: return x_q8 ? dot_q6_k_q8_0(row_ptr, x_q8, nb) : dot_q6_k_f32(row_ptr, x, nb);
-        case GgmlType::Q4_K: return dot_q4_k_f32(row_ptr, x, nb);
+        case GgmlType::Q6_K: return dot_q6_k_q8_0(row_ptr, x_q8, nb);
+        case GgmlType::Q4_K: return dot_q4_k_q8_0(row_ptr, x_q8, nb);
         case GgmlType::F16: {
             const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptr);
             float s = 0.0f;

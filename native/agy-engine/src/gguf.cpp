@@ -221,8 +221,8 @@ bool GgufFile::open(const std::string& path, std::string& err) {
         return false;
     }
     mmap_base_ = static_cast<uint8_t*>(ptr);
-    // Hint sequential for initial header read; kernel handles clean page-cache eviction automatically
-    ::madvise(mmap_base_, file_size_, MADV_RANDOM);
+    // Stream sequentially during load/OpenCL upload, then release GPU duplicates & switch to MADV_RANDOM
+    ::madvise(mmap_base_, file_size_, MADV_SEQUENTIAL);
 
     Cursor c{mmap_base_, file_size_, 0};
     uint32_t magic = 0;
@@ -385,6 +385,22 @@ const TensorView* GgufFile::require_tensor(const std::string& name, std::string&
     auto* tv = find_tensor(name);
     if (!tv) err = "Missing required GGUF tensor: " + name;
     return tv;
+}
+
+void GgufFile::release_pages(const TensorView* tv) {
+    if (!mmap_base_ || !tv || !tv->data || tv->nbytes < 4096) return;
+    const uintptr_t page = 4096u;
+    const uintptr_t p0 = (reinterpret_cast<uintptr_t>(tv->data) + (page - 1u)) & ~(page - 1u);
+    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(tv->data) + tv->nbytes) & ~(page - 1u);
+    if (p1 > p0) {
+        ::madvise(reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0), MADV_DONTNEED);
+    }
+}
+
+void GgufFile::set_random_access() {
+    if (mmap_base_ && file_size_ > 0) {
+        ::madvise(mmap_base_, file_size_, MADV_RANDOM);
+    }
 }
 
 } // namespace agy

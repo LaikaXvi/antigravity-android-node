@@ -87,6 +87,9 @@ public:
     size_t file_size() const { return file_size_; }
     uint32_t version() const { return version_; }
 
+    void release_pages(const TensorView* tv);
+    void set_random_access();
+
     static size_t block_size(GgmlType t);
     static size_t type_size(GgmlType t);
 

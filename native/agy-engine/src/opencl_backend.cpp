@@ -1,5 +1,6 @@
 #include "opencl_backend.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -766,27 +767,42 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
         case GgmlType::Q6_K: kern = k_q6_k_gemm_; nb = cols / 256; break;
         default: return false;
     }
-    const size_t x_bytes = static_cast<size_t>(B) * static_cast<size_t>(cols) * sizeof(float);
-    const size_t y_bytes = static_cast<size_t>(B) * static_cast<size_t>(rows) * sizeof(float);
-    if (!ensure_io_buffers(x_bytes, y_bytes)) return false;
+    // Sub-batch GPU GEMM dispatches at sb <= 8 so every Adreno kernel finishes in <10ms
+    // and never stalls Android's UI compositor, while keeping CPU weight streaming at B=64!
+    constexpr int kMaxGpuBatch = 8;
+    const int alloc_b = std::min(B, kMaxGpuBatch);
+    const size_t x_alloc = static_cast<size_t>(alloc_b) * static_cast<size_t>(cols) * sizeof(float);
+    const size_t y_alloc = static_cast<size_t>(alloc_b) * static_cast<size_t>(rows) * sizeof(float);
+    if (!ensure_io_buffers(x_alloc, y_alloc)) return false;
 
-    if (g_cl.enqueueWriteBuffer(queue_, x_buf_, CL_FALSE, 0, x_bytes, X, 0, nullptr, nullptr) != CL_SUCCESS) {
-        return false;
-    }
     cl_mem w_buf = it->second;
-    g_cl.setKernelArg(kern, 0, sizeof(cl_mem), &w_buf);
-    g_cl.setKernelArg(kern, 1, sizeof(cl_mem), &x_buf_);
-    g_cl.setKernelArg(kern, 2, sizeof(cl_mem), &y_buf_);
-    g_cl.setKernelArg(kern, 3, sizeof(int), &B);
-    g_cl.setKernelArg(kern, 4, sizeof(int), &rows);
-    g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
+    for (int b0 = 0; b0 < B; b0 += kMaxGpuBatch) {
+        const int sb = std::min(kMaxGpuBatch, B - b0);
+        const size_t xb_bytes = static_cast<size_t>(sb) * static_cast<size_t>(cols) * sizeof(float);
+        const size_t yb_bytes = static_cast<size_t>(sb) * static_cast<size_t>(rows) * sizeof(float);
 
-    const size_t local[2] = {64, 1};
-    const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(B)};
-    if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
-        return false;
+        if (g_cl.enqueueWriteBuffer(queue_, x_buf_, CL_FALSE, 0, xb_bytes,
+                                    X + static_cast<size_t>(b0) * cols, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return false;
+        }
+        g_cl.setKernelArg(kern, 0, sizeof(cl_mem), &w_buf);
+        g_cl.setKernelArg(kern, 1, sizeof(cl_mem), &x_buf_);
+        g_cl.setKernelArg(kern, 2, sizeof(cl_mem), &y_buf_);
+        g_cl.setKernelArg(kern, 3, sizeof(int), &sb);
+        g_cl.setKernelArg(kern, 4, sizeof(int), &rows);
+        g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
+
+        const size_t local[2] = {64, 1};
+        const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(sb)};
+        if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return false;
+        }
+        if (g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, yb_bytes,
+                                   Y + static_cast<size_t>(b0) * rows, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return false;
+        }
     }
-    return g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, y_bytes, Y, 0, nullptr, nullptr) == CL_SUCCESS;
+    return true;
 }
 
 } // namespace agy

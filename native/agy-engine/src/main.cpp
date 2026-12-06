@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 10);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.18 (Phase 2: Hybrid Adreno OpenCL + Full-FP32 Gemma-3 + NEON sdot) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.19 (Phase 2: Hybrid Adreno OpenCL + Full-FP32 GPU + NEON sdot) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
