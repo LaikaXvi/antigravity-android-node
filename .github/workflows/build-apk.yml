@@ -147,10 +147,12 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=ON
-          cmake --build /tmp/llama-build --target llama-server rpc-server -j"$(nproc)"
+          cmake --build /tmp/llama-build --target llama-server -j"$(nproc)"
+          cmake --build /tmp/llama-build --target ggml-rpc-server -j"$(nproc)" || \
+            cmake --build /tmp/llama-build --target rpc-server -j"$(nproc)"
           BIN=$(find /tmp/llama-build -type f -name "llama-server" | head -n 1)
           cp "$BIN" app/src/main/jniLibs/arm64-v8a/libllama_server.so
-          RPC_BIN=$(find /tmp/llama-build -type f -name "rpc-server" | head -n 1)
+          RPC_BIN=$(find /tmp/llama-build -type f \( -name "ggml-rpc-server" -o -name "rpc-server" \) | head -n 1)
           if [ -n "$RPC_BIN" ]; then
             cp "$RPC_BIN" app/src/main/jniLibs/arm64-v8a/librpc_server.so
           fi
