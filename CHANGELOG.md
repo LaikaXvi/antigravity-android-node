@@ -4,6 +4,19 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.24] — Zero-Stall Tiled NEON `sdot` + Lazy KV Cache + 4-Perf-Core Work-Stealing + Invariant Prefix Cache
+
+### Improved
+- **Zero-Stall Tiled NEON `dot4_*` & `dot_*_4tok` (`src/kernels.cpp`):** Eliminated every inner-loop `vaddvq_s32` cross-domain stall across `dot4_{q4_0,q4_k,q6_k}_q8_0` and `dot_{q4_0,q4_k,q6_k}_q8_0_4tok` using four parallel `float32x4_t` `vfmaq_n_f32` accumulators + `__builtin_prefetch`, and hoisted `compute_q8_block_sums()` out of `Q4_K` row/token inner loops (`matvec` & `matmul_batch`).
+- **Eliminate Turn-1 Page Thrashing (`src/model.hpp`, `src/model.cpp`, `src/gguf.cpp`, `src/opencl_backend.cpp`):**
+  - Allocated Q8_0 KV cache lazily in 256-token chunks (`~20 MB` initial instead of `160 MB` upfront).
+  - Skipped `clCreateContext` / shader compilation upfront on Adreno 5xx/6xx GPUs (saves `~150 MB` KGSL overhead).
+  - Switched mmap from `MADV_SEQUENTIAL` (single-use `Inactive(file)` reclaim) to `MADV_NORMAL` (`Active(file)` promotion + 128 KB FUSE readahead) and tuned RAM trim headroom floor to `750 MB`.
+- **Restore Full 4-Perf-Core Compute (`LocalGgufManager.kt`, `src/main.cpp`):** Kept all 4 LITTLE cores dedicated to Android `MediaProvider` FUSE while restoring all 4 Big+Prime cores (`3x A78 + 1x X1`, `0xf0`) with `SCHED_OTHER` `nice +10` (`eco` keeps `2` A78 cores).
+- **Invariant Prefix Cache & Duplicate Tool-Call Breaker (`LocalGgufAgent.kt`):** Made `buildSystemPrompt` invariant across turns so multi-turn chats keep a 100% KV prefix-cache hit, removed the `"README.md"` few-shot example that Gemma-3 copied verbatim, and added a pure-capabilities bypass + duplicate `<tool_call>` breaker.
+
+---
+
 ## [v2.0.0-agy-engine.23] — Fix Phone Hard-Freeze (`MADV_SEQUENTIAL` + 950 MB RAM Guard + UI/FUSE Core Reserve)
 
 ### Fixed

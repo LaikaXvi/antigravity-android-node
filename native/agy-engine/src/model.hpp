@@ -96,9 +96,10 @@ private:
     std::vector<float> output_norm_;
     std::vector<LayerWeights> layers_;
 
-    // Quantized Q8_0 KV Cache: [layer][pos * kv_dim_blocks]
+    // Quantized Q8_0 KV Cache: [layer][pos * kv_dim_blocks] (grown lazily in 256-token chunks)
     int kv_dim_ = 0;
     int kv_blocks_per_pos_ = 0;
+    int kv_cap_ = 0;
     std::vector<std::vector<BlockQ8_0_F32>> k_cache_;
     std::vector<std::vector<BlockQ8_0_F32>> v_cache_;
     std::vector<int32_t> cached_tokens_;
@@ -133,6 +134,7 @@ private:
     double last_tok_per_sec_ = 0.0;
 
     size_t avail_ram_mb() const;
+    void ensure_kv_capacity(int needed_tokens);
     void maybe_trim_layer_cache(int layer_idx);
     void linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, float* y, int rows, int cols);
     void forward_token(int32_t token_id, int pos, bool compute_logits);

@@ -500,6 +500,18 @@ bool OpenClBackend::init(std::string& info_out) {
     }
     device_name_ = dname[0] ? dname : "Adreno OpenCL GPU";
 
+    // Adreno 5xx/6xx GPUs serialize sub-word global uchar* loads (~75 MB/s, >10x slower than NEON sdot).
+    // Skip clCreateContext + shader JIT upfront to save ~150 MB of KGSL RAM and 1s load latency.
+    const char* adreno_tag = std::strstr(device_name_.c_str(), "Adreno");
+    if (adreno_tag) {
+        const char* p = adreno_tag + 6;
+        while (*p && (*p < '0' || *p > '9')) ++p;
+        if (*p == '5' || *p == '6') {
+            info_out = device_name_ + " (skipping OpenCL: ARMv8.2 NEON sdot is >10x faster on Adreno 5xx/6xx)";
+            return false;
+        }
+    }
+
     cl_int err = CL_SUCCESS;
     ctx_ = g_cl.createContext(nullptr, 1, &dev, nullptr, nullptr, &err);
     if (!ctx_ || err != CL_SUCCESS) {

@@ -295,7 +295,7 @@ class LocalGgufManager(
      * and returns a hex bitmask pinning llama-server to the top [count] cores while leaving
      * efficiency cores (and 1 fast core when possible) free for Android UI.
      */
-    private fun computePerfCoreMask(count: Int, reservePrimeForUi: Boolean = true): String? {
+    private fun computePerfCoreMask(count: Int, reservePrimeForUi: Boolean = false): String? {
         return try {
             val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
             val freqs = (0 until totalCores).map { idx ->
@@ -469,8 +469,8 @@ class LocalGgufManager(
                 lastError = null
                 val (gpuPlan, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
                 val agyNgl = gpuPlan.firstOrNull() ?: 0
-                val agyThreads = if (tuning.effectiveProfile == "eco") 2 else 3
-                val agyMask = computePerfCoreMask(agyThreads, reservePrimeForUi = true) ?: coreMask
+                val agyThreads = if (tuning.effectiveProfile == "eco") 2 else 4
+                val agyMask = computePerfCoreMask(agyThreads, reservePrimeForUi = (tuning.effectiveProfile == "eco")) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {
                     "agy-engine v0.3 (Hybrid Adreno ${agyNgl}L + NEON)"
                 } else {

@@ -248,18 +248,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Run at low CPU scheduling weight (SCHED_BATCH + nice +15) so Android UI, SurfaceFlinger & FUSE never stall
-    ::setpriority(PRIO_PROCESS, 0, 15);
-#ifdef SCHED_BATCH
-    {
-        struct sched_param sp{};
-        sp.sched_priority = 0;
-        ::sched_setscheduler(0, SCHED_BATCH, &sp);
-    }
-#endif
+    // Run at background nice priority (+10) with SCHED_OTHER so big/prime clocks scale cleanly while UI preempts smoothly
+    ::setpriority(PRIO_PROCESS, 0, 10);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.23 (Freeze-Proof Sequential mmap + 950MB RAM Guard + UI Core Reserve) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.24 (Zero-Stall Tiled NEON sdot + Lazy KV + 4-Perf-Core Work-Stealing) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {

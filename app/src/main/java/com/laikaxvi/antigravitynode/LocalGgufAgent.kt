@@ -34,7 +34,7 @@ class LocalGgufAgent(
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks."
+            "You are Antigravity, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely."
 
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
@@ -119,24 +119,22 @@ class LocalGgufAgent(
         return false
     }
 
-    private fun buildSystemPrompt(includeTextToolSpec: Boolean = false, needsTools: Boolean = true): String {
+    private fun buildSystemPrompt(includeTextToolSpec: Boolean = false): String {
         val basePrompt = getSystemPrompt()
-        if (!needsTools) {
-            return basePrompt
-        }
-        val skills = loadSkillsSummary()
+        val skillNames = skillsDir.listFiles()?.filter { it.isDirectory && File(it, "SKILL.md").exists() }
+            ?.map { it.name }?.sorted().orEmpty()
         val rules = loadRulesSummary()
         return buildString {
             append(basePrompt).append("\n")
-            append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 available via run_command).\n")
+            append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 via run_command).\n")
             if (includeTextToolSpec) {
-                append("To perform a workspace, file, or shell action, immediately output a tool call (do NOT call a tool if the user is only asking a general question or asking what tools you have):\n")
-                append("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>\n")
-                append("Available tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
-                append("Stop after emitting <tool_call> and wait for [Tool result].\n")
+                append("Tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
+                append("Answer greetings, general chat, and questions about your tools or capabilities directly in plain text WITHOUT calling any tool. Only output <tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call> when asked to inspect/edit files or run commands.\n")
+            }
+            if (skillNames.isNotEmpty()) {
+                append("Skills (.agents/skills/<name>/SKILL.md): ").append(skillNames.take(10).joinToString(", ")).append("\n")
             }
             if (rules.isNotBlank()) append("Rules:\n").append(rules)
-            if (skills.isNotBlank()) append("Skills:\n").append(skills)
         }
     }
 
@@ -640,6 +638,13 @@ class LocalGgufAgent(
 
         val toolsDef = toolDefinitions()
         var finalReply = ""
+        val seenToolCalls = HashSet<String>()
+        var forcePlainText = false
+        val isPureCapabilitiesQuestion = Regex(
+            "^\\s*(what|which|list|tell me|describe|show)\\b[^.;\\n]{0,40}\\b(tools?|capabilities|functions?)\\b[^/\\\\]*$",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(prompt.trim()) &&
+            !Regex("\\b(read|write|edit|run|execute|file|dir|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
 
         for (step in 0 until 12) {
             if (isCancelled()) break
@@ -648,7 +653,7 @@ class LocalGgufAgent(
 
             fun buildReq(compat: Boolean): JSONObject {
                 val msgs = buildNormalizedMessages(
-                    buildSystemPrompt(includeTextToolSpec = compat, needsTools = needsTools || step > 0),
+                    buildSystemPrompt(includeTextToolSpec = compat),
                     rawHistory,
                     compat
                 )
@@ -656,7 +661,7 @@ class LocalGgufAgent(
                     put("model", gguf.loadedModelName ?: "local-gguf")
                     put("conversation_id", cid)
                     put("messages", msgs)
-                    if (!compat && needsTools) {
+                    if (!compat && needsTools && !forcePlainText && !isPureCapabilitiesQuestion) {
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
@@ -698,19 +703,21 @@ class LocalGgufAgent(
             if (nativeCalls.length() > 0) msg.put("tool_calls", nativeCalls)
 
             val callsToRun = mutableListOf<Triple<String, String, JSONObject>>() // callId, name, args
-            if (nativeCalls.length() > 0) {
-                for (i in 0 until nativeCalls.length()) {
-                    val tc = nativeCalls.optJSONObject(i) ?: continue
-                    val fn = tc.optJSONObject("function") ?: continue
-                    val callId = tc.optString("id").ifBlank { "call_${step}_$i" }
-                    val fnName = fn.optString("name").trim()
-                    val rawArgs = fn.optString("arguments", "{}")
-                    val argsObj = try { JSONObject(rawArgs) } catch (_: Exception) { JSONObject() }
-                    if (fnName.isNotBlank()) callsToRun.add(Triple(callId, fnName, argsObj))
-                }
-            } else if (contentText.contains("<tool_call>") || contentText.contains("\"name\"")) {
-                parseFallbackToolCalls(contentText).forEachIndexed { idx, (n, a) ->
-                    callsToRun.add(Triple("xml_${step}_$idx", n, a))
+            if (!forcePlainText) {
+                if (nativeCalls.length() > 0) {
+                    for (i in 0 until nativeCalls.length()) {
+                        val tc = nativeCalls.optJSONObject(i) ?: continue
+                        val fn = tc.optJSONObject("function") ?: continue
+                        val callId = tc.optString("id").ifBlank { "call_${step}_$i" }
+                        val fnName = fn.optString("name").trim()
+                        val rawArgs = fn.optString("arguments", "{}")
+                        val argsObj = try { JSONObject(rawArgs) } catch (_: Exception) { JSONObject() }
+                        if (fnName.isNotBlank()) callsToRun.add(Triple(callId, fnName, argsObj))
+                    }
+                } else if (contentText.contains("<tool_call>") || contentText.contains("\"name\"")) {
+                    parseFallbackToolCalls(contentText).forEachIndexed { idx, (n, a) ->
+                        callsToRun.add(Triple("xml_${step}_$idx", n, a))
+                    }
                 }
             }
 
@@ -722,9 +729,24 @@ class LocalGgufAgent(
                 break
             }
 
+            if (isPureCapabilitiesQuestion && step == 0) {
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { "(attempted tool call)" }))
+                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; answer the user's question directly in plain text."))
+                forcePlainText = true
+                continue
+            }
+
+            val freshCalls = callsToRun.filter { (_, n, a) -> seenToolCalls.add("$n:${a}") }
+            if (freshCalls.isEmpty()) {
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { "(duplicate tool call)" }))
+                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; answer the user's question directly in plain text."))
+                forcePlainText = true
+                continue
+            }
+
             // Append assistant tool-call message
             if (useCompat) {
-                val summary = callsToRun.joinToString("\n") { (_, n, a) ->
+                val summary = freshCalls.joinToString("\n") { (_, n, a) ->
                     "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
                 }
                 rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { summary }))
@@ -732,7 +754,7 @@ class LocalGgufAgent(
                 rawHistory.add(msg)
             }
 
-            for ((callId, fnName, argsObj) in callsToRun) {
+            for ((callId, fnName, argsObj) in freshCalls) {
                 if (isCancelled()) break
                 val label = actionLabel(fnName, argsObj)
                 onEvent(JSONObject().put("status", label))

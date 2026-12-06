@@ -47,10 +47,24 @@ size_t TransformerModel::avail_ram_mb() const {
     return static_cast<size_t>(kb / 1024ULL);
 }
 
+void TransformerModel::ensure_kv_capacity(int needed_tokens) {
+    if (needed_tokens <= kv_cap_) return;
+    int next_cap = std::max(256, kv_cap_);
+    while (next_cap < needed_tokens) next_cap += 256;
+    next_cap = std::min(next_cap, cfg_.max_ctx);
+    if (needed_tokens > next_cap) next_cap = needed_tokens;
+    const size_t new_elems = static_cast<size_t>(next_cap) * static_cast<size_t>(kv_blocks_per_pos_);
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        k_cache_[l].resize(new_elems);
+        v_cache_[l].resize(new_elems);
+    }
+    kv_cap_ = next_cap;
+}
+
 void TransformerModel::maybe_trim_layer_cache(int layer_idx) {
     if (layer_idx < 4 || layer_idx >= cfg_.n_layers) return;
     const size_t avail = avail_ram_mb();
-    if (avail == 0 || avail >= 950) return;
+    if (avail == 0 || avail >= 750) return;
 
     const auto& lw = layers_[layer_idx];
     const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
@@ -62,7 +76,7 @@ void TransformerModel::maybe_trim_layer_cache(int layer_idx) {
     if (!ram_guard_logged_) {
         ram_guard_logged_ = true;
         std::cerr << "[agy-engine] RAM headroom guard active (MemAvailable=" << avail
-                  << " MB < 950 MB): evicting overflow layer pages to protect Android UI\n";
+                  << " MB < 750 MB): evicting overflow layer pages to protect Android UI\n";
     }
 }
 
@@ -141,13 +155,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         }
     }
 
-    // Allocate Q8_0 KV cache (4x smaller than FP32, FP32 scale prevents Gemma-3 FP16 overflow)
+    // Allocate Q8_0 KV cache lazily in 256-token chunks (~20 MB initial vs 160 MB upfront -> keeps GGUF hot!)
     kv_dim_ = cfg_.n_kv_heads * cfg_.head_dim;
     kv_blocks_per_pos_ = kv_dim_ / 32;
-    k_cache_.assign(static_cast<size_t>(cfg_.n_layers),
-                    std::vector<BlockQ8_0_F32>(static_cast<size_t>(cfg_.max_ctx) * kv_blocks_per_pos_));
-    v_cache_.assign(static_cast<size_t>(cfg_.n_layers),
-                    std::vector<BlockQ8_0_F32>(static_cast<size_t>(cfg_.max_ctx) * kv_blocks_per_pos_));
+    kv_cap_ = 0;
+    k_cache_.assign(static_cast<size_t>(cfg_.n_layers), {});
+    v_cache_.assign(static_cast<size_t>(cfg_.n_layers), {});
+    ensure_kv_capacity(256);
     cached_tokens_.clear();
 
     // Compute lightweight model signature so KV snapshots are only loaded for matching model+dims
@@ -345,11 +359,11 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             std::cerr << "[agy-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON sdot\n";
         }
     }
-    gguf_.set_sequential_access();
+    gguf_.set_normal_access();
     const size_t init_avail = avail_ram_mb();
     if (init_avail > 0) {
-        std::cerr << "[agy-engine] Sequential mmap active; MemAvailable=" << init_avail
-                  << " MB (RAM floor=950 MB)\n";
+        std::cerr << "[agy-engine] Normal readahead mmap active; MemAvailable=" << init_avail
+                  << " MB (RAM floor=750 MB)\n";
     }
     return true;
 }
@@ -362,6 +376,7 @@ void TransformerModel::linear(const TensorView& W, const float* x, const BlockQ8
 }
 
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
+    ensure_kv_capacity(pos + 1);
     if (token_id < 0 || token_id >= cfg_.vocab_size) token_id = 0;
     dequantize_row(*tok_embd_, token_id, x_.data(), cfg_.n_embd);
     if (cfg_.embd_scale != 1.0f) {
@@ -497,6 +512,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
         if (B == 1) forward_token(token_ids[0], start_pos, compute_last_logits);
         return;
     }
+    ensure_kv_capacity(start_pos + B);
     const int E = cfg_.n_embd;
     const int q_dim = cfg_.n_heads * cfg_.head_dim;
     const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
@@ -851,6 +867,7 @@ bool TransformerModel::load_kv_snapshot(const std::string& path) {
         hdr.n_tokens == 0 || hdr.n_tokens > static_cast<uint32_t>(cfg_.max_ctx)) {
         return false;
     }
+    ensure_kv_capacity(static_cast<int>(hdr.n_tokens));
     std::vector<int32_t> toks(hdr.n_tokens);
     ifs.read(reinterpret_cast<char*>(toks.data()),
              static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
