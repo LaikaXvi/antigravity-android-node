@@ -103,6 +103,29 @@ double extract_json_number(const std::string& body, const std::string& key, doub
     return (end != body.c_str() + p) ? v : def;
 }
 
+std::string extract_json_string(const std::string& body, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return "";
+    p = body.find(':', p + pat.size());
+    if (p == std::string::npos) return "";
+    ++p;
+    skip_ws(body, p);
+    std::string out;
+    if (parse_json_string(body, p, out)) return out;
+    return "";
+}
+
+std::string sanitize_id(const std::string& raw) {
+    std::string out;
+    for (char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 std::vector<agy::ChatMessage> extract_messages(const std::string& body) {
     std::vector<agy::ChatMessage> msgs;
     size_t p = body.find("\"messages\"");
@@ -204,6 +227,7 @@ int main(int argc, char** argv) {
     int threads = 4;
     int gpu_layers = 0;
     std::string cpu_mask;
+    std::string kv_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -215,6 +239,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads" || a == "-t") threads = std::atoi(next().c_str());
         else if (a == "--gpu-layers" || a == "-ngl") gpu_layers = std::atoi(next().c_str());
         else if (a == "--cpu-mask") cpu_mask = next();
+        else if (a == "--kv-dir") kv_dir = next();
     }
 
     if (model_path.empty()) {
@@ -260,6 +285,7 @@ int main(int argc, char** argv) {
     }
     std::cerr << "[agy-engine] Listening on http://" << host << ":" << port << "\n";
 
+    std::string active_conv_id;
     for (;;) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
@@ -319,6 +345,14 @@ int main(int argc, char** argv) {
 
         if (method == "POST" && path == "/v1/chat/completions") {
             auto msgs = extract_messages(body);
+            std::string req_cid = sanitize_id(extract_json_string(body, "conversation_id"));
+            if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
+                if (!active_conv_id.empty()) {
+                    model.save_kv_snapshot(kv_dir + "/" + active_conv_id + ".kv");
+                }
+                model.load_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
+                active_conv_id = req_cid;
+            }
             agy::SamplerConfig sc;
             sc.temperature = static_cast<float>(extract_json_number(body, "temperature", 0.7));
             sc.top_k       = static_cast<int>(extract_json_number(body, "top_k", 64));
@@ -340,8 +374,12 @@ int main(int argc, char** argv) {
                 return send_str(cli, ev);
             });
             send_str(cli, "data: [DONE]\n\n");
-            std::cerr << "[agy-engine] Generated " << n_gen << " tokens (" << model.last_tok_per_sec() << " tok/s)\n";
             ::close(cli);
+            // Persist updated KV cache snapshot AFTER closing client socket -> zero user-facing latency!
+            if (!kv_dir.empty() && !req_cid.empty()) {
+                model.save_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
+            }
+            std::cerr << "[agy-engine] Generated " << n_gen << " tokens (" << model.last_tok_per_sec() << " tok/s)\n";
             continue;
         }
 

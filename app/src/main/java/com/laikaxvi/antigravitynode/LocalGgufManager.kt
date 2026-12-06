@@ -470,6 +470,7 @@ class LocalGgufManager(
                 }
                 onProgress?.invoke("Loading ${file.name} on $modeLabel…")
                 NodeLog.add("[agy-engine] Starting libagy_engine.so for ${file.name} (ctx=$effCtx, t=$agyThreads, ngl=$agyNgl, plan=$planNote, mask=${agyMask ?: "auto"})")
+                val kvDir = File(workspaceDir, ".agents/kv").apply { mkdirs() }
                 try {
                     val cmd = mutableListOf(
                         agyEngineFile.absolutePath,
@@ -478,7 +479,8 @@ class LocalGgufManager(
                         "--port", port.toString(),
                         "--ctx-size", effCtx.toString(),
                         "--threads", agyThreads.toString(),
-                        "--gpu-layers", agyNgl.toString()
+                        "--gpu-layers", agyNgl.toString(),
+                        "--kv-dir", kvDir.absolutePath
                     )
                     if (agyMask != null) {
                         cmd.add("--cpu-mask")

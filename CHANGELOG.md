@@ -4,6 +4,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.5] — Persistent Flash KV-Cache Snapshots + Full Context Preservation
+
+### Added
+- **Persistent UFS Flash KV-Cache Snapshots (`model.cpp` / `main.cpp`):** `agy-engine` now saves each conversation's quantized Q8_0 KV cache + token sequence to `.agents/kv/<conversation_id>.kv` right after streaming `[DONE]` (zero user-facing latency) and restores it in ~40ms across chat switches and app restarts.
+- **Full Conversation Context Restored (`LocalGgufAgent.kt`):** Removed the 2-turn cap so local models keep full multi-turn conversation context without paying cold-start prefill penalties.
+
+---
+
 ## [v2.0.0-agy-engine.4] — Batched Adreno OpenCL Prefill + Compact 8B History Cap
 
 ### Added

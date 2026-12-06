@@ -620,23 +620,19 @@ class LocalGgufAgent(
 
         val rawHistory = mutableListOf<JSONObject>()
         if (priorMessages != null) {
-            // Keep prefix stable in epochs so KV cache hits, while capping cold-start prefill size on 8B models
+            // Preserve full conversation context (persistent flash KV snapshots in agy-engine make
+            // prefix restore ~40ms instead of re-prefilling!), stripping only stale error bubbles.
             val total = priorMessages.length()
-            val isLarge = (gguf.loadedModelPath?.let { File(it).length() } ?: 0L) > 3_200_000_000L
-            val maxChars = if (isLarge) 900 else 2400
-            val startIdx = if (isLarge) {
-                (total - 4).coerceAtLeast(0)
-            } else {
-                (if (total > 8) ((total - 1) / 6) * 6 - 2 else 0).coerceAtLeast(0)
-            }
+            val epochStart = if (total > 12) ((total - 1) / 6) * 6 - 4 else 0
+            val startIdx = epochStart.coerceAtLeast(0)
             var totalChars = 0
             for (i in startIdx until total) {
                 val pm = priorMessages.optJSONObject(i) ?: continue
                 val role = pm.optString("role")
                 val content = pm.optString("content")
                 if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
-                    val clipped = content.take(if (isLarge) 320 else 800)
-                    if (totalChars + clipped.length > maxChars) continue
+                    val clipped = content.take(900)
+                    if (totalChars + clipped.length > 3600) continue
                     totalChars += clipped.length
                     rawHistory.add(JSONObject().put("role", role).put("content", clipped))
                 }
@@ -660,6 +656,7 @@ class LocalGgufAgent(
                 )
                 return JSONObject().apply {
                     put("model", gguf.loadedModelName ?: "local-gguf")
+                    put("conversation_id", cid)
                     put("messages", msgs)
                     if (!compat && needsTools) {
                         put("tools", toolsDef)

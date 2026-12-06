@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <random>
 
@@ -103,6 +104,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     v_cache_.assign(static_cast<size_t>(cfg_.n_layers),
                     std::vector<BlockQ8_0_F32>(static_cast<size_t>(cfg_.max_ctx) * kv_blocks_per_pos_));
     cached_tokens_.clear();
+
+    // Compute lightweight model signature so KV snapshots are only loaded for matching model+dims
+    model_sig_ = static_cast<uint64_t>(gguf_.file_size()) ^
+                 (static_cast<uint64_t>(cfg_.n_layers) << 40) ^
+                 (static_cast<uint64_t>(cfg_.n_embd) << 24) ^
+                 (static_cast<uint64_t>(cfg_.vocab_size) << 4) ^
+                 static_cast<uint64_t>(kv_dim_);
 
     // Allocate reusable scratch buffers once
     const int q_dim = cfg_.n_heads * cfg_.head_dim;
@@ -560,6 +568,72 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         last_tok_per_sec_ = static_cast<double>(generated) / secs;
     }
     return generated;
+}
+
+bool TransformerModel::save_kv_snapshot(const std::string& path) const {
+    if (cached_tokens_.empty()) return false;
+    std::string tmp = path + ".tmp";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    struct Header {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t model_sig;
+        uint32_t n_layers;
+        uint32_t kv_blocks_per_pos;
+        uint32_t n_tokens;
+        uint32_t reserved;
+    } hdr{0x564B4741u, 1u, model_sig_, static_cast<uint32_t>(cfg_.n_layers),
+          static_cast<uint32_t>(kv_blocks_per_pos_), static_cast<uint32_t>(cached_tokens_.size()), 0u};
+
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(cached_tokens_.data()),
+              static_cast<std::streamsize>(cached_tokens_.size() * sizeof(int32_t)));
+    const std::streamsize layer_bytes =
+        static_cast<std::streamsize>(cached_tokens_.size() * static_cast<size_t>(kv_blocks_per_pos_) * sizeof(BlockQ8_0_F32));
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        ofs.write(reinterpret_cast<const char*>(k_cache_[l].data()), layer_bytes);
+        ofs.write(reinterpret_cast<const char*>(v_cache_[l].data()), layer_bytes);
+    }
+    ofs.close();
+    if (!ofs.good()) return false;
+    std::rename(tmp.c_str(), path.c_str());
+    return true;
+}
+
+bool TransformerModel::load_kv_snapshot(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    struct Header {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t model_sig;
+        uint32_t n_layers;
+        uint32_t kv_blocks_per_pos;
+        uint32_t n_tokens;
+        uint32_t reserved;
+    } hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs.good() || hdr.magic != 0x564B4741u || hdr.version != 1u ||
+        hdr.model_sig != model_sig_ ||
+        hdr.n_layers != static_cast<uint32_t>(cfg_.n_layers) ||
+        hdr.kv_blocks_per_pos != static_cast<uint32_t>(kv_blocks_per_pos_) ||
+        hdr.n_tokens == 0 || hdr.n_tokens > static_cast<uint32_t>(cfg_.max_ctx)) {
+        return false;
+    }
+    std::vector<int32_t> toks(hdr.n_tokens);
+    ifs.read(reinterpret_cast<char*>(toks.data()),
+             static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
+    const std::streamsize layer_bytes =
+        static_cast<std::streamsize>(static_cast<size_t>(hdr.n_tokens) * static_cast<size_t>(kv_blocks_per_pos_) * sizeof(BlockQ8_0_F32));
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        ifs.read(reinterpret_cast<char*>(k_cache_[l].data()), layer_bytes);
+        ifs.read(reinterpret_cast<char*>(v_cache_[l].data()), layer_bytes);
+    }
+    if (!ifs.good()) return false;
+    cached_tokens_ = std::move(toks);
+    std::cerr << "[agy-engine] Restored flash KV snapshot (" << cached_tokens_.size() << " tokens) from " << path << "\n";
+    return true;
 }
 
 } // namespace agy

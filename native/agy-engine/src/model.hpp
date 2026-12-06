@@ -72,11 +72,16 @@ public:
     double last_tok_per_sec() const { return last_tok_per_sec_; }
     int gpu_layers_loaded() const { return gpu_layers_loaded_; }
     std::string gpu_device_name() const { return cl_.is_ready() ? cl_.device_name() : ""; }
+    size_t cached_token_count() const { return cached_tokens_.size(); }
+
+    bool save_kv_snapshot(const std::string& path) const;
+    bool load_kv_snapshot(const std::string& path);
 
 private:
     GgufFile gguf_;
     Tokenizer tokenizer_;
     ModelConfig cfg_;
+    uint64_t model_sig_ = 0;
     std::unique_ptr<ThreadPool> pool_;
     OpenClBackend cl_;
     int gpu_layers_loaded_ = 0;
