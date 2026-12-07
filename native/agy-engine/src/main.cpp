@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.33 (Forced <tool_call> Assistant Prefill + Adreno/NEON Co-Exec + Multi-Turn Tool History) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.34 (Intent-Aware Tool Prefill + KV-Stable System Tools + Adreno/NEON Co-Exec) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {

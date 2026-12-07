@@ -4,6 +4,17 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.34] — Intent-Aware Tool Prefill + KV-Stable Balanced `<tools>` System Block (Fixes Repeated `list_dir` Loop)
+
+### Fixed & Improved
+- **Eliminated Repeated `list_dir` Tool Loop & Copy-Paste Replies (`LocalGgufAgent.kt`):**
+  - Root cause in `.33`: injecting a single `<tool_call>{"name":"list_dir",...}</tool_call>` example inside every turn's user message plus reconstructing raw prior `<tool_call>` blocks in `rawHistory` biased low-temperature `<tool_call>{"name":"` completion toward `list_dir` even when asked to create/read/edit files or run commands, while invalidating prefix KV caching across turns.
+  - Moved the balanced 8-tool `<tools>` schema (covering `write_file`, `edit_file`, `read_file`, `list_dir`, `search_files`, `run_command`, `write_skill`, and `propose_learning` with zero single-tool `<tool_call>` example bias) into the constant `<system>` block so Turn 2+ achieves high KV cache prefix reuse and avoids 300+ token re-prefills.
+  - Added `inferToolPrefill()` so unambiguous requests prefill the exact matching tool & first argument key (`write_file` for creating/saving files, `read_file` for reading files, `edit_file` for editing, `search_files` for searching, `list_dir` for listing directories, `run_command` for shell/system commands, falling back to neutral `<tool_call>{"name":"` for open-ended multi-tool tasks).
+  - Included the resolved directory path in `list_dir` tool output (`Directory: <path>`) and tightened the post-tool prompt to report the latest tool result directly without repeating earlier turns.
+
+---
+
 ## [v2.0.0-agy-engine.33] — Forced `<tool_call>` Assistant Prefill + Universal Tool Parser + Multi-Turn Tool History
 
 ### Fixed & Improved

@@ -131,13 +131,60 @@ class LocalGgufAgent(
         return false
     }
 
-    private fun buildSystemPrompt(): String {
+    private fun buildSystemPrompt(includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt()
         val rules = loadRulesSummary()
         return buildString {
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
+            if (includeCompatTools) {
+                val skillsInline = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                append("\n\n<tools>\n")
+                append("Workspace: ").append(agy.workspaceDir.absolutePath).append(" (Python 3.14). Skills: ").append(skillsInline).append(".\n")
+                append("To invoke a tool, output ONLY: <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>\n")
+                append("Pick the exact tool matching the user's latest request:\n")
+                append("- Create/write/make/save a file -> write_file: {\"path\":\"test.txt\",\"content\":\"...\"}\n")
+                append("- Edit an existing file -> edit_file: {\"path\":\"...\",\"target\":\"...\",\"replacement\":\"...\"}\n")
+                append("- Read/view/open a file -> read_file: {\"path\":\"...\"}\n")
+                append("- List files in a folder -> list_dir: {\"path\":\"\"}\n")
+                append("- Search text across files -> search_files: {\"query\":\"...\"}\n")
+                append("- Run a shell/Python command -> run_command: {\"command\":\"...\"}\n")
+                append("- Create/update a skill -> write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
+                append("- Propose a learning rule/skill -> propose_learning: {\"title\":\"...\",\"kind\":\"rule\",\"rationale\":\"...\",\"content\":\"...\"}\n")
+                append("For normal chat or questions about your tools, answer in plain sentences without <tool_call>.\n")
+                append("</tools>")
+            }
         }
+    }
+
+    private fun inferToolPrefill(cleanUserText: String): String {
+        val t = cleanUserText.trim()
+        if (Regex("\\bwrite_skill\\b|\\b(create|write|make|add|save)\\b[^?!\\n]{0,30}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"write_skill\",\"arguments\":{\"name\":\""
+        }
+        if (Regex("\\bpropose_learning\\b|\\bpropose\\b[^?!\\n]{0,30}\\b(rule|skill|learning)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"propose_learning\",\"arguments\":{\"title\":\""
+        }
+        if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b[^?!\\n]{0,40}\\b(file|script|code|note|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
+        }
+        if (Regex("\\bwrite_file\\b|\\b(write|create|make|save|generate)\\b[^?!\\n]{0,40}\\b(text\\s+file|test\\s+file|file|note|script|document|doc|markdown|json|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\""
+        }
+        if (Regex("\\b(read_file|view_file)\\b|\\b(read|view|open|cat|show|print|display|contents?\\s+of)\\b[^?!\\n]{0,40}\\b(file|readme|log|script|code|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\""
+        }
+        if (Regex("\\bsearch_files\\b|\\b(search|grep|find)\\b[^?!\\n]{0,40}\\b(for|in|across|files?|workspace|code|text|pattern)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"search_files\",\"arguments\":{\"query\":\""
+        }
+        if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            !Regex("\\b(run|execute|pwd|uname|whoami|python3?|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\""
+        }
+        if (Regex("\\brun_command\\b|\\b(run|execute|exec|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|python3?|battery|ram|memory|storage|disk|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
+        }
+        return "<tool_call>{\"name\":\""
     }
 
     private fun stripPromptLeakArtifacts(raw: String): String {
@@ -210,7 +257,7 @@ class LocalGgufAgent(
             var content = m.optString("content", "")
             if (origRole == "tool") {
                 val tName = m.optString("name", "tool")
-                content = "[Tool result for $tName]\n$content\n\n(Use this tool output to continue: emit another <tool_call> only if another step is needed, otherwise answer the user's request directly using these results.)"
+                content = "[Tool result for $tName]\n$content\n\n(Report this exact result directly to answer the user's latest message. Do not repeat earlier turns. Emit another <tool_call> only if another tool step is still needed.)"
             }
             if (content.isBlank() && !m.has("tool_calls")) continue
 
@@ -565,7 +612,7 @@ class LocalGgufAgent(
                         val kind = if (it.isDirectory) "[DIR]" else "${it.length()} B"
                         "${it.name} ($kind)"
                     } ?: "(empty)"
-                    true to entries
+                    true to "Directory: ${dir.path}\n$entries"
                 }
                 "search_files" -> {
                     val q = args.optString("query").trim()
@@ -1128,33 +1175,6 @@ class LocalGgufAgent(
                 val pm = priorMessages.optJSONObject(i) ?: continue
                 val role = pm.optString("role")
                 val content = pm.optString("content")
-                if (role == "assistant") {
-                    val priorTools = pm.optJSONArray("tools")
-                    if (priorTools != null && priorTools.length() > 0) {
-                        val tcLines = StringBuilder()
-                        val toolResults = mutableListOf<Pair<String, String>>()
-                        for (ti in 0 until priorTools.length()) {
-                            val tObj = priorTools.optJSONObject(ti) ?: continue
-                            val tName = tObj.optString("name").trim()
-                            if (tName.isBlank()) continue
-                            val tArgs = tObj.optJSONObject("args") ?: JSONObject()
-                            if (tcLines.isNotEmpty()) tcLines.append("\n")
-                            tcLines.append("<tool_call>")
-                                .append(JSONObject().put("name", tName).put("arguments", tArgs))
-                                .append("</tool_call>")
-                            val tOut = tObj.optString("output", "(done)").take(400)
-                            toolResults.add(tName to tOut)
-                        }
-                        if (tcLines.isNotEmpty() && totalChars + tcLines.length <= 3600) {
-                            totalChars += tcLines.length
-                            rawHistory.add(JSONObject().put("role", "assistant").put("content", tcLines.toString()))
-                            for ((tn, to) in toolResults) {
-                                totalChars += to.length
-                                rawHistory.add(JSONObject().put("role", "tool").put("name", tn).put("content", to))
-                            }
-                        }
-                    }
-                }
                 if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
                     val cleaned = if (role == "assistant") {
                         stripPromptLeakArtifacts(content)
@@ -1200,25 +1220,13 @@ class LocalGgufAgent(
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
                 "${prompt.take(2200)}\n\n(Your 8 workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command, write_skill, and propose_learning. Your installed skills are: $skillsDesc. Answer naturally in full sentences without outputting <tool_call>, system prompt tags, or \"Here's my response:\".)"
             }
-            useCompat && needsTools -> {
-                val skillsInline = loadSkillNames().joinToString(", ").ifBlank { "none" }
-                val leadRule = if (isImperativeToolRequest) {
-                    "Start your response IMMEDIATELY with <tool_call> (first character `<`, ZERO lead-in text like Okay/Sure/Here):"
-                } else {
-                    "When asked to inspect files or run commands, output ONLY a <tool_call> block with ZERO lead-in text:"
-                }
-                "<tools>\nWorkspace: ${agy.workspaceDir.absolutePath} (Python 3.14). Skills: $skillsInline.\n" +
-                    "$leadRule\n" +
-                    "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\n" +
-                    "Tools: list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query), run_command(command), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)\n" +
-                    "</tools>\n\n${prompt.take(2000)}"
-            }
             else ->
                 prompt.take(2400)
         }
         rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
-        val sysPrompt = buildSystemPrompt()
+        val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat)
+        val step0ToolPrefill = inferToolPrefill(cleanUserText)
         val toolsDef = toolDefinitions()
         var finalReply = ""
         val seenToolCalls = HashSet<String>()
@@ -1237,7 +1245,7 @@ class LocalGgufAgent(
 
             fun buildReq(compat: Boolean): JSONObject {
                 val msgs = buildNormalizedMessages(
-                    sysPrompt,
+                    if (compat == useCompat) sysPrompt else buildSystemPrompt(includeCompatTools = compat),
                     rawHistory,
                     compat
                 )
@@ -1263,7 +1271,7 @@ class LocalGgufAgent(
                         put("stop", JSONArray().put("</tool_call>"))
                     }
                     if (useAssistantPrefill) {
-                        put("assistant_prefill", "<tool_call>{\"name\":\"")
+                        put("assistant_prefill", step0ToolPrefill)
                     }
                     put("cache_prompt", true)
                     put("stream", true)
