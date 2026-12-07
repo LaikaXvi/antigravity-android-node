@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace agy {
@@ -27,6 +28,10 @@ bool load_norm_vec(const GgufFile& gguf, const std::string& name, int expected, 
 } // namespace
 
 TransformerModel::~TransformerModel() {
+    stop_warmup_.store(true, std::memory_order_release);
+    if (warmup_thread_.joinable()) {
+        warmup_thread_.join();
+    }
     if (meminfo_fd_ >= 0) {
         ::close(meminfo_fd_);
         meminfo_fd_ = -1;
@@ -376,6 +381,30 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         std::cerr << "[agy-engine] Normal readahead mmap active; MemAvailable=" << init_avail
                   << " MB (RAM floor=750 MB)\n";
     }
+    stop_warmup_.store(false, std::memory_order_release);
+    if (warmup_thread_.joinable()) {
+        stop_warmup_.store(true, std::memory_order_release);
+        warmup_thread_.join();
+        stop_warmup_.store(false, std::memory_order_release);
+    }
+    if (gpu_layers_loaded_ == 0 && init_avail > 1400 && gguf_.file_size() > 0) {
+        warmup_thread_ = std::thread([this]() {
+            ::setpriority(PRIO_PROCESS, 0, 19);
+            constexpr size_t kChunkBytes = 16ULL * 1024ULL * 1024ULL;
+            const size_t total = gguf_.file_size();
+            for (size_t off = 0; off < total; off += kChunkBytes) {
+                if (stop_warmup_.load(std::memory_order_acquire)) break;
+                while (in_flight_gen_.load(std::memory_order_relaxed)) {
+                    if (stop_warmup_.load(std::memory_order_acquire)) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                }
+                const size_t cur_avail = avail_ram_mb();
+                if (cur_avail > 0 && cur_avail < 1100) break;
+                gguf_.warmup_range(off, kChunkBytes);
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+            }
+        });
+    }
     return true;
 }
 
@@ -409,14 +438,19 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float* inv_freq = (cfg_.is_gemma3 && !is_global) ? rope_inv_local_.data() : rope_inv_global_.data();
 
-        // 1. Pre-attention RMSNorm + fused GPU QKV dispatch (single x upload + single sync!) or CPU fallback
+        // 1. Pre-attention RMSNorm + fused QKV dispatch (GPU or single CPU work-stealing wave!)
         rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         if (!cl_.matvec_qkv(lw.wq, lw.wk, lw.wv, xb_.data(),
                             q_.data(), q_dim, k_.data(), v_.data(), kv_dim_, cfg_.n_embd)) {
             quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
-            linear(*lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
-            linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
-            linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
+            if (!cl_.has_tensor(lw.wq) && !cl_.has_tensor(lw.wk) && !cl_.has_tensor(lw.wv)) {
+                matvec_qkv(*pool_, *lw.wq, *lw.wk, *lw.wv, xb_.data(), q8_buf_.data(),
+                           q_.data(), q_dim, k_.data(), v_.data(), kv_dim_, cfg_.n_embd);
+            } else {
+                linear(*lw.wq, xb_.data(), q8_buf_.data(), q_.data(), q_dim, cfg_.n_embd);
+                linear(*lw.wk, xb_.data(), q8_buf_.data(), k_.data(), kv_dim_, cfg_.n_embd);
+                linear(*lw.wv, xb_.data(), q8_buf_.data(), v_.data(), kv_dim_, cfg_.n_embd);
+            }
         }
 
         // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + shared precomputed RoPE
@@ -480,8 +514,13 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         if (!cl_.matvec_dual(lw.w_gate, lw.w_up, xb_.data(), h1_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd)) {
             quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
-            linear(*lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
-            linear(*lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
+            if (!cl_.has_tensor(lw.w_gate) && !cl_.has_tensor(lw.w_up)) {
+                matvec_dual(*pool_, *lw.w_gate, *lw.w_up, xb_.data(), q8_buf_.data(),
+                            h1_.data(), h2_.data(), cfg_.n_ff, cfg_.n_ff, cfg_.n_embd);
+            } else {
+                linear(*lw.w_gate, xb_.data(), q8_buf_.data(), h1_.data(), cfg_.n_ff, cfg_.n_embd);
+                linear(*lw.w_up,   xb_.data(), q8_buf_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd);
+            }
         }
 
         if (cfg_.use_geglu) {
@@ -798,6 +837,12 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                const std::function<bool()>& should_abort) {
     std::vector<int32_t> prompt = tokenizer_.format_chat(messages, cfg_.arch);
     if (prompt.empty()) return 0;
+
+    struct GenBusyGuard {
+        std::atomic<bool>& flag;
+        explicit GenBusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_relaxed); }
+        ~GenBusyGuard() { flag.store(false, std::memory_order_relaxed); }
+    } busy_guard(in_flight_gen_);
     const int max_prompt = std::max(1, cfg_.max_ctx - 64);
     if (static_cast<int>(prompt.size()) > max_prompt) {
         prompt.erase(prompt.begin(), prompt.end() - max_prompt);
@@ -837,22 +882,39 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
     int pos = static_cast<int>(prompt.size());
     int generated = 0;
+    std::string gen_tail;
+    gen_tail.reserve(256);
     auto t0 = std::chrono::steady_clock::now();
 
     for (int step = 0; step < sampler.max_tokens && pos < cfg_.max_ctx; ++step) {
         if (should_abort && should_abort()) break;
         int32_t next_id = sample_logits(sampler);
+        std::string piece = tokenizer_.decode_token(next_id);
         if (step < 3) {
             std::cerr << "[agy-engine] tok[" << step << "] id=" << next_id
                       << " eos=" << (tokenizer_.is_eos(next_id) ? 1 : 0)
-                      << " text=\"" << tokenizer_.decode_token(next_id) << "\"\n";
+                      << " text=\"" << piece << "\"\n";
         }
-        if (tokenizer_.is_eos(next_id)) break;
+        if (tokenizer_.is_eos(next_id) ||
+            piece == "<end_of_turn>" || piece == "<|im_end|>" || piece == "<|eot_id|>") {
+            break;
+        }
 
-        std::string piece = tokenizer_.decode_token(next_id);
         ++generated;
         if (!piece.empty()) {
             if (!on_token(piece)) break;
+            gen_tail += piece;
+            if (gen_tail.size() > 256) {
+                gen_tail.erase(0, gen_tail.size() - 256);
+            }
+            bool hit_stop = false;
+            for (const auto& s : sampler.stop) {
+                if (!s.empty() && gen_tail.find(s) != std::string::npos) {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if (hit_stop) break;
         }
         forward_token(next_id, pos, true);
         cached_tokens_.push_back(next_id);

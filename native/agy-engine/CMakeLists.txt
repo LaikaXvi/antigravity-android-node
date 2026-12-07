@@ -19,6 +19,7 @@ target_include_directories(agy-engine PRIVATE src)
 if(ANDROID OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     target_compile_options(agy-engine PRIVATE
         -O3
+        -flto=thin
         -march=armv8.2-a+fp16+dotprod
         -ffast-math
         -fno-finite-math-only
@@ -27,6 +28,7 @@ if(ANDROID OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
         -Wextra
         -Wno-unused-parameter
     )
+    target_link_options(agy-engine PRIVATE -flto=thin)
     target_compile_definitions(agy-engine PRIVATE AGY_ARM64_NEON=1)
 else()
     target_compile_options(agy-engine PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)

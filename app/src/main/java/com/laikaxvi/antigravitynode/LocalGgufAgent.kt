@@ -133,8 +133,16 @@ class LocalGgufAgent(
             append(basePrompt).append("\n")
             append("Workspace directory: ${agy.workspaceDir.absolutePath} (includes Python 3.14).\n")
             if (includeTextToolSpec) {
-                append("Your 8 workspace tools: read_file(path), write_file(path,content), edit_file(path,target,replacement), list_dir(path), search_files(query), run_command(command), write_skill(name,description,instructions), propose_learning(title,kind,rationale,content).\n")
-                append("For greetings, conversation, or questions about yourself and your tools, reply naturally in helpful full sentences without calling any tool. Only output <tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call> when asked to read/edit files, inspect folders, or run a command.\n")
+                append("Workspace tools (ONLY call a tool when asked to inspect files/folders or execute commands — NEVER call tools for greetings, chat, or explaining what tools you have):\n")
+                append("- list_dir: {\"path\":\"\"} (blank for root, or relative subpath)\n")
+                append("- read_file: {\"path\":\"<file>\"}\n")
+                append("- write_file: {\"path\":\"<file>\",\"content\":\"<text>\"}\n")
+                append("- edit_file: {\"path\":\"<file>\",\"target\":\"<exact>\",\"replacement\":\"<new>\"}\n")
+                append("- search_files: {\"query\":\"<text>\"}\n")
+                append("- run_command: {\"command\":\"<shell or python3 command>\"}\n")
+                append("- write_skill: {\"name\":\"<slug>\",\"description\":\"<desc>\",\"instructions\":\"<md>\"}\n")
+                append("- propose_learning: {\"title\":\"<title>\",\"kind\":\"rule|skill\",\"rationale\":\"<why>\",\"content\":\"<md>\"}\n")
+                append("To invoke a tool, output strictly: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
             }
             if (skillNames.isNotEmpty()) {
                 append("Skills (.agents/skills/<name>/SKILL.md): ").append(skillNames.take(10).joinToString(", ")).append("\n")
@@ -177,7 +185,7 @@ class LocalGgufAgent(
             var content = m.optString("content", "")
             if (origRole == "tool") {
                 val tName = m.optString("name", "tool")
-                content = "[Tool result for $tName]\n$content"
+                content = "[Tool result for $tName]\n$content\n\n(Use this tool output to continue: emit another <tool_call> only if another step is needed, otherwise answer the user's request directly using these results.)"
             }
             if (content.isBlank() && !m.has("tool_calls")) continue
 
@@ -243,10 +251,47 @@ class LocalGgufAgent(
         }
 
         val contentBuf = StringBuilder()
+        val streamPending = StringBuilder()
+        val toolCallTag = "<tool_call>"
         val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
         var streamedAny = false
         var suppressLiveStream = false
         var lastHb = System.currentTimeMillis()
+
+        fun flushPending(force: Boolean) {
+            if (suppressLiveStream || streamPending.isEmpty()) return
+            val cur = streamPending.toString()
+            val tagIdx = cur.indexOf(toolCallTag)
+            if (tagIdx >= 0) {
+                if (tagIdx > 0) {
+                    streamedAny = true
+                    onTokenDelta(cur.substring(0, tagIdx))
+                }
+                streamPending.clear()
+                suppressLiveStream = true
+                return
+            }
+            if (force) {
+                streamedAny = true
+                onTokenDelta(cur)
+                streamPending.clear()
+                return
+            }
+            var hold = 0
+            val maxCheck = minOf(cur.length, toolCallTag.length - 1)
+            for (len in maxCheck downTo 1) {
+                if (toolCallTag.startsWith(cur.substring(cur.length - len))) {
+                    hold = len
+                    break
+                }
+            }
+            val emitLen = cur.length - hold
+            if (emitLen > 0) {
+                streamedAny = true
+                onTokenDelta(cur.substring(0, emitLen))
+                streamPending.delete(0, emitLen)
+            }
+        }
 
         try {
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
@@ -266,14 +311,11 @@ class LocalGgufAgent(
                     val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
                     if (textDelta.isNotEmpty()) {
                         contentBuf.append(textDelta)
-                        if (contentBuf.contains("<tool_call>")) {
-                            suppressLiveStream = true
-                            if (abortOnToolCall) break
-                        }
                         if (!suppressLiveStream) {
-                            streamedAny = true
-                            onTokenDelta(textDelta)
+                            streamPending.append(textDelta)
+                            flushPending(force = false)
                         }
+                        if (suppressLiveStream && abortOnToolCall) break
                     }
 
                     val tcArr = delta.optJSONArray("tool_calls")
@@ -300,6 +342,9 @@ class LocalGgufAgent(
                         }
                     }
                 }
+            }
+            if (!isCancelled()) {
+                flushPending(force = true)
             }
         } finally {
             conn.disconnect()
@@ -544,33 +589,195 @@ class LocalGgufAgent(
         return 200 to JSONObject().put("ok", true).put("proposal", prop).put("promotedPath", promotedPath)
     }
 
-    private fun parseFallbackToolCalls(text: String): List<Pair<String, JSONObject>> {
+    private fun extractBalancedJsonObjects(segment: String): List<String> {
+        val res = mutableListOf<String>()
+        var i = 0
+        while (i < segment.length) {
+            if (segment[i] == '{') {
+                var depth = 0
+                var inStr = false
+                var esc = false
+                val start = i
+                var j = i
+                while (j < segment.length) {
+                    val c = segment[j]
+                    if (inStr) {
+                        if (esc) esc = false
+                        else if (c == '\\') esc = true
+                        else if (c == '"') inStr = false
+                    } else {
+                        if (c == '"') inStr = true
+                        else if (c == '{') depth++
+                        else if (c == '}') {
+                            depth--
+                            if (depth == 0) {
+                                res.add(segment.substring(start, j + 1))
+                                i = j
+                                break
+                            }
+                        }
+                    }
+                    j++
+                }
+            }
+            i++
+        }
+        return res
+    }
+
+    private fun canonicalToolName(rawName: String): String? {
+        return when (rawName.trim().lowercase()) {
+            "read_file", "view_file", "cat" -> "read_file"
+            "write_file", "create_file", "save_file" -> "write_file"
+            "edit_file", "replace_in_file" -> "edit_file"
+            "list_dir", "list_directory", "list_files", "ls" -> "list_dir"
+            "search_files", "grep", "find_files" -> "search_files"
+            "run_command", "exec", "shell", "sh", "bash" -> "run_command"
+            "write_skill" -> "write_skill"
+            "propose_learning" -> "propose_learning"
+            else -> null
+        }
+    }
+
+    private fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject {
+        val norm = JSONObject()
+        val keys = rawArgs.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            norm.put(k, rawArgs.get(k))
+        }
+        fun firstStr(vararg candidates: String): String {
+            for (c in candidates) {
+                val v = rawArgs.optString(c, "").trim()
+                if (v.isNotEmpty() && v != "null") return v
+            }
+            return ""
+        }
+        when (name) {
+            "list_dir" -> {
+                var p = firstStr("path", "dir", "directory", "folder", "filepath", "file")
+                if (p == "." || p == "./" || p.equals("workspace", ignoreCase = true) || p.equals("root", ignoreCase = true)) {
+                    p = ""
+                }
+                norm.put("path", p)
+            }
+            "read_file", "write_file", "edit_file" -> {
+                val p = firstStr("path", "file", "filepath", "file_path", "filename", "name")
+                if (p.isNotEmpty()) norm.put("path", p)
+                if (name == "write_file") {
+                    val c = firstStr("content", "text", "body", "code", "data")
+                    if (c.isNotEmpty() || !norm.has("content")) norm.put("content", c)
+                } else if (name == "edit_file") {
+                    val t = firstStr("target", "old", "old_text", "search", "find")
+                    val r = firstStr("replacement", "new", "new_text", "replace")
+                    if (t.isNotEmpty()) norm.put("target", t)
+                    if (r.isNotEmpty() || !norm.has("replacement")) norm.put("replacement", r)
+                }
+            }
+            "search_files" -> {
+                val q = firstStr("query", "pattern", "term", "search", "text")
+                if (q.isNotEmpty()) norm.put("query", q)
+            }
+            "run_command" -> {
+                val c = firstStr("command", "cmd", "shell", "script", "code")
+                if (c.isNotEmpty()) norm.put("command", c)
+            }
+        }
+        return norm
+    }
+
+    private fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean {
+        val badPathLiterals = setOf(
+            "path", "<path>", "<file>", "<filepath>", "<file_path>", "<existing_file>",
+            "filepath", "file_path", "tool_name"
+        )
+        val badCmdLiterals = setOf(
+            "command", "<command>", "<cmd>", "<sh_or_python3_cmd>", "<shell or python3 command>"
+        )
+        return when (name) {
+            "read_file", "write_file", "edit_file" -> {
+                val p = normArgs.optString("path", "").trim().lowercase()
+                p.isBlank() || p in badPathLiterals
+            }
+            "run_command" -> {
+                val c = normArgs.optString("command", "").trim().lowercase()
+                c.isBlank() || c in badCmdLiterals
+            }
+            "search_files" -> {
+                val q = normArgs.optString("query", "").trim().lowercase()
+                q.isBlank() || q == "query" || q == "<query>" || q == "<text>" || q == "<pattern>"
+            }
+            else -> false
+        }
+    }
+
+    private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
         val out = mutableListOf<Pair<String, JSONObject>>()
         fun tryAddJson(raw: String) {
             try {
                 val obj = JSONObject(raw.trim())
-                val name = obj.optString("name").trim()
-                val args = obj.optJSONObject("arguments") ?: obj.optJSONObject("args") ?: JSONObject()
-                if (name in KNOWN_TOOLS) out.add(name to args)
+                val rawName = obj.optString("name", "")
+                    .ifBlank { obj.optString("tool", "") }
+                    .ifBlank { obj.optString("function", "") }
+                    .trim()
+                val canonical = canonicalToolName(rawName) ?: return
+
+                val rawArgs = when (val argVal = obj.opt("arguments") ?: obj.opt("args")) {
+                    is JSONObject -> argVal
+                    is String -> {
+                        val s = argVal.trim()
+                        if (s.startsWith("{")) {
+                            try { JSONObject(s) } catch (_: Exception) { JSONObject() }
+                        } else if (s.isNotEmpty()) {
+                            when (canonical) {
+                                "run_command" -> JSONObject().put("command", s)
+                                "search_files" -> JSONObject().put("query", s)
+                                else -> JSONObject().put("path", s)
+                            }
+                        } else JSONObject()
+                    }
+                    else -> {
+                        val flat = JSONObject()
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (k !in setOf("name", "tool", "function", "id", "type")) {
+                                flat.put(k, obj.get(k))
+                            }
+                        }
+                        flat
+                    }
+                }
+                val normArgs = normalizeToolArgs(canonical, rawArgs)
+                if (!isPlaceholderToolCall(canonical, normArgs)) {
+                    out.add(canonical to normArgs)
+                }
             } catch (_: Exception) {}
         }
 
-        // 1. Standard <tool_call>{...}</tool_call>
-        val xmlRegex = Regex("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>")
-        for (m in xmlRegex.findAll(text)) {
-            tryAddJson(m.groupValues[1])
+        // 1. Standard or unclosed <tool_call>{...}(</tool_call>)?
+        val xmlSegmentRegex = Regex("<tool_call>([\\s\\S]*?)(?:</tool_call>|$)")
+        for (m in xmlSegmentRegex.findAll(text)) {
+            for (jsonStr in extractBalancedJsonObjects(m.groupValues[1])) {
+                tryAddJson(jsonStr)
+            }
         }
         if (out.isNotEmpty()) return out
 
-        // 2. Unclosed <tool_call>{...} (e.g. small model forgot closing tag)
-        val openXmlRegex = Regex("<tool_call>\\s*(\\{[\\s\\S]*\\})")
-        openXmlRegex.find(text)?.let { tryAddJson(it.groupValues[1]) }
+        // 2. Fenced ```tool_call or ```json blocks
+        val fencedRegex = Regex("```(?:tool_call|json)?\\s*([\\s\\S]*?)```")
+        for (m in fencedRegex.findAll(text)) {
+            for (jsonStr in extractBalancedJsonObjects(m.groupValues[1])) {
+                tryAddJson(jsonStr)
+            }
+        }
         if (out.isNotEmpty()) return out
 
-        // 3. Fenced ```tool_call or ```json blocks containing {"name": "<known_tool>", "arguments": {...}}
-        val fencedRegex = Regex("```(?:tool_call|json)?\\s*(\\{[\\s\\S]*?\\})\\s*```")
-        for (m in fencedRegex.findAll(text)) {
-            tryAddJson(m.groupValues[1])
+        // 3. Standalone JSON tool objects when tools were explicitly requested
+        if (allowBareJson) {
+            for (jsonStr in extractBalancedJsonObjects(text)) {
+                tryAddJson(jsonStr)
+            }
         }
         return out
     }
@@ -651,10 +858,10 @@ class LocalGgufAgent(
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
         val isPureCapabilitiesQuestion = Regex(
-            "^\\s*(what|which|list|tell me|describe|show)\\b[^.;\\n]{0,40}\\b(tools?|capabilities|functions?)\\b[^/\\\\]*$",
+            "\\b(what|which|list|tell me|describe|show)\\b[^?!\\n]{0,40}\\b(current\\s+)?(tools?|capabilities|functions?)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText) &&
-            !Regex("\\b(read|write|edit|run|execute|file|dir|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+            !Regex("\\b(read|write|edit|run|execute|test|use\\s+(a\\s+)?tool|call\\s+(a\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
         val effectiveUserPrompt = if (isPureCapabilitiesQuestion) {
             "${prompt.take(2200)}\n(Reply in friendly complete sentences listing all 8 of your workspace tools and briefly what each one does, without emitting <tool_call>.)"
         } else {
@@ -691,6 +898,9 @@ class LocalGgufAgent(
                     put("top_p", 0.95)
                     put("repeat_penalty", 1.08)
                     put("max_tokens", 768)
+                    if (compat) {
+                        put("stop", JSONArray().put("</tool_call>"))
+                    }
                     put("cache_prompt", true)
                     put("stream", true)
                 }
@@ -725,19 +935,22 @@ class LocalGgufAgent(
             if (nativeCalls.length() > 0) msg.put("tool_calls", nativeCalls)
 
             val callsToRun = mutableListOf<Triple<String, String, JSONObject>>() // callId, name, args
-            if (!forcePlainText) {
+            if (!forcePlainText && !isPureCapabilitiesQuestion) {
                 if (nativeCalls.length() > 0) {
                     for (i in 0 until nativeCalls.length()) {
                         val tc = nativeCalls.optJSONObject(i) ?: continue
                         val fn = tc.optJSONObject("function") ?: continue
                         val callId = tc.optString("id").ifBlank { "call_${step}_$i" }
-                        val fnName = fn.optString("name").trim()
+                        val canonical = canonicalToolName(fn.optString("name").trim()) ?: continue
                         val rawArgs = fn.optString("arguments", "{}")
                         val argsObj = try { JSONObject(rawArgs) } catch (_: Exception) { JSONObject() }
-                        if (fnName.isNotBlank()) callsToRun.add(Triple(callId, fnName, argsObj))
+                        val normArgs = normalizeToolArgs(canonical, argsObj)
+                        if (!isPlaceholderToolCall(canonical, normArgs)) {
+                            callsToRun.add(Triple(callId, canonical, normArgs))
+                        }
                     }
-                } else if (contentText.contains("<tool_call>") || contentText.contains("\"name\"")) {
-                    parseFallbackToolCalls(contentText).forEachIndexed { idx, (n, a) ->
+                } else if (contentText.contains("<tool_call>") || (needsTools && contentText.contains("{"))) {
+                    parseFallbackToolCalls(contentText, allowBareJson = needsTools).forEachIndexed { idx, (n, a) ->
                         callsToRun.add(Triple("xml_${step}_$idx", n, a))
                     }
                 }
@@ -768,10 +981,15 @@ class LocalGgufAgent(
 
             // Append assistant tool-call message
             if (useCompat) {
+                val cleanToolMsg = if (contentText.contains("</tool_call>")) {
+                    contentText.substringBefore("</tool_call>") + "</tool_call>"
+                } else {
+                    contentText.trim()
+                }
                 val summary = freshCalls.joinToString("\n") { (_, n, a) ->
                     "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
                 }
-                rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { summary }))
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", cleanToolMsg.ifBlank { summary }))
             } else {
                 rawHistory.add(msg)
             }

@@ -11,34 +11,66 @@
 
 namespace agy {
 
+namespace {
+
+inline void cpu_relax() {
+#if defined(AGY_USE_NEON)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+} // namespace
+
 ThreadPool::ThreadPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
     if (n_threads_ <= 1) return;
     workers_.reserve(static_cast<size_t>(n_threads_ - 1));
     for (int tid = 1; tid < n_threads_; ++tid) {
         workers_.emplace_back([this]() {
+            constexpr int kSpinIters = 16000;
             uint64_t my_gen = 0;
             for (;;) {
-                const std::function<void(int, int)>* fn = nullptr;
-                int items = 0;
-                int tile = 16;
-                {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_start_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
-                    if (stop_) return;
-                    my_gen = gen_;
-                    fn = cur_fn_;
-                    items = cur_items_;
-                    tile = tile_size_;
+                if (stop_.load(std::memory_order_relaxed)) return;
+                uint64_t g = gen_.load(std::memory_order_acquire);
+                if (g == my_gen) {
+                    for (int spin = 0; spin < kSpinIters; ++spin) {
+                        cpu_relax();
+                        g = gen_.load(std::memory_order_acquire);
+                        if (g != my_gen || stop_.load(std::memory_order_relaxed)) break;
+                    }
+                    if (stop_.load(std::memory_order_relaxed)) return;
+                    if (g == my_gen) {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                        cv_start_.wait(lk, [&]() {
+                            return stop_.load(std::memory_order_relaxed) ||
+                                   gen_.load(std::memory_order_seq_cst) != my_gen;
+                        });
+                        sleeping_.fetch_sub(1, std::memory_order_relaxed);
+                        if (stop_.load(std::memory_order_relaxed)) return;
+                        g = gen_.load(std::memory_order_acquire);
+                    }
                 }
+                if (stop_.load(std::memory_order_relaxed)) return;
+                my_gen = g;
+                const TaskFn fn = cur_fn_;
+                const void* ctx = cur_ctx_;
+                const int items = cur_items_;
+                const int tile = tile_size_;
+
                 while (true) {
                     const int start = next_idx_.fetch_add(tile, std::memory_order_relaxed);
                     if (start >= items) break;
                     const int end = std::min(items, start + tile);
-                    if (fn) (*fn)(start, end);
+                    if (fn) fn(ctx, start, end);
                 }
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    if (--active_ == 0) cv_done_.notify_one();
+
+                if (active_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                    if (main_waiting_.load(std::memory_order_seq_cst)) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        cv_done_.notify_one();
+                    }
                 }
             }
         });
@@ -49,8 +81,8 @@ ThreadPool::~ThreadPool() {
     if (workers_.empty()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
-        ++gen_;
+        stop_.store(true, std::memory_order_seq_cst);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
     }
     cv_start_.notify_all();
     for (auto& w : workers_) {
@@ -58,12 +90,7 @@ ThreadPool::~ThreadPool() {
     }
 }
 
-void ThreadPool::parallel_for(int n_items, const std::function<void(int, int)>& fn) {
-    if (n_items <= 0) return;
-    if (n_threads_ <= 1 || n_items < 4) {
-        fn(0, n_items);
-        return;
-    }
+void ThreadPool::run_parallel(int n_items, const void* ctx, TaskFn fn) {
     int tile = 4;
     if (n_items < 64) {
         tile = std::max(1, n_items / (n_threads_ * 2));
@@ -72,53 +99,37 @@ void ThreadPool::parallel_for(int n_items, const std::function<void(int, int)>& 
         tile = (raw_tile + 3) & ~3;
     }
 
+    cur_fn_ = fn;
+    cur_ctx_ = ctx;
+    cur_items_ = n_items;
+    tile_size_ = tile;
     next_idx_.store(0, std::memory_order_relaxed);
-    {
+    active_.store(n_threads_ - 1, std::memory_order_relaxed);
+    gen_.fetch_add(1, std::memory_order_seq_cst);
+
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        cur_fn_ = &fn;
-        cur_items_ = n_items;
-        tile_size_ = tile;
-        active_ = n_threads_ - 1;
-        ++gen_;
+        cv_start_.notify_all();
     }
-    cv_start_.notify_all();
 
     while (true) {
         const int start = next_idx_.fetch_add(tile, std::memory_order_relaxed);
         if (start >= n_items) break;
         const int end = std::min(n_items, start + tile);
-        fn(start, end);
+        fn(ctx, start, end);
     }
 
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_done_.wait(lk, [&]() { return active_ == 0; });
-}
-
-float fp16_to_fp32(uint16_t h) {
-    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x03FFu;
-            bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    constexpr int kWaitSpin = 16000;
+    for (int spin = 0; spin < kWaitSpin; ++spin) {
+        if (active_.load(std::memory_order_acquire) == 0) return;
+        cpu_relax();
     }
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(float));
-    return f;
+    if (active_.load(std::memory_order_acquire) != 0) {
+        std::unique_lock<std::mutex> lk(mu_);
+        main_waiting_.store(true, std::memory_order_seq_cst);
+        cv_done_.wait(lk, [&]() { return active_.load(std::memory_order_seq_cst) == 0; });
+        main_waiting_.store(false, std::memory_order_relaxed);
+    }
 }
 
 float bf16_to_fp32(uint16_t b) {
@@ -282,7 +293,7 @@ inline float dot_q6_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
     float32x4_t vfsum = vdupq_n_f32(0.0f);
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + i * 210;
-        __builtin_prefetch(blk + 210, 0, 0);
+        __builtin_prefetch(blk + 420, 0, 0);
         const uint8_t* ql = blk;
         const uint8_t* qh = blk + 128;
         const int8_t* sc  = reinterpret_cast<const int8_t*>(blk + 192);
@@ -371,7 +382,7 @@ inline float dot_q4_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
     float msum = 0.0f;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + i * 144;
-        __builtin_prefetch(blk + 144, 0, 0);
+        __builtin_prefetch(blk + 432, 0, 0);
         uint16_t dh = 0, dmh = 0;
         std::memcpy(&dh, blk, 2);
         std::memcpy(&dmh, blk + 2, 2);
@@ -414,6 +425,7 @@ inline float dot_q4_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
         }
     }
     sumf = vaddvq_f32(vfsum) - msum;
+#else
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + i * 144;
         uint16_t dh = 0, dmh = 0;
@@ -511,10 +523,10 @@ inline void dot4_q4_0_q8_0(const uint8_t* w0,
 
     for (int i = 0; i < nb; ++i) {
         const size_t off = static_cast<size_t>(i) * 18;
-        __builtin_prefetch(w0 + off + 36, 0, 0);
-        __builtin_prefetch(w1 + off + 36, 0, 0);
-        __builtin_prefetch(w2 + off + 36, 0, 0);
-        __builtin_prefetch(w3 + off + 36, 0, 0);
+        __builtin_prefetch(w0 + off + 144, 0, 0);
+        __builtin_prefetch(w1 + off + 144, 0, 0);
+        __builtin_prefetch(w2 + off + 144, 0, 0);
+        __builtin_prefetch(w3 + off + 144, 0, 0);
 
         const BlockQ8_0_F32& xb = x_q8[i];
         const int8x16_t xlo = vld1q_s8(xb.qs);
@@ -574,10 +586,10 @@ inline void dot4_q4_k_q8_0(const uint8_t* w0,
         const uint8_t* b1 = w1 + off;
         const uint8_t* b2 = w2 + off;
         const uint8_t* b3 = w3 + off;
-        __builtin_prefetch(b0 + 144, 0, 0);
-        __builtin_prefetch(b1 + 144, 0, 0);
-        __builtin_prefetch(b2 + 144, 0, 0);
-        __builtin_prefetch(b3 + 144, 0, 0);
+        __builtin_prefetch(b0 + 432, 0, 0);
+        __builtin_prefetch(b1 + 432, 0, 0);
+        __builtin_prefetch(b2 + 432, 0, 0);
+        __builtin_prefetch(b3 + 432, 0, 0);
 
         auto load_hdr = [](const uint8_t* blk, float& d, float& dmin) {
             uint16_t dh = 0, dmh = 0;
@@ -672,10 +684,10 @@ inline void dot4_q6_k_q8_0(const uint8_t* w0,
     for (int i = 0; i < nb; ++i) {
         const size_t off = static_cast<size_t>(i) * 210;
         const uint8_t* b[4] = {w0 + off, w1 + off, w2 + off, w3 + off};
-        __builtin_prefetch(b[0] + 210, 0, 0);
-        __builtin_prefetch(b[1] + 210, 0, 0);
-        __builtin_prefetch(b[2] + 210, 0, 0);
-        __builtin_prefetch(b[3] + 210, 0, 0);
+        __builtin_prefetch(b[0] + 420, 0, 0);
+        __builtin_prefetch(b[1] + 420, 0, 0);
+        __builtin_prefetch(b[2] + 420, 0, 0);
+        __builtin_prefetch(b[3] + 420, 0, 0);
 
         float d[4];
         const uint8_t* ql[4];
@@ -759,10 +771,10 @@ inline void dot4_q8_0_q8_0(const uint8_t* w0,
 
     for (int i = 0; i < nb; ++i) {
         const size_t off = static_cast<size_t>(i) * 34;
-        __builtin_prefetch(w0 + off + 68, 0, 0);
-        __builtin_prefetch(w1 + off + 68, 0, 0);
-        __builtin_prefetch(w2 + off + 68, 0, 0);
-        __builtin_prefetch(w3 + off + 68, 0, 0);
+        __builtin_prefetch(w0 + off + 204, 0, 0);
+        __builtin_prefetch(w1 + off + 204, 0, 0);
+        __builtin_prefetch(w2 + off + 204, 0, 0);
+        __builtin_prefetch(w3 + off + 204, 0, 0);
 
         const int8x16_t xlo = vld1q_s8(x_q8[i].qs);
         const int8x16_t xhi = vld1q_s8(x_q8[i].qs + 16);
@@ -815,7 +827,7 @@ inline void dot_q4_0_q8_0_4tok(const uint8_t* w,
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w + static_cast<size_t>(i) * 18;
-        __builtin_prefetch(blk + 36, 0, 0);
+        __builtin_prefetch(blk + 144, 0, 0);
         uint16_t dh = 0;
         std::memcpy(&dh, blk, 2);
         const float d = fp16_to_fp32(dh);
@@ -869,7 +881,7 @@ inline void dot_q4_k_q8_0_4tok(const uint8_t* w,
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w + static_cast<size_t>(i) * 144;
-        __builtin_prefetch(blk + 144, 0, 0);
+        __builtin_prefetch(blk + 432, 0, 0);
         uint16_t dh = 0, dmh = 0;
         std::memcpy(&dh, blk, 2);
         std::memcpy(&dmh, blk + 2, 2);
@@ -945,7 +957,7 @@ inline void dot_q6_k_q8_0_4tok(const uint8_t* w,
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w + static_cast<size_t>(i) * 210;
-        __builtin_prefetch(blk + 210, 0, 0);
+        __builtin_prefetch(blk + 420, 0, 0);
         const uint8_t* ql = blk;
         const uint8_t* qh = blk + 128;
         const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
@@ -1017,7 +1029,7 @@ inline void dot_q8_0_q8_0_4tok(const uint8_t* w,
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w + static_cast<size_t>(i) * 34;
-        __builtin_prefetch(blk + 68, 0, 0);
+        __builtin_prefetch(blk + 204, 0, 0);
         uint16_t dh = 0;
         std::memcpy(&dh, blk, 2);
         const float d = fp16_to_fp32(dh);
@@ -1155,6 +1167,51 @@ void dequantize_row(const TensorView& tv, int row, float* dst, int cols) {
     }
 }
 
+namespace {
+
+void eval_matvec_range(const TensorView& W,
+                       const float* x,
+                       const BlockQ8_0_F32* x_q8,
+                       const float* xd_sums,
+                       float* y,
+                       size_t row_bytes,
+                       int nb,
+                       int cols,
+                       int r0,
+                       int r1) {
+    int r = r0;
+    if (W.type == GgmlType::Q4_K) {
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
+            dot4_q4_k_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
+                           x_q8, xd_sums, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
+        }
+    } else if (W.type == GgmlType::Q6_K) {
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
+            dot4_q6_k_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
+                           x_q8, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
+        }
+    } else if (W.type == GgmlType::Q4_0) {
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
+            dot4_q4_0_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
+                           x_q8, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
+        }
+    } else if (W.type == GgmlType::Q8_0) {
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
+            dot4_q8_0_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
+                           x_q8, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
+        }
+    }
+    for (; r < r1; ++r) {
+        y[r] = eval_row(W.type, W.data + static_cast<size_t>(r) * row_bytes, x, x_q8, cols, nb);
+    }
+}
+
+} // namespace
+
 void matvec(ThreadPool& pool,
             const TensorView& W,
             const float* x,
@@ -1182,34 +1239,95 @@ void matvec(ThreadPool& pool,
     }
 
     pool.parallel_for(rows, [&](int r0, int r1) {
-        int r = r0;
-        if (W.type == GgmlType::Q4_K) {
-            for (; r + 4 <= r1; r += 4) {
-                const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
-                dot4_q4_k_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
-                               x_q8, xd_sums, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
-            }
-        } else if (W.type == GgmlType::Q6_K) {
-            for (; r + 4 <= r1; r += 4) {
-                const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
-                dot4_q6_k_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
-                               x_q8, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
-            }
-        } else if (W.type == GgmlType::Q4_0) {
-            for (; r + 4 <= r1; r += 4) {
-                const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
-                dot4_q4_0_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
-                               x_q8, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
-            }
-        } else if (W.type == GgmlType::Q8_0) {
-            for (; r + 4 <= r1; r += 4) {
-                const uint8_t* p = W.data + static_cast<size_t>(r) * row_bytes;
-                dot4_q8_0_q8_0(p, p + row_bytes, p + 2 * row_bytes, p + 3 * row_bytes,
-                               x_q8, nb, y[r], y[r + 1], y[r + 2], y[r + 3]);
-            }
+        eval_matvec_range(W, x, x_q8, xd_sums, y, row_bytes, nb, cols, r0, r1);
+    });
+}
+
+void matvec_dual(ThreadPool& pool,
+                 const TensorView& W1,
+                 const TensorView& W2,
+                 const float* x,
+                 const BlockQ8_0_F32* x_q8,
+                 float* y1,
+                 float* y2,
+                 int rows1,
+                 int rows2,
+                 int cols) {
+    const size_t rb1 = (static_cast<size_t>(cols) / GgufFile::block_size(W1.type)) * GgufFile::type_size(W1.type);
+    const size_t rb2 = (static_cast<size_t>(cols) / GgufFile::block_size(W2.type)) * GgufFile::type_size(W2.type);
+    const int nb1 = static_cast<int>(static_cast<size_t>(cols) / GgufFile::block_size(W1.type));
+    const int nb2 = static_cast<int>(static_cast<size_t>(cols) / GgufFile::block_size(W2.type));
+
+    const int q8_blocks = cols / 32;
+    float xd_sums_stk[512];
+    std::vector<float> xd_sums_vec;
+    const float* xd_sums = nullptr;
+    if ((W1.type == GgmlType::Q4_K || W2.type == GgmlType::Q4_K) && x_q8) {
+        float* dst = xd_sums_stk;
+        if (q8_blocks > 512) {
+            xd_sums_vec.resize(static_cast<size_t>(q8_blocks));
+            dst = xd_sums_vec.data();
         }
-        for (; r < r1; ++r) {
-            y[r] = eval_row(W.type, W.data + static_cast<size_t>(r) * row_bytes, x, x_q8, cols, nb);
+        compute_q8_block_sums(x_q8, dst, q8_blocks);
+        xd_sums = dst;
+    }
+
+    const int total = rows1 + rows2;
+    pool.parallel_for(total, [&](int s0, int s1) {
+        if (s0 < rows1) {
+            eval_matvec_range(W1, x, x_q8, xd_sums, y1, rb1, nb1, cols, s0, std::min(s1, rows1));
+        }
+        if (s1 > rows1) {
+            eval_matvec_range(W2, x, x_q8, xd_sums, y2, rb2, nb2, cols, std::max(0, s0 - rows1), s1 - rows1);
+        }
+    });
+}
+
+void matvec_qkv(ThreadPool& pool,
+                const TensorView& Wq,
+                const TensorView& Wk,
+                const TensorView& Wv,
+                const float* x,
+                const BlockQ8_0_F32* x_q8,
+                float* yq,
+                int rows_q,
+                float* yk,
+                float* yv,
+                int rows_kv,
+                int cols) {
+    const size_t rbq = (static_cast<size_t>(cols) / GgufFile::block_size(Wq.type)) * GgufFile::type_size(Wq.type);
+    const size_t rbk = (static_cast<size_t>(cols) / GgufFile::block_size(Wk.type)) * GgufFile::type_size(Wk.type);
+    const size_t rbv = (static_cast<size_t>(cols) / GgufFile::block_size(Wv.type)) * GgufFile::type_size(Wv.type);
+    const int nbq = static_cast<int>(static_cast<size_t>(cols) / GgufFile::block_size(Wq.type));
+    const int nbk = static_cast<int>(static_cast<size_t>(cols) / GgufFile::block_size(Wk.type));
+    const int nbv = static_cast<int>(static_cast<size_t>(cols) / GgufFile::block_size(Wv.type));
+
+    const int q8_blocks = cols / 32;
+    float xd_sums_stk[512];
+    std::vector<float> xd_sums_vec;
+    const float* xd_sums = nullptr;
+    if ((Wq.type == GgmlType::Q4_K || Wk.type == GgmlType::Q4_K || Wv.type == GgmlType::Q4_K) && x_q8) {
+        float* dst = xd_sums_stk;
+        if (q8_blocks > 512) {
+            xd_sums_vec.resize(static_cast<size_t>(q8_blocks));
+            dst = xd_sums_vec.data();
+        }
+        compute_q8_block_sums(x_q8, dst, q8_blocks);
+        xd_sums = dst;
+    }
+
+    const int off_k = rows_q;
+    const int off_v = rows_q + rows_kv;
+    const int total = off_v + rows_kv;
+    pool.parallel_for(total, [&](int s0, int s1) {
+        if (s0 < off_k) {
+            eval_matvec_range(Wq, x, x_q8, xd_sums, yq, rbq, nbq, cols, s0, std::min(s1, off_k));
+        }
+        if (s1 > off_k && s0 < off_v) {
+            eval_matvec_range(Wk, x, x_q8, xd_sums, yk, rbk, nbk, cols, std::max(0, s0 - off_k), std::min(s1, off_v) - off_k);
+        }
+        if (s1 > off_v) {
+            eval_matvec_range(Wv, x, x_q8, xd_sums, yv, rbv, nbv, cols, std::max(0, s0 - off_v), s1 - off_v);
         }
     });
 }

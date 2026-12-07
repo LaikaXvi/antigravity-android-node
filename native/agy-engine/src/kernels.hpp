@@ -5,7 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <functional>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -17,31 +17,80 @@ struct BlockQ8_0_F32 {
     int8_t qs[32];
 };
 
-// Atomic work-stealing mutex+condvar thread pool: 0% idle CPU, handles big.LITTLE speeds cleanly
+// Lock-free spin-then-park work-stealing thread pool: 0 futex syscalls during token burst, 0% idle CPU
 class ThreadPool {
 public:
     explicit ThreadPool(int n_threads);
     ~ThreadPool();
 
     int size() const { return n_threads_; }
-    void parallel_for(int n_items, const std::function<void(int, int)>& fn);
+
+    template <typename Fn>
+    void parallel_for(int n_items, const Fn& fn) {
+        if (n_items <= 0) return;
+        if (n_threads_ <= 1 || n_items < 4) {
+            fn(0, n_items);
+            return;
+        }
+        run_parallel(n_items, &fn, [](const void* ctx, int a, int b) {
+            (*static_cast<const Fn*>(ctx))(a, b);
+        });
+    }
 
 private:
+    using TaskFn = void (*)(const void*, int, int);
+    void run_parallel(int n_items, const void* ctx, TaskFn fn);
+
     int n_threads_ = 1;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_start_;
     std::condition_variable cv_done_;
-    uint64_t gen_ = 0;
-    int active_ = 0;
-    bool stop_ = false;
-    const std::function<void(int, int)>* cur_fn_ = nullptr;
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> active_{0};
+    std::atomic<int> sleeping_{0};
+    std::atomic<bool> main_waiting_{false};
+    std::atomic<bool> stop_{false};
+    TaskFn cur_fn_ = nullptr;
+    const void* cur_ctx_ = nullptr;
     int cur_items_ = 0;
     int tile_size_ = 16;
     std::atomic<int> next_idx_{0};
 };
 
-float fp16_to_fp32(uint16_t h);
+inline float fp16_to_fp32(uint16_t h) {
+#if defined(AGY_ARM64_NEON) || defined(__aarch64__)
+    __fp16 fh;
+    std::memcpy(&fh, &h, sizeof(fh));
+    return static_cast<float>(fh);
+#else
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+#endif
+}
+
 float bf16_to_fp32(uint16_t b);
 
 void quantize_row_q8_0(const float* x, BlockQ8_0_F32* y, int k);
@@ -55,6 +104,32 @@ void matvec(ThreadPool& pool,
             float* y,
             int rows,
             int cols);
+
+// Fused Gate+Up dual GEMV: single work-stealing barrier sharing x_q8 & xd_sums
+void matvec_dual(ThreadPool& pool,
+                 const TensorView& W1,
+                 const TensorView& W2,
+                 const float* x,
+                 const BlockQ8_0_F32* x_q8,
+                 float* y1,
+                 float* y2,
+                 int rows1,
+                 int rows2,
+                 int cols);
+
+// Fused Q+K+V triple GEMV: single work-stealing barrier sharing x_q8 & xd_sums
+void matvec_qkv(ThreadPool& pool,
+                const TensorView& Wq,
+                const TensorView& Wk,
+                const TensorView& Wv,
+                const float* x,
+                const BlockQ8_0_F32* x_q8,
+                float* yq,
+                int rows_q,
+                float* yk,
+                float* yv,
+                int rows_kv,
+                int cols);
 
 // Batched GEMM for fast prompt prefill: reads W ONCE for all B tokens!
 // X_f32: [B, cols], X_q8: [B, cols/32], Y: [B, rows]

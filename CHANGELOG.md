@@ -4,6 +4,18 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.27] — Spin-Park ThreadPool + Hardware `__fp16` + Fused QKV/FFN + Background Warmup + End-to-End Tool Calling
+
+### Improved
+- **Lock-Free Spin-Then-Park `ThreadPool` + Normal Perf-Core Priority (`src/kernels.hpp`, `src/kernels.cpp`, `src/main.cpp`):** Replaced 273 per-token kernel mutex/condvar `futex` sleep-wake barriers and `std::function` heap dispatch with zero-allocation template dispatch and a 16k-iteration ARM64 `yield` spin-then-park barrier (0 futex syscalls during active generation while still sleeping at 0% idle CPU after ~30 µs). Restored normal `nice 0` priority on `0xf0` performance cores while keeping all 4 LITTLE cores (`cpu0..3`) strictly isolated for Android UI & FUSE.
+- **Hardware `__fp16` + 3-Block LPDDR5 Prefetch + Fused `matvec_qkv`/`matvec_dual` + ThinLTO (`CMakeLists.txt`, `src/kernels.hpp`, `src/kernels.cpp`, `src/model.cpp`):** Switched `fp16_to_fp32` to native ARMv8.2 `__fp16` `fcvt` instructions, fixed a missing `#else` in scalar tail fallback of `dot_q4_k_q8_0`, deepened `__builtin_prefetch` lookahead to ~3 blocks ahead, fused Q+K+V and Gate+Up GEMVs into single work-stealing waves, and enabled `-flto=thin`.
+- **Background Idle Page-Cache Warmup (`src/gguf.hpp`, `src/gguf.cpp`, `src/model.hpp`, `src/model.cpp`):** Added a low-priority (`nice +19`) 16 MB chunked `MADV_WILLNEED` pre-warmer after startup that pauses whenever generation is active or `MemAvailable` drops below `1100 MB`.
+- **Native `stop` Sequences + Hardened `<tool_call>` Execution (`src/model.hpp`, `src/model.cpp`, `src/main.cpp`, `LocalGgufAgent.kt`):**
+  - Added `"stop"` sequence support in `/v1/chat/completions` (`stop: ["</tool_call>"]`) so decoding halts the instant `</tool_call>` completes instead of generating 80+ post-tool hallucinated tokens.
+  - Buffered partial `<tool_call>` prefixes before streaming UI deltas, fixed `isPureCapabilitiesQuestion` matching across multi-sentence prompts (e.g. `"Hmm. What are your current tools?"`), replaced signature hints with exact JSON argument schemas, added string-aware balanced `{...}` parsing with flat-JSON / tool-name / parameter-alias normalization and placeholder filtering, and added tool-result continuation guidance in compat mode.
+
+---
+
 ## [v2.0.0-agy-engine.26] — Natural Full-Sentence Responses + Full 8-Tool Listing + Repetition Penalty (`1.08`) + Exact `tanh` Saturation
 
 ### Improved

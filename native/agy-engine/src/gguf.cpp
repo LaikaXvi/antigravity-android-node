@@ -1,5 +1,6 @@
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -400,6 +401,17 @@ void GgufFile::release_pages(const TensorView* tv) {
 void GgufFile::set_normal_access() {
     if (mmap_base_ && file_size_ > 0) {
         ::madvise(mmap_base_, file_size_, MADV_NORMAL);
+    }
+}
+
+void GgufFile::warmup_range(size_t offset, size_t length) const {
+    if (!mmap_base_ || offset >= file_size_ || length == 0) return;
+    const size_t end = std::min(file_size_, offset + length);
+    const uintptr_t page = 4096u;
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(mmap_base_ + offset) & ~(page - 1u);
+    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(mmap_base_ + end) + (page - 1u)) & ~(page - 1u);
+    if (p1 > p0) {
+        ::madvise(reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0), MADV_WILLNEED);
     }
 }
 

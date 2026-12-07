@@ -5,9 +5,11 @@
 #include "opencl_backend.hpp"
 #include "tokenizer.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace agy {
@@ -18,6 +20,7 @@ struct SamplerConfig {
     float top_p = 0.95f;
     float repeat_penalty = 1.08f;
     int max_tokens = 512;
+    std::vector<std::string> stop;
 };
 
 struct ModelConfig {
@@ -137,6 +140,9 @@ private:
     int meminfo_fd_ = -1;
     bool ram_guard_logged_ = false;
     double last_tok_per_sec_ = 0.0;
+    std::thread warmup_thread_;
+    std::atomic<bool> stop_warmup_{false};
+    std::atomic<bool> in_flight_gen_{false};
 
     size_t avail_ram_mb() const;
     void ensure_kv_capacity(int needed_tokens);

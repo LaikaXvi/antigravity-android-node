@@ -117,6 +117,42 @@ std::string extract_json_string(const std::string& body, const std::string& key)
     return "";
 }
 
+std::vector<std::string> extract_json_stop(const std::string& body) {
+    std::vector<std::string> out;
+    size_t search_from = 0;
+    while (search_from < body.size()) {
+        size_t p = body.find("\"stop\"", search_from);
+        if (p == std::string::npos) break;
+        search_from = p + 6;
+        if (p > 0 && body[p - 1] == '\\') continue;
+        size_t colon = p + 6;
+        skip_ws(body, colon);
+        if (colon >= body.size() || body[colon] != ':') continue;
+        size_t v = colon + 1;
+        skip_ws(body, v);
+        if (v < body.size() && body[v] == '[') {
+            ++v;
+            while (v < body.size()) {
+                skip_ws(body, v);
+                if (v >= body.size() || body[v] == ']') break;
+                if (body[v] == ',') { ++v; continue; }
+                if (body[v] == '"') {
+                    std::string s;
+                    if (parse_json_string(body, v, s) && !s.empty()) out.push_back(std::move(s));
+                } else {
+                    break;
+                }
+            }
+            return out;
+        } else if (v < body.size() && body[v] == '"') {
+            std::string s;
+            if (parse_json_string(body, v, s) && !s.empty()) out.push_back(std::move(s));
+            return out;
+        }
+    }
+    return out;
+}
+
 std::string sanitize_id(const std::string& raw) {
     std::string out;
     for (char c : raw) {
@@ -248,11 +284,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Run at background nice priority (+10) with SCHED_OTHER so big/prime clocks scale cleanly while UI preempts smoothly
-    ::setpriority(PRIO_PROCESS, 0, 10);
+    // Keep normal priority (0) on performance cores (cpu0..3 LITTLE cores remain isolated for UI & FUSE)
+    ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.26 (Natural Multi-Sentence Persona + Repeat Penalty + Exact GeGLU) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.27 (Spin-Park ThreadPool + Hardware FP16 + Fused QKV/FFN + Native Stop) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
@@ -362,6 +398,7 @@ int main(int argc, char** argv) {
             sc.top_p          = static_cast<float>(extract_json_number(body, "top_p", 0.95));
             sc.repeat_penalty = static_cast<float>(extract_json_number(body, "repeat_penalty", 1.08));
             sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
+            sc.stop           = extract_json_stop(body);
 
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"
