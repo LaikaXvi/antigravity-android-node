@@ -240,9 +240,11 @@ jobs:
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: antigravity-android-node-apk
           path: antigravity-android-node.apk
+          retention-days: 1
 
       - name: Publish versioned tag release (when triggered by v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
