@@ -136,72 +136,22 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
 
 void Tokenizer::encode_segment_bpe(const std::string& seg, std::vector<int32_t>& out) const {
     if (seg.empty()) return;
-    // Map raw bytes to GPT-2 unicode symbols
     std::vector<std::string> syms;
-    syms.reserve(seg.size());
-    for (unsigned char ch : seg) {
-        syms.push_back(byte_to_utf8_[ch]);
-    }
-
-    // Greedy lowest-rank BPE merges
-    while (syms.size() >= 2) {
-        int32_t best_rank = std::numeric_limits<int32_t>::max();
-        size_t best_idx = std::string::npos;
-        for (size_t i = 0; i + 1 < syms.size(); ++i) {
-            std::string pair = syms[i] + " " + syms[i + 1];
-            auto it = merge_rank_.find(pair);
-            if (it != merge_rank_.end() && it->second < best_rank) {
-                best_rank = it->second;
-                best_idx = i;
-            }
+    std::string pair;
+    auto flush_chunk = [&](size_t s0, size_t s1) {
+        if (s0 >= s1) return;
+        syms.clear();
+        syms.reserve(s1 - s0);
+        for (size_t k = s0; k < s1; ++k) {
+            syms.push_back(byte_to_utf8_[static_cast<unsigned char>(seg[k])]);
         }
-        if (best_idx == std::string::npos) break;
-        syms[best_idx] += syms[best_idx + 1];
-        syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-    }
-
-    for (const auto& s : syms) {
-        int32_t id = find_token(s);
-        if (id >= 0) {
-            out.push_back(id);
-        } else {
-            // Byte fallback
-            for (size_t i = 0; i < s.size();) {
-                size_t len = utf8_char_len(static_cast<unsigned char>(s[i]));
-                std::string ch = s.substr(i, len);
-                int32_t cid = find_token(ch);
-                if (cid >= 0) out.push_back(cid);
-                i += len;
-            }
-        }
-    }
-}
-
-void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>& out) const {
-    if (seg.empty()) return;
-    // Replace ASCII spaces with SentencePiece metaspace ▁ (U+2581 = \xE2\x96\x81)
-    std::string sp;
-    sp.reserve(seg.size() * 2);
-    for (char ch : seg) {
-        if (ch == ' ') sp += "\xE2\x96\x81";
-        else sp.push_back(ch);
-    }
-
-    std::vector<std::string> syms;
-    for (size_t i = 0; i < sp.size();) {
-        size_t len = utf8_char_len(static_cast<unsigned char>(sp[i]));
-        if (i + len > sp.size()) len = sp.size() - i;
-        syms.push_back(sp.substr(i, len));
-        i += len;
-    }
-
-    if (!merge_rank_.empty()) {
-        // Gemma-3 BPE merges over SentencePiece symbols
         while (syms.size() >= 2) {
             int32_t best_rank = std::numeric_limits<int32_t>::max();
             size_t best_idx = std::string::npos;
             for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                std::string pair = syms[i] + " " + syms[i + 1];
+                pair.assign(syms[i]);
+                pair.push_back(' ');
+                pair.append(syms[i + 1]);
                 auto it = merge_rank_.find(pair);
                 if (it != merge_rank_.end() && it->second < best_rank) {
                     best_rank = it->second;
@@ -212,38 +162,129 @@ void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>&
             syms[best_idx] += syms[best_idx + 1];
             syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
         }
-    } else if (!scores_.empty()) {
-        // Classic SentencePiece highest-score merge
-        while (syms.size() >= 2) {
-            float best_score = -1e30f;
-            size_t best_idx = std::string::npos;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                int32_t id = find_token(syms[i] + syms[i + 1]);
-                if (id >= 0 && static_cast<size_t>(id) < scores_.size() && scores_[id] > best_score) {
-                    best_score = scores_[id];
-                    best_idx = i;
+        for (const auto& s : syms) {
+            int32_t id = find_token(s);
+            if (id >= 0) {
+                out.push_back(id);
+            } else {
+                for (size_t i = 0; i < s.size();) {
+                    size_t len = utf8_char_len(static_cast<unsigned char>(s[i]));
+                    if (i + len > s.size()) len = s.size() - i;
+                    int32_t cid = find_token(s.substr(i, len));
+                    if (cid >= 0) out.push_back(cid);
+                    i += len;
                 }
             }
-            if (best_idx == std::string::npos) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+    };
+
+    // Split into O(1)-length word runs on newline / space transitions so BPE is O(N) total
+    size_t start = 0;
+    for (size_t i = 0; i < seg.size(); ++i) {
+        if (seg[i] == '\n') {
+            flush_chunk(start, i);
+            flush_chunk(i, i + 1);
+            start = i + 1;
+        } else if (i > start && seg[i] == ' ' && seg[i - 1] != ' ') {
+            flush_chunk(start, i);
+            start = i;
         }
     }
+    flush_chunk(start, seg.size());
+}
 
-    for (const auto& s : syms) {
-        int32_t id = find_token(s);
-        if (id >= 0) {
-            out.push_back(id);
-        } else {
-            // Byte fallback <0xXX>
-            for (unsigned char b : s) {
-                char hex[8];
-                std::snprintf(hex, sizeof(hex), "<0x%02X>", b);
-                int32_t bid = find_token(hex);
-                if (bid >= 0) out.push_back(bid);
+void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>& out) const {
+    if (seg.empty()) return;
+    std::string sp;
+    std::vector<std::string> syms;
+    std::string pair;
+
+    auto flush_chunk = [&](size_t s0, size_t s1) {
+        if (s0 >= s1) return;
+        // Replace ASCII spaces with SentencePiece metaspace ▁ (U+2581 = \xE2\x96\x81)
+        sp.clear();
+        sp.reserve((s1 - s0) * 2);
+        for (size_t k = s0; k < s1; ++k) {
+            if (seg[k] == ' ') sp += "\xE2\x96\x81";
+            else sp.push_back(seg[k]);
+        }
+
+        syms.clear();
+        for (size_t i = 0; i < sp.size();) {
+            size_t len = utf8_char_len(static_cast<unsigned char>(sp[i]));
+            if (i + len > sp.size()) len = sp.size() - i;
+            syms.push_back(sp.substr(i, len));
+            i += len;
+        }
+
+        if (!merge_rank_.empty()) {
+            // Gemma-3 BPE merges over SentencePiece symbols
+            while (syms.size() >= 2) {
+                int32_t best_rank = std::numeric_limits<int32_t>::max();
+                size_t best_idx = std::string::npos;
+                for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                    pair.assign(syms[i]);
+                    pair.push_back(' ');
+                    pair.append(syms[i + 1]);
+                    auto it = merge_rank_.find(pair);
+                    if (it != merge_rank_.end() && it->second < best_rank) {
+                        best_rank = it->second;
+                        best_idx = i;
+                    }
+                }
+                if (best_idx == std::string::npos) break;
+                syms[best_idx] += syms[best_idx + 1];
+                syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+            }
+        } else if (!scores_.empty()) {
+            // Classic SentencePiece highest-score merge
+            while (syms.size() >= 2) {
+                float best_score = -1e30f;
+                size_t best_idx = std::string::npos;
+                for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                    pair.assign(syms[i]);
+                    pair.append(syms[i + 1]);
+                    int32_t id = find_token(pair);
+                    if (id >= 0 && static_cast<size_t>(id) < scores_.size() && scores_[id] > best_score) {
+                        best_score = scores_[id];
+                        best_idx = i;
+                    }
+                }
+                if (best_idx == std::string::npos) break;
+                syms[best_idx] += syms[best_idx + 1];
+                syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
             }
         }
+
+        for (const auto& s : syms) {
+            int32_t id = find_token(s);
+            if (id >= 0) {
+                out.push_back(id);
+            } else {
+                // Byte fallback <0xXX>
+                for (unsigned char b : s) {
+                    char hex[8];
+                    std::snprintf(hex, sizeof(hex), "<0x%02X>", b);
+                    int32_t bid = find_token(hex);
+                    if (bid >= 0) out.push_back(bid);
+                }
+            }
+        }
+    };
+
+    // Split on newline / space boundaries so SPM merges never scale O(N^2) on long prompts
+    size_t start = 0;
+    for (size_t i = 0; i < seg.size(); ++i) {
+        if (seg[i] == '\n') {
+            flush_chunk(start, i);
+            flush_chunk(i, i + 1);
+            start = i + 1;
+        } else if (i > start && seg[i] == ' ' && seg[i - 1] != ' ') {
+            flush_chunk(start, i);
+            start = i;
+        }
     }
+    flush_chunk(start, seg.size());
 }
 
 std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) const {

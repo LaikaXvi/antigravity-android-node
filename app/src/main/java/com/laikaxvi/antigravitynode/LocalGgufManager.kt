@@ -9,6 +9,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -53,6 +54,38 @@ class LocalGgufManager(
         get() = File(context.applicationInfo.nativeLibraryDir, "librpc_server.so")
     private val rpcPeersFile: File
         get() = File(workspaceDir, ".agents/rpc_peers.txt")
+    private val lastGgufFile: File
+        get() = File(workspaceDir, ".agents/last_gguf.txt")
+    private val prewarmAttempted = AtomicBoolean(false)
+
+    private fun recordLastLoadedModel(path: String) {
+        try {
+            lastGgufFile.parentFile?.mkdirs()
+            lastGgufFile.writeText(path, Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Best-effort silent background pre-warm of the most recently used GGUF model on app open
+     * (runs at most once per process when free RAM > 2 GB so Turn-1 prefill avoids cold mmap page faults).
+     */
+    fun triggerBackgroundPrewarm() {
+        if (isRunning() || !prewarmAttempted.compareAndSet(false, true)) return
+        val lastPath = try {
+            if (lastGgufFile.exists()) lastGgufFile.readText(Charsets.UTF_8).trim() else ""
+        } catch (_: Exception) { "" }
+        if (lastPath.isBlank() || !File(lastPath).exists()) return
+        logExecutor.execute {
+            try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val mem = ActivityManager.MemoryInfo()
+                am?.getMemoryInfo(mem)
+                if (mem.availMem <= 2_000_000_000L || isRunning()) return@execute
+                NodeLog.add("[agy-engine] Background pre-warm starting for ${File(lastPath).name} (availRam=${mem.availMem / (1024 * 1024)} MB)")
+                ensureModelLoaded(lastPath)
+            } catch (_: Exception) {}
+        }
+    }
 
     // Engine backend selector: "agy-engine" (custom zero-copy C++20) or "llama.cpp"
     @Volatile var engineBackend: String = "agy-engine"
@@ -343,10 +376,10 @@ class LocalGgufManager(
             }
         }
         return when (eff) {
-            // Keep prio=-1 and poll=0 so BridgeHttpServer & cloudflared stay responsive; use 512 batch for fast prefill
-            "turbo" -> PerfTuning("turbo", threadsGen = 4, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 512, ctxSize = 2048, prio = -1)
+            // Keep poll=0 so BridgeHttpServer & cloudflared stay responsive; boost prio=2 for turbo/balanced decode
+            "turbo" -> PerfTuning("turbo", threadsGen = 4, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 512, ctxSize = 2048, prio = 2)
             "eco" -> PerfTuning("eco", threadsGen = 2, threadsBatch = 3, pollLevel = 0, batchSize = 256, ubatchSize = 256, ctxSize = 1536, prio = -1)
-            else -> PerfTuning("balanced", threadsGen = 3, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = -1)
+            else -> PerfTuning("balanced", threadsGen = 3, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = 2)
         }
     }
 
@@ -548,6 +581,7 @@ class LocalGgufManager(
                             }
                             if (checkHealth()) {
                                 NodeLog.add("[agy-engine] Model ready (zero-copy mmap): ${file.name}")
+                                recordLastLoadedModel(targetPath)
                                 return true to targetPath
                             }
                             val now = System.currentTimeMillis()
@@ -632,8 +666,7 @@ class LocalGgufManager(
                         cmd.add("1")
                     }
                     if (ngl == 0) {
-                        cmd.add("--device")
-                        cmd.add("none")
+                        cmd.addAll(listOf("--device", "none", "--flash-attn", "on"))
                     }
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workspaceDir)
@@ -687,6 +720,7 @@ class LocalGgufManager(
                         }
                         if (checkHealth()) {
                             NodeLog.add("[gguf] Model ready on $modeLabel: ${file.name}")
+                            recordLastLoadedModel(targetPath)
                             return true to targetPath
                         }
                         val now = System.currentTimeMillis()

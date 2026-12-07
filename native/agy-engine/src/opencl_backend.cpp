@@ -76,29 +76,13 @@ struct ClApi {
 ClApi g_cl;
 
 // Embedded Adreno-optimized OpenCL kernels with PURE FP32 accumulators (Gemma-3 overflow-proof!)
-// Coalesced intra-block thread mapping (local=64, 100% GPU occupancy) + exact IEEE-754 FP16->FP32 decode.
+// Coalesced intra-block thread mapping (local=64, 100% GPU occupancy) + __local X cooperative cache.
 const char* kOpenClSource = R"CL(
+#ifdef cl_khr_fp16
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 inline float load_fp16_as_f32(__global const uchar* p) {
-    uint u = (uint)p[0] | ((uint)p[1] << 8);
-    uint sign = (u & 0x8000u) << 16;
-    uint exp  = (u >> 10) & 0x1Fu;
-    uint mant = u & 0x03FFu;
-    uint bits;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            exp = 1u;
-            while ((mant & 0x0400u) == 0u) { mant <<= 1; exp--; }
-            mant &= 0x03FFu;
-            bits = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    return as_float(bits);
+    return vload_half(0, (__global const half*)p);
 }
 
 #define CL_REDUCE_1() \
@@ -239,7 +223,7 @@ __kernel void q8_0_gemm_f32(
     CL_REDUCE_GEMM()
 }
 
-// Q4_K (144 bytes / 256 elements): 2 super-blocks in parallel, 32-byte coalesced loads (tid=0..31, grp=0..1)
+// Q4_K (144 bytes / 256 elements): cooperative __local float x_loc[256] + unrolled 2-half decode (lid=0..63)
 __kernel void q4_k_gemv_f32(
     __global const uchar* W,
     __global const float* X,
@@ -251,42 +235,50 @@ __kernel void q4_k_gemv_f32(
     const int lid = get_local_id(0);
     if (row >= rows) return;
 
+    __local float x_loc[256];
     const int tid = lid & 31;
-    const int grp = lid >> 5;
+    const int c   = lid >> 5;   // 0 -> j=0,2 ; 1 -> j=4,6
+    const int is  = c * 4;
     const ulong row_off = (ulong)row * (ulong)nb * 144UL;
     float sum = 0.0f;
 
-    for (int b = grp; b < nb; b += 2) {
+    for (int b = 0; b < nb; ++b) {
+        const int xbase = b * 256;
+        for (int k = lid; k < 256; k += 64) {
+            x_loc[k] = X[xbase + k];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
         __global const uchar* blk = W + row_off + (ulong)b * 144UL;
         const float d = load_fp16_as_f32(blk);
         const float dmin = load_fp16_as_f32(blk + 2);
         __global const uchar* scales = blk + 4;
-        __global const uchar* q = blk + 16;
+        __global const uchar* q = blk + 16 + c * 64;
 
-        int is = 0;
-        for (int j = 0; j < 256; j += 64) {
-            uint sc1, m1, sc2, m2;
-            if (is < 4) {
-                sc1 = (uint)(scales[is + 0] & 63u);
-                m1  = (uint)(scales[is + 4] & 63u);
-                sc2 = (uint)(scales[is + 1] & 63u);
-                m2  = (uint)(scales[is + 5] & 63u);
-            } else {
-                sc1 = (uint)((scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4));
-                m1  = (uint)((scales[is + 4] >> 4)    | ((scales[is + 0] >> 6) << 4));
-                sc2 = (uint)((scales[is + 5] & 0x0Fu) | ((scales[is - 3] >> 6) << 4));
-                m2  = (uint)((scales[is + 5] >> 4)    | ((scales[is + 1] >> 6) << 4));
-            }
-            const float d1 = d * (float)sc1, min1 = dmin * (float)m1;
-            const float d2 = d * (float)sc2, min2 = dmin * (float)m2;
-            const uchar qv = q[tid];
-            const float w0 = fma(d1, (float)(qv & 0x0Fu), -min1);
-            const float w1 = fma(d2, (float)(qv >> 4),    -min2);
-            const int xoff = b * 256 + j + tid;
-            sum = fma(w0, X[xoff], fma(w1, X[xoff + 32], sum));
-            q += 32;
-            is += 2;
+        uint sc0, m0, sc1, m1, sc2, m2, sc3, m3;
+        if (c == 0) {
+            sc0 = (uint)(scales[0] & 63u); m0 = (uint)(scales[4] & 63u);
+            sc1 = (uint)(scales[1] & 63u); m1 = (uint)(scales[5] & 63u);
+            sc2 = (uint)(scales[2] & 63u); m2 = (uint)(scales[6] & 63u);
+            sc3 = (uint)(scales[3] & 63u); m3 = (uint)(scales[7] & 63u);
+        } else {
+            sc0 = (uint)((scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4));
+            m0  = (uint)((scales[is + 4] >> 4)    | ((scales[is + 0] >> 6) << 4));
+            sc1 = (uint)((scales[is + 5] & 0x0Fu) | ((scales[is - 3] >> 6) << 4));
+            m1  = (uint)((scales[is + 5] >> 4)    | ((scales[is + 1] >> 6) << 4));
+            sc2 = (uint)((scales[is + 6] & 0x0Fu) | ((scales[is - 2] >> 6) << 4));
+            m2  = (uint)((scales[is + 6] >> 4)    | ((scales[is + 2] >> 6) << 4));
+            sc3 = (uint)((scales[is + 7] & 0x0Fu) | ((scales[is - 1] >> 6) << 4));
+            m3  = (uint)((scales[is + 7] >> 4)    | ((scales[is + 3] >> 6) << 4));
         }
+        const uchar qv0 = q[tid];
+        const uchar qv1 = q[32 + tid];
+        const int xl = c * 128 + tid;
+        sum = fma(fma(d * (float)sc0, (float)(qv0 & 0x0Fu), -dmin * (float)m0), x_loc[xl +  0], sum);
+        sum = fma(fma(d * (float)sc1, (float)(qv0 >> 4),    -dmin * (float)m1), x_loc[xl + 32], sum);
+        sum = fma(fma(d * (float)sc2, (float)(qv1 & 0x0Fu), -dmin * (float)m2), x_loc[xl + 64], sum);
+        sum = fma(fma(d * (float)sc3, (float)(qv1 >> 4),    -dmin * (float)m3), x_loc[xl + 96], sum);
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     CL_REDUCE_1()
@@ -347,7 +339,7 @@ __kernel void q4_k_gemm_f32(
     CL_REDUCE_GEMM()
 }
 
-// Q6_K (210 bytes / 256 elements): ZERO inner loops — all 64 threads cover 2 halves x 32 lanes!
+// Q6_K (210 bytes / 256 elements): ZERO inner loops + __local float x_loc[256] cache!
 __kernel void q6_k_gemv_f32(
     __global const uchar* W,
     __global const float* X,
@@ -359,6 +351,7 @@ __kernel void q6_k_gemv_f32(
     const int lid = get_local_id(0);
     if (row >= rows) return;
 
+    __local float x_loc[256];
     const int l = lid & 31;
     const int grp = lid >> 5;
     const int is = l >> 4;
@@ -366,6 +359,12 @@ __kernel void q6_k_gemv_f32(
     float sum = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        const int xbase = b * 256;
+        for (int k = lid; k < 256; k += 64) {
+            x_loc[k] = X[xbase + k];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
         __global const uchar* blk = W + row_off + (ulong)b * 210UL;
         __global const uchar* ql = blk + grp * 64;
         __global const uchar* qh = blk + 128 + grp * 32;
@@ -380,8 +379,9 @@ __kernel void q6_k_gemv_f32(
         const float w3 = d * (float)sc[is + 4] * (float)((int)((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32);
         const float w4 = d * (float)sc[is + 6] * (float)((int)((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32);
 
-        const int xoff = b * 256 + grp * 128 + l;
-        sum = fma(w1, X[xoff], fma(w2, X[xoff + 32], fma(w3, X[xoff + 64], fma(w4, X[xoff + 96], sum))));
+        const int xoff = grp * 128 + l;
+        sum = fma(w1, x_loc[xoff], fma(w2, x_loc[xoff + 32], fma(w3, x_loc[xoff + 64], fma(w4, x_loc[xoff + 96], sum))));
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     CL_REDUCE_1()
@@ -499,18 +499,6 @@ bool OpenClBackend::init(std::string& info_out) {
         g_cl.getDeviceInfo(dev, CL_DEVICE_NAME, sizeof(dname) - 1, dname, nullptr);
     }
     device_name_ = dname[0] ? dname : "Adreno OpenCL GPU";
-
-    // Adreno 5xx/6xx GPUs serialize sub-word global uchar* loads (~75 MB/s, >10x slower than NEON sdot).
-    // Skip clCreateContext + shader JIT upfront to save ~150 MB of KGSL RAM and 1s load latency.
-    const char* adreno_tag = std::strstr(device_name_.c_str(), "Adreno");
-    if (adreno_tag) {
-        const char* p = adreno_tag + 6;
-        while (*p && (*p < '0' || *p > '9')) ++p;
-        if (*p == '5' || *p == '6') {
-            info_out = device_name_ + " (skipping OpenCL: ARMv8.2 NEON sdot is >10x faster on Adreno 5xx/6xx)";
-            return false;
-        }
-    }
 
     cl_int err = CL_SUCCESS;
     ctx_ = g_cl.createContext(nullptr, 1, &dev, nullptr, nullptr, &err);

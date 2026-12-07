@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.28 (Live Prefill/Decode Telemetry + Clean Direct Persona) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.29 (Q8_K Integer sdot + 1:1 Core Pinning + 4-Tok Speculative Lookup) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {

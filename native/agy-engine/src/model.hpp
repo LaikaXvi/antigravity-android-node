@@ -121,13 +121,14 @@ private:
     std::vector<float> h2_;
     std::vector<float> logits_;
     std::vector<BlockQ8_0_F32> q8_buf_;
+    std::vector<BlockQ8_K> q8k_buf_;
     std::vector<float> rope_inv_global_;
     std::vector<float> rope_inv_local_;
     std::vector<float> rope_cos_;
     std::vector<float> rope_sin_;
 
     // Pre-allocated batch scratchpads (zero per-chunk heap churn)
-    static constexpr int kBatchChunk = 32;
+    static constexpr int kBatchChunk = 64;
     std::vector<float> b_x_;
     std::vector<float> b_xb_;
     std::vector<float> b_xb2_;
@@ -137,6 +138,8 @@ private:
     std::vector<float> b_h1_;
     std::vector<float> b_h2_;
     std::vector<BlockQ8_0_F32> b_xq8_;
+    std::vector<BlockQ8_K> b_xq8k_;
+    std::vector<float> spec_logits_;
 
     int meminfo_fd_ = -1;
     bool ram_guard_logged_ = false;
@@ -148,9 +151,10 @@ private:
     size_t avail_ram_mb() const;
     void ensure_kv_capacity(int needed_tokens);
     void maybe_trim_layer_cache(int layer_idx);
-    void linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, float* y, int rows, int cols);
+    void linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, const BlockQ8_K* x_q8k, float* y, int rows, int cols);
     void forward_token(int32_t token_id, int pos, bool compute_logits);
     void forward_batch(const int32_t* token_ids, int start_pos, int count, bool compute_last_logits);
+    void forward_batch_logits(const int32_t* token_ids, int start_pos, int count, float* out_logits);
     int32_t sample_logits(const SamplerConfig& sc);
 };
 

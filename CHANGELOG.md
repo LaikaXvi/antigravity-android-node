@@ -4,6 +4,26 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.29] — Full-Harness 20 tok/s Optimization Pass (`Q8_K` Integer `sdot` + 1:1 Perf-Core Pinning + Adreno `__local X` GPU Kernels + 4-Token Speculative Decode)
+
+### Improved
+- **Pure-Integer `Q8_K` + `sdot` Quantized Kernels (`src/kernels.hpp`, `src/kernels.cpp`, `src/model.hpp`, `src/model.cpp`):**
+  - Added `BlockQ8_K` activation quantization (`quantize_row_q8_k`), branchless 32-byte `utmp[4]` nibble unpack, `vld2q_s16` `bsums`, and pure-integer `vdotq_s32` / `vmlaq_n_s32` kernels (`dot_q4_k_q8_k`, `dot4_q4_k_q8_k`, `dot_q4_k_q8_k_4tok`, `dot_q6_k_q8_k`, `dot4_q6_k_q8_k`, `dot_q6_k_q8_k_4tok`) eliminating per-block FP32 conversions across every layer and `lm_head`.
+  - Unrolled `dot4_q4_0_q8_0` and `dot4_q8_0_q8_0` with dual accumulators, added NEON `add_inplace` and `scale_inplace`, grouped GQA attention by `n_kv_heads` to keep KV blocks hot in L1, and added 16-wide NEON Top-K threshold pre-filtering in `sample_logits()`.
+- **1:1 Perf-Core Pinning & Low-Overhead ThreadPool (`src/kernels.cpp`, `src/model.cpp`, `src/gguf.cpp`):**
+  - Auto-detects `cpuinfo_max_freq` descending (`X1`, `A78`...) and pins worker thread `i` 1:1 to perf core `i` within the caller's allowed mask, while tightening spin count (`2500`), work-stealing tile sizes (`32–128`), and `madvise(..., MADV_HUGEPAGE)` on model weights.
+  - Raised `kBatchChunk = 64` for faster prefill with parallelized per-token RoPE/KV quantization and throttled layer-cache trims.
+- **Zero-Draft 4-Token N-Gram Speculative Decoding (`src/model.hpp`, `src/model.cpp`):**
+  - Added `forward_batch_logits()` + `find_ngram_draft()` to verify 4 tokens in a single `dot_*_4tok` pass over `lm_head` and layer weights, accelerating structured JSON/tool-call/code/repetitive spans cleanly without changing sampled output distribution.
+- **Re-Enabled Adreno OpenCL Vector Kernels (`src/opencl_backend.cpp`):**
+  - Switched `load_fp16_as_f32` to hardware `vload_half` (`cl_khr_fp16`), cached `X[256]` cooperatively in `__local float x_loc[256]` in `q4_k_gemv_f32` and `q6_k_gemv_f32`, and let `model.cpp`'s startup benchmark decide empirically when `gpu_layers > 0`.
+- **O(N) Tokenizer, App-Open Background Pre-Warm & Lean Turn-1 Prompts (`src/tokenizer.cpp`, `LocalGgufManager.kt`, `BridgeHttpServer.kt`, `LocalGgufAgent.kt`):**
+  - Split BPE/SPM segments at word boundaries and reused a scratch `pair` buffer (`O(N)` instead of `O(N^2)`).
+  - Persisted `.agents/last_gguf.txt` and added `triggerBackgroundPrewarm()` (when free RAM > 2 GB) on `/models` and `/gguf/models` alongside `--prio 2` and `--flash-attn on` CPU fallback tuning.
+  - Hoisted `buildSystemPrompt()` once per turn and moved workspace paths out of always-present Turn-1 chat prompts.
+
+---
+
 ## [v2.0.0-agy-engine.28] — Live Prefill/Load/Decode Progress Telemetry + Direct Replies (No `"Here's my response:"` / Turn-1 Tool Bloat)
 
 ### Improved

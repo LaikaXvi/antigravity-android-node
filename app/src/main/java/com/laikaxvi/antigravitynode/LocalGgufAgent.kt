@@ -132,7 +132,6 @@ class LocalGgufAgent(
         val rules = loadRulesSummary()
         return buildString {
             append(basePrompt).append("\n")
-            append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 available).\n")
             if (skillNames.isNotEmpty()) {
                 append("Skills (.agents/skills/<name>/SKILL.md): ").append(skillNames.take(10).joinToString(", ")).append("\n")
             }
@@ -971,12 +970,13 @@ class LocalGgufAgent(
             isPureCapabilitiesQuestion ->
                 "${prompt.take(2200)}\n\n(Your 8 workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command, write_skill, and propose_learning. Describe them naturally in full sentences without outputting <tool_call> or starting with \"Here's my response:\".)"
             useCompat && needsTools ->
-                "${prompt.take(2000)}\n\n[Workspace tools — output ONLY <tool_call>{\"name\":\"<tool>\",\"arguments\":{...}}</tool_call> when you need to inspect/edit files or run a command:\nlist_dir {\"path\":\"\"}, read_file {\"path\":\"<file>\"}, write_file {\"path\":\"<file>\",\"content\":\"<text>\"}, edit_file {\"path\":\"<file>\",\"target\":\"<old>\",\"replacement\":\"<new>\"}, search_files {\"query\":\"<text>\"}, run_command {\"command\":\"<cmd>\"}, write_skill {\"name\":\"<slug>\",\"description\":\"<desc>\",\"instructions\":\"<md>\"}, propose_learning {\"title\":\"<t>\",\"kind\":\"rule\",\"rationale\":\"<why>\",\"content\":\"<md>\"}]"
+                "${prompt.take(2000)}\n\n[Workspace tools (dir: ${agy.workspaceDir.absolutePath}, Python 3.14) — output ONLY <tool_call>{\"name\":\"<tool>\",\"arguments\":{...}}</tool_call> when you need to inspect/edit files or run a command:\nlist_dir {\"path\":\"\"}, read_file {\"path\":\"<file>\"}, write_file {\"path\":\"<file>\",\"content\":\"<text>\"}, edit_file {\"path\":\"<file>\",\"target\":\"<old>\",\"replacement\":\"<new>\"}, search_files {\"query\":\"<text>\"}, run_command {\"command\":\"<cmd>\"}, write_skill {\"name\":\"<slug>\",\"description\":\"<desc>\",\"instructions\":\"<md>\"}, propose_learning {\"title\":\"<t>\",\"kind\":\"rule\",\"rationale\":\"<why>\",\"content\":\"<md>\"}]"
             else ->
                 prompt.take(2400)
         }
         rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
+        val sysPrompt = buildSystemPrompt()
         val toolsDef = toolDefinitions()
         var finalReply = ""
         val seenToolCalls = HashSet<String>()
@@ -994,7 +994,7 @@ class LocalGgufAgent(
 
             fun buildReq(compat: Boolean): JSONObject {
                 val msgs = buildNormalizedMessages(
-                    buildSystemPrompt(),
+                    sysPrompt,
                     rawHistory,
                     compat
                 )

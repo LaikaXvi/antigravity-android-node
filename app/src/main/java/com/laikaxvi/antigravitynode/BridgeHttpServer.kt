@@ -372,6 +372,7 @@ class BridgeHttpServer(
                         writeJson(out, 200, json)
                     }
                     path == "/models" && method == "GET" -> {
+                        localGguf.triggerBackgroundPrewarm()
                         val list = agy.listModels(force = query["refresh"] == "1")
                         val arr = JSONArray()
                         for ((id, label) in list) {
@@ -388,6 +389,7 @@ class BridgeHttpServer(
                         writeJson(out, 200, JSONObject().put("ok", true).put("models", arr))
                     }
                     path == "/gguf/models" && method == "GET" -> {
+                        localGguf.triggerBackgroundPrewarm()
                         writeJson(
                             out,
                             200,

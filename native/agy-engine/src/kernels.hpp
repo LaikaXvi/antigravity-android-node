@@ -17,13 +17,20 @@ struct BlockQ8_0_F32 {
     int8_t qs[32];
 };
 
-// Lock-free spin-then-park work-stealing thread pool: 0 futex syscalls during token burst, 0% idle CPU
+struct BlockQ8_K {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+// Lock-free spin-then-park work-stealing thread pool with 1:1 per-core affinity pinning
 class ThreadPool {
 public:
     explicit ThreadPool(int n_threads);
     ~ThreadPool();
 
     int size() const { return n_threads_; }
+    const std::vector<int>& pinned_cores() const { return pinned_cores_; }
 
     template <typename Fn>
     void parallel_for(int n_items, const Fn& fn) {
@@ -42,6 +49,7 @@ private:
     void run_parallel(int n_items, const void* ctx, TaskFn fn);
 
     int n_threads_ = 1;
+    std::vector<int> pinned_cores_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_start_;
@@ -94,6 +102,7 @@ inline float fp16_to_fp32(uint16_t h) {
 float bf16_to_fp32(uint16_t b);
 
 void quantize_row_q8_0(const float* x, BlockQ8_0_F32* y, int k);
+void quantize_row_q8_k(const float* x, BlockQ8_K* y, int k);
 void dequantize_row(const TensorView& tv, int row, float* dst, int cols);
 
 // Single-token zero-copy GEMV: y[0..rows) = W[rows, cols] * x[0..cols)
@@ -101,29 +110,32 @@ void matvec(ThreadPool& pool,
             const TensorView& W,
             const float* x,
             const BlockQ8_0_F32* x_q8,
+            const BlockQ8_K* x_q8k,
             float* y,
             int rows,
             int cols);
 
-// Fused Gate+Up dual GEMV: single work-stealing barrier sharing x_q8 & xd_sums
+// Fused Gate+Up dual GEMV: single work-stealing barrier sharing quantized input
 void matvec_dual(ThreadPool& pool,
                  const TensorView& W1,
                  const TensorView& W2,
                  const float* x,
                  const BlockQ8_0_F32* x_q8,
+                 const BlockQ8_K* x_q8k,
                  float* y1,
                  float* y2,
                  int rows1,
                  int rows2,
                  int cols);
 
-// Fused Q+K+V triple GEMV: single work-stealing barrier sharing x_q8 & xd_sums
+// Fused Q+K+V triple GEMV: single work-stealing barrier sharing quantized input
 void matvec_qkv(ThreadPool& pool,
                 const TensorView& Wq,
                 const TensorView& Wk,
                 const TensorView& Wv,
                 const float* x,
                 const BlockQ8_0_F32* x_q8,
+                const BlockQ8_K* x_q8k,
                 float* yq,
                 int rows_q,
                 float* yk,
@@ -131,16 +143,20 @@ void matvec_qkv(ThreadPool& pool,
                 int rows_kv,
                 int cols);
 
-// Batched GEMM for fast prompt prefill: reads W ONCE for all B tokens!
-// X_f32: [B, cols], X_q8: [B, cols/32], Y: [B, rows]
+// Batched GEMM for fast prompt prefill / speculative verification: reads W ONCE for all B tokens!
+// X_f32: [B, cols], X_q8: [B, cols/32], X_q8k: [B, cols/256], Y: [B, rows]
 void matmul_batch(ThreadPool& pool,
                   const TensorView& W,
                   const float* X_f32,
                   const BlockQ8_0_F32* X_q8,
+                  const BlockQ8_K* X_q8k,
                   float* Y,
                   int B,
                   int rows,
                   int cols);
+
+void add_inplace(float* dst, const float* src, int n);
+void scale_inplace(float* dst, float scale, int n);
 
 void rms_norm(float* out, const float* x, const float* w, int n, float eps, bool add_one = false);
 void apply_rope_neox(float* vec, int head_dim, float pos, float freq_base);
