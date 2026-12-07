@@ -4,6 +4,19 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.44] — Follow-Up File Context (`to it` / Recent File), Unexecuted-Action Guard & Self-Correcting `edit_file`
+
+### Fixed & Improved
+- **Recent-File Pronoun & Code-Edit Routing (`LocalGgufAgent.kt`):**
+  - Added `findRecentWorkspaceFile()` to track the most recently created/edited/read file across recent turns (e.g., `test.py`) and expanded action/target matching for coding edits (`add`/`put`/`insert`/`implement`/`fix` + `function`/`method`/`class`/`code`/`console`/`to it`/`in it`/`run it`).
+  - Follow-ups like *"Can you add a small function to it that says hello into the console?"* now automatically target `test.py` via `write_file` / `edit_file` instead of replying in plain text.
+- **Unexecuted-Action Self-Correction Guard (`LocalGgufAgent.kt`):**
+  - If the model responds with an action claim/promise (*"Okay, I've added..."*, *"I'll add..."*, *"I've updated..."*) while 0 tools have executed, the harness holds the prose, catches the unexecuted claim, and immediately forces a real `<tool_call>` step on the target file.
+- **Self-Correcting `edit_file` Context (`LocalGgufAgent.kt`):**
+  - When `edit_file` cannot find `target`, it now returns the file's actual current contents (up to 2,000 chars) so the agent can immediately retry with exact target text or `write_file` on the next step.
+
+---
+
 ## [v2.0.0-agy-engine.43] — Antigravity Multi-Step Checklist Card, Plain Shimmering Status, Collapsed Tool Steps & Centered Square Stop Button
 
 ### Added & Improved

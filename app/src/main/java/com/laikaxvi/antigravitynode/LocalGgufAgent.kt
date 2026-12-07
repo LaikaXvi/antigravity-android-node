@@ -194,7 +194,31 @@ class LocalGgufAgent(
         }
     }
 
-    private fun inferToolPrefill(cleanUserText: String): String {
+    private fun findRecentWorkspaceFile(priorMessages: JSONArray?): String? {
+        if (priorMessages == null) return null
+        val fileRegex = Regex("\\b([A-Za-z0-9_.-]+\\.(?:py|txt|md|json|sh|js|ts|kt|java|c|cpp|h|html|css|yml|yaml|csv|log))\\b")
+        val start = (priorMessages.length() - 6).coerceAtLeast(0)
+        for (i in (priorMessages.length() - 1) downTo start) {
+            val pm = priorMessages.optJSONObject(i) ?: continue
+            val tools = pm.optJSONArray("tools")
+            if (tools != null) {
+                for (ti in (tools.length() - 1) downTo 0) {
+                    val t = tools.optJSONObject(ti) ?: continue
+                    val tn = t.optString("name")
+                    if (tn in setOf("write_file", "edit_file", "read_file", "view_file")) {
+                        val p = t.optJSONObject("args")?.optString("path")?.trim().orEmpty()
+                        if (p.isNotBlank()) return p
+                    }
+                }
+            }
+            val content = pm.optString("content")
+            val m = fileRegex.findAll(content).lastOrNull()
+            if (m != null) return m.groupValues[1]
+        }
+        return null
+    }
+
+    private fun inferToolPrefill(cleanUserText: String, recentFile: String? = null): String {
         val t = cleanUserText.trim()
         if (Regex("\\bwrite_skill\\b|\\b(create|write|make|add|save|build|new)\\b[^?!\\n]{0,35}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"write_skill\",\"arguments\":{\"name\":\""
@@ -210,10 +234,30 @@ class LocalGgufAgent(
             !Regex("\\b(run|execute|df|free|ps|bash|shell|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"device_info\",\"arguments\":{"
         }
+        val namesExplicitFile = Regex("\\b[\\w-]+\\.[a-z0-9]{1,5}\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
+        val wantsAddOrModifyCode = Regex(
+            "\\b(add|put|insert|append|prepend|implement|define|include|edit|modify|update|replace|change|patch|fix)\\b[^?!\\n]{0,55}\\b(function|method|class|loop|code|snippet|line|lines|print|console|to\\s+it|in\\s+it|into\\s+it|file|script|note|[\\w-]+\\.[a-z0-9]{1,5})\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(t)
+        if (wantsAddOrModifyCode) {
+            if (!namesExplicitFile && !recentFile.isNullOrBlank()) {
+                val rf = resolveWorkspaceFile(recentFile)
+                val safePath = JSONObject.quote(recentFile)
+                return if (rf.exists() && rf.length() > 2500L) {
+                    "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":$safePath,\"target\":\""
+                } else {
+                    "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":$safePath,\"content\":\""
+                }
+            }
+            if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+                return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
+            }
+            return "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\""
+        }
         if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b[^?!\\n]{0,40}\\b(file|script|code|note|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
         }
-        if (Regex("\\bwrite_file\\b|\\b(write|create|make|save|generate)\\b[^?!\\n]{0,40}\\b(text\\s+file|test\\s+file|file|note|script|document|doc|markdown|json|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+        if (Regex("\\bwrite_file\\b|\\b(write|create|make|save|generate)\\b[^?!\\n]{0,40}\\b(text\\s+file|test\\s+file|python\\s+file|file|note|script|document|doc|markdown|json|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\""
         }
         if (Regex("\\b(read_file|view_file)\\b|\\b(read|view|open|cat|show|print|display|contents?\\s+of)\\b[^?!\\n]{0,40}\\b(file|readme|log|script|code|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
@@ -225,6 +269,14 @@ class LocalGgufAgent(
         if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
             !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\""
+        }
+        if (!namesExplicitFile && !recentFile.isNullOrBlank() &&
+            Regex("\\b(run|execute|test)\\s+(?:it|that|the\\s+(?:file|script))\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
+        ) {
+            if (recentFile.endsWith(".py", ignoreCase = true)) {
+                return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"python3 $recentFile"
+            }
+            return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
         }
         val wantsPythonExec = Regex("\\brun_python\\b|\\b(?:use|with|in|using|run|execute)\\s+python3?\\b|\\bpython3?\\s+(?:code|script|snippet)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
             !Regex("\\b(pip|install|--version|-V|npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|[\\w-]+\\.py)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
@@ -510,14 +562,15 @@ class LocalGgufAgent(
                             if (!suppressLiveStream && contentBuf.contains(toolCallTag)) {
                                 suppressLiveStream = true
                                 onEngineStatus?.invoke("Working…")
-                            } else if (!suppressLiveStream && contentBuf.length >= 32 &&
-                                !contentBuf.contains("<") && !contentBuf.contains("{")) {
-                                val pendingText = contentBuf.toString()
-                                if (pendingText.isNotEmpty()) {
-                                    streamPending.append(pendingText)
+                            } else if (!suppressLiveStream && !contentBuf.contains("<") && !contentBuf.contains("{")) {
+                                val bufStr = contentBuf.toString()
+                                val mightBeActionClaim = Regex("^\\s*(?:(?:okay|ok|sure|alright)\\s*[,!.]?\\s*)?i(?:'ve|'ll|\\s+have|\\s+will)\\b", RegexOption.IGNORE_CASE).containsMatchIn(bufStr)
+                                val minRelease = if (mightBeActionClaim) 120 else 32
+                                if (bufStr.length >= minRelease) {
+                                    streamPending.append(bufStr)
                                     flushPending(force = true)
+                                    holdProseMutable = false
                                 }
-                                holdProseMutable = false
                             }
                         } else if (!suppressLiveStream) {
                             streamPending.append(textDelta)
@@ -753,7 +806,7 @@ class LocalGgufAgent(
                     val replacement = args.optString("replacement")
                     val cur = f.readText(Charsets.UTF_8)
                     if (target.isEmpty() || !cur.contains(target)) {
-                        return false to "Target text not found in ${f.name}"
+                        return false to "Target text not found in ${f.name}. Current file contents (${f.length()} B):\n${cur.take(2000)}\n\nRetry edit_file with an exact target from above, or call write_file to write the full updated file."
                     }
                     val updated = cur.replace(target, replacement)
                     f.writeText(updated, Charsets.UTF_8)
@@ -1606,16 +1659,21 @@ class LocalGgufAgent(
             "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_python|run_command|device_info|read_skill|write_skill|propose_learning)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
+        val recentFile = findRecentWorkspaceFile(priorMessages)
         val hasActionVerb = Regex(
-            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test|install|build|add|use|calculate|compute)\\b",
+            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test|install|build|add|put|insert|append|prepend|implement|refactor|fix|debug|define|include|rename|move|copy|use|calculate|compute)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasWorkspaceTarget = Regex(
-            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network|telemetry)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
+            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network|telemetry|function|method|class|loop|variable|import|line|lines|code|snippet|console|stdout|program|app|module)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(cleanUserText)
+        val hasPronounFileRef = !recentFile.isNullOrBlank() && Regex(
+            "\\b(to\\s+it|in\\s+it|into\\s+it|from\\s+it|on\\s+it|run\\s+it|edit\\s+it|update\\s+it|fix\\s+it|read\\s+it|show\\s+it|test\\s+it|that\\s+file|the\\s+file|that\\s+script|the\\s+script)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val isImperativeToolRequest = !isPureCapabilitiesQuestion && !isConceptualOnly && needsTools &&
-            (hasDirectToolOrShellCue || (hasActionVerb && hasWorkspaceTarget))
+            (hasDirectToolOrShellCue || (hasActionVerb && (hasWorkspaceTarget || hasPronounFileRef)))
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
         val effectiveUserPrompt = when {
             isRuntimeCapabilityQuestion -> {
@@ -1633,7 +1691,7 @@ class LocalGgufAgent(
         rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
         val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat)
-        val step0ToolPrefill = inferToolPrefill(cleanUserText)
+        var activeToolPrefill = inferToolPrefill(cleanUserText, recentFile)
         val toolsDef = toolDefinitions()
         var finalReply = ""
         val seenToolCalls = HashSet<String>()
@@ -1690,7 +1748,7 @@ class LocalGgufAgent(
                         put("stop", stops)
                     }
                     if (useAssistantPrefill) {
-                        put("assistant_prefill", step0ToolPrefill)
+                        put("assistant_prefill", activeToolPrefill)
                     } else if (useToolListPrefill) {
                         put("assistant_prefill", "Here are my on-device tools:\n- ")
                     }
@@ -1704,7 +1762,12 @@ class LocalGgufAgent(
             val turnRes = try {
                 val abortEarly = forcePlainText
                 val canChainTools = !forcePlainText && !isPureCapabilitiesQuestion
-                val holdProse = useCompat && ((isImperativeToolRequest && step == 0) || forceToolCallPrefill || (step > 0 && canChainTools))
+                val holdProse = useCompat && canChainTools && (
+                    (isImperativeToolRequest && step == 0) ||
+                        forceToolCallPrefill ||
+                        step > 0 ||
+                        (needsTools && !recentFile.isNullOrBlank())
+                    )
                 val stopOnJson = useCompat && canChainTools
                 var res = callLlamaServerStream(
                     buildReq(useCompat),
@@ -1772,13 +1835,19 @@ class LocalGgufAgent(
             }
 
             if (callsToRun.isEmpty()) {
-                if (step == 0 && useCompat && isImperativeToolRequest && contentText.isNotBlank() && contentText.length < 900) {
+                val claimsUnexecutedAction = toolsLog.length() == 0 && !isPureCapabilitiesQuestion && !forcePlainText &&
+                    Regex(
+                        "\\b(?:I(?:'ve|\\s+have|'ll|\\s+will)\\s+(?:added|add|created|create|written|write|edited|edit|updated|update|modified|modify|saved|save|made|make|deleted|delete|ran|run|executed|execute|installed|install|checked|check|listed|list|fixed|fix))\\b",
+                        RegexOption.IGNORE_CASE
+                    ).containsMatchIn(contentText)
+                if (step == 0 && useCompat && (isImperativeToolRequest || claimsUnexecutedAction) && contentText.isNotBlank() && contentText.length < 900) {
+                    activeToolPrefill = inferToolPrefill("$cleanUserText $contentText", recentFile)
                     forceToolCallPrefill = true
                     rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.trim()))
                     rawHistory.add(
                         JSONObject().put("role", "user").put(
                             "content",
-                            "Execute the request now by outputting ONLY a <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> block (for example run_command or list_dir). Do not explain your tools."
+                            "You have not executed any tool yet. Perform the action now by outputting ONLY a <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> block."
                         )
                     )
                     continue
