@@ -288,7 +288,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
     pool_ = std::make_unique<ThreadPool>(n_threads);
     if (!pool_->pinned_cores().empty()) {
-        std::cerr << "[agy-engine] ThreadPool 1:1 pinned cores (threads=" << pool_->num_threads() << "):";
+        std::cerr << "[agy-engine] ThreadPool 1:1 pinned cores (threads=" << pool_->size() << "):";
         for (int cid : pool_->pinned_cores()) std::cerr << " cpu" << cid;
         std::cerr << "\n";
     }
