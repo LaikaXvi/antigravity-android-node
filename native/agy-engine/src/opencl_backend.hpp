@@ -40,6 +40,10 @@ public:
     // Batched GPU GEMM for fast prompt prefill: Y[B, rows] = X[B, cols] * W^T
     bool matmul_batch(const TensorView* tv, const float* X, float* Y, int B, int rows, int cols);
 
+    // Non-blocking async GPU dispatch for concurrent GPU + CPU co-execution
+    bool start_matvec_async(const TensorView* tv, const float* x, int rows, int cols);
+    bool finish_matvec_async(float* y, int rows);
+
 private:
     void* lib_ = nullptr;
     void* ctx_ = nullptr;

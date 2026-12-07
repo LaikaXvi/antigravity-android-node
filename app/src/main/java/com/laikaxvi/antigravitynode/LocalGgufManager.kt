@@ -77,6 +77,7 @@ class LocalGgufManager(
         if (lastPath.isBlank() || !File(lastPath).exists()) return
         logExecutor.execute {
             try {
+                Thread.sleep(750L)
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 val mem = ActivityManager.MemoryInfo()
                 am?.getMemoryInfo(mem)
@@ -298,7 +299,7 @@ class LocalGgufManager(
         return String.format("%.0f MB", mb)
     }
 
-    @Volatile var gpuOffloadEnabled: Boolean = false
+    @Volatile var gpuOffloadEnabled: Boolean = true
     @Volatile var perfProfile: String = "auto" // auto | eco | balanced | turbo
     @Volatile var loadedBackend: String = "CPU (KleidiAI)"
         private set
@@ -501,8 +502,15 @@ class LocalGgufManager(
             if (useAgyEngine) {
                 stopLocked()
                 lastError = null
-                val (gpuPlan, planNote) = computeGpuLayerPlan(file.length(), gpuLayers)
-                val agyNgl = gpuPlan.firstOrNull() ?: 0
+                val amAgy = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val memAgy = ActivityManager.MemoryInfo()
+                amAgy?.getMemoryInfo(memAgy)
+                val (agyNgl, planNote) = if (gpuLayers > 0 && hasAdrenoOpenCL() && memAgy.availMem >= 1_900_000_000L) {
+                    34 to "coexec-wq+wup (<=680MB, avail=${memAgy.availMem / (1024 * 1024)}MB)"
+                } else {
+                    val (gpuPlan, pNote) = computeGpuLayerPlan(file.length(), gpuLayers)
+                    (gpuPlan.firstOrNull() ?: 0) to pNote
+                }
                 val agyThreads = if (tuning.effectiveProfile == "eco") 2 else 4
                 val agyMask = computePerfCoreMask(agyThreads, reservePrimeForUi = (tuning.effectiveProfile == "eco")) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {

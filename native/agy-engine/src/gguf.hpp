@@ -90,6 +90,7 @@ public:
     void release_pages(const TensorView* tv);
     void set_normal_access();
     void warmup_range(size_t offset, size_t length) const;
+    void warmup_tensor(const TensorView* tv) const;
 
     static size_t block_size(GgmlType t);
     static size_t type_size(GgmlType t);

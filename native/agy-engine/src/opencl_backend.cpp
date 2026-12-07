@@ -46,6 +46,7 @@ using fn_clSetKernelArg = cl_int (*)(cl_kernel, cl_uint, size_t, const void*);
 using fn_clEnqueueWriteBuffer = cl_int (*)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, const void*, cl_uint, const cl_event*, cl_event*);
 using fn_clEnqueueReadBuffer = cl_int (*)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*, cl_uint, const cl_event*, cl_event*);
 using fn_clEnqueueNDRangeKernel = cl_int (*)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*);
+using fn_clFlush = cl_int (*)(cl_command_queue);
 using fn_clReleaseMemObject = cl_int (*)(cl_mem);
 using fn_clReleaseKernel = cl_int (*)(cl_kernel);
 using fn_clReleaseProgram = cl_int (*)(cl_program);
@@ -66,6 +67,7 @@ struct ClApi {
     fn_clEnqueueWriteBuffer enqueueWriteBuffer = nullptr;
     fn_clEnqueueReadBuffer enqueueReadBuffer = nullptr;
     fn_clEnqueueNDRangeKernel enqueueNDRangeKernel = nullptr;
+    fn_clFlush flush = nullptr;
     fn_clReleaseMemObject releaseMemObject = nullptr;
     fn_clReleaseKernel releaseKernel = nullptr;
     fn_clReleaseProgram releaseProgram = nullptr;
@@ -223,7 +225,8 @@ __kernel void q8_0_gemm_f32(
     CL_REDUCE_GEMM()
 }
 
-// Q4_K (144 bytes / 256 elements): cooperative __local float x_loc[256] + unrolled 2-half decode (lid=0..63)
+// Q4_K (144 bytes / 256 elements): 8 rows/workgroup (local=64, tid=0..7, r_loc=0..7)
+// Zero barriers inside the b loop + 8x X L1 reuse + float4 dot() vector ALU.
 __kernel void q4_k_gemv_f32(
     __global const uchar* W,
     __global const float* X,
@@ -231,57 +234,60 @@ __kernel void q4_k_gemv_f32(
     const int rows,
     const int nb)
 {
-    const int row = get_group_id(0);
-    const int lid = get_local_id(0);
-    if (row >= rows) return;
+    const int lid   = get_local_id(0);
+    const int tid   = lid & 7;
+    const int r_loc = lid >> 3;
+    const int row   = get_group_id(0) * 8 + r_loc;
 
-    __local float x_loc[256];
-    const int tid = lid & 31;
-    const int c   = lid >> 5;   // 0 -> j=0,2 ; 1 -> j=4,6
-    const int is  = c * 4;
-    const ulong row_off = (ulong)row * (ulong)nb * 144UL;
+    const int grp = tid >> 1;
+    const int qsh = (tid & 1) * 4;
+    const int idx = tid & 3;
     float sum = 0.0f;
 
-    for (int b = 0; b < nb; ++b) {
-        const int xbase = b * 256;
-        for (int k = lid; k < 256; k += 64) {
-            x_loc[k] = X[xbase + k];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows) {
+        const ulong row_off = (ulong)row * (ulong)nb * 144UL;
+        const int xoff_tid = tid * 32;
+        for (int b = 0; b < nb; ++b) {
+            __global const uchar* blk = W + row_off + (ulong)b * 144UL;
+            const float d    = load_fp16_as_f32(blk);
+            const float dmin = load_fp16_as_f32(blk + 2);
+            __global const uchar* scales = blk + 4;
+            __global const uchar* q = blk + 16 + grp * 32;
+            __global const float* xp = X + b * 256 + xoff_tid;
 
-        __global const uchar* blk = W + row_off + (ulong)b * 144UL;
-        const float d = load_fp16_as_f32(blk);
-        const float dmin = load_fp16_as_f32(blk + 2);
-        __global const uchar* scales = blk + 4;
-        __global const uchar* q = blk + 16 + c * 64;
+            uint sc, m;
+            if (tid < 4) {
+                sc = (uint)(scales[tid] & 63u);
+                m  = (uint)(scales[tid + 4] & 63u);
+            } else {
+                sc = (uint)((scales[tid + 4] & 0x0Fu) | ((scales[idx] >> 6) << 4));
+                m  = (uint)((scales[tid + 4] >> 4)    | ((scales[idx + 4] >> 6) << 4));
+            }
 
-        uint sc0, m0, sc1, m1, sc2, m2, sc3, m3;
-        if (c == 0) {
-            sc0 = (uint)(scales[0] & 63u); m0 = (uint)(scales[4] & 63u);
-            sc1 = (uint)(scales[1] & 63u); m1 = (uint)(scales[5] & 63u);
-            sc2 = (uint)(scales[2] & 63u); m2 = (uint)(scales[6] & 63u);
-            sc3 = (uint)(scales[3] & 63u); m3 = (uint)(scales[7] & 63u);
-        } else {
-            sc0 = (uint)((scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4));
-            m0  = (uint)((scales[is + 4] >> 4)    | ((scales[is + 0] >> 6) << 4));
-            sc1 = (uint)((scales[is + 5] & 0x0Fu) | ((scales[is - 3] >> 6) << 4));
-            m1  = (uint)((scales[is + 5] >> 4)    | ((scales[is + 1] >> 6) << 4));
-            sc2 = (uint)((scales[is + 6] & 0x0Fu) | ((scales[is - 2] >> 6) << 4));
-            m2  = (uint)((scales[is + 6] >> 4)    | ((scales[is + 2] >> 6) << 4));
-            sc3 = (uint)((scales[is + 7] & 0x0Fu) | ((scales[is - 1] >> 6) << 4));
-            m3  = (uint)((scales[is + 7] >> 4)    | ((scales[is + 3] >> 6) << 4));
+            const float sc_f = d * (float)sc;
+            const float m_f  = dmin * (float)m;
+            float sub_qx = 0.0f;
+            float sub_x  = 0.0f;
+
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uchar4 qb = (vload4(k, q) >> (uchar)qsh) & (uchar)0x0Fu;
+                const float4 x4 = vload4(k, xp);
+                const float4 q4 = convert_float4(qb);
+                sub_qx += dot(q4, x4);
+                sub_x  += (x4.s0 + x4.s1 + x4.s2 + x4.s3);
+            }
+            sum = fma(sc_f, sub_qx, fma(-m_f, sub_x, sum));
         }
-        const uchar qv0 = q[tid];
-        const uchar qv1 = q[32 + tid];
-        const int xl = c * 128 + tid;
-        sum = fma(fma(d * (float)sc0, (float)(qv0 & 0x0Fu), -dmin * (float)m0), x_loc[xl +  0], sum);
-        sum = fma(fma(d * (float)sc1, (float)(qv0 >> 4),    -dmin * (float)m1), x_loc[xl + 32], sum);
-        sum = fma(fma(d * (float)sc2, (float)(qv1 & 0x0Fu), -dmin * (float)m2), x_loc[xl + 64], sum);
-        sum = fma(fma(d * (float)sc3, (float)(qv1 >> 4),    -dmin * (float)m3), x_loc[xl + 96], sum);
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    CL_REDUCE_1()
+    __local float lsum[8][8];
+    lsum[r_loc][tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && tid == 0) {
+        Y[row] = lsum[r_loc][0] + lsum[r_loc][1] + lsum[r_loc][2] + lsum[r_loc][3]
+               + lsum[r_loc][4] + lsum[r_loc][5] + lsum[r_loc][6] + lsum[r_loc][7];
+    }
 }
 
 __kernel void q4_k_gemm_f32(
@@ -292,54 +298,65 @@ __kernel void q4_k_gemm_f32(
     const int rows,
     const int nb)
 {
-    const int row = get_group_id(0);
-    const int tok = get_group_id(1);
-    const int lid = get_local_id(0);
-    if (row >= rows || tok >= B) return;
+    const int lid   = get_local_id(0);
+    const int tid   = lid & 7;
+    const int r_loc = lid >> 3;
+    const int row   = get_group_id(0) * 8 + r_loc;
+    const int tok   = get_group_id(1);
 
-    const int tid = lid & 31;
-    const int grp = lid >> 5;
-    const ulong row_off = (ulong)row * (ulong)nb * 144UL;
-    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256);
+    const int grp = tid >> 1;
+    const int qsh = (tid & 1) * 4;
+    const int idx = tid & 3;
     float sum = 0.0f;
 
-    for (int b = grp; b < nb; b += 2) {
-        __global const uchar* blk = W + row_off + (ulong)b * 144UL;
-        const float d = load_fp16_as_f32(blk);
-        const float dmin = load_fp16_as_f32(blk + 2);
-        __global const uchar* scales = blk + 4;
-        __global const uchar* q = blk + 16;
+    if (row < rows && tok < B) {
+        const ulong row_off = (ulong)row * (ulong)nb * 144UL;
+        __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256) + tid * 32;
+        for (int b = 0; b < nb; ++b) {
+            __global const uchar* blk = W + row_off + (ulong)b * 144UL;
+            const float d    = load_fp16_as_f32(blk);
+            const float dmin = load_fp16_as_f32(blk + 2);
+            __global const uchar* scales = blk + 4;
+            __global const uchar* q = blk + 16 + grp * 32;
+            __global const float* xp = Xt + b * 256;
 
-        int is = 0;
-        for (int j = 0; j < 256; j += 64) {
-            uint sc1, m1, sc2, m2;
-            if (is < 4) {
-                sc1 = (uint)(scales[is + 0] & 63u);
-                m1  = (uint)(scales[is + 4] & 63u);
-                sc2 = (uint)(scales[is + 1] & 63u);
-                m2  = (uint)(scales[is + 5] & 63u);
+            uint sc, m;
+            if (tid < 4) {
+                sc = (uint)(scales[tid] & 63u);
+                m  = (uint)(scales[tid + 4] & 63u);
             } else {
-                sc1 = (uint)((scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4));
-                m1  = (uint)((scales[is + 4] >> 4)    | ((scales[is + 0] >> 6) << 4));
-                sc2 = (uint)((scales[is + 5] & 0x0Fu) | ((scales[is - 3] >> 6) << 4));
-                m2  = (uint)((scales[is + 5] >> 4)    | ((scales[is + 1] >> 6) << 4));
+                sc = (uint)((scales[tid + 4] & 0x0Fu) | ((scales[idx] >> 6) << 4));
+                m  = (uint)((scales[tid + 4] >> 4)    | ((scales[idx + 4] >> 6) << 4));
             }
-            const float d1 = d * (float)sc1, min1 = dmin * (float)m1;
-            const float d2 = d * (float)sc2, min2 = dmin * (float)m2;
-            const uchar qv = q[tid];
-            const float w0 = fma(d1, (float)(qv & 0x0Fu), -min1);
-            const float w1 = fma(d2, (float)(qv >> 4),    -min2);
-            const int xoff = b * 256 + j + tid;
-            sum = fma(w0, Xt[xoff], fma(w1, Xt[xoff + 32], sum));
-            q += 32;
-            is += 2;
+
+            const float sc_f = d * (float)sc;
+            const float m_f  = dmin * (float)m;
+            float sub_qx = 0.0f;
+            float sub_x  = 0.0f;
+
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uchar4 qb = (vload4(k, q) >> (uchar)qsh) & (uchar)0x0Fu;
+                const float4 x4 = vload4(k, xp);
+                const float4 q4 = convert_float4(qb);
+                sub_qx += dot(q4, x4);
+                sub_x  += (x4.s0 + x4.s1 + x4.s2 + x4.s3);
+            }
+            sum = fma(sc_f, sub_qx, fma(-m_f, sub_x, sum));
         }
     }
 
-    CL_REDUCE_GEMM()
+    __local float lsum[8][8];
+    lsum[r_loc][tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && tok < B && tid == 0) {
+        Y[(ulong)tok * (ulong)rows + (ulong)row] =
+            lsum[r_loc][0] + lsum[r_loc][1] + lsum[r_loc][2] + lsum[r_loc][3]
+          + lsum[r_loc][4] + lsum[r_loc][5] + lsum[r_loc][6] + lsum[r_loc][7];
+    }
 }
 
-// Q6_K (210 bytes / 256 elements): ZERO inner loops + __local float x_loc[256] cache!
+// Q6_K (210 bytes / 256 elements): 8 rows/workgroup (local=64, zero loop barriers, float4 dot)
 __kernel void q6_k_gemv_f32(
     __global const uchar* W,
     __global const float* X,
@@ -347,44 +364,57 @@ __kernel void q6_k_gemv_f32(
     const int rows,
     const int nb)
 {
-    const int row = get_group_id(0);
-    const int lid = get_local_id(0);
-    if (row >= rows) return;
+    const int lid   = get_local_id(0);
+    const int tid   = lid & 7;
+    const int r_loc = lid >> 3;
+    const int row   = get_group_id(0) * 8 + r_loc;
 
-    __local float x_loc[256];
-    const int l = lid & 31;
-    const int grp = lid >> 5;
-    const int is = l >> 4;
-    const ulong row_off = (ulong)row * (ulong)nb * 210UL;
+    const int grp   = tid >> 2;
+    const int sub   = tid & 3;
+    const int ql_sh = (sub >> 1) * 4;
+    const int qh_sh = sub * 2;
+    const int ql_off = grp * 64 + (sub & 1) * 32;
+    const int qh_off = 128 + grp * 32;
+    const int sc_off = 192 + grp * 8 + sub * 2;
     float sum = 0.0f;
 
-    for (int b = 0; b < nb; ++b) {
-        const int xbase = b * 256;
-        for (int k = lid; k < 256; k += 64) {
-            x_loc[k] = X[xbase + k];
+    if (row < rows) {
+        const ulong row_off = (ulong)row * (ulong)nb * 210UL;
+        const int xoff_tid = tid * 32;
+        for (int b = 0; b < nb; ++b) {
+            __global const uchar* blk = W + row_off + (ulong)b * 210UL;
+            __global const uchar* ql = blk + ql_off;
+            __global const uchar* qh = blk + qh_off;
+            __global const char* sc  = (__global const char*)(blk + sc_off);
+            const float d = load_fp16_as_f32(blk + 208);
+            __global const float* xp = X + b * 256 + xoff_tid;
+
+            const float s0 = d * (float)sc[0];
+            const float s1 = d * (float)sc[1];
+            float p0 = 0.0f;
+            float p1 = 0.0f;
+
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int4 l0 = convert_int4((vload4(k, ql) >> (uchar)ql_sh) & (uchar)0x0Fu);
+                const int4 h0 = convert_int4((vload4(k, qh) >> (uchar)qh_sh) & (uchar)3u) << 4;
+                p0 += dot(convert_float4((l0 | h0) - 32), vload4(k, xp));
+
+                const int4 l1 = convert_int4((vload4(k + 4, ql) >> (uchar)ql_sh) & (uchar)0x0Fu);
+                const int4 h1 = convert_int4((vload4(k + 4, qh) >> (uchar)qh_sh) & (uchar)3u) << 4;
+                p1 += dot(convert_float4((l1 | h1) - 32), vload4(k + 4, xp));
+            }
+            sum = fma(s0, p0, fma(s1, p1, sum));
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        __global const uchar* blk = W + row_off + (ulong)b * 210UL;
-        __global const uchar* ql = blk + grp * 64;
-        __global const uchar* qh = blk + 128 + grp * 32;
-        __global const char* sc  = (__global const char*)(blk + 192 + grp * 8);
-        const float d = load_fp16_as_f32(blk + 208);
-
-        const uchar ql0 = ql[l];
-        const uchar ql1 = ql[l + 32];
-        const uchar qhv = qh[l];
-        const float w1 = d * (float)sc[is + 0] * (float)((int)((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32);
-        const float w2 = d * (float)sc[is + 2] * (float)((int)((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32);
-        const float w3 = d * (float)sc[is + 4] * (float)((int)((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32);
-        const float w4 = d * (float)sc[is + 6] * (float)((int)((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32);
-
-        const int xoff = grp * 128 + l;
-        sum = fma(w1, x_loc[xoff], fma(w2, x_loc[xoff + 32], fma(w3, x_loc[xoff + 64], fma(w4, x_loc[xoff + 96], sum))));
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    CL_REDUCE_1()
+    __local float lsum[8][8];
+    lsum[r_loc][tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && tid == 0) {
+        Y[row] = lsum[r_loc][0] + lsum[r_loc][1] + lsum[r_loc][2] + lsum[r_loc][3]
+               + lsum[r_loc][4] + lsum[r_loc][5] + lsum[r_loc][6] + lsum[r_loc][7];
+    }
 }
 
 __kernel void q6_k_gemm_f32(
@@ -395,38 +425,59 @@ __kernel void q6_k_gemm_f32(
     const int rows,
     const int nb)
 {
-    const int row = get_group_id(0);
-    const int tok = get_group_id(1);
-    const int lid = get_local_id(0);
-    if (row >= rows || tok >= B) return;
+    const int lid   = get_local_id(0);
+    const int tid   = lid & 7;
+    const int r_loc = lid >> 3;
+    const int row   = get_group_id(0) * 8 + r_loc;
+    const int tok   = get_group_id(1);
 
-    const int l = lid & 31;
-    const int grp = lid >> 5;
-    const int is = l >> 4;
-    const ulong row_off = (ulong)row * (ulong)nb * 210UL;
-    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256);
+    const int grp   = tid >> 2;
+    const int sub   = tid & 3;
+    const int ql_sh = (sub >> 1) * 4;
+    const int qh_sh = sub * 2;
+    const int ql_off = grp * 64 + (sub & 1) * 32;
+    const int qh_off = 128 + grp * 32;
+    const int sc_off = 192 + grp * 8 + sub * 2;
     float sum = 0.0f;
 
-    for (int b = 0; b < nb; ++b) {
-        __global const uchar* blk = W + row_off + (ulong)b * 210UL;
-        __global const uchar* ql = blk + grp * 64;
-        __global const uchar* qh = blk + 128 + grp * 32;
-        __global const char* sc  = (__global const char*)(blk + 192 + grp * 8);
-        const float d = load_fp16_as_f32(blk + 208);
+    if (row < rows && tok < B) {
+        const ulong row_off = (ulong)row * (ulong)nb * 210UL;
+        __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256) + tid * 32;
+        for (int b = 0; b < nb; ++b) {
+            __global const uchar* blk = W + row_off + (ulong)b * 210UL;
+            __global const uchar* ql = blk + ql_off;
+            __global const uchar* qh = blk + qh_off;
+            __global const char* sc  = (__global const char*)(blk + sc_off);
+            const float d = load_fp16_as_f32(blk + 208);
+            __global const float* xp = Xt + b * 256;
 
-        const uchar ql0 = ql[l];
-        const uchar ql1 = ql[l + 32];
-        const uchar qhv = qh[l];
-        const float w1 = d * (float)sc[is + 0] * (float)((int)((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32);
-        const float w2 = d * (float)sc[is + 2] * (float)((int)((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32);
-        const float w3 = d * (float)sc[is + 4] * (float)((int)((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32);
-        const float w4 = d * (float)sc[is + 6] * (float)((int)((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32);
+            const float s0 = d * (float)sc[0];
+            const float s1 = d * (float)sc[1];
+            float p0 = 0.0f;
+            float p1 = 0.0f;
 
-        const int xoff = b * 256 + grp * 128 + l;
-        sum = fma(w1, Xt[xoff], fma(w2, Xt[xoff + 32], fma(w3, Xt[xoff + 64], fma(w4, Xt[xoff + 96], sum))));
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int4 l0 = convert_int4((vload4(k, ql) >> (uchar)ql_sh) & (uchar)0x0Fu);
+                const int4 h0 = convert_int4((vload4(k, qh) >> (uchar)qh_sh) & (uchar)3u) << 4;
+                p0 += dot(convert_float4((l0 | h0) - 32), vload4(k, xp));
+
+                const int4 l1 = convert_int4((vload4(k + 4, ql) >> (uchar)ql_sh) & (uchar)0x0Fu);
+                const int4 h1 = convert_int4((vload4(k + 4, qh) >> (uchar)qh_sh) & (uchar)3u) << 4;
+                p1 += dot(convert_float4((l1 | h1) - 32), vload4(k + 4, xp));
+            }
+            sum = fma(s0, p0, fma(s1, p1, sum));
+        }
     }
 
-    CL_REDUCE_GEMM()
+    __local float lsum[8][8];
+    lsum[r_loc][tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && tok < B && tid == 0) {
+        Y[(ulong)tok * (ulong)rows + (ulong)row] =
+            lsum[r_loc][0] + lsum[r_loc][1] + lsum[r_loc][2] + lsum[r_loc][3]
+          + lsum[r_loc][4] + lsum[r_loc][5] + lsum[r_loc][6] + lsum[r_loc][7];
+    }
 }
 )CL";
 
@@ -465,6 +516,7 @@ bool OpenClBackend::init(std::string& info_out) {
         g_cl.enqueueWriteBuffer      = reinterpret_cast<fn_clEnqueueWriteBuffer>(sym("clEnqueueWriteBuffer"));
         g_cl.enqueueReadBuffer       = reinterpret_cast<fn_clEnqueueReadBuffer>(sym("clEnqueueReadBuffer"));
         g_cl.enqueueNDRangeKernel    = reinterpret_cast<fn_clEnqueueNDRangeKernel>(sym("clEnqueueNDRangeKernel"));
+        g_cl.flush                   = reinterpret_cast<fn_clFlush>(sym("clFlush"));
         g_cl.releaseMemObject        = reinterpret_cast<fn_clReleaseMemObject>(sym("clReleaseMemObject"));
         g_cl.releaseKernel           = reinterpret_cast<fn_clReleaseKernel>(sym("clReleaseKernel"));
         g_cl.releaseProgram          = reinterpret_cast<fn_clReleaseProgram>(sym("clReleaseProgram"));
@@ -668,8 +720,29 @@ bool OpenClBackend::enqueue_gemv(const TensorView* tv, void* y_mem, int rows, in
     g_cl.setKernelArg(kern, 4, sizeof(int), &nb);
 
     const size_t local = 64;
-    const size_t global = static_cast<size_t>(rows) * local;
+    const bool eight_rows = (tv->type == GgmlType::Q4_K || tv->type == GgmlType::Q6_K);
+    const size_t global = (eight_rows ? ((static_cast<size_t>(rows) + 7) / 8)
+                                      : static_cast<size_t>(rows)) * local;
     return g_cl.enqueueNDRangeKernel(queue_, kern, 1, nullptr, &global, &local, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+
+bool OpenClBackend::start_matvec_async(const TensorView* tv, const float* x, int rows, int cols) {
+    if (!ready_ || !tv || !buffers_.count(tv)) return false;
+    const size_t x_bytes = static_cast<size_t>(cols) * sizeof(float);
+    const size_t y_bytes = static_cast<size_t>(rows) * sizeof(float);
+    if (!ensure_io_buffers(x_bytes, y_bytes)) return false;
+    if (g_cl.enqueueWriteBuffer(queue_, x_buf_, CL_FALSE, 0, x_bytes, x, 0, nullptr, nullptr) != CL_SUCCESS) {
+        return false;
+    }
+    if (!enqueue_gemv(tv, y_buf_, rows, cols)) return false;
+    if (g_cl.flush) g_cl.flush(queue_);
+    return true;
+}
+
+bool OpenClBackend::finish_matvec_async(float* y, int rows) {
+    if (!ready_) return false;
+    const size_t y_bytes = static_cast<size_t>(rows) * sizeof(float);
+    return g_cl.enqueueReadBuffer(queue_, y_buf_, CL_TRUE, 0, y_bytes, y, 0, nullptr, nullptr) == CL_SUCCESS;
 }
 
 bool OpenClBackend::matvec(const TensorView* tv, const float* x, float* y, int rows, int cols) {
@@ -740,13 +813,14 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
         case GgmlType::Q6_K: kern = k_q6_k_gemm_; nb = cols / 256; break;
         default: return false;
     }
-    // 2D coalesced GEMM with single-lmem reduction (sb <= 8 keeps Adreno kernels fast & UI-smooth)
-    constexpr int kMaxGpuBatch = 8;
+    // 2D coalesced GEMM with single-lmem reduction (sb <= 32 keeps Adreno kernels fast & UI-smooth)
+    constexpr int kMaxGpuBatch = 32;
     const int alloc_b = std::min(B, kMaxGpuBatch);
     const size_t x_alloc = static_cast<size_t>(alloc_b) * static_cast<size_t>(cols) * sizeof(float);
     const size_t y_alloc = static_cast<size_t>(alloc_b) * static_cast<size_t>(rows) * sizeof(float);
     if (!ensure_io_buffers(x_alloc, y_alloc)) return false;
 
+    const bool eight_rows = (tv->type == GgmlType::Q4_K || tv->type == GgmlType::Q6_K);
     cl_mem w_buf = it->second;
     for (int b0 = 0; b0 < B; b0 += kMaxGpuBatch) {
         const int sb = std::min(kMaxGpuBatch, B - b0);
@@ -765,7 +839,10 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
         g_cl.setKernelArg(kern, 5, sizeof(int), &nb);
 
         const size_t local[2] = {64, 1};
-        const size_t global[2] = {static_cast<size_t>(rows) * 64, static_cast<size_t>(sb)};
+        const size_t global[2] = {
+            (eight_rows ? ((static_cast<size_t>(rows) + 7) / 8) : static_cast<size_t>(rows)) * 64,
+            static_cast<size_t>(sb)
+        };
         if (g_cl.enqueueNDRangeKernel(queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) != CL_SUCCESS) {
             return false;
         }

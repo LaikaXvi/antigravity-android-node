@@ -283,6 +283,7 @@ class LocalGgufAgent(
         val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
         var streamedAny = false
         var suppressLiveStream = false
+        var holdProseMutable = holdAllProseDeltas
         var preambleChecked = false
         var sawEngineTelemetry = false
         var fallbackChunks = 0
@@ -399,10 +400,18 @@ class LocalGgufAgent(
                             }
                         }
                         contentBuf.append(textDelta)
-                        if (holdAllProseDeltas) {
+                        if (holdProseMutable) {
                             if (!suppressLiveStream && contentBuf.contains(toolCallTag)) {
                                 suppressLiveStream = true
                                 onEngineStatus?.invoke("Formatting tool call…")
+                            } else if (!suppressLiveStream && contentBuf.length >= 32 &&
+                                !contentBuf.contains("<") && !contentBuf.contains("{")) {
+                                val pendingText = contentBuf.toString()
+                                if (pendingText.isNotEmpty()) {
+                                    streamPending.append(pendingText)
+                                    flushPending(force = true)
+                                }
+                                holdProseMutable = false
                             }
                         } else if (!suppressLiveStream) {
                             streamPending.append(textDelta)
@@ -1028,9 +1037,13 @@ class LocalGgufAgent(
             }
             useCompat && needsTools -> {
                 val skillsInline = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                val leadRule = if (isImperativeToolRequest) {
+                    "Start your response IMMEDIATELY with <tool_call> (first character `<`, ZERO lead-in text like Okay/Sure/Here):"
+                } else {
+                    "When asked to inspect files or run commands, output ONLY a <tool_call> block with ZERO lead-in text:"
+                }
                 "<tools>\nWorkspace: ${agy.workspaceDir.absolutePath} (Python 3.14). Skills: $skillsInline.\n" +
-                    "When asked to run commands, print/check directory or system info, or read/write/list files, do NOT describe your tools — output ONLY a <tool_call> block:\n" +
-                    "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n" +
+                    "$leadRule\n" +
                     "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\n" +
                     "Tools: list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query), run_command(command), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)\n" +
                     "</tools>\n\n${prompt.take(2000)}"

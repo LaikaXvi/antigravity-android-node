@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.31 (Exact FP32 Q-Attn + dot4x4 L2-Tiled Batch + Fused 4T GeGLU + Pre-Prompt Tools) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.32 (Adreno 8-Row Coalesced OpenCL + Concurrent GPU/CPU Co-Exec + Fast Tool Priming) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {

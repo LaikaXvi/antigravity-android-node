@@ -421,4 +421,9 @@ void GgufFile::warmup_range(size_t offset, size_t length) const {
     }
 }
 
+void GgufFile::warmup_tensor(const TensorView* tv) const {
+    if (!mmap_base_ || !tv || !tv->data || tv->data < mmap_base_ || tv->nbytes == 0) return;
+    warmup_range(static_cast<size_t>(tv->data - mmap_base_), tv->nbytes);
+}
+
 } // namespace agy

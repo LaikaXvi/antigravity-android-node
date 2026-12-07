@@ -4,6 +4,22 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.32] — 8-Row Coalesced OpenCL Kernels + GPU/CPU Concurrent Co-Execution + Fast Step-0 Tool Priming
+
+### Performance & Latency
+- **8-Row Zero-Loop-Barrier OpenCL Kernels (`src/opencl_backend.hpp`, `src/opencl_backend.cpp`):**
+  - Rewrote `q4_k_gemv_f32`, `q4_k_gemm_f32`, `q6_k_gemv_f32`, and `q6_k_gemm_f32` to 8 rows/workgroup (`local = 64`, `tid = 0..7`), vectorized `vload4` + `dot(float4, float4)` ALU, 8x `X` L1 reuse, and eliminated every workgroup barrier inside the `nb` reduction loop.
+  - Added non-blocking `start_matvec_async()` / `finish_matvec_async()` with `clFlush` command submission and raised prefill batch window `kMaxGpuBatch` from `8` to `32`.
+- **Intra-Layer Adreno OpenCL + 4-Core NEON Co-Execution (`src/model.cpp`, `src/gguf.hpp`, `src/gguf.cpp`):**
+  - Replaced serial single-tensor GPU timing with a real Layer-0 empirical gate (`coexec_ms < cpu_dual_ms * 0.96`) plus FP32 parity validation (`<= 0.05`).
+  - Uploaded `wq` and `w_up` weights up to `min(680 MB, (availMem - 1400) * 0.6)` with immediate `madvise(MADV_DONTNEED)` release of duplicate mmap pages, keeping paired `wk+wv` and `w_gate` on 4x NEON for simultaneous execution (`wq` GPU || `wk+wv` CPU; `w_up` GPU || `w_gate` CPU).
+  - Updated `warmup_thread_` via `warmup_tensor()` so background readahead warms only CPU-resident weights without re-faulting GPU-released mmap pages.
+- **Default Safe Co-Exec & Sub-Second Step-0 Tool Priming (`LocalGgufManager.kt`, `LocalGgufAgent.kt`):**
+  - Enabled `gpuOffloadEnabled = true` with automatic `coexec-wq+wup` planning (`availMem >= 1900 MB`) and a 750ms UI-settle delay before `triggerBackgroundPrewarm()`.
+  - Primed imperative Step-0 prompts to begin immediately with `<tool_call>` and added a 32-character early cutover in `callLlamaServerStream()` for non-tool responses.
+
+---
+
 ## [v2.0.0-agy-engine.31] — Restore Exact FP32 Q-Attention + `dot4x4` L2-Tiled Batch + Fused Parallel GeGLU+Q8_K + Pre-Prompt Tools
 
 ### Fixed & Improved
