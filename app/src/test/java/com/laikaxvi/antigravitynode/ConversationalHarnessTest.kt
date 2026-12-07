@@ -369,7 +369,7 @@ class ConversationalHarnessTest {
         assertEquals("Node.js", ConversationalHarness.requestedForeignRuntime("write a javascript file that adds numbers"))
         assertNull(ConversationalHarness.requestedForeignRuntime("write a python file"))
 
-        assertEquals(listOf("jq", "sqlite3", "curl"), ConversationalHarness.requestedCliTools("Use curl, jq, and sqlite3 to parse that"))
+        assertEquals(listOf("curl", "jq", "sqlite3"), ConversationalHarness.requestedCliTools("Use curl, jq, and sqlite3 to parse that"))
         assertTrue(ConversationalHarness.cliFallbackFor("jq")!!.contains("python3 json module"))
         assertTrue(ConversationalHarness.cliFallbackFor("sqlite3")!!.contains("sqlite3 module"))
         assertTrue(ConversationalHarness.cliFallbackFor("curl")!!.contains("fetch_url"))

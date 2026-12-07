@@ -806,15 +806,17 @@ object ConversationalHarness {
         if (toolName.isBlank()) return null
 
         val argsObj = JSONObject()
+        val argsSlice = Regex("\"(?:arguments|args)\"\\s*:\\s*\\{").find(slice)?.let { slice.substring(it.range.last) }
+            ?: slice.substring(nameMatch.range.last + 1)
         val candidateKeys = listOf(
             "command", "code", "content", "path", "target", "replacement",
             "query", "url", "name", "description", "instructions", "title", "kind", "rationale"
         )
         for (key in candidateKeys) {
-            val keyMatch = Regex("\"${Regex.escape(key)}\"\\s*:\\s*\"").find(slice) ?: continue
+            val keyMatch = Regex("\"${Regex.escape(key)}\"\\s*:\\s*\"").find(argsSlice) ?: continue
             val valStart = keyMatch.range.last + 1
-            if (valStart >= slice.length) continue
-            val after = slice.substring(valStart)
+            if (valStart >= argsSlice.length) continue
+            val after = argsSlice.substring(valStart)
             // Find the structural end quote followed by `, "otherKey":` or closing `}` / `}}`
             val endMatch = Regex("\"\\s*(?:,\\s*\"[A-Za-z0-9_]+\"\\s*:|\\}\\s*\\}?\\s*(?:</tool_call>)?\\s*$)").find(after)
             val rawVal = if (endMatch != null) after.substring(0, endMatch.range.first) else after.trimEnd('}', '"', ' ')
@@ -1268,6 +1270,8 @@ object ConversationalHarness {
         var classLevel = -1
         var sawBlank = false
         var pendingDedent = false
+        var currentTopDef: String? = null
+        var topDefBodyCount = 0
         for (raw in code.replace("\t", "    ").lines()) {
             val s = raw.trim()
             if (s.isEmpty()) {
@@ -1279,7 +1283,12 @@ object ConversationalHarness {
             if (pendingDedent && lineLevel > 0) lineLevel -= 1
             pendingDedent = false
             when {
-                s.startsWith("if __name__") -> { lineLevel = 0; classLevel = -1 }
+                s.startsWith("if __name__") -> {
+                    lineLevel = 0
+                    classLevel = -1
+                    currentTopDef = null
+                    topDefBodyCount = 0
+                }
                 PY_TOP_LEVEL_START.containsMatchIn(s) -> {
                     lineLevel = if ((s.startsWith("def ") || s.startsWith("async def ") || s.startsWith("@")) && classLevel >= 0 && !(sawBlank && level == 0)) {
                         classLevel + 1
@@ -1287,12 +1296,35 @@ object ConversationalHarness {
                         if (!s.startsWith("@")) classLevel = -1
                         0
                     }
-                    if (s.startsWith("class ")) classLevel = 0
+                    if (s.startsWith("class ")) {
+                        classLevel = 0
+                        currentTopDef = null
+                        topDefBodyCount = 0
+                    } else if (lineLevel == 0 && (s.startsWith("def ") || s.startsWith("async def "))) {
+                        currentTopDef = Regex("^(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(").find(s)?.groupValues?.get(1)
+                        topDefBodyCount = 0
+                    } else if (lineLevel == 0 && !s.startsWith("@")) {
+                        currentTopDef = null
+                        topDefBodyCount = 0
+                    }
                 }
                 PY_DEDENT_KEYWORDS.containsMatchIn(s) -> lineLevel = (level - 1).coerceAtLeast(0)
-                sawBlank && resetOnBlankLine -> lineLevel = if (classLevel >= 0) classLevel + 1 else 0
+                lineLevel == 1 && topDefBodyCount >= 1 &&
+                    currentTopDef?.let { fn -> Regex("^${Regex.escape(fn)}\\s*\\(").containsMatchIn(s) } == true -> {
+                    lineLevel = 0
+                    currentTopDef = null
+                    topDefBodyCount = 0
+                }
+                sawBlank && resetOnBlankLine -> {
+                    lineLevel = if (classLevel >= 0) classLevel + 1 else 0
+                    if (lineLevel == 0) {
+                        currentTopDef = null
+                        topDefBodyCount = 0
+                    }
+                }
             }
             out.append("    ".repeat(lineLevel)).append(s).append('\n')
+            if (currentTopDef != null && lineLevel >= 1) topDefBodyCount++
             val body = stripPyComment(s)
             level = if (body.endsWith(":")) lineLevel + 1 else lineLevel
             if (PY_BLOCK_END.containsMatchIn(s) && !body.endsWith(":")) pendingDedent = true
