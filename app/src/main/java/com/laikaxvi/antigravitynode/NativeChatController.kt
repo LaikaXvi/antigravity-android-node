@@ -6,13 +6,21 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
@@ -27,12 +35,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.inputmethod.EditorInfo
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -47,19 +55,22 @@ import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Pure native Android UI controller (zero WebView allocation -> ~150-220 MB RAM reclaimed).
+ * Pure native Android UI controller maintaining 1:1 visual & layout parity with `app.html`
+ * (zero WebView allocation -> ~150-220 MB RAM reclaimed, direct in-process observation).
  *
- * Directly observes in-process NodeForegroundService runtime objects (LocalGgufAgent, LocalGgufManager,
- * AgyProcessManager, NodeConversationStore, DeviceHardwareManager, AgyConsoleHandler) with zero
- * localhost HTTP/SSE loopback overhead.
+ * Layout parity:
+ *  - Topbar (50dp): left `Λ <Title>` (opens Conversations drawer), right `+` (new chat) + `[● Local · XX%]` pill (opens Settings sheet)
+ *  - Chat canvas: subtle ambient radial glow, right-aligned gradient user bubbles, left-aligned surface assistant cards
+ *    with indented left-border work/phase/tool tree, Fira Code typography throughout
+ *  - Composer card: top borderless multiline EditText, bottom bar with circular `+` attach + muted `model ▾` + circular white `↑` send
+ *  - Left drawer: Conversations list only (`Conversations` + `+ New`)
+ *  - Settings sheet: Android-style category home -> Host This Node (Server, Local GGUF, System Prompt, Telemetry), Workspace Files, AGY Console (Solarized)
  */
 class NativeChatController(
     private val activity: AppCompatActivity,
@@ -74,7 +85,9 @@ class NativeChatController(
         val bg: Int,
         val surface: Int,
         val surface2: Int,
+        val composer: Int,
         val border: Int,
+        val borderStrong: Int,
         val text: Int,
         val muted: Int,
         val accent: Int,
@@ -85,7 +98,8 @@ class NativeChatController(
         val userFg: Int,
         val ok: Int,
         val warn: Int,
-        val err: Int
+        val danger: Int,
+        val codeBg: Int
     )
 
     data class PhaseItem(
@@ -140,7 +154,7 @@ class NativeChatController(
     private val bgExec = Executors.newCachedThreadPool()
 
     private val palette: Palette = buildPalette()
-    private val monoTypeface: Typeface = loadMonoFont()
+    private val firaTypeface: Typeface = loadFiraCodeFont()
 
     private val messages = mutableListOf<ChatMsg>()
     private val pendingAttachments = mutableListOf<PendingAttachment>()
@@ -148,7 +162,7 @@ class NativeChatController(
 
     private var activeConversationId: String? = null
     private var activeModelId: String = prefs.getString("selected_model_id", "") ?: ""
-    private var activeModelLabel: String = prefs.getString("selected_model_label", "Select model") ?: "Select model"
+    private var activeModelLabel: String = prefs.getString("selected_model_label", "Local GGUF") ?: "Local GGUF"
     private var activeCancelFlag: AtomicBoolean? = null
     @Volatile private var turnInFlight = false
     @Volatile private var pendingDeltaUi = false
@@ -156,31 +170,28 @@ class NativeChatController(
 
     // Root views
     private lateinit var drawerLayout: DrawerLayout
-    private lateinit var titleText: TextView
-    private lateinit var subtitleText: TextView
-    private lateinit var engineDot: View
-    private lateinit var engineStripText: TextView
-    private lateinit var engineStripBadge: TextView
+    private lateinit var topConvTitle: TextView
+    private lateinit var topDot: View
+    private lateinit var topNodeLabel: TextView
     private lateinit var emptyStateLayout: LinearLayout
     private lateinit var chatRecycler: RecyclerView
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var attachRow: LinearLayout
-    private lateinit var modelChip: TextView
+    private lateinit var modelSelectBtn: TextView
     private lateinit var inputEdit: EditText
     private lateinit var sendBtn: TextView
 
-    // Drawer views
-    private lateinit var drawerNodeStatus: TextView
-    private lateinit var drawerEndpointText: TextView
-    private lateinit var drawerHardwareText: TextView
-    private lateinit var drawerEngineSummary: TextView
-    private lateinit var drawerProfileBtn: TextView
-    private lateinit var drawerBackendBtn: TextView
-    private lateinit var drawerGpuSwitch: Switch
+    // Left drawer (Conversations only)
     private lateinit var drawerConvList: LinearLayout
 
-    // Live console dialog state
-    private var consoleDialog: Dialog? = null
+    // Settings sheet state (mirrors app.html #setupSheet)
+    private var settingsDialog: Dialog? = null
+    private var settingsTitle: TextView? = null
+    private var settingsBackBtn: TextView? = null
+    private var settingsContentHost: FrameLayout? = null
+    private var settingsPage: String = "home"
+
+    // Live console views inside Settings -> AGY Console
     private var consoleAdapter: ConsoleAdapter? = null
     private var consoleRecycler: RecyclerView? = null
     private val consoleLines = mutableListOf<AgyConsoleHandler.Line>()
@@ -198,7 +209,7 @@ class NativeChatController(
 
     private val telemetryTicker = object : Runnable {
         override fun run() {
-            refreshTelemetryAndEngineStrip()
+            refreshTopNodePill()
             if (turnInFlight && streamingMsgIndex in messages.indices) {
                 chatAdapter.notifyItemChanged(streamingMsgIndex, PAYLOAD_STATUS)
             }
@@ -214,7 +225,7 @@ class NativeChatController(
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), activity.resources.displayMetrics).toInt()
 
-    private fun loadMonoFont(): Typeface {
+    private fun loadFiraCodeFont(): Typeface {
         return try {
             Typeface.createFromAsset(activity.assets, "FiraCode-VF.woff2")
         } catch (_: Exception) {
@@ -230,47 +241,63 @@ class NativeChatController(
         }
     }
 
+    private fun withAlpha(color: Int, alphaFrac: Float): Int {
+        val a = (alphaFrac.coerceIn(0f, 1f) * 255f).toInt()
+        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
+    }
+
     private fun buildPalette(): Palette {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Palette(
                 bg = resColor(android.R.color.system_neutral1_900, "#0F1115"),
-                surface = resColor(android.R.color.system_neutral1_800, "#171A21"),
-                surface2 = resColor(android.R.color.system_neutral2_800, "#21252F"),
-                border = resColor(android.R.color.system_neutral2_700, "#2E3440"),
+                surface = resColor(android.R.color.system_neutral1_800, "#161920"),
+                surface2 = resColor(android.R.color.system_neutral2_800, "#1F242E"),
+                composer = resColor(android.R.color.system_neutral1_800, "#171A21"),
+                border = resColor(android.R.color.system_neutral2_700, "#252A35"),
+                borderStrong = resColor(android.R.color.system_neutral2_600, "#353C4B"),
                 text = resColor(android.R.color.system_neutral1_50, "#E6E8EC"),
-                muted = resColor(android.R.color.system_neutral2_300, "#9AA0A6"),
+                muted = resColor(android.R.color.system_neutral2_300, "#8E96A4"),
                 accent = resColor(android.R.color.system_accent1_200, "#8AB4F8"),
                 accent2 = resColor(android.R.color.system_accent3_200, "#C58AF9"),
-                accentFg = resColor(android.R.color.system_accent1_900, "#0B192C"),
+                accentFg = resColor(android.R.color.system_accent1_900, "#0F1115"),
                 userBg = resColor(android.R.color.system_accent1_700, "#284B7A"),
                 userBg2 = resColor(android.R.color.system_accent3_700, "#4B3B7A"),
                 userFg = resColor(android.R.color.system_accent1_50, "#F1F3F4"),
-                ok = Color.parseColor("#34D399"),
-                warn = Color.parseColor("#FBBF24"),
-                err = Color.parseColor("#FB7185")
+                ok = Color.parseColor("#81C995"),
+                warn = Color.parseColor("#FDD663"),
+                danger = Color.parseColor("#F28B82"),
+                codeBg = Color.parseColor("#0A0C10")
             )
         } else {
             Palette(
                 bg = Color.parseColor("#0F1115"),
-                surface = Color.parseColor("#171A21"),
-                surface2 = Color.parseColor("#21252F"),
-                border = Color.parseColor("#2E3440"),
+                surface = Color.parseColor("#161920"),
+                surface2 = Color.parseColor("#1F242E"),
+                composer = Color.parseColor("#171A21"),
+                border = Color.parseColor("#252A35"),
+                borderStrong = Color.parseColor("#353C4B"),
                 text = Color.parseColor("#E6E8EC"),
-                muted = Color.parseColor("#9AA0A6"),
+                muted = Color.parseColor("#8E96A4"),
                 accent = Color.parseColor("#8AB4F8"),
                 accent2 = Color.parseColor("#C58AF9"),
-                accentFg = Color.parseColor("#0B192C"),
-                userBg = Color.parseColor("#284B7A"),
-                userBg2 = Color.parseColor("#4B3B7A"),
-                userFg = Color.parseColor("#F1F3F4"),
-                ok = Color.parseColor("#34D399"),
-                warn = Color.parseColor("#FBBF24"),
-                err = Color.parseColor("#FB7185")
+                accentFg = Color.parseColor("#0F1115"),
+                userBg = Color.parseColor("#1C2029"),
+                userBg2 = Color.parseColor("#2B3347"),
+                userFg = Color.parseColor("#E6E8EC"),
+                ok = Color.parseColor("#81C995"),
+                warn = Color.parseColor("#FDD663"),
+                danger = Color.parseColor("#F28B82"),
+                codeBg = Color.parseColor("#0A0C10")
             )
         }
     }
 
-    private fun roundedBg(fill: Int, radiusDp: Int, strokeColor: Int = Color.TRANSPARENT, strokeDp: Int = 0): GradientDrawable {
+    private fun roundedBg(
+        fill: Int,
+        radiusDp: Int,
+        strokeColor: Int = Color.TRANSPARENT,
+        strokeDp: Int = 0
+    ): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(radiusDp).toFloat()
@@ -281,11 +308,93 @@ class NativeChatController(
         }
     }
 
-    private fun gradientBg(c1: Int, c2: Int, radiusDp: Int): GradientDrawable {
-        return GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(c1, c2)).apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(radiusDp).toFloat()
+    private fun bubbleBg(
+        fill1: Int,
+        fill2: Int?,
+        radiusDp: Int,
+        smallCorner: String, // "br" | "bl"
+        strokeColor: Int = Color.TRANSPARENT,
+        strokeDp: Int = 0
+    ): GradientDrawable {
+        val r = dp(radiusDp).toFloat()
+        val s = dp(5).toFloat()
+        val radii = if (smallCorner == "br") {
+            floatArrayOf(r, r, r, r, s, s, r, r)
+        } else {
+            floatArrayOf(r, r, r, r, r, r, s, s)
         }
+        return (if (fill2 != null) {
+            GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(fill1, fill2))
+        } else {
+            GradientDrawable().apply { setColor(fill1) }
+        }).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = radii
+            if (strokeDp > 0 && strokeColor != Color.TRANSPARENT) {
+                setStroke(dp(strokeDp), strokeColor)
+            }
+        }
+    }
+
+    /** Subtle radial-glow chat canvas matching `body.chat-bg-ambient #chat` in app.html. */
+    private inner class AmbientChatDrawable : Drawable() {
+        private val basePaint = Paint().apply { color = palette.bg }
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+            canvas.drawRect(b, basePaint)
+            val rad1 = maxOf(b.width(), b.height()) * 0.48f
+            glowPaint.shader = RadialGradient(
+                b.width() * 0.12f, b.height() * 0.16f, rad1,
+                withAlpha(palette.accent, 0.14f), Color.TRANSPARENT, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(b, glowPaint)
+            val rad2 = maxOf(b.width(), b.height()) * 0.50f
+            glowPaint.shader = RadialGradient(
+                b.width() * 0.88f, b.height() * 0.82f, rad2,
+                withAlpha(palette.accent2, 0.13f), Color.TRANSPARENT, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(b, glowPaint)
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.OPAQUE
+    }
+
+    /** Crisp Antigravity `Λ` brand mark matching app.html SVG icon. */
+    private inner class BrandMarkView(sizeDp: Int, private val tint: Int) : View(activity) {
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = tint
+            strokeWidth = dp(2).toFloat()
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = tint
+        }
+        private val path = Path()
+        init {
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            path.reset()
+            path.moveTo(w * (5f / 24f), h * (17f / 24f))
+            path.lineTo(w * 0.5f, h * (5f / 24f))
+            path.lineTo(w * (19f / 24f), h * (17f / 24f))
+            canvas.drawPath(path, strokePaint)
+            canvas.drawCircle(w * 0.5f, h * (15.5f / 24f), w * (1.4f / 24f), dotPaint)
+        }
+    }
+
+    private fun dividerView(): View = View(activity).apply {
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        setBackgroundColor(palette.border)
     }
 
     fun buildRootView(): View {
@@ -309,21 +418,20 @@ class NativeChatController(
             setBackgroundColor(palette.bg)
         }
 
-        // Apply system bar + IME insets smoothly so composer rides directly above keyboard
         ViewCompat.setOnApplyWindowInsetsListener(mainCol) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            val bottomPad = maxOf(sys.bottom, ime.bottom)
-            v.setPadding(sys.left, sys.top, sys.right, bottomPad)
+            v.setPadding(sys.left, sys.top, sys.right, maxOf(sys.bottom, ime.bottom))
             insets
         }
 
         mainCol.addView(buildTopBar())
-        mainCol.addView(buildEngineStrip())
+        mainCol.addView(dividerView())
 
-        // Chat area (RecyclerView + Empty State overlay)
+        // Main chat canvas (#chat)
         val chatFrame = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            background = AmbientChatDrawable()
         }
 
         chatAdapter = ChatAdapter()
@@ -331,9 +439,9 @@ class NativeChatController(
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             layoutManager = LinearLayoutManager(activity).apply { stackFromEnd = false }
             adapter = chatAdapter
-            itemAnimator = null // zero flicker during 12+ tok/s streaming
+            itemAnimator = null
             clipToPadding = false
-            setPadding(dp(12), dp(8), dp(12), dp(12))
+            setPadding(dp(14), dp(16), dp(14), dp(12))
         }
         chatFrame.addView(chatRecycler)
 
@@ -344,123 +452,86 @@ class NativeChatController(
         mainCol.addView(buildComposer())
 
         drawerLayout.addView(mainCol)
-        drawerLayout.addView(buildDrawer())
+        drawerLayout.addView(buildConversationsDrawer())
 
-        // Load initial models & most recent conversation once service runtime comes online
         waitForRuntimeAndInit()
         return drawerLayout
     }
 
+    /** Exact match to app.html `.topbar`: left `Λ <Title>` -> drawer, right `+` + `[● Local · XX%]` -> Settings sheet. */
     private fun buildTopBar(): View {
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(dp(10), dp(10), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+            setPadding(dp(10), 0, dp(12), 0)
             setBackgroundColor(palette.bg)
         }
 
-        val menuBtn = iconPill("☰") {
-            refreshDrawerContent()
-            drawerLayout.openDrawer(GravityCompat.START)
-        }
-        bar.addView(menuBtn)
-
-        val titleCol = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(10)
-                marginEnd = dp(8)
-            }
-        }
-        titleText = TextView(activity).apply {
-            text = "Antigravity"
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(null, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        subtitleText = TextView(activity).apply {
-            text = "Starting local node…"
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        titleCol.addView(titleText)
-        titleCol.addView(subtitleText)
-        bar.addView(titleCol)
-
-        val newBtn = iconPill("+") { startNewChat() }
-        bar.addView(newBtn)
-
-        val consoleBtn = iconPill(">_", mono = true) { openConsoleDialog() }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
-        }
-        bar.addView(consoleBtn)
-        return bar
-    }
-
-    private fun iconPill(label: String, mono: Boolean = false, onClick: () -> Unit): TextView {
-        return TextView(activity).apply {
-            text = label
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (mono) 13f else 17f)
-            if (mono) typeface = monoTypeface
-            gravity = Gravity.CENTER
-            background = roundedBg(palette.surface, 12, palette.border, 1)
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(36))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun buildEngineStrip(): View {
-        val strip = LinearLayout(activity).apply {
+        val brandBtn = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(12)
-                marginEnd = dp(12)
-                bottomMargin = dp(4)
+            setPadding(dp(4), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
             }
-            setPadding(dp(12), dp(7), dp(10), dp(7))
-            background = roundedBg(palette.surface, 12, palette.border, 1)
             setOnClickListener {
-                refreshDrawerContent()
+                refreshConversationsDrawer()
                 drawerLayout.openDrawer(GravityCompat.START)
             }
         }
-
-        engineDot = View(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
-            background = roundedBg(palette.muted, 4)
-        }
-        strip.addView(engineDot)
-
-        engineStripText = TextView(activity).apply {
-            text = "agy-engine · idle"
+        brandBtn.addView(BrandMarkView(19, palette.accent).apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        })
+        topConvTitle = TextView(activity).apply {
+            text = "Antigravity"
+            typeface = firaTypeface
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = monoTypeface
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTypeface(firaTypeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        strip.addView(engineStripText)
+        brandBtn.addView(topConvTitle)
+        bar.addView(brandBtn)
 
-        engineStripBadge = TextView(activity).apply {
-            text = "NATIVE"
-            setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = monoTypeface
-            setPadding(dp(7), dp(2), dp(7), dp(2))
-            background = roundedBg(palette.surface2, 8, palette.border, 1)
+        val newChatBtn = TextView(activity).apply {
+            text = "+"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
+            setOnClickListener { startNewChat() }
         }
-        strip.addView(engineStripBadge)
-        return strip
+        bar.addView(newChatBtn)
+
+        val nodePill = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(10), 0)
+            background = roundedBg(palette.surface, 999, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30))
+            setOnClickListener { openSettingsSheet("home") }
+        }
+        topDot = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(6) }
+            background = roundedBg(palette.ok, 999)
+        }
+        topNodeLabel = TextView(activity).apply {
+            text = "Local"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+        }
+        nodePill.addView(topDot)
+        nodePill.addView(topNodeLabel)
+        bar.addView(nodePill)
+        return bar
     }
 
+    /** Exact match to app.html `.empty`. */
     private fun buildEmptyState(): LinearLayout {
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -468,68 +539,85 @@ class NativeChatController(
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             setPadding(dp(28), dp(24), dp(28), dp(24))
 
-            val crest = TextView(activity).apply {
-                text = "▲"
-                setTextColor(palette.accent)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
-                gravity = Gravity.CENTER
-                background = roundedBg(palette.surface, 16, palette.border, 1)
-                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply { bottomMargin = dp(14) }
+            val badge = FrameLayout(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { bottomMargin = dp(10) }
+                background = roundedBg(palette.surface, 12, palette.border, 1)
+                addView(BrandMarkView(22, palette.accent).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+                })
             }
-            addView(crest)
+            addView(badge)
 
             addView(TextView(activity).apply {
                 text = "What are we working on?"
+                typeface = firaTypeface
                 setTextColor(palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                setTypeface(null, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTypeface(firaTypeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
             })
 
             addView(TextView(activity).apply {
-                text = "Native Kotlin UI · Direct in-process monitoring · Zero WebView RAM"
+                text = "Chat directly with your on-device Antigravity agent, attach files with +, or prefix with /agy to run CLI commands."
+                typeface = firaTypeface
                 setTextColor(palette.muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(6)
-                    bottomMargin = dp(20)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(14)
                 }
             })
 
-            val prompts = listOf(
-                "List the files in your workspace",
-                "Create a test.txt file with hello world",
-                "Run python3 --version"
+            val chips = listOf(
+                "/agy mcp list" to "/agy mcp list",
+                "Device status" to "Check my device battery and RAM status.",
+                "Workspace files" to "List the files in my workspace."
             )
-            for (p in prompts) {
-                addView(TextView(activity).apply {
-                    text = p
+            val chipRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            for ((idx, pair) in chips.withIndex()) {
+                val (label, prompt) = pair
+                chipRow.addView(TextView(activity).apply {
+                    text = label
+                    typeface = firaTypeface
                     setTextColor(palette.text)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(16), dp(10), dp(16), dp(10))
-                    background = roundedBg(palette.surface, 14, palette.border, 1)
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(8)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(11), dp(6), dp(11), dp(6))
+                    background = roundedBg(palette.surface, 999, palette.border, 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        if (idx > 0) marginStart = dp(6)
                     }
                     setOnClickListener {
-                        inputEdit.setText(p)
+                        inputEdit.setText(prompt)
                         sendCurrentMessage()
                     }
                 })
             }
+            addView(chipRow)
         }
     }
 
+    /** Exact match to app.html `.composer-wrap > .composer-card`: input row on top, `+` + `model ▾` + white circular `↑` on bottom. */
     private fun buildComposer(): View {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(dp(12), dp(6), dp(12), dp(10))
+            setPadding(dp(12), dp(8), dp(12), dp(12))
             setBackgroundColor(palette.bg)
         }
 
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(12), dp(10), dp(10), dp(8))
+            background = roundedBg(palette.composer, 16, palette.border, 1)
+        }
+
+        // Row 0: Pending attachments strip
         val attachScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -540,64 +628,21 @@ class NativeChatController(
             setPadding(0, 0, 0, dp(6))
         }
         attachScroll.addView(attachRow)
-        wrap.addView(attachScroll)
+        card.addView(attachScroll)
 
-        // Compact model picker chip row
-        val chipRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6)
-            }
-        }
-        modelChip = TextView(activity).apply {
-            text = "$activeModelLabel ▾"
-            setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = monoTypeface
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundedBg(palette.surface, 10, palette.border, 1)
-            setOnClickListener { showModelPickerDialog() }
-        }
-        chipRow.addView(modelChip)
-        wrap.addView(chipRow)
-
-        // Input box row
-        val box = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = roundedBg(palette.surface, 20, palette.border, 1)
-        }
-
-        val attachBtn = TextView(activity).apply {
-            text = "+"
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            gravity = Gravity.CENTER
-            background = roundedBg(palette.surface2, 16)
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                marginEnd = dp(6)
-                bottomMargin = dp(2)
-            }
-            setOnClickListener { onPickAttachments() }
-        }
-        box.addView(attachBtn)
-
+        // Row 1 (TOP): Borderless multiline textarea
         inputEdit = EditText(activity).apply {
             hint = "Ask Antigravity or run /agy …"
+            typeface = firaTypeface
             setHintTextColor(palette.muted)
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = null
             maxLines = 5
-            minHeight = dp(38)
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            minHeight = dp(28)
+            setPadding(0, dp(2), 0, dp(6))
             imeOptions = EditorInfo.IME_ACTION_SEND
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setOnEditorActionListener { _, actionId, event ->
                 if (actionId == EditorInfo.IME_ACTION_SEND ||
                     (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN && !event.isShiftPressed)
@@ -609,19 +654,49 @@ class NativeChatController(
                 }
             }
         }
-        box.addView(inputEdit)
+        card.addView(inputEdit)
+
+        // Row 2 (BOTTOM `.composer-bar`): `+` + `Local GGUF · model ▾` on left, circular white `↑` on right
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+
+        val attachBtn = TextView(activity).apply {
+            text = "+"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            gravity = Gravity.CENTER
+            background = roundedBg(palette.surface2, 999, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(6) }
+            setOnClickListener { onPickAttachments() }
+        }
+        bar.addView(attachBtn)
+
+        modelSelectBtn = TextView(activity).apply {
+            text = "${shortModelLabel(activeModelLabel)} ▾"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(4), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { showModelPickerDialog() }
+        }
+        bar.addView(modelSelectBtn)
 
         sendBtn = TextView(activity).apply {
             text = "↑"
-            setTextColor(palette.accentFg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTypeface(null, Typeface.BOLD)
+            typeface = firaTypeface
+            setTextColor(palette.bg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(firaTypeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            background = roundedBg(palette.accent, 18)
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
-                marginStart = dp(6)
-                bottomMargin = dp(1)
-            }
+            background = roundedBg(palette.text, 999)
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginStart = dp(6) }
             setOnClickListener {
                 if (turnInFlight) {
                     activeCancelFlag?.set(true)
@@ -631,247 +706,656 @@ class NativeChatController(
                 }
             }
         }
-        box.addView(sendBtn)
-        wrap.addView(box)
+        bar.addView(sendBtn)
+        card.addView(bar)
+        wrap.addView(card)
         return wrap
     }
 
-    private fun buildDrawer(): View {
-        val scroll = ScrollView(activity).apply {
-            layoutParams = DrawerLayout.LayoutParams(dp(304), ViewGroup.LayoutParams.MATCH_PARENT, GravityCompat.START)
-            setBackgroundColor(palette.bg)
-            isFillViewport = true
+    /** Exact match to app.html `#convDrawer`: left 280dp drawer with ONLY Conversations + `+ New`. */
+    private fun buildConversationsDrawer(): View {
+        val drawer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = DrawerLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.MATCH_PARENT, GravityCompat.START)
+            setBackgroundColor(palette.surface)
         }
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(drawer) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(dp(14), sys.top + dp(14), dp(14), sys.bottom + dp(18))
+            v.setPadding(0, sys.top, 0, sys.bottom)
             insets
         }
 
-        val col = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val head = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+            setPadding(dp(14), 0, dp(12), 0)
         }
-
-        col.addView(TextView(activity).apply {
-            text = "Antigravity Node"
+        head.addView(TextView(activity).apply {
+            text = "Conversations"
+            typeface = firaTypeface
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTypeface(null, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(firaTypeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        col.addView(TextView(activity).apply {
-            text = "Native UI · In-Process Monitor"
-            setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = monoTypeface
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
-            }
-        })
-
-        // 1. Live Hardware & Node Monitor Card
-        val hwCard = drawerCard()
-        drawerNodeStatus = TextView(activity).apply {
-            text = "Node: Checking…"
-            setTextColor(palette.ok)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTypeface(null, Typeface.BOLD)
-        }
-        hwCard.addView(drawerNodeStatus)
-
-        drawerHardwareText = TextView(activity).apply {
-            text = "Battery · Temp · RAM"
-            setTextColor(palette.text)
+        head.addView(TextView(activity).apply {
+            text = "+ New"
+            typeface = firaTypeface
+            setTextColor(palette.accentFg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = monoTypeface
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(4)
-            }
-        }
-        hwCard.addView(drawerHardwareText)
-
-        drawerEndpointText = TextView(activity).apply {
-            text = "Endpoint: —"
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = monoTypeface
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-            }
+            setTypeface(firaTypeface, Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBg(palette.accent, 8)
             setOnClickListener {
-                val ep = NodeForegroundService.currentEndpoint()
-                copyToClipboard("Node Endpoint", ep)
+                drawerLayout.closeDrawer(GravityCompat.START)
+                startNewChat()
             }
-        }
-        hwCard.addView(drawerEndpointText)
+        })
+        drawer.addView(head)
+        drawer.addView(dividerView())
 
-        val nodeBtnRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
-            }
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        nodeBtnRow.addView(drawerButton("Start / Stop Node") {
-            onToggleNodeService()
-            mainHandler.postDelayed({ refreshDrawerContent(); refreshTelemetryAndEngineStrip() }, 500)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-        })
-        nodeBtnRow.addView(drawerButton("Console >_") {
-            drawerLayout.closeDrawer(GravityCompat.START)
-            openConsoleDialog()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        hwCard.addView(nodeBtnRow)
-        col.addView(hwCard)
-
-        // 2. Local GGUF Engine Card
-        val engCard = drawerCard()
-        engCard.addView(TextView(activity).apply {
-            text = "LOCAL GGUF ENGINE"
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = monoTypeface
-        })
-        drawerEngineSummary = TextView(activity).apply {
-            text = "Idle"
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = monoTypeface
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(8)
-            }
-        }
-        engCard.addView(drawerEngineSummary)
-
-        val toggleRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
-            }
-        }
-        toggleRow.addView(TextView(activity).apply {
-            text = "GPU Co-Exec (OpenCL)"
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        drawerGpuSwitch = Switch(activity).apply {
-            isChecked = true
-            setOnCheckedChangeListener { _, checked ->
-                NodeForegroundService.liveRuntime?.server?.localGguf?.let { gg ->
-                    gg.gpuOffloadEnabled = checked
-                    refreshTelemetryAndEngineStrip()
-                }
-            }
-        }
-        toggleRow.addView(drawerGpuSwitch)
-        engCard.addView(toggleRow)
-
-        val profRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6)
-            }
-        }
-        drawerProfileBtn = drawerButton("Profile: auto") { cyclePerfProfile() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-        }
-        drawerBackendBtn = drawerButton("Backend: agy") { toggleEngineBackend() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        profRow.addView(drawerProfileBtn)
-        profRow.addView(drawerBackendBtn)
-        engCard.addView(profRow)
-
-        val actRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        actRow.addView(drawerButton("Unload Model") {
-            bgExec.submit {
-                NodeForegroundService.liveRuntime?.server?.localGguf?.unload()
-                mainHandler.post {
-                    Toast.makeText(activity, "Model unloaded", Toast.LENGTH_SHORT).show()
-                    refreshTelemetryAndEngineStrip()
-                    refreshDrawerContent()
-                }
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-        })
-        actRow.addView(drawerButton("Storage Access") { onRequestStorageAccess() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        engCard.addView(actRow)
-        col.addView(engCard)
-
-        // 3. Conversations Section
-        val convHeader = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(6)
-            }
-        }
-        convHeader.addView(TextView(activity).apply {
-            text = "CONVERSATIONS"
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = monoTypeface
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        convHeader.addView(drawerButton("+ New") {
-            drawerLayout.closeDrawer(GravityCompat.START)
-            startNewChat()
-        })
-        col.addView(convHeader)
-
         drawerConvList = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        col.addView(drawerConvList)
+        scroll.addView(drawerConvList)
+        drawer.addView(scroll)
+        return drawer
+    }
 
-        // 4. Switch back to Classic Web UI option (for QR pairing / account UI if needed)
-        col.addView(drawerButton("Switch to Classic Web UI") {
-            drawerLayout.closeDrawer(GravityCompat.START)
-            onSwitchToWebUi()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(14)
+    /** Exact match to app.html `#setupSheet`: full-screen modal with `< Title` + `Done` header and category navigation. */
+    private fun openSettingsSheet(initialPage: String = "home") {
+        if (settingsDialog?.isShowing == true) {
+            navigateSettingsPage(initialPage)
+            return
+        }
+        val dlg = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.let { w ->
+            @Suppress("DEPRECATION")
+            w.statusBarColor = palette.bg
+            @Suppress("DEPRECATION")
+            w.navigationBarColor = palette.bg
+        }
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.bg)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(sys.left, sys.top, sys.right, maxOf(sys.bottom, ime.bottom))
+            insets
+        }
+
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+            setPadding(dp(10), 0, dp(12), 0)
+            setBackgroundColor(palette.bg)
+        }
+        val backBtn = TextView(activity).apply {
+            text = "‹"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(4) }
+            setOnClickListener { navigateSettingsPage("home") }
+        }
+        val title = TextView(activity).apply {
+            text = "Settings"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(firaTypeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val doneBtn = TextView(activity).apply {
+            text = "Done"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = roundedBg(palette.surface, 8, palette.border, 1)
+            setOnClickListener { dlg.dismiss() }
+        }
+        header.addView(backBtn)
+        header.addView(title)
+        header.addView(doneBtn)
+        root.addView(header)
+        root.addView(dividerView())
+
+        val host = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        root.addView(host)
+
+        settingsBackBtn = backBtn
+        settingsTitle = title
+        settingsContentHost = host
+        settingsDialog = dlg
+        dlg.setContentView(root)
+        dlg.setOnDismissListener {
+            settingsDialog = null
+            settingsBackBtn = null
+            settingsTitle = null
+            settingsContentHost = null
+            consoleAdapter = null
+            consoleRecycler = null
+        }
+        navigateSettingsPage(initialPage)
+        dlg.show()
+    }
+
+    private fun navigateSettingsPage(page: String) {
+        settingsPage = page
+        val host = settingsContentHost ?: return
+        host.removeAllViews()
+        consoleAdapter = null
+        consoleRecycler = null
+
+        settingsBackBtn?.visibility = if (page == "home") View.GONE else View.VISIBLE
+        settingsTitle?.text = when (page) {
+            "node" -> "Host This Node"
+            "files" -> "Workspace Files"
+            "console" -> "AGY Console"
+            else -> "Settings"
+        }
+
+        val view: View = when (page) {
+            "node" -> buildHostNodeTab()
+            "files" -> buildWorkspaceFilesTab()
+            "console" -> buildConsoleTab()
+            else -> buildSettingsHomeTab()
+        }
+        host.addView(view)
+    }
+
+    private fun buildSettingsHomeTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(20))
+        }
+
+        fun groupLabel(text: String) {
+            col.addView(TextView(activity).apply {
+                this.text = text.uppercase(Locale.US)
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTypeface(firaTypeface, Typeface.BOLD)
+                setPadding(dp(4), dp(12), dp(4), dp(6))
+            })
+        }
+
+        fun settingsRow(glyph: String, title: String, sub: String, onClick: () -> Unit) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = roundedBg(palette.surface, 12, palette.border, 1)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+                setOnClickListener { onClick() }
             }
-        })
+            row.addView(TextView(activity).apply {
+                text = glyph
+                typeface = firaTypeface
+                setTextColor(palette.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+                background = roundedBg(palette.surface2, 9)
+            })
+            val body = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            body.addView(TextView(activity).apply {
+                text = title
+                typeface = firaTypeface
+                setTextColor(palette.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTypeface(firaTypeface, Typeface.BOLD)
+            })
+            body.addView(TextView(activity).apply {
+                text = sub
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(2)
+                }
+            })
+            row.addView(body)
+            row.addView(TextView(activity).apply {
+                text = "›"
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setPadding(dp(8), 0, 0, 0)
+            })
+            col.addView(row)
+        }
+
+        val gg = NodeForegroundService.liveRuntime?.server?.localGguf
+        val nodeSub = if (gg?.isRunning() == true) {
+            "Warm: ${gg.loadedModelName} · ${gg.perfProfile} · ${if (gg.gpuOffloadEnabled) "OpenCL" else "NEON"}"
+        } else {
+            "Server controls, Local GGUF engine, storage & telemetry"
+        }
+
+        groupLabel("Host Node")
+        settingsRow("▤", "Host This Node", nodeSub) { navigateSettingsPage("node") }
+
+        groupLabel("Tools & Diagnostics")
+        settingsRow("▸_", "AGY Console", "Live Solarized terminal, engine benchmarks & Copy Logs") { navigateSettingsPage("console") }
+        settingsRow("◫", "Workspace Files", "Browse workspace files, skills & generated outputs") { navigateSettingsPage("files") }
+
+        groupLabel("Interface")
+        settingsRow("◈", "Switch to Classic Web UI", "Open WebView UI for QR pairing, accounts & theme editor") {
+            settingsDialog?.dismiss()
+            onSwitchToWebUi()
+        }
 
         scroll.addView(col)
         return scroll
     }
 
-    private fun drawerCard(): LinearLayout {
-        return LinearLayout(activity).apply {
+    private fun settingsCard(title: String): LinearLayout {
+        val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBg(palette.surface, 12, palette.border, 1)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(10)
+                bottomMargin = dp(12)
             }
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBg(palette.surface, 14, palette.border, 1)
+        }
+        card.addView(TextView(activity).apply {
+            text = title
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(firaTypeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+        return card
+    }
+
+    private fun uiBtn(label: String, primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit): TextView {
+        val bg = when {
+            danger -> withAlpha(palette.danger, 0.16f)
+            primary -> palette.accent
+            else -> palette.surface2
+        }
+        val fg = when {
+            danger -> palette.danger
+            primary -> palette.accentFg
+            else -> palette.text
+        }
+        val stroke = when {
+            danger -> palette.danger
+            primary -> Color.TRANSPARENT
+            else -> palette.border
+        }
+        return TextView(activity).apply {
+            text = label
+            typeface = firaTypeface
+            setTextColor(fg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            if (primary) setTypeface(firaTypeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedBg(bg, 9, stroke, if (stroke == Color.TRANSPARENT) 0 else 1)
+            setOnClickListener { onClick() }
         }
     }
 
-    private fun drawerButton(label: String, onClick: () -> Unit): TextView {
-        return TextView(activity).apply {
-            text = label
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
+    private fun buildHostNodeTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(24))
+        }
+
+        // 1. Server Controls
+        val srvCard = settingsCard("Server Controls")
+        val running = NodeForegroundService.isRunning
+        val row1 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        row1.addView(uiBtn(if (running) "● Host Node: Running" else "○ Host Node: Stopped", primary = running) {
+            onToggleNodeService()
+            mainHandler.postDelayed({ navigateSettingsPage("node"); refreshTopNodePill() }, 500)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        })
+        row1.addView(uiBtn("Storage Access") { onRequestStorageAccess() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        srvCard.addView(row1)
+
+        val ep = NodeForegroundService.currentEndpoint()
+        srvCard.addView(TextView(activity).apply {
+            text = "Endpoint (tap to copy): $ep"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            setOnClickListener { copyToClipboard("Node Endpoint", ep) }
+        })
+        col.addView(srvCard)
+
+        // 2. Local GGUF Engine (On-Device)
+        val ggCard = settingsCard("Local GGUF Engine (On-Device)")
+        val rt = NodeForegroundService.liveRuntime
+        val gg = rt?.server?.localGguf
+        if (gg != null) {
+            val statusTxt = if (gg.isRunning()) {
+                "Loaded: ${gg.loadedModelName} (${gg.loadedBackend})"
+            } else {
+                "Idle · ${gg.discoverModels().size} GGUF model(s) on disk"
+            }
+            ggCard.addView(TextView(activity).apply {
+                text = statusTxt
+                typeface = firaTypeface
+                setTextColor(if (gg.isRunning()) palette.ok else palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            })
+
+            // Segmented engine row
+            val engRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            for ((idx, eng) in listOf("agy-engine" to "agy-engine (Custom)", "llama.cpp" to "llama.cpp").withIndex()) {
+                engRow.addView(uiBtn(eng.second, primary = gg.engineBackend == eng.first) {
+                    gg.engineBackend = eng.first
+                    navigateSettingsPage("node")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx == 0) marginEnd = dp(6)
+                    }
+                })
+            }
+            ggCard.addView(engRow)
+
+            // Segmented performance profile row
+            val profRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            for ((idx, p) in listOf("auto", "eco", "balanced", "turbo").withIndex()) {
+                profRow.addView(uiBtn(p.replaceFirstChar { it.uppercase() }, primary = gg.perfProfile.equals(p, true)) {
+                    gg.perfProfile = p
+                    navigateSettingsPage("node")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = dp(4)
+                    }
+                })
+            }
+            ggCard.addView(profRow)
+
+            // GPU CoExec checkbox
+            ggCard.addView(CheckBox(activity).apply {
+                text = "Adreno OpenCL GPU Offload (auto speed gate)"
+                typeface = firaTypeface
+                setTextColor(palette.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                isChecked = gg.gpuOffloadEnabled
+                setOnCheckedChangeListener { _, checked -> gg.gpuOffloadEnabled = checked }
+            })
+
+            val actRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(8)
+                }
+            }
+            actRow.addView(uiBtn("Scan Models") {
+                refreshModelsAsync()
+                navigateSettingsPage("node")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            })
+            actRow.addView(uiBtn("Unload", danger = true) {
+                bgExec.submit {
+                    gg.unload()
+                    mainHandler.post {
+                        Toast.makeText(activity, "Model unloaded", Toast.LENGTH_SHORT).show()
+                        navigateSettingsPage("node")
+                    }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            ggCard.addView(actRow)
+        }
+        col.addView(ggCard)
+
+        // 3. Device Telemetry (2x2 grid matching app.html `.grid-2`)
+        val telCard = settingsCard("Device Telemetry")
+        val tel = hardware.getTelemetry()
+        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(mi)
+        val freeMb = mi.availMem / (1024 * 1024)
+        val totalMb = mi.totalMem / (1024 * 1024)
+        val upSec = SystemClock.elapsedRealtime() / 1000
+
+        fun statTile(k: String, v: String): LinearLayout {
+            return LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundedBg(palette.bg, 9, palette.border, 1)
+                addView(TextView(activity).apply {
+                    text = k
+                    typeface = firaTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                })
+                addView(TextView(activity).apply {
+                    text = v
+                    typeface = firaTypeface
+                    setTextColor(palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTypeface(firaTypeface, Typeface.BOLD)
+                })
+            }
+        }
+        val g1 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        g1.addView(statTile("Battery", "${tel.optInt("batteryPct", 0)}%${if (tel.optBoolean("charging")) " ⚡" else ""}").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        })
+        g1.addView(statTile("Temp", String.format(Locale.US, "%.1f°C", tel.optDouble("tempC", 0.0))).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        telCard.addView(g1)
+
+        val g2 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        g2.addView(statTile("RAM Free", "${freeMb} / ${totalMb} MB").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        })
+        g2.addView(statTile("Uptime", "${upSec / 3600}h ${(upSec % 3600) / 60}m").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        telCard.addView(g2)
+        col.addView(telCard)
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun buildWorkspaceFilesTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(24))
+        }
+        val ws = NodeForegroundService.liveRuntime?.agy?.workspaceDir
+        if (ws == null) {
+            col.addView(TextView(activity).apply {
+                text = "Node workspace not ready."
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+            })
+            scroll.addView(col)
+            return scroll
+        }
+        col.addView(TextView(activity).apply {
+            text = ws.absolutePath
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        })
+        val files = ws.walkTopDown()
+            .maxDepth(3)
+            .filter { it != ws && it.name != "__pycache__" }
+            .sortedBy { it.relativeTo(ws).path }
+            .take(80)
+            .toList()
+        if (files.isEmpty()) {
+            col.addView(TextView(activity).apply {
+                text = "(workspace empty)"
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+            })
+        } else {
+            for (f in files) {
+                val rel = f.relativeTo(ws).path
+                val meta = if (f.isDirectory) "[DIR]" else "${f.length()} B"
+                col.addView(TextView(activity).apply {
+                    text = "$rel  $meta"
+                    typeface = firaTypeface
+                    setTextColor(if (f.isDirectory) palette.accent else palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = roundedBg(palette.surface, 9, palette.border, 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(6)
+                    }
+                    setOnClickListener {
+                        if (f.isFile && f.length() < 64_000) {
+                            val txt = try { f.readText(Charsets.UTF_8) } catch (e: Exception) { "Error: ${e.message}" }
+                            AlertDialog.Builder(activity)
+                                .setTitle(rel)
+                                .setMessage(txt.take(4000))
+                                .setPositiveButton("Close", null)
+                                .show()
+                        }
+                    }
+                })
+            }
+        }
+        scroll.addView(col)
+        return scroll
+    }
+
+    /** Exact Solarized Dark AGY Console matching app.html (`#002b36` background + bottom action pills + Copy Logs). */
+    private fun buildConsoleTab(): View {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#002B36"))
+        }
+
+        val adapter = ConsoleAdapter()
+        consoleAdapter = adapter
+        val rv = RecyclerView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutManager = LinearLayoutManager(activity).apply { stackFromEnd = true }
+            this.adapter = adapter
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = roundedBg(palette.surface2, 10, palette.border, 1)
+            clipToPadding = false
+        }
+        consoleRecycler = rv
+        root.addView(rv)
+
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(8), dp(8), dp(10))
+            setBackgroundColor(Color.parseColor("#073642"))
+        }
+        fun termBtn(label: String, onClick: () -> Unit): TextView = TextView(activity).apply {
+            text = label
+            typeface = firaTypeface
+            setTextColor(Color.parseColor("#93A1A1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = roundedBg(Color.parseColor("#002B36"), 7, Color.parseColor("#1B4D5C"), 1)
             setOnClickListener { onClick() }
         }
+        footer.addView(termBtn("Copy Logs") {
+            val allText = consoleLines.joinToString("\n") { it.plain.ifBlank { stripHtml(it.html) } }
+            copyToClipboard("AGY Console Logs", allText)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(5) }
+        })
+        footer.addView(termBtn("/models") {
+            NodeForegroundService.liveRuntime?.let { rt ->
+                bgExec.submit {
+                    val models = rt.server.localGguf.discoverModels()
+                    AgyConsoleHandler.emitRaw("Local GGUF models: ${models.size}", "line-ok")
+                    models.forEach { AgyConsoleHandler.emitRaw("  • ${it.name} (${rt.server.localGguf.formatSize(it.sizeBytes)})") }
+                }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) }
+        })
+        footer.addView(termBtn("/reload") {
+            NodeForegroundService.liveRuntime?.let { rt ->
+                bgExec.submit {
+                    rt.agy.closeProcess()
+                    AgyConsoleHandler.emitRaw("Reloaded warm agy session.", "line-ok")
+                }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) }
+        })
+        footer.addView(termBtn("Clear") {
+            consoleLines.clear()
+            adapter.notifyDataSetChanged()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f)
+        })
+        root.addView(footer)
+
+        if (consoleLines.isNotEmpty()) rv.scrollToPosition(consoleLines.size - 1)
+        return root
     }
 
     fun onStart() {
@@ -887,7 +1371,7 @@ class NativeChatController(
     }
 
     fun onResume() {
-        refreshTelemetryAndEngineStrip()
+        refreshTopNodePill()
         refreshModelsAsync()
     }
 
@@ -908,9 +1392,10 @@ class NativeChatController(
         for ((idx, att) in pendingAttachments.withIndex()) {
             val chip = TextView(activity).apply {
                 text = "${att.name} (${att.bytes.size / 1024} KB) ×"
+                typeface = firaTypeface
                 setTextColor(palette.text)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(10), dp(5), dp(10), dp(5))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
                 background = roundedBg(palette.surface2, 10, palette.border, 1)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(6)
@@ -929,15 +1414,13 @@ class NativeChatController(
     private fun waitForRuntimeAndInit(attempt: Int = 0) {
         val rt = NodeForegroundService.liveRuntime
         if (rt == null) {
-            if (attempt < 20) {
-                mainHandler.postDelayed({ waitForRuntimeAndInit(attempt + 1) }, 250L)
-            }
+            if (attempt < 20) mainHandler.postDelayed({ waitForRuntimeAndInit(attempt + 1) }, 250L)
             return
         }
         rt.server.localGguf.triggerBackgroundPrewarm()
         refreshModelsAsync()
-        refreshTelemetryAndEngineStrip()
-        refreshDrawerContent()
+        refreshTopNodePill()
+        refreshConversationsDrawer()
         loadLatestConversationIfEmpty()
     }
 
@@ -948,9 +1431,7 @@ class NativeChatController(
             val list = rt.server.convStore.listSummaries(null)
             if (list.length() > 0) {
                 val firstId = list.optJSONObject(0)?.optString("conversationId").orEmpty()
-                if (firstId.isNotBlank()) {
-                    mainHandler.post { loadConversation(firstId) }
-                }
+                if (firstId.isNotBlank()) mainHandler.post { loadConversation(firstId) }
             }
         }
     }
@@ -959,19 +1440,18 @@ class NativeChatController(
         val rt = NodeForegroundService.liveRuntime ?: return
         bgExec.submit {
             val discovered = mutableListOf<ModelOption>()
-            val localModels = rt.server.localGguf.discoverModels()
-            for (g in localModels) {
+            for (g in rt.server.localGguf.discoverModels()) {
                 discovered.add(
                     ModelOption(
                         id = g.id,
-                        label = "Local · ${g.name} (${rt.server.localGguf.formatSize(g.sizeBytes)})",
+                        label = "Local GGUF · ${g.name}",
                         isLocalGguf = true
                     )
                 )
             }
             try {
                 for ((id, label) in rt.agy.listModels(force = false)) {
-                    discovered.add(ModelOption(id = id, label = "Cloud · $label", isLocalGguf = false))
+                    discovered.add(ModelOption(id = id, label = label, isLocalGguf = false))
                 }
             } catch (_: Exception) {}
 
@@ -982,17 +1462,16 @@ class NativeChatController(
                     val firstLocal = availableModels.firstOrNull { it.isLocalGguf } ?: availableModels.first()
                     selectModel(firstLocal)
                 } else {
-                    availableModels.firstOrNull { it.id == activeModelId }?.let {
-                        activeModelLabel = it.label
-                    }
-                    modelChip.text = "${shortModelLabel(activeModelLabel)} ▾"
+                    availableModels.firstOrNull { it.id == activeModelId }?.let { activeModelLabel = it.label }
+                    modelSelectBtn.text = "${shortModelLabel(activeModelLabel)} ▾"
                 }
             }
         }
     }
 
     private fun shortModelLabel(full: String): String {
-        return if (full.length > 34) full.take(33) + "…" else full
+        val clean = full.removeSuffix(".gguf")
+        return if (clean.length > 26) clean.take(25) + "…" else clean
     }
 
     private fun selectModel(opt: ModelOption) {
@@ -1002,19 +1481,19 @@ class NativeChatController(
             .putString("selected_model_id", opt.id)
             .putString("selected_model_label", opt.label)
             .apply()
-        modelChip.text = "${shortModelLabel(opt.label)} ▾"
+        modelSelectBtn.text = "${shortModelLabel(opt.label)} ▾"
     }
 
     private fun showModelPickerDialog() {
         refreshModelsAsync()
         if (availableModels.isEmpty()) {
-            Toast.makeText(activity, "No GGUF or cloud models found yet. Check Storage Access in Drawer.", Toast.LENGTH_LONG).show()
+            Toast.makeText(activity, "No models discovered yet. Check Storage Access in Settings → Host This Node.", Toast.LENGTH_LONG).show()
             return
         }
         val labels = availableModels.map { it.label }.toTypedArray()
         val checked = availableModels.indexOfFirst { it.id == activeModelId }.coerceAtLeast(0)
         AlertDialog.Builder(activity)
-            .setTitle("Choose Model")
+            .setTitle("Model")
             .setSingleChoiceItems(labels, checked) { dlg, which ->
                 selectModel(availableModels[which])
                 dlg.dismiss()
@@ -1023,155 +1502,102 @@ class NativeChatController(
             .show()
     }
 
-    private fun cyclePerfProfile() {
-        val gg = NodeForegroundService.liveRuntime?.server?.localGguf ?: return
-        val order = listOf("auto", "turbo", "balanced", "eco")
-        val next = order[(order.indexOf(gg.perfProfile.lowercase()) + 1) % order.size]
-        gg.perfProfile = next
-        refreshDrawerContent()
-        refreshTelemetryAndEngineStrip()
-        Toast.makeText(activity, "Performance profile: $next", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun toggleEngineBackend() {
-        val gg = NodeForegroundService.liveRuntime?.server?.localGguf ?: return
-        gg.engineBackend = if (gg.engineBackend == "agy-engine") "llama.cpp" else "agy-engine"
-        refreshDrawerContent()
-        refreshTelemetryAndEngineStrip()
-        Toast.makeText(activity, "Engine backend: ${gg.engineBackend}", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun refreshTelemetryAndEngineStrip() {
+    private fun refreshTopNodePill() {
         val tel = hardware.getTelemetry()
         val bat = tel.optInt("batteryPct", -1)
-        val chg = tel.optBoolean("charging", false)
-        val temp = tel.optDouble("tempC", 0.0)
-        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(mi)
-        val freeMb = mi.availMem / (1024 * 1024)
-
-        val batStr = if (bat >= 0) "$bat%${if (chg) "⚡" else ""}" else "—"
-        val tempStr = if (temp > 0.1) String.format(Locale.US, "%.1f°C", temp) else "—"
-        val nodeTag = if (NodeForegroundService.isRunning) "Local" else "Stopped"
-        subtitleText.text = "$nodeTag · $batStr · $tempStr · ${freeMb}MB free"
-
-        val gg = NodeForegroundService.liveRuntime?.server?.localGguf
-        if (gg != null) {
-            val running = gg.isRunning()
-            engineDot.background = roundedBg(if (running) palette.ok else palette.muted, 4)
-            val mName = gg.loadedModelName?.removeSuffix(".gguf") ?: "idle"
-            val gpuTag = if (gg.gpuOffloadEnabled) "CoExec" else "NEON"
-            engineStripText.text = if (running) {
-                "${gg.engineBackend} · $mName"
-            } else {
-                "${gg.engineBackend} · idle (tap for controls)"
-            }
-            engineStripBadge.text = "${gg.perfProfile.uppercase()} · $gpuTag"
+        val running = NodeForegroundService.isRunning
+        topDot.background = roundedBg(if (running) palette.ok else palette.danger, 999)
+        topNodeLabel.text = if (running) {
+            if (bat >= 0) "Local · $bat%" else "Local"
+        } else {
+            "Stopped"
         }
     }
 
-    private fun refreshDrawerContent() {
-        val rt = NodeForegroundService.liveRuntime
-        val running = NodeForegroundService.isRunning
-        drawerNodeStatus.text = if (running) "● Node Running (port ${NodeForegroundService.PORT})" else "○ Node Stopped"
-        drawerNodeStatus.setTextColor(if (running) palette.ok else palette.err)
+    private fun refreshConversationsDrawer() {
+        val rt = NodeForegroundService.liveRuntime ?: return
+        bgExec.submit {
+            val arr = rt.server.convStore.listSummaries(activeConversationId)
+            mainHandler.post {
+                drawerConvList.removeAllViews()
+                if (arr.length() == 0) {
+                    drawerConvList.addView(TextView(activity).apply {
+                        text = "No conversations yet."
+                        typeface = firaTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setPadding(dp(8), dp(12), dp(8), dp(12))
+                    })
+                    return@post
+                }
+                for (i in 0 until arr.length()) {
+                    val c = arr.optJSONObject(i) ?: continue
+                    val cid = c.optString("conversationId", c.optString("id"))
+                    val title = c.optString("title", "Conversation").ifBlank { "Conversation" }
+                    val count = c.optInt("messageCount", 0)
+                    val isActive = cid == activeConversationId
 
-        val tel = hardware.getTelemetry()
-        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(mi)
-        val freeMb = mi.availMem / (1024 * 1024)
-        val totalMb = mi.totalMem / (1024 * 1024)
-        drawerHardwareText.text = String.format(
-            Locale.US,
-            "Bat: %d%%%s  Temp: %.1f°C\nRAM: %d MB free / %d MB",
-            tel.optInt("batteryPct", 0),
-            if (tel.optBoolean("charging", false)) " ⚡" else "",
-            tel.optDouble("tempC", 0.0),
-            freeMb,
-            totalMb
-        )
-        drawerEndpointText.text = "Tap to copy endpoint:\n${NodeForegroundService.currentEndpoint()}"
-
-        if (rt != null) {
-            val gg = rt.server.localGguf
-            drawerEngineSummary.text = if (gg.isRunning()) {
-                "Warm: ${gg.loadedModelName}\n${gg.loadedBackend}"
-            } else {
-                "Idle · ${gg.discoverModels().size} GGUF model(s) on disk"
-            }
-            drawerGpuSwitch.isChecked = gg.gpuOffloadEnabled
-            drawerProfileBtn.text = "Profile: ${gg.perfProfile}"
-            drawerBackendBtn.text = "Engine: ${if (gg.engineBackend == "agy-engine") "agy" else "llama"}"
-
-            // Load conversation list
-            bgExec.submit {
-                val arr = rt.server.convStore.listSummaries(activeConversationId)
-                mainHandler.post {
-                    drawerConvList.removeAllViews()
-                    if (arr.length() == 0) {
-                        drawerConvList.addView(TextView(activity).apply {
-                            text = "No saved conversations yet."
-                            setTextColor(palette.muted)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                            setPadding(dp(4), dp(8), dp(4), dp(8))
-                        })
-                    } else {
-                        for (i in 0 until arr.length()) {
-                            val c = arr.optJSONObject(i) ?: continue
-                            val cid = c.optString("conversationId", c.optString("id"))
-                            val title = c.optString("title", "Conversation").ifBlank { "Conversation" }
-                            val isActive = cid == activeConversationId
-                            val row = TextView(activity).apply {
-                                text = title
-                                setTextColor(if (isActive) palette.accent else palette.text)
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                                maxLines = 1
-                                ellipsize = TextUtils.TruncateAt.END
-                                setPadding(dp(10), dp(10), dp(10), dp(10))
-                                background = roundedBg(
-                                    if (isActive) palette.surface2 else palette.surface,
-                                    10,
-                                    if (isActive) palette.accent else palette.border,
-                                    1
-                                )
-                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                    bottomMargin = dp(6)
-                                }
-                                setOnClickListener {
-                                    drawerLayout.closeDrawer(GravityCompat.START)
-                                    loadConversation(cid)
-                                }
-                                setOnLongClickListener {
-                                    AlertDialog.Builder(activity)
-                                        .setTitle("Delete conversation?")
-                                        .setMessage(title)
-                                        .setPositiveButton("Delete") { _, _ ->
-                                            rt.server.convStore.deleteConversation(cid)
-                                            if (cid == activeConversationId) startNewChat()
-                                            refreshDrawerContent()
-                                        }
-                                        .setNegativeButton("Cancel", null)
-                                        .show()
-                                    true
-                                }
-                            }
-                            drawerConvList.addView(row)
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(9), dp(8), dp(9))
+                        background = roundedBg(
+                            if (isActive) palette.surface2 else Color.TRANSPARENT,
+                            9,
+                            if (isActive) palette.borderStrong else Color.TRANSPARENT,
+                            if (isActive) 1 else 0
+                        )
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(4)
+                        }
+                        setOnClickListener {
+                            drawerLayout.closeDrawer(GravityCompat.START)
+                            loadConversation(cid)
                         }
                     }
+                    val meta = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    meta.addView(TextView(activity).apply {
+                        text = title
+                        typeface = firaTypeface
+                        setTextColor(palette.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    meta.addView(TextView(activity).apply {
+                        text = "$count msgs"
+                        typeface = firaTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    })
+                    row.addView(meta)
+                    row.addView(TextView(activity).apply {
+                        text = "×"
+                        typeface = firaTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                        gravity = Gravity.CENTER
+                        layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+                        setOnClickListener {
+                            rt.server.convStore.deleteConversation(cid)
+                            if (cid == activeConversationId) startNewChat()
+                            refreshConversationsDrawer()
+                        }
+                    })
+                    drawerConvList.addView(row)
                 }
             }
         }
     }
 
     private fun startNewChat() {
-        if (turnInFlight) {
-            activeCancelFlag?.set(true)
-        }
+        if (turnInFlight) activeCancelFlag?.set(true)
         activeConversationId = null
         messages.clear()
-        titleText.text = "Antigravity"
+        topConvTitle.text = "Antigravity"
         syncEmptyState()
         chatAdapter.notifyDataSetChanged()
     }
@@ -1185,9 +1611,8 @@ class NativeChatController(
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val m = arr.optJSONObject(i) ?: continue
-                    val role = m.optString("role", "user")
                     val msg = ChatMsg(
-                        role = role,
+                        role = m.optString("role", "user"),
                         content = m.optString("content", ""),
                         status = m.optString("status", ""),
                         createdAt = m.optLong("createdAt", System.currentTimeMillis()),
@@ -1231,7 +1656,7 @@ class NativeChatController(
             val title = conv.optString("title", "Antigravity").ifBlank { "Antigravity" }
             mainHandler.post {
                 activeConversationId = cid
-                titleText.text = title
+                topConvTitle.text = title
                 messages.clear()
                 messages.addAll(loaded)
                 syncEmptyState()
@@ -1250,11 +1675,11 @@ class NativeChatController(
         if (turnInFlight) {
             sendBtn.text = "■"
             sendBtn.setTextColor(Color.WHITE)
-            sendBtn.background = roundedBg(palette.err, 18)
+            sendBtn.background = roundedBg(palette.danger, 999)
         } else {
             sendBtn.text = "↑"
-            sendBtn.setTextColor(palette.accentFg)
-            sendBtn.background = roundedBg(palette.accent, 18)
+            sendBtn.setTextColor(palette.bg)
+            sendBtn.background = roundedBg(palette.text, 999)
         }
     }
 
@@ -1288,7 +1713,7 @@ class NativeChatController(
 
         val rt = NodeForegroundService.liveRuntime
         if (rt == null) {
-            Toast.makeText(activity, "Node service is still starting — try again in a second.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "Node service is still starting…", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -1299,10 +1724,9 @@ class NativeChatController(
 
         val displayUser = rawText.ifBlank { "Please inspect the attached file(s)." }
         if (messages.isEmpty()) {
-            titleText.text = displayUser.replace(Regex("\\s+"), " ").take(40)
+            topConvTitle.text = displayUser.replace(Regex("\\s+"), " ").take(40)
         }
 
-        // Snapshot prior messages BEFORE adding the new turn
         val priorJson = JSONArray()
         for (m in messages) {
             val obj = JSONObject()
@@ -1311,12 +1735,7 @@ class NativeChatController(
             if (m.tools.isNotEmpty()) {
                 val tArr = JSONArray()
                 for (t in m.tools) {
-                    tArr.put(
-                        JSONObject()
-                            .put("name", t.name)
-                            .put("args", t.args)
-                            .put("output", t.output.take(500))
-                    )
+                    tArr.put(JSONObject().put("name", t.name).put("args", t.args).put("output", t.output.take(500)))
                 }
                 obj.put("tools", tArr)
             }
@@ -1353,16 +1772,13 @@ class NativeChatController(
             val fullPrompt = attPrefix + displayUser
 
             try {
-                // Direct `/agy` CLI command support
                 if (displayUser.startsWith("/agy ") || displayUser == "/agy") {
                     val rawArgs = displayUser.removePrefix("/agy").trim()
                     val argsList = if (rawArgs.isEmpty()) listOf("--help") else rawArgs.split(Regex("\\s+"))
                     val cliOut = rt.agy.runDirectCli(argsList)
                     val reply = "```\n$cliOut\n```"
                     rt.server.convStore.finishTurn(turnKey, cidSnapshot, displayUser, reply, null, priorJson)
-                    mainHandler.post {
-                        finishAssistantMessage(assistantMsg, reply, isErr = false)
-                    }
+                    mainHandler.post { finishAssistantMessage(assistantMsg, reply, isErr = false) }
                     return@submit
                 }
 
@@ -1415,9 +1831,7 @@ class NativeChatController(
                     finishAssistantMessage(assistantMsg, shown, isErr = false)
                 }
             } catch (e: Exception) {
-                mainHandler.post {
-                    finishAssistantMessage(assistantMsg, "Error: ${e.message}", isErr = true)
-                }
+                mainHandler.post { finishAssistantMessage(assistantMsg, "Error: ${e.message}", isErr = true) }
             }
         }
     }
@@ -1530,93 +1944,7 @@ class NativeChatController(
         } else {
             chatAdapter.notifyDataSetChanged()
         }
-        refreshTelemetryAndEngineStrip()
-    }
-
-    private fun openConsoleDialog() {
-        if (consoleDialog?.isShowing == true) return
-        val dlg = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
-
-        val root = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#07222B"))
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
-            insets
-        }
-
-        val header = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(Color.parseColor("#051920"))
-        }
-        header.addView(TextView(activity).apply {
-            text = "AGY Console (Live)"
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = monoTypeface
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        header.addView(drawerButton("Copy Logs") {
-            val allText = consoleLines.joinToString("\n") { it.plain.ifBlank { stripHtml(it.html) } }
-            copyToClipboard("AGY Console Logs", allText)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(8)
-            }
-        })
-        header.addView(drawerButton("Done") { dlg.dismiss() })
-        root.addView(header)
-
-        val adapter = ConsoleAdapter()
-        consoleAdapter = adapter
-        val rv = RecyclerView(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            layoutManager = LinearLayoutManager(activity).apply { stackFromEnd = true }
-            this.adapter = adapter
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            clipToPadding = false
-        }
-        consoleRecycler = rv
-        root.addView(rv)
-
-        val footer = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(10), dp(8), dp(10), dp(10))
-            setBackgroundColor(Color.parseColor("#051920"))
-        }
-        footer.addView(drawerButton("Refresh Models") {
-            NodeForegroundService.liveRuntime?.let { rt ->
-                bgExec.submit {
-                    val models = rt.server.localGguf.discoverModels()
-                    AgyConsoleHandler.emitRaw("Local GGUF models: ${models.size}", "line-ok")
-                    models.forEach { AgyConsoleHandler.emitRaw("  • ${it.name} (${rt.server.localGguf.formatSize(it.sizeBytes)})") }
-                }
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-        })
-        footer.addView(drawerButton("Clear View") {
-            consoleLines.clear()
-            adapter.notifyDataSetChanged()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        root.addView(footer)
-
-        dlg.setContentView(root)
-        dlg.setOnDismissListener {
-            consoleDialog = null
-            consoleAdapter = null
-            consoleRecycler = null
-        }
-        consoleDialog = dlg
-        dlg.show()
-        if (consoleLines.isNotEmpty()) rv.scrollToPosition(consoleLines.size - 1)
+        refreshTopNodePill()
     }
 
     private fun stripHtml(html: String): String =
@@ -1643,6 +1971,17 @@ class NativeChatController(
             s < 100 -> "<0.1s"
             s < 10_000 -> String.format(Locale.US, "%.1fs", s / 1000.0)
             else -> formatElapsed(s)
+        }
+    }
+
+    private fun formatRelativeAge(ts: Long): String {
+        val diffSec = maxOf(0L, (System.currentTimeMillis() - ts) / 1000L)
+        return when {
+            diffSec < 10 -> "Just now"
+            diffSec < 60 -> "${diffSec}s ago"
+            diffSec < 3600 -> "${diffSec / 60}m ago"
+            diffSec < 86400 -> "${diffSec / 3600}h ago"
+            else -> "${diffSec / 86400}d ago"
         }
     }
 
@@ -1673,7 +2012,7 @@ class NativeChatController(
                 if (tok.startsWith("`")) {
                     sb.append(tok.substring(1, tok.length - 1))
                     sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(BackgroundColorSpan(palette.surface2), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(BackgroundColorSpan(palette.codeBg), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(ForegroundColorSpan(palette.accent), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 } else if (tok.startsWith("**")) {
                     sb.append(tok.substring(2, tok.length - 2))
@@ -1690,8 +2029,8 @@ class NativeChatController(
             val start = sb.length
             sb.append(code)
             sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(BackgroundColorSpan(palette.surface2), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(ForegroundColorSpan(palette.accent), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(BackgroundColorSpan(palette.codeBg), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(palette.text), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             cursor = m.range.last + 1
         }
         if (cursor < raw.length) appendInline(raw.substring(cursor))
@@ -1701,7 +2040,6 @@ class NativeChatController(
     private inner class ChatAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private val TYPE_USER = 1
         private val TYPE_ASSISTANT = 2
-        private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
 
         override fun getItemViewType(position: Int): Int =
             if (messages[position].role == "user") TYPE_USER else TYPE_ASSISTANT
@@ -1709,11 +2047,7 @@ class NativeChatController(
         override fun getItemCount(): Int = messages.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
-            return if (viewType == TYPE_USER) {
-                UserVH(buildUserItemView())
-            } else {
-                AssistantVH(buildAssistantItemView())
-            }
+            return if (viewType == TYPE_USER) UserVH(buildUserItemView()) else AssistantVH(buildAssistantItemView())
         }
 
         private fun buildUserItemView(): LinearLayout {
@@ -1721,23 +2055,26 @@ class NativeChatController(
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.END
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(10)
+                    bottomMargin = dp(15)
                 }
             }
             val bubble = TextView(activity).apply {
                 tag = "body"
+                typeface = firaTypeface
                 setTextColor(palette.userFg)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setLineSpacing(dp(3).toFloat(), 1.0f)
                 setTextIsSelectable(true)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
-                background = gradientBg(palette.userBg, palette.userBg2, 18)
-                maxWidth = (activity.resources.displayMetrics.widthPixels * 0.82f).toInt()
+                background = bubbleBg(palette.userBg, palette.userBg2, 18, "br")
+                maxWidth = (activity.resources.displayMetrics.widthPixels * 0.86f).toInt()
             }
             val ts = TextView(activity).apply {
                 tag = "ts"
-                setTextColor(palette.muted)
+                typeface = firaTypeface
+                setTextColor(withAlpha(palette.muted, 0.68f))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setPadding(dp(4), dp(3), dp(4), 0)
+                setPadding(dp(2), dp(3), dp(2), 0)
             }
             row.addView(bubble)
             row.addView(ts)
@@ -1749,41 +2086,45 @@ class NativeChatController(
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.START
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(12)
+                    bottomMargin = dp(15)
                 }
             }
+            val maxW = (activity.resources.displayMetrics.widthPixels * 0.94f).toInt()
             val card = LinearLayout(activity).apply {
                 tag = "card"
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                setPadding(dp(14), dp(11), dp(14), dp(11))
-                background = roundedBg(palette.surface, 16, palette.border, 1)
+                layoutParams = LinearLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = bubbleBg(palette.surface, null, 18, "bl", palette.border, 1)
             }
 
-            // Work header (status / Thought for Xs / tool summary)
+            // Work header (exact app.html `.work-group > summary`)
             val workHeader = LinearLayout(activity).apply {
                 tag = "workHeader"
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setPadding(0, dp(2), 0, dp(2))
             }
             val workTitle = TextView(activity).apply {
                 tag = "workTitle"
+                typeface = firaTypeface
                 setTextColor(palette.muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = monoTypeface
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
             val workDur = TextView(activity).apply {
                 tag = "workDur"
-                setTextColor(palette.muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                typeface = monoTypeface
+                typeface = firaTypeface
+                setTextColor(withAlpha(palette.muted, 0.72f))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(dp(6), 0, dp(4), 0)
             }
             val workChev = TextView(activity).apply {
                 tag = "workChev"
-                setTextColor(palette.muted)
+                typeface = firaTypeface
+                setTextColor(withAlpha(palette.muted, 0.55f))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             }
             workHeader.addView(workTitle)
@@ -1791,22 +2132,38 @@ class NativeChatController(
             workHeader.addView(workChev)
             card.addView(workHeader)
 
-            // Expandable steps container (phases + interactive tool cards)
+            // Exact app.html `.work-steps`: indented container with 1.5dp left border line
+            val stepsWrap = LinearLayout(activity).apply {
+                tag = "stepsWrap"
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4)
+                    bottomMargin = dp(4)
+                    marginStart = dp(4)
+                }
+            }
+            val leftRail = View(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(2), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    marginEnd = dp(10)
+                }
+                setBackgroundColor(palette.border)
+            }
             val stepsCol = LinearLayout(activity).apply {
                 tag = "stepsCol"
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(6)
-                }
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            card.addView(stepsCol)
+            stepsWrap.addView(leftRail)
+            stepsWrap.addView(stepsCol)
+            card.addView(stepsWrap)
 
             // Main reply body
             val body = TextView(activity).apply {
                 tag = "body"
+                typeface = firaTypeface
                 setTextColor(palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                setLineSpacing(dp(3).toFloat(), 1.0f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setLineSpacing(dp(4).toFloat(), 1.0f)
                 setTextIsSelectable(true)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(6)
@@ -1817,9 +2174,10 @@ class NativeChatController(
 
             val ts = TextView(activity).apply {
                 tag = "ts"
-                setTextColor(palette.muted)
+                typeface = firaTypeface
+                setTextColor(withAlpha(palette.muted, 0.68f))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setPadding(dp(6), dp(3), dp(4), 0)
+                setPadding(dp(2), dp(3), dp(2), 0)
             }
             row.addView(ts)
             return row
@@ -1833,7 +2191,7 @@ class NativeChatController(
             val msg = messages[position]
             if (holder is UserVH) {
                 holder.body.text = msg.content
-                holder.ts.text = timeFmt.format(Date(msg.createdAt))
+                holder.ts.text = formatRelativeAge(msg.createdAt)
                 return
             }
             val vh = holder as AssistantVH
@@ -1846,9 +2204,9 @@ class NativeChatController(
             bindAssistantWork(vh, msg, position)
             if (!payloads.contains(PAYLOAD_STATUS) || payloads.isEmpty()) {
                 vh.body.visibility = if (msg.content.isNotEmpty()) View.VISIBLE else View.GONE
-                vh.body.setTextColor(if (msg.isError) palette.err else palette.text)
+                vh.body.setTextColor(if (msg.isError) palette.danger else palette.text)
                 vh.body.text = if (msg.status.isNotEmpty()) msg.content else formatMarkdownLite(msg.content)
-                vh.ts.text = timeFmt.format(Date(msg.createdAt))
+                vh.ts.text = formatRelativeAge(msg.createdAt)
             }
         }
 
@@ -1860,7 +2218,7 @@ class NativeChatController(
 
             if (!isWorking && !hasTools && !hasPhases && durMs < 1000L) {
                 vh.workHeader.visibility = View.GONE
-                vh.stepsCol.visibility = View.GONE
+                vh.stepsWrap.visibility = View.GONE
                 return
             }
 
@@ -1868,16 +2226,16 @@ class NativeChatController(
             val heading = when {
                 isWorking -> msg.tools.firstOrNull { it.status == "running" }?.label ?: msg.status.ifBlank { "Working…" }
                 hasTools && msg.tools.size == 1 -> toPastAction(msg.tools[0].label)
-                hasTools -> "Ran ${msg.tools.size} tools"
+                hasTools -> "Completed ${msg.tools.size} steps"
                 else -> "Thought for ${formatElapsed(durMs)}"
             }
             vh.workTitle.text = heading
-            vh.workTitle.setTextColor(if (isWorking) palette.accent else if (hasTools) palette.ok else palette.muted)
+            vh.workTitle.setTextColor(if (isWorking) palette.text else palette.muted)
             vh.workDur.text = if (isWorking || hasTools) formatElapsed(durMs) else ""
 
             val hasDetails = hasTools || hasPhases
             val expanded = msg.workExpanded ?: (isWorking || hasTools)
-            vh.workChev.text = if (!hasDetails) "" else if (expanded) "▾" else "▸"
+            vh.workChev.text = if (!hasDetails) "" else if (expanded) "⌄" else "›"
             vh.workHeader.setOnClickListener {
                 if (!hasDetails) return@setOnClickListener
                 msg.workExpanded = !expanded
@@ -1885,64 +2243,55 @@ class NativeChatController(
             }
 
             if (!hasDetails || !expanded) {
-                vh.stepsCol.visibility = View.GONE
+                vh.stepsWrap.visibility = View.GONE
                 return
             }
-            vh.stepsCol.visibility = View.VISIBLE
+            vh.stepsWrap.visibility = View.VISIBLE
             vh.stepsCol.removeAllViews()
 
-            // Render phases
+            // Render phases (plaintext muted tree rows, exact app.html `.work-step`)
             for (p in msg.phases) {
                 val pRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                    setPadding(0, dp(2), 0, dp(2))
                 }
                 val mark = when (p.status) {
                     "running" -> "•"
                     "error" -> "✕"
                     else -> "✓"
                 }
-                val markColor = when (p.status) {
-                    "running" -> palette.accent
-                    "error" -> palette.err
-                    else -> palette.ok
-                }
                 pRow.addView(TextView(activity).apply {
                     text = "$mark "
-                    setTextColor(markColor)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = monoTypeface
+                    typeface = firaTypeface
+                    setTextColor(if (p.status == "error") palette.danger else withAlpha(palette.muted, 0.75f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 })
                 pRow.addView(TextView(activity).apply {
                     text = p.label
+                    typeface = firaTypeface
                     setTextColor(if (p.status == "running") palette.text else palette.muted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = monoTypeface
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
                 p.durationMs?.let { d ->
                     pRow.addView(TextView(activity).apply {
                         text = formatStepElapsed(d)
-                        setTextColor(palette.muted)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                        typeface = monoTypeface
+                        typeface = firaTypeface
+                        setTextColor(withAlpha(palette.muted, 0.62f))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        setPadding(dp(8), 0, 0, 0)
                     })
                 }
                 vh.stepsCol.addView(pRow)
             }
 
-            // Render interactive tool execution cards
+            // Render tools (matching `.work-step` + expandable `.work-step-detail`)
             for (t in msg.tools) {
-                val tCard = LinearLayout(activity).apply {
+                val tWrap = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(5)
-                    }
-                    setPadding(dp(10), dp(7), dp(10), dp(7))
-                    val stroke = if (t.status == "error") palette.err else if (t.status == "running") palette.accent else palette.border
-                    background = roundedBg(palette.surface2, 10, stroke, 1)
+                    setPadding(0, dp(2), 0, dp(2))
                 }
-                val tHead = LinearLayout(activity).apply {
+                val tRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
@@ -1951,52 +2300,55 @@ class NativeChatController(
                     "error" -> "✕"
                     else -> "✓"
                 }
-                val mCol = when (t.status) {
-                    "running" -> palette.accent
-                    "error" -> palette.err
-                    else -> palette.ok
-                }
                 val labelText = if (t.status == "running") t.label else toPastAction(t.label)
-                tHead.addView(TextView(activity).apply {
-                    text = "$mark $labelText"
-                    setTextColor(if (t.status == "error") palette.err else palette.text)
+                tRow.addView(TextView(activity).apply {
+                    text = "$mark "
+                    typeface = firaTypeface
+                    setTextColor(if (t.status == "error") palette.danger else withAlpha(palette.muted, 0.85f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                })
+                tRow.addView(TextView(activity).apply {
+                    text = labelText
+                    typeface = firaTypeface
+                    setTextColor(if (t.status == "error") palette.danger else palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    typeface = monoTypeface
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
-                tHead.addView(TextView(activity).apply {
-                    text = "${t.durationMs?.let { formatStepElapsed(it) + " " } ?: ""}${if (t.detailOpen) "▾" else "▸"}"
-                    setTextColor(mCol)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = monoTypeface
+                tRow.addView(TextView(activity).apply {
+                    text = "${t.durationMs?.let { formatStepElapsed(it) + " " } ?: ""}${if (t.detailOpen) "⌄" else "›"}"
+                    typeface = firaTypeface
+                    setTextColor(withAlpha(palette.muted, 0.65f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setPadding(dp(6), 0, 0, 0)
                 })
-                tCard.addView(tHead)
+                tWrap.addView(tRow)
 
                 if (t.detailOpen) {
-                    val detailText = buildString {
-                        if (t.args.length() > 0) {
-                            append("args: ").append(t.args.toString()).append("\n")
-                        }
-                        if (t.output.isNotBlank()) {
-                            append(t.output.take(1600))
-                        }
+                    val detail = buildString {
+                        if (t.args.length() > 0) append(t.args.toString(2)).append("\n\n")
+                        if (t.output.isNotBlank()) append(t.output.take(1600))
                     }.trim()
-                    if (detailText.isNotEmpty()) {
-                        tCard.addView(TextView(activity).apply {
-                            text = detailText
+                    if (detail.isNotEmpty()) {
+                        tWrap.addView(TextView(activity).apply {
+                            text = detail
+                            typeface = firaTypeface
                             setTextColor(palette.muted)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                            typeface = monoTypeface
                             setTextIsSelectable(true)
-                            setPadding(0, dp(6), 0, 0)
+                            setPadding(dp(8), dp(6), dp(8), dp(6))
+                            background = roundedBg(palette.codeBg, 7, palette.border, 1)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                topMargin = dp(4)
+                                marginStart = dp(12)
+                            }
                         })
                     }
                 }
-                tCard.setOnClickListener {
+                tWrap.setOnClickListener {
                     t.detailOpen = !t.detailOpen
                     notifyItemChanged(pos, PAYLOAD_STATUS)
                 }
-                vh.stepsCol.addView(tCard)
+                vh.stepsCol.addView(tWrap)
             }
         }
     }
@@ -2011,6 +2363,7 @@ class NativeChatController(
         val workTitle: TextView = root.findViewWithTag("workTitle")
         val workDur: TextView = root.findViewWithTag("workDur")
         val workChev: TextView = root.findViewWithTag("workChev")
+        val stepsWrap: LinearLayout = root.findViewWithTag("stepsWrap")
         val stepsCol: LinearLayout = root.findViewWithTag("stepsCol")
         val body: TextView = root.findViewWithTag("body")
         val ts: TextView = root.findViewWithTag("ts")
@@ -2021,7 +2374,7 @@ class NativeChatController(
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ConsoleVH {
             val tv = TextView(activity).apply {
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                typeface = monoTypeface
+                typeface = firaTypeface
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(dp(2), dp(2), dp(2), dp(2))
                 setTextIsSelectable(true)
@@ -2031,14 +2384,13 @@ class NativeChatController(
 
         override fun onBindViewHolder(holder: ConsoleVH, position: Int) {
             val line = consoleLines[position]
-            val plain = line.plain.ifBlank { stripHtml(line.html) }
-            holder.tv.text = plain
+            holder.tv.text = line.plain.ifBlank { stripHtml(line.html) }
             val color = when (line.cssClass) {
-                "line-err" -> palette.err
-                "line-warn" -> palette.warn
-                "line-ok" -> palette.ok
-                "line-in" -> palette.accent
-                else -> Color.parseColor("#CBE4EC")
+                "line-err" -> Color.parseColor("#DC322F")
+                "line-warn" -> Color.parseColor("#B58900")
+                "line-ok" -> Color.parseColor("#859900")
+                "line-in" -> Color.parseColor("#268BD2")
+                else -> Color.parseColor("#93A1A1")
             }
             holder.tv.setTextColor(color)
         }

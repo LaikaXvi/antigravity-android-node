@@ -4,6 +4,17 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.37] — Native Android UI 1:1 Visual & Layout Parity with `app.html`
+
+### Fixed & Improved
+- **Exact `app.html` Layout & Design Parity (`NativeChatController.kt`):**
+  - Restored the exact `50dp` top bar (`Λ <Conversation Title>` on the left opening the Conversations drawer; `+` new chat + `[● Local · XX%]` pill on the right opening the Settings sheet) and removed the extra cluttered top status strip.
+  - Applied `Fira Code` typography globally across top bar, chat bubbles, work/phase/tool trees, composer, drawer, and settings, plus the ambient radial-glow chat canvas and asymmetric `18dp`/`5dp` bubble corners.
+  - Matched the bottom `.composer-card` layout 1:1 (multiline borderless input on top; circular `+` attach + muted `Local GGUF · model ▾` selector on bottom-left; circular white `↑` send / red `■` stop on bottom-right).
+  - Kept the left `280dp` drawer dedicated strictly to Conversations (`Conversations` + `+ New`), and moved Server/GGUF controls, 2×2 Telemetry, Workspace Files, and the Solarized Dark AGY Console (`#002B36` with 1-tap `Copy Logs`) into the exact Android-style Settings sheet opened from `[● Local · XX%]`.
+
+---
+
 ## [v2.0.0-agy-engine.36] — Local Model Self-Extension Parity (`bash`/`python3`/`pip`, `read_skill`, Auto Skill Activation & `write_skill`)
 
 ### Added & Improved
