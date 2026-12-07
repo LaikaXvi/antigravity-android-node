@@ -4,6 +4,18 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.48] — Explore Phase, Local Syntax Auto-Repair & Automatic Resource Acquisition
+
+### Added & Fixed
+- **Local syntax auto-repair (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):** When a written `.py`/`.sh` file fails its syntax check, the harness now tries deterministic repairs before failing — re-indenting Python whose block indentation was lost (the `IndentationError: expected an indented block` failure), expanding tabs, normalizing smart quotes, stripping leaked prose/Markdown fences, and closing unbalanced `if`/`fi` and `do`/`done` in Bash. The first candidate that passes `ast.parse` / `sh -n` is kept. Existing broken scripts are repaired and re-run directly on "can you run it?".
+- **Clearer syntax errors:** Remaining errors are reported as a short `IndentationError: … (line N)` with the numbered file contents instead of a long internal traceback, so the model can fix the exact line.
+- **Explore phase:** Before writing or changing code, the agent now runs a quick "Explore workspace and tools" step that checks which runtimes are available, which requested Python packages are installed, and whether a requested language runtime (Node.js, Ruby, Go, …) is missing. It then gives the model a short brief of its real options and how to work around anything missing.
+- **Automatic resource acquisition:** Missing third-party packages (from the request, the code's imports, or a `ModuleNotFoundError` at runtime) are installed with `pip install --only-binary=:all:` and the script is re-run. If a package can't be installed on Android, the model is told to rewrite using a specific standard-library alternative (e.g. `requests` → `urllib.request`).
+- **Web research on stubborn errors:** If a runtime error survives the first fix, the harness searches the web for the error and feeds the results into the next fix attempt.
+- Added a correctly indented `<write_file>` example to the tool instructions and expanded JVM unit tests (indentation repair, prose/fence stripping, Bash block closing, import/library detection, explore brief).
+
+---
+
 ## [v2.0.0-agy-engine.47] — Direct Tool Execution, Tool-Verified Replies & Accurate Multi-Step Checklist
 
 ### Fixed & Improved

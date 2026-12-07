@@ -320,6 +320,58 @@ class ConversationalHarnessTest {
     }
 
     @Test
+    fun repairsFlattenedPythonIndentationFromScreenshot() {
+        val broken = "def say_hello():\nprint(\"hello\")\n\nsay_hello()\n"
+        assertTrue(ConversationalHarness.looksFlattenedPython(broken))
+        val cands = ConversationalHarness.pythonRepairCandidates(broken)
+        assertTrue(cands.isNotEmpty())
+        assertEquals("def say_hello():\n    print(\"hello\")\n\nsay_hello()\n", cands.first { it.contains("    print") })
+
+        val branchy = "def sign(x):\nif x > 0:\nreturn \"pos\"\nelif x < 0:\nreturn \"neg\"\nelse:\nreturn \"zero\"\n\nif __name__ == \"__main__\":\nprint(sign(5))\n"
+        val fixed = ConversationalHarness.reindentPython(branchy, resetOnBlankLine = true)
+        assertEquals(
+            "def sign(x):\n    if x > 0:\n        return \"pos\"\n    elif x < 0:\n        return \"neg\"\n    else:\n        return \"zero\"\n\nif __name__ == \"__main__\":\n    print(sign(5))\n",
+            fixed
+        )
+
+        val cls = "class Greeter:\ndef __init__(self, name):\nself.name = name\ndef hi(self):\nprint(self.name)\n"
+        val fixedCls = ConversationalHarness.reindentPython(cls, resetOnBlankLine = true)
+        assertTrue(fixedCls.contains("\n    def __init__(self, name):\n        self.name = name\n    def hi(self):\n        print(self.name)"))
+
+        // Correctly indented code is not flagged
+        assertFalse(ConversationalHarness.looksFlattenedPython("def f():\n    return 1\n"))
+    }
+
+    @Test
+    fun stripsLeakedProseAndFencesAndClosesBashBlocks() {
+        val leaked = "Here is the code:\n```python\nprint('hi')\n```\n"
+        assertEquals("print('hi')\n", ConversationalHarness.stripNonCodeWrapper(leaked))
+
+        val bash = "#!/usr/bin/env bash\nif [ -f notes.txt ]; then\necho found\n"
+        assertTrue(ConversationalHarness.bashRepairCandidates(bash).any { it.trimEnd().endsWith("fi") })
+    }
+
+    @Test
+    fun exploreDetectsLibrariesImportsAndRuntimes() {
+        assertEquals(listOf("requests", "bs4"), ConversationalHarness.requestedPythonModules("Use requests and BeautifulSoup to scrape a page"))
+        assertEquals(
+            setOf("os", "requests", "bs4", "json"),
+            ConversationalHarness.pythonImports("import os\nimport requests\nfrom bs4 import BeautifulSoup\nimport json, os.path\n").toSet()
+        )
+        assertEquals("beautifulsoup4", ConversationalHarness.pipNameFor("bs4"))
+        assertEquals("requests", ConversationalHarness.missingModuleFromError("ModuleNotFoundError: No module named 'requests'"))
+        assertEquals("Node.js", ConversationalHarness.requestedForeignRuntime("write a javascript file that adds numbers"))
+        assertNull(ConversationalHarness.requestedForeignRuntime("write a python file"))
+
+        val brief = ConversationalHarness.buildExploreBrief(
+            ConversationalHarness.ExploreReport(installed = listOf("rich"), unavailable = listOf("numpy"), foreignRuntime = null)
+        )
+        assertTrue(brief.contains("Installed for this task: rich"))
+        assertTrue(brief.contains("numpy -> use math, statistics and plain lists instead"))
+        assertTrue(brief.contains("4-space indentation"))
+    }
+
+    @Test
     fun formatsPriorToolMemoryAndWorkspaceContext() {
         val ws = tmpDir.root
         File(ws, "test.py").writeText("def hello():\n    print('hi')\n\nhello()\n")

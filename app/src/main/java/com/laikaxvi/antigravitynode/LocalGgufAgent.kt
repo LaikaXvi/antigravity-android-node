@@ -171,8 +171,8 @@ class LocalGgufAgent(
                 val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
                 append("\n\nAvailable local tools (workspace: ").append(agy.workspaceDir.absolutePath)
                 append("; bundled: Python 3.14, pip, bash, sh, agy; not installed: node, npm, docker):\n")
-                append("- Create or update a file with raw code (no JSON escaping, no markdown fences):\n")
-                append("  <write_file path=\"filename.py\">\n  ...complete runnable code...\n  </write_file>\n")
+                append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")
+                append("<write_file path=\"greet.py\">\ndef greet(name):\n    print(f\"Hello, {name}!\")\n\nif __name__ == \"__main__\":\n    greet(\"World\")\n</write_file>\n")
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
@@ -887,13 +887,19 @@ class LocalGgufAgent(
                 low.endsWith(".py") -> {
                     val pyBin = agy.pythonRuntime.pythonBin
                     if (!pyBin.exists()) return true to ""
-                    val checkCode = "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])"
+                    val checkCode = "import ast, sys\n" +
+                        "try:\n" +
+                        "    ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])\n" +
+                        "except SyntaxError as e:\n" +
+                        "    print(f'{type(e).__name__}: {e.msg} (line {e.lineno})')\n" +
+                        "    print('    ' + (e.text or '').rstrip())\n" +
+                        "    sys.exit(1)\n"
                     val (ok, out) = runSubprocess(
                         listOf(pyBin.absolutePath, "-B", "-c", checkCode, f.absolutePath),
                         timeoutSec = 8L,
                         isCancelled = isCancelled
                     )
-                    if (ok) true to "" else false to out.removePrefix("Command failed (exit code 1):\n").trim()
+                    if (ok) true to "" else false to ConversationalHarness.commandOutputBody(out).trim()
                 }
                 low.endsWith(".sh") || low.endsWith(".bash") -> {
                     val (ok, out) = runSubprocess(
@@ -908,6 +914,52 @@ class LocalGgufAgent(
         } catch (_: Exception) {
             true to ""
         }
+    }
+
+    /** Returns which of [modules] are neither stdlib nor importable (checked with the bundled Python). */
+    private fun findMissingPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
+        val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct()
+        if (mods.isEmpty()) return emptyList()
+        val pyBin = agy.pythonRuntime.pythonBin
+        if (!pyBin.exists()) return emptyList()
+        val code = "import importlib.util, sys\n" +
+            "print(' '.join(m for m in sys.argv[1:] if m not in sys.stdlib_module_names and importlib.util.find_spec(m) is None))\n"
+        return try {
+            val (ok, out) = runSubprocess(listOf(pyBin.absolutePath, "-B", "-c", code) + mods, 15L, isCancelled)
+            if (!ok) return emptyList()
+            ConversationalHarness.commandOutputBody(out).trim().split(Regex("\\s+")).filter { it in mods }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Syntax-checks a just-written script; on failure tries deterministic local repairs (lost
+     * indentation, tabs, smart quotes, leaked prose/fences, unclosed bash blocks) and keeps the first
+     * candidate that passes. Returns (ok, error, repairedNote).
+     */
+    private fun checkAndRepairScript(f: File, isCancelled: () -> Boolean): Triple<Boolean, String, String> {
+        if (!ConversationalHarness.isRunnableScript(f.name)) return Triple(true, "", "")
+        val (synOk, synErr) = validateScriptSyntax(f, isCancelled)
+        if (synOk) return Triple(true, "", "")
+        val original = try { f.readText(Charsets.UTF_8) } catch (_: Exception) { return Triple(false, synErr, "") }
+        val candidates = if (f.name.endsWith(".py", ignoreCase = true)) {
+            ConversationalHarness.pythonRepairCandidates(original)
+        } else {
+            ConversationalHarness.bashRepairCandidates(original)
+        }
+        for (cand in candidates.take(5)) {
+            if (isCancelled()) break
+            f.writeText(cand, Charsets.UTF_8)
+            val (ok2, _) = validateScriptSyntax(f, isCancelled)
+            if (ok2) {
+                NodeLog.add("[tool] Auto-repaired syntax in ${f.name}")
+                val note = if (synErr.contains("indent", ignoreCase = true)) "auto-fixed indentation" else "auto-fixed syntax"
+                return Triple(true, "", note)
+            }
+        }
+        f.writeText(original, Charsets.UTF_8)
+        return Triple(false, synErr, "")
     }
 
     private fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> {
@@ -939,11 +991,19 @@ class LocalGgufAgent(
                     }
                     val added = if (oldLines == 0) newLines else (newLines - oldLines).coerceAtLeast(1)
                     val removed = if (oldLines > newLines) oldLines - newLines else 0
-                    val (synOk, synErr) = validateScriptSyntax(f, isCancelled)
+                    val (synOk, synErr, repairNote) = checkAndRepairScript(f, isCancelled)
                     if (!synOk) {
-                        return false to "Saved ${f.name} (+$added/-$removed lines), but syntax check failed:\n$synErr\nFix the syntax error now using <write_file path=\"$rawPath\">...</write_file>."
+                        val numbered = newText.lines().take(40).mapIndexed { i, l -> "${(i + 1).toString().padStart(3)}| $l" }.joinToString("\n")
+                        return false to "Saved ${f.name} (+$added/-$removed lines), but it has a syntax error:\n$synErr\n\nCurrent file:\n$numbered\n\nRewrite the complete corrected file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
                     }
-                    val synNote = if (ConversationalHarness.isRunnableScript(f.name)) " · syntax OK" else ""
+                    val synNote = when {
+                        repairNote.isNotBlank() -> " · syntax OK ($repairNote)"
+                        ConversationalHarness.isRunnableScript(f.name) -> " · syntax OK"
+                        else -> ""
+                    }
+                    if (repairNote.isNotBlank()) {
+                        try { args.put("content", f.readText(Charsets.UTF_8)) } catch (_: Exception) {}
+                    }
                     true to "Wrote ${f.path} (+$added/-$removed lines)$synNote"
                 }
                 "edit_file" -> {
@@ -960,11 +1020,15 @@ class LocalGgufAgent(
                     f.writeText(updated, Charsets.UTF_8)
                     val added = if (replacement.isEmpty()) 0 else replacement.lines().size
                     val removed = if (target.isEmpty()) 0 else target.lines().size
-                    val (synOk, synErr) = validateScriptSyntax(f, isCancelled)
+                    val (synOk, synErr, repairNote) = checkAndRepairScript(f, isCancelled)
                     if (!synOk) {
-                        return false to "Edited ${f.name} (+$added/-$removed lines), but syntax check failed:\n$synErr\nFix the syntax error now using <write_file path=\"$rawPath\">...</write_file>."
+                        return false to "Edited ${f.name} (+$added/-$removed lines), but it has a syntax error:\n$synErr\nRewrite the complete corrected file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
                     }
-                    val synNote = if (ConversationalHarness.isRunnableScript(f.name)) " · syntax OK" else ""
+                    val synNote = when {
+                        repairNote.isNotBlank() -> " · syntax OK ($repairNote)"
+                        ConversationalHarness.isRunnableScript(f.name) -> " · syntax OK"
+                        else -> ""
+                    }
                     true to "Edited ${f.path} (+$added/-$removed lines)$synNote"
                 }
                 "list_dir" -> {
@@ -1927,7 +1991,8 @@ class LocalGgufAgent(
                 }
             }
         }
-        rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
+        val userMsgObj = JSONObject().put("role", "user").put("content", effectiveUserPrompt)
+        rawHistory.add(userMsgObj)
 
         val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat)
         var activeToolPrefill = intentPlan.initialPrefill
@@ -2026,6 +2091,30 @@ class LocalGgufAgent(
             return ok to output
         }
 
+        val attemptedInstalls = HashSet<String>()
+
+        /** Installs pure-Python packages via pip (binary wheels only, so it fails fast instead of compiling). */
+        fun installModules(modules: List<String>): Boolean {
+            val fresh = modules.filter { attemptedInstalls.add(it) }
+            if (fresh.isEmpty()) return false
+            val pipNames = fresh.map { ConversationalHarness.pipNameFor(it) }.distinct()
+            val args = JSONObject().put("command", "pip install --only-binary=:all: --no-input ${pipNames.joinToString(" ")}")
+            val id = "pip_${attemptedInstalls.size}"
+            appendAssistantToolCalls(listOf(Triple(id, "run_command", args)))
+            seenToolCalls.add("run_command:$args")
+            val (ok, out) = runTool("run_command", args)
+            appendToolResult(id, "run_command", args, ok, out, "")
+            return ok && findMissingPythonModules(fresh, isCancelled).isEmpty()
+        }
+
+        fun stdlibRewriteHint(path: String, modules: List<String>): String {
+            val alts = modules.joinToString("; ") { m ->
+                val alt = ConversationalHarness.stdlibAlternativeFor(m)
+                if (alt != null) "$m -> $alt" else "$m -> Python standard library only"
+            }
+            return "These packages cannot be installed on this Android device ($alts). Rewrite the complete $path using only the Python standard library inside <write_file path=\"$path\">...</write_file>."
+        }
+
         fun scheduleFix(path: String) {
             autoFixCount++
             forceToolCallPrefill = true
@@ -2061,6 +2150,19 @@ class LocalGgufAgent(
                 return
             }
             autoVerifyCount++
+            // Acquire missing third-party packages before running (explore -> acquire -> verify)
+            if (path.endsWith(".py", ignoreCase = true)) {
+                val missing = findMissingPythonModules(ConversationalHarness.pythonImports(body), isCancelled)
+                if (missing.isNotEmpty() && !installModules(missing)) {
+                    if (useCompat && autoFixCount < 2) {
+                        scheduleFix(path)
+                        rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(path, missing)))
+                    } else {
+                        turnComplete = true
+                    }
+                    return
+                }
+            }
             val runArgs = JSONObject().put("command", runCmd)
             val runId = "auto_${step}_$autoVerifyCount"
             appendAssistantToolCalls(listOf(Triple(runId, "run_command", runArgs)))
@@ -2069,11 +2171,42 @@ class LocalGgufAgent(
             if (rok) {
                 appendToolResult(runId, "run_command", runArgs, true, rout, "")
                 turnComplete = true
-            } else if (useCompat && autoFixCount < 2) {
+                return
+            }
+            val missingMod = ConversationalHarness.missingModuleFromError(rout)
+            if (missingMod != null && missingMod !in attemptedInstalls) {
+                appendToolResult(runId, "run_command", runArgs, false, rout, "")
+                if (installModules(listOf(missingMod)) && autoVerifyCount < 3) {
+                    seenToolCalls.remove("run_command:$runArgs")
+                    verifyWrittenScript(step, path)
+                } else if (useCompat && autoFixCount < 2) {
+                    scheduleFix(path)
+                    rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(path, listOf(missingMod))))
+                } else {
+                    turnComplete = true
+                }
+                return
+            }
+            if (useCompat && autoFixCount < 2) {
+                var researchNote = ""
+                val isSimpleSyntax = Regex("SyntaxError|IndentationError|TabError").containsMatchIn(rout)
+                if (autoFixCount >= 1 && !isSimpleSyntax) {
+                    // The first fix didn't work: research the error with the web before trying again
+                    val errLine = rout.lines().map { it.trim() }.lastOrNull { Regex("(?:Error|Exception|error:)").containsMatchIn(it) }.orEmpty().take(140)
+                    if (errLine.isNotBlank()) {
+                        val q = JSONObject().put("query", "${if (path.endsWith(".py")) "python" else "bash"} $errLine")
+                        val qid = "research_${step}"
+                        appendAssistantToolCalls(listOf(Triple(qid, "web_search", q)))
+                        seenToolCalls.add("web_search:$q")
+                        val (sok, sout) = runTool("web_search", q)
+                        appendToolResult(qid, "web_search", q, sok, sout, "")
+                        if (sok) researchNote = " Use the web search results above to choose the right fix."
+                    }
+                }
                 scheduleFix(path)
                 appendToolResult(
                     runId, "run_command", runArgs, false, rout,
-                    "Running `$runCmd` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$path\">...</write_file>."
+                    "Running `$runCmd` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$path\">...</write_file>.$researchNote"
                 )
             } else {
                 appendToolResult(runId, "run_command", runArgs, false, rout, "")
@@ -2085,12 +2218,76 @@ class LocalGgufAgent(
         val direct = if (!isPureCapabilitiesQuestion) {
             ConversationalHarness.directActionFor(intentPlan, cleanUserText, agy.workspaceDir)
         } else null
+
+        // ---------------- Explore phase: assess options & acquire missing resources before acting ----------------
+        val exploreKinds = setOf(
+            ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE,
+            ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE,
+            ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET,
+            ConversationalHarness.IntentKind.GENERAL_AGENTIC
+        )
+        if (direct == null && !isPureCapabilitiesQuestion && intentPlan.kind in exploreKinds && !isCancelled()) {
+            onEvent(JSONObject().put("status", "Exploring options…"))
+            val requested = LinkedHashSet<String>(ConversationalHarness.requestedPythonModules(cleanUserText))
+            if (isModifyIntent && recentFile != null && recentFile.endsWith(".py", ignoreCase = true)) {
+                val activeBody = try { resolveWorkspaceFile(recentFile).readText(Charsets.UTF_8) } catch (_: Exception) { "" }
+                requested.addAll(ConversationalHarness.pythonImports(activeBody))
+            }
+            val foreign = ConversationalHarness.requestedForeignRuntime(cleanUserText)
+            val showExploreStep = isCodeFlow || requested.isNotEmpty() || foreign != null
+            if (showExploreStep) {
+                if (planSteps.isEmpty()) planSteps.add(arrayOf("Summarize result", "pending", "0"))
+                for (s in planSteps) if (s[1] == "in_progress" && s[2] == "0") s[1] = "pending"
+                planSteps.add(0, arrayOf("Explore workspace and tools", "in_progress", "1"))
+                emitPlan()
+            }
+            val missing = findMissingPythonModules(requested.toList(), isCancelled)
+            if (showExploreStep) {
+                planSteps[0][1] = "done"
+                emitPlan()
+            }
+            val installed = mutableListOf<String>()
+            val unavailable = mutableListOf<String>()
+            if (missing.isNotEmpty()) {
+                if (installModules(missing)) installed.addAll(missing) else {
+                    val stillMissing = findMissingPythonModules(missing, isCancelled)
+                    installed.addAll(missing - stillMissing.toSet())
+                    unavailable.addAll(stillMissing)
+                }
+            }
+            val brief = ConversationalHarness.buildExploreBrief(
+                ConversationalHarness.ExploreReport(installed = installed, unavailable = unavailable, foreignRuntime = foreign)
+            )
+            userMsgObj.put("content", brief + "\n" + userMsgObj.optString("content"))
+            // Restore the first planned action as the active step
+            planSteps.firstOrNull { it[1] == "pending" && it[2] == "0" && !isSummaryStep(it[0]) }?.let {
+                it[1] = "in_progress"
+                emitPlan()
+            }
+        }
+
         if (direct != null && !isCancelled()) {
             val callId = "direct_0"
             appendAssistantToolCalls(listOf(Triple(callId, direct.tool, direct.args)))
             seenToolCalls.add("${direct.tool}:${direct.args}")
-            val (ok, output) = runTool(direct.tool, direct.args)
+            var (ok, output) = runTool(direct.tool, direct.args)
+            var directRepairNote = ""
             val fixTarget = intentPlan.activeFile
+            // A simple syntax slip in an existing script is repaired locally and re-run before involving the model
+            if (!ok && direct.fixOnFailure && !fixTarget.isNullOrBlank() &&
+                Regex("SyntaxError|IndentationError|TabError|syntax error", RegexOption.IGNORE_CASE).containsMatchIn(output)
+            ) {
+                val (repOk, _, repNote) = checkAndRepairScript(resolveWorkspaceFile(fixTarget), isCancelled)
+                if (repOk && repNote.isNotBlank()) {
+                    appendToolResult(callId, direct.tool, direct.args, false, output, "")
+                    val retryId = "direct_1"
+                    appendAssistantToolCalls(listOf(Triple(retryId, direct.tool, direct.args)))
+                    val retry = runTool(direct.tool, direct.args)
+                    ok = retry.first
+                    output = retry.second
+                    if (ok) directRepairNote = "\n\nI first fixed a small syntax slip in `$fixTarget` ($repNote)."
+                }
+            }
             if (!ok && direct.fixOnFailure && useCompat && !fixTarget.isNullOrBlank()) {
                 lastWrittenScript = fixTarget
                 scheduleFix(fixTarget)
@@ -2100,7 +2297,7 @@ class LocalGgufAgent(
                 )
             } else {
                 appendToolResult(callId, direct.tool, direct.args, ok, output, "")
-                finalReply = ConversationalHarness.formatDirectReply(direct.tool, direct.args, ok, output, intentPlan.kind)
+                finalReply = ConversationalHarness.formatDirectReply(direct.tool, direct.args, ok, output, intentPlan.kind) + directRepairNote
                 onEvent(JSONObject().put("delta", finalReply))
                 replyEmitted = true
                 turnComplete = true
@@ -2398,6 +2595,20 @@ class LocalGgufAgent(
                         if (ok) {
                             appendToolResult(callId, fnName, argsObj, true, output, "")
                             if (targetsScript || isCodeFlow) turnComplete = true
+                        } else if (ConversationalHarness.missingModuleFromError(output)?.let { it !in attemptedInstalls } == true) {
+                            val mod = ConversationalHarness.missingModuleFromError(output)!!
+                            appendToolResult(callId, fnName, argsObj, false, output, "")
+                            if (installModules(listOf(mod))) {
+                                // Resource acquired: re-run the exact same command
+                                val rerunId = "rerun_${step}"
+                                appendAssistantToolCalls(listOf(Triple(rerunId, "run_command", argsObj)))
+                                val (rok, rout) = runTool("run_command", argsObj)
+                                appendToolResult(rerunId, "run_command", argsObj, rok, rout, "")
+                                if (rok && (targetsScript || isCodeFlow)) turnComplete = true
+                            } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
+                                scheduleFix(targetScript)
+                                rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(targetScript, listOf(mod))))
+                            }
                         } else if (output.contains("EOFError", ignoreCase = true) && targetsScript) {
                             appendToolResult(
                                 callId, fnName, argsObj, false, output,

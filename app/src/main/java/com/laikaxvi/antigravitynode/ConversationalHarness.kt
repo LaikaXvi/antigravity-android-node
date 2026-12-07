@@ -880,6 +880,255 @@ object ConversationalHarness {
         Regex("[a-z0-9_.]{2,}").findAll(s.lowercase()).map { it.value }.toSet()
 
     // ------------------------------------------------------------------------------------------
+    // Explore phase: assess available options, detect missing resources, plan how to acquire them
+    // ------------------------------------------------------------------------------------------
+
+    private val PIP_NAME_MAP = mapOf(
+        "bs4" to "beautifulsoup4", "yaml" to "pyyaml", "PIL" to "pillow", "sklearn" to "scikit-learn",
+        "cv2" to "opencv-python", "dateutil" to "python-dateutil", "dotenv" to "python-dotenv",
+        "Crypto" to "pycryptodome", "serial" to "pyserial", "jwt" to "pyjwt", "magic" to "python-magic"
+    )
+
+    /** Stdlib fallbacks the model can switch to when a package cannot be installed on Android. */
+    private val STDLIB_ALTERNATIVES = mapOf(
+        "requests" to "urllib.request + json",
+        "httpx" to "urllib.request",
+        "bs4" to "html.parser",
+        "lxml" to "html.parser / xml.etree.ElementTree",
+        "yaml" to "json or configparser",
+        "numpy" to "math, statistics and plain lists",
+        "pandas" to "csv + statistics",
+        "rich" to "plain print with ANSI escape codes",
+        "colorama" to "ANSI escape codes",
+        "click" to "argparse",
+        "typer" to "argparse",
+        "tqdm" to "a simple printed counter",
+        "dateutil" to "datetime",
+        "pytz" to "zoneinfo",
+        "psutil" to "os and /proc files",
+        "matplotlib" to "a text/ASCII chart",
+        "PIL" to "no image library (describe instead)",
+        "flask" to "http.server",
+        "simplejson" to "json"
+    )
+
+    private val LIBRARY_MENTION_REGEX = Regex(
+        "\\b(requests|httpx|beautifulsoup4?|bs4|numpy|pandas|scipy|matplotlib|pyyaml|yaml|rich|colorama|click|typer|tqdm|flask|fastapi|pillow|PIL|sympy|dateutil|pytz|psutil|lxml|tabulate|faker|emoji|pyfiglet|termcolor|art)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** Python modules explicitly named in the user's request (import names). */
+    fun requestedPythonModules(text: String): List<String> {
+        return LIBRARY_MENTION_REGEX.findAll(text).map { m ->
+            when (m.value.lowercase()) {
+                "beautifulsoup", "beautifulsoup4" -> "bs4"
+                "pyyaml" -> "yaml"
+                "pillow", "pil" -> "PIL"
+                else -> m.value.lowercase()
+            }
+        }.distinct().toList()
+    }
+
+    /** Top-level module names imported by a Python source file. */
+    fun pythonImports(code: String): List<String> {
+        val out = LinkedHashSet<String>()
+        for (m in Regex("(?m)^\\s*import\\s+([A-Za-z_][\\w.]*(?:\\s*,\\s*[A-Za-z_][\\w.]*)*)").findAll(code)) {
+            m.groupValues[1].split(',').map { it.trim().substringBefore(' ').substringBefore('.') }
+                .filter { it.isNotBlank() }.forEach { out.add(it) }
+        }
+        for (m in Regex("(?m)^\\s*from\\s+([A-Za-z_][\\w]*)[\\w.]*\\s+import\\b").findAll(code)) {
+            out.add(m.groupValues[1])
+        }
+        return out.filter { it != "__future__" }
+    }
+
+    fun pipNameFor(module: String): String = PIP_NAME_MAP[module] ?: module
+
+    fun stdlibAlternativeFor(module: String): String? = STDLIB_ALTERNATIVES[module]
+
+    /** Extracts the missing module from a `ModuleNotFoundError: No module named 'x'` traceback. */
+    fun missingModuleFromError(output: String): String? =
+        Regex("No module named ['\"]([A-Za-z_][\\w]*)").find(output)?.groupValues?.get(1)
+
+    /** Non-bundled language runtimes the user asked for (so the plan can pick a working route). */
+    fun requestedForeignRuntime(text: String): String? {
+        val low = text.lowercase()
+        return when {
+            Regex("\\b(javascript|node(?:\\.?js)?|typescript|npm)\\b|\\.js\\b|\\.ts\\b").containsMatchIn(low) -> "Node.js"
+            Regex("\\bruby\\b|\\.rb\\b").containsMatchIn(low) -> "Ruby"
+            Regex("\\b(golang|go\\s+program|go\\s+script)\\b|\\.go\\b").containsMatchIn(low) -> "Go"
+            Regex("\\brust\\b|\\.rs\\b|\\bcargo\\b").containsMatchIn(low) -> "Rust"
+            Regex("\\bjava\\b|\\.java\\b").containsMatchIn(low) -> "Java"
+            Regex("\\b(c\\+\\+|cpp|gcc|clang)\\b|\\.cpp\\b|\\.c\\b").containsMatchIn(low) -> "a C/C++ compiler"
+            else -> null
+        }
+    }
+
+    data class ExploreReport(
+        val installed: List<String>,
+        val unavailable: List<String>,
+        val foreignRuntime: String?
+    )
+
+    /** Compact environment brief injected before the model acts, so it knows its real options. */
+    fun buildExploreBrief(report: ExploreReport): String {
+        val sb = StringBuilder("[Environment check]\n")
+        sb.append("Available: python3 (3.14 stdlib), pip (pure-Python packages), bash/sh, web_search, fetch_url.\n")
+        if (report.installed.isNotEmpty()) {
+            sb.append("Installed for this task: ").append(report.installed.joinToString(", ")).append(".\n")
+        }
+        for (m in report.unavailable) {
+            val alt = stdlibAlternativeFor(m)
+            sb.append("Unavailable on this device: ").append(m)
+            if (alt != null) sb.append(" -> use ").append(alt).append(" instead")
+            sb.append(".\n")
+        }
+        if (report.foreignRuntime != null) {
+            sb.append(report.foreignRuntime).append(" is not installed here: write the file as requested, and use Python or bash when it needs to run.\n")
+        }
+        sb.append("Use 4-space indentation for every Python block.\n")
+        return sb.toString()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Local syntax repair: fix the simple mistakes small models make instead of failing the task
+    // ------------------------------------------------------------------------------------------
+
+    private val PY_DEDENT_KEYWORDS = Regex("^(?:elif\\b|else\\s*:|except\\b|except\\s*:|finally\\s*:)")
+    private val PY_TOP_LEVEL_START = Regex("^(?:def |async def |class |@|import |from \\S+ import |if __name__\\b)")
+    private val PY_BLOCK_END = Regex("^(?:return\\b|break\\b|continue\\b|pass\\b|raise\\b)")
+
+    private fun stripPyComment(s: String): String {
+        var inQ: Char? = null
+        for ((i, c) in s.withIndex()) {
+            if (inQ != null) {
+                if (c == inQ) inQ = null
+            } else if (c == '"' || c == '\'') {
+                inQ = c
+            } else if (c == '#') {
+                return s.substring(0, i).trimEnd()
+            }
+        }
+        return s.trimEnd()
+    }
+
+    /** Removes stray prose lines and Markdown fences that leaked around the code. */
+    fun stripNonCodeWrapper(code: String): String {
+        val lines = code.replace("\r\n", "\n").lines().toMutableList()
+        while (lines.isNotEmpty() && (lines.first().isBlank() || lines.first().trim().startsWith("```") ||
+                Regex("^(?:here(?:(?:'|’)s|\\s+is|\\s+are)|this\\s+is|below|sure|okay|ok)\\b.*[:.]\\s*$", RegexOption.IGNORE_CASE).matches(lines.first().trim()))
+        ) {
+            lines.removeAt(0)
+        }
+        while (lines.isNotEmpty() && (lines.last().isBlank() || lines.last().trim().startsWith("```") || lines.last().trim().startsWith("</"))) {
+            lines.removeAt(lines.size - 1)
+        }
+        return lines.joinToString("\n").trimEnd() + "\n"
+    }
+
+    /**
+     * Re-indents Python whose block indentation was lost (e.g. `def f():\nprint(1)`), using block
+     * openers (`:`), dedent keywords, block terminators and top-level statements as cues.
+     * [resetOnBlankLine] controls whether a blank line closes the current block.
+     */
+    fun reindentPython(code: String, resetOnBlankLine: Boolean): String {
+        val out = StringBuilder()
+        var level = 0
+        var classLevel = -1
+        var sawBlank = false
+        var pendingDedent = false
+        for (raw in code.replace("\t", "    ").lines()) {
+            val s = raw.trim()
+            if (s.isEmpty()) {
+                out.append('\n')
+                sawBlank = true
+                continue
+            }
+            var lineLevel = level
+            if (pendingDedent && lineLevel > 0) lineLevel -= 1
+            pendingDedent = false
+            when {
+                s.startsWith("if __name__") -> { lineLevel = 0; classLevel = -1 }
+                PY_TOP_LEVEL_START.containsMatchIn(s) -> {
+                    lineLevel = if ((s.startsWith("def ") || s.startsWith("async def ") || s.startsWith("@")) && classLevel >= 0 && !(sawBlank && level == 0)) {
+                        classLevel + 1
+                    } else {
+                        if (!s.startsWith("@")) classLevel = -1
+                        0
+                    }
+                    if (s.startsWith("class ")) classLevel = 0
+                }
+                PY_DEDENT_KEYWORDS.containsMatchIn(s) -> lineLevel = (level - 1).coerceAtLeast(0)
+                sawBlank && resetOnBlankLine -> lineLevel = if (classLevel >= 0) classLevel + 1 else 0
+            }
+            out.append("    ".repeat(lineLevel)).append(s).append('\n')
+            val body = stripPyComment(s)
+            level = if (body.endsWith(":")) lineLevel + 1 else lineLevel
+            if (PY_BLOCK_END.containsMatchIn(s) && !body.endsWith(":")) pendingDedent = true
+            sawBlank = false
+        }
+        return out.toString().trimEnd() + "\n"
+    }
+
+    /** True when a block opener is followed by a line that is not indented deeper (lost indentation). */
+    fun looksFlattenedPython(code: String): Boolean {
+        val lines = code.replace("\t", "    ").lines()
+        for (i in lines.indices) {
+            val body = stripPyComment(lines[i].trim())
+            if (!body.endsWith(":")) continue
+            val ind = lines[i].length - lines[i].trimStart().length
+            val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() } ?: continue
+            val nextInd = next.length - next.trimStart().length
+            if (nextInd <= ind) return true
+        }
+        return false
+    }
+
+    /** Ordered repair candidates for a Python file that failed `ast.parse` (verified by the caller). */
+    fun pythonRepairCandidates(code: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val unwrapped = stripNonCodeWrapper(code)
+        val tabsFixed = unwrapped.replace("\t", "    ")
+        if (tabsFixed != code) out.add(tabsFixed)
+        if (looksFlattenedPython(tabsFixed)) {
+            out.add(reindentPython(tabsFixed, resetOnBlankLine = true))
+            out.add(reindentPython(tabsFixed, resetOnBlankLine = false))
+        }
+        // Smart quotes / non-breaking spaces copied from prose
+        val normalized = tabsFixed
+            .replace('\u201C', '"').replace('\u201D', '"')
+            .replace('\u2018', '\'').replace('\u2019', '\'')
+            .replace('\u00A0', ' ')
+        if (normalized != tabsFixed) {
+            out.add(normalized)
+            if (looksFlattenedPython(normalized)) out.add(reindentPython(normalized, resetOnBlankLine = true))
+        }
+        out.remove(code)
+        return out.toList()
+    }
+
+    /** Repair candidates for a Bash script that failed `sh -n`. */
+    fun bashRepairCandidates(code: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val unwrapped = stripNonCodeWrapper(code)
+        if (unwrapped != code) out.add(unwrapped)
+        val normalized = unwrapped
+            .replace('\u201C', '"').replace('\u201D', '"')
+            .replace('\u2018', '\'').replace('\u2019', '\'')
+            .replace('\u00A0', ' ')
+        if (normalized != code) out.add(normalized)
+        // Close unbalanced if/fi, do/done, case/esac blocks at end of file
+        fun count(rx: String) = Regex(rx, RegexOption.MULTILINE).findAll(normalized).count()
+        val sb = StringBuilder(normalized.trimEnd())
+        repeat((count("(?:^|;|\\s)if\\s") - count("(?:^|;|\\s)fi\\b")).coerceIn(0, 3)) { sb.append("\nfi") }
+        repeat((count("(?:^|;|\\s)do\\b") - count("(?:^|;|\\s)done\\b")).coerceIn(0, 3)) { sb.append("\ndone") }
+        val closed = sb.append('\n').toString()
+        if (closed != normalized) out.add(closed)
+        out.remove(code)
+        return out.toList()
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Direct (model-free) tool actions & grounded replies: fast, accurate, zero hallucination
     // ------------------------------------------------------------------------------------------
 
