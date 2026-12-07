@@ -495,7 +495,8 @@ class LocalGgufAgent(
                             if (textDelta.contains('>')) {
                                 val curAll = contentBuf.toString()
                                 if (curAll.contains("</write_file>", ignoreCase = true) ||
-                                    curAll.contains("</edit_file>", ignoreCase = true)
+                                    curAll.contains("</edit_file>", ignoreCase = true) ||
+                                    curAll.contains("</tool_call>", ignoreCase = true)
                                 ) {
                                     break
                                 }

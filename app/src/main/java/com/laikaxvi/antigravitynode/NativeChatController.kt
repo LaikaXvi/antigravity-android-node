@@ -2287,6 +2287,9 @@ class NativeChatController(
             .replace(Regex("^Searching\\b", RegexOption.IGNORE_CASE), "Searched")
             .replace(Regex("^Listing\\b", RegexOption.IGNORE_CASE), "Listed")
             .replace(Regex("^Checking\\b", RegexOption.IGNORE_CASE), "Checked")
+            .replace(Regex("^Exploring\\b", RegexOption.IGNORE_CASE), "Explored")
+            .replace(Regex("^Installing\\b", RegexOption.IGNORE_CASE), "Installed")
+            .replace(Regex("^Fetching\\b", RegexOption.IGNORE_CASE), "Fetched")
     }
 
     private fun formatMarkdownLite(raw: String): CharSequence {
@@ -2562,8 +2565,23 @@ class NativeChatController(
             vh.workHeader.visibility = View.VISIBLE
             val heading = when {
                 isWorking -> msg.tools.firstOrNull { it.status == "running" }?.label ?: msg.status.ifBlank { "Thinking…" }
-                hasTools && msg.tools.size == 1 -> toPastAction(msg.tools[0].label)
-                hasTools -> "Completed ${msg.tools.size} steps"
+                hasTools && msg.tools.size == 1 -> {
+                    val t0 = msg.tools[0]
+                    if (t0.status == "error") {
+                        "Failed: " + t0.label.trim().replace(Regex("(?:\\.\\.\\.|…)+$"), "").trim()
+                    } else {
+                        toPastAction(t0.label)
+                    }
+                }
+                hasTools -> {
+                    val errCount = msg.tools.count { it.status == "error" }
+                    val okCount = msg.tools.size - errCount
+                    when {
+                        errCount == 0 -> "Completed ${msg.tools.size} steps"
+                        okCount == 0 -> "Failed ${errCount} steps"
+                        else -> "Completed $okCount steps, $errCount failed"
+                    }
+                }
                 else -> "Thought for ${formatElapsed(durMs)}"
             }
             vh.workTitle.text = heading

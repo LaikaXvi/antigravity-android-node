@@ -3892,6 +3892,9 @@
           .replace(/^Searching\b/i, "Searched")
           .replace(/^Listing\b/i, "Listed")
           .replace(/^Checking\b/i, "Checked")
+          .replace(/^Exploring\b/i, "Explored")
+          .replace(/^Installing\b/i, "Installed")
+          .replace(/^Fetching\b/i, "Fetched")
           .replace(/^Clicking\b/i, "Clicked")
           .replace(/^Typing\b/i, "Typed")
           .replace(/^Scrolling\b/i, "Scrolled")
@@ -3914,10 +3917,16 @@
           return { title: formatPlaintextStep(running), isRunning: true };
         }
         if (tools.length === 1) {
-          return { title: formatPlaintextStep(tools[0]), isRunning: false };
+          const t0 = tools[0];
+          if (t0.status === "error" || t0.status === "denied") {
+            const cleaned = String(t0.label || t0.name || "action").trim().replace(/(?:\.\.\.|…)+$/, "").trim();
+            return { title: `Failed: ${cleaned || "action"}`, isRunning: false };
+          }
+          return { title: formatPlaintextStep(t0), isRunning: false };
         }
-        let cmds = 0, reads = 0, edits = 0, searches = 0, other = 0;
+        let cmds = 0, reads = 0, edits = 0, searches = 0, other = 0, failed = 0;
         for (const t of tools) {
+          if (t.status === "error" || t.status === "denied") { failed++; continue; }
           const n = String(t.name || t.label || "").toLowerCase();
           if (n.includes("command")) cmds++;
           else if (n.includes("read") || n.includes("view")) reads++;
@@ -3931,6 +3940,7 @@
         if (cmds) parts.push(`ran ${cmds} ${cmds === 1 ? "command" : "commands"}`);
         if (searches) parts.push(`${searches} ${searches === 1 ? "search" : "searches"}`);
         if (other) parts.push(`${other} ${other === 1 ? "action" : "actions"}`);
+        if (failed) parts.push(`failed ${failed} ${failed === 1 ? "step" : "steps"}`);
         const joined = parts.length ? parts.join(", ") : `completed ${tools.length} steps`;
         return {
           title: joined.charAt(0).toUpperCase() + joined.slice(1),

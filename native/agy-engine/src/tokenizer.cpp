@@ -1,6 +1,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <sstream>
 
@@ -111,6 +112,9 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
     if (bos_id_ >= 0) hidden_control_ids_.insert(bos_id_);
     for (int32_t id : eos_ids_) hidden_control_ids_.insert(id);
 
+    auto is_byte_token = [](const std::string& tok) {
+        return tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>';
+    };
     auto is_bracketed_special = [](const std::string& tok) {
         return tok.size() >= 3 && tok.front() == '<' && tok.back() == '>';
     };
@@ -120,6 +124,7 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
             const int32_t tid = static_cast<int32_t>(i);
             const auto tt = (*ttypes)[i];
             const std::string& tok = vocab_[i];
+            if (is_byte_token(tok)) continue;
             if (tt == 3 || tt == 4) { // CONTROL or USER_DEFINED
                 if (is_bracketed_special(tok)) {
                     special_ids_.insert(tid);
@@ -294,6 +299,42 @@ void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>&
             i += len;
         }
 
+        // Collapse consecutive metaspace symbols ("▁") into Gemma multi-space indentation tokens BEFORE BPE merges
+        // so leading indentation matches user_defined_symbols ("▁▁▁▁" + "print") instead of ("▁▁▁" + "▁print").
+        {
+            const std::string ms = "\xE2\x96\x81";
+            size_t i = 0;
+            while (i < syms.size()) {
+                if (syms[i] != ms) {
+                    ++i;
+                    continue;
+                }
+                size_t run = 1;
+                while (i + run < syms.size() && syms[i + run] == ms && run < 32) {
+                    ++run;
+                }
+                if (run >= 2) {
+                    size_t matched_run = 0;
+                    for (size_t try_run = run; try_run >= 2; --try_run) {
+                        std::string merged;
+                        merged.reserve(try_run * 3);
+                        for (size_t k = 0; k < try_run; ++k) merged += ms;
+                        if (find_token(merged) >= 0) {
+                            syms[i] = std::move(merged);
+                            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                                       syms.begin() + static_cast<std::ptrdiff_t>(i + try_run));
+                            matched_run = try_run;
+                            break;
+                        }
+                    }
+                    if (matched_run == 0) i += run;
+                    else ++i;
+                } else {
+                    ++i;
+                }
+            }
+        }
+
         if (!merge_rank_.empty()) {
             // Gemma-3 BPE merges over SentencePiece symbols
             while (syms.size() >= 2) {
@@ -330,41 +371,6 @@ void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>&
                 if (best_idx == std::string::npos) break;
                 syms[best_idx] += syms[best_idx + 1];
                 syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-            }
-        }
-
-        // Collapse consecutive metaspace symbols ("▁") into Gemma multi-space indentation tokens when present in vocab
-        {
-            const std::string ms = "\xE2\x96\x81";
-            size_t i = 0;
-            while (i < syms.size()) {
-                if (syms[i] != ms) {
-                    ++i;
-                    continue;
-                }
-                size_t run = 1;
-                while (i + run < syms.size() && syms[i + run] == ms && run < 32) {
-                    ++run;
-                }
-                if (run >= 2) {
-                    size_t matched_run = 0;
-                    for (size_t try_run = run; try_run >= 2; --try_run) {
-                        std::string merged;
-                        merged.reserve(try_run * 3);
-                        for (size_t k = 0; k < try_run; ++k) merged += ms;
-                        if (find_token(merged) >= 0) {
-                            syms[i] = std::move(merged);
-                            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(i + 1),
-                                       syms.begin() + static_cast<std::ptrdiff_t>(i + try_run));
-                            matched_run = try_run;
-                            break;
-                        }
-                    }
-                    if (matched_run == 0) i += run;
-                    else ++i;
-                } else {
-                    ++i;
-                }
             }
         }
 
