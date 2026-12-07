@@ -23,6 +23,12 @@ import java.security.SecureRandom
 
 class NodeForegroundService : Service() {
 
+    data class LiveRuntime(
+        val agy: AgyProcessManager,
+        val hardware: DeviceHardwareManager,
+        val server: BridgeHttpServer
+    )
+
     companion object {
         const val PORT = 8766
         const val CHANNEL_ID = "antigravity_node_channel"
@@ -39,12 +45,6 @@ class NodeForegroundService : Service() {
         private const val KEY_REMOTE_URL = "remote_endpoint_url"
         private const val KEY_REMOTE_TOKEN = "remote_bearer_token"
         private const val KEY_USE_NATIVE_UI = "use_native_ui"
-
-        data class LiveRuntime(
-            val agy: AgyProcessManager,
-            val hardware: DeviceHardwareManager,
-            val server: BridgeHttpServer
-        )
 
         @Volatile var liveRuntime: LiveRuntime? = null
             private set
