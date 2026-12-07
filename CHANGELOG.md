@@ -4,6 +4,18 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.47] — Direct Tool Execution, Tool-Verified Replies & Accurate Multi-Step Checklist
+
+### Fixed & Improved
+- **Direct (model-free) tool actions (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):** When the user's words already fully determine the action — listing a folder, reading a named file, checking device status, running an explicit command (`run ls -la`), or "Will that actually run?" on a known script — the harness now runs the tool immediately with exact arguments and replies from the real output, skipping the slow and error-prone tool-selection generation round (seconds instead of ~1 minute).
+- **Harness-driven script verification:** After a `.py`/`.sh` file is written, the harness itself runs `python3 <file>` / `bash <file>` instead of asking the model to emit the command, removing a full model round and eliminating wrong or invented commands. Failures automatically trigger a corrective rewrite and re-run (up to 2 fixes).
+- **No more hallucinated or echoed final answers:** Final replies after tool use are now buffered and checked against what actually happened. Echoes of earlier answers (e.g. repeating the previous file listing after creating `test.py`) and claims about files that were never touched are replaced by a factual summary built from the real tool results (file written, line count, functions, command, exit code, output).
+- **Accurate live checklist:** Replaced the two competing plan generators with one tracker that advances the planned steps in place as real tools run, inserts retry/fix steps where they actually happen, keeps a single active step, and drops steps that never ran — so the card no longer renames or reorders itself mid-turn.
+- **`/workspace` path handling:** `/workspace`, `~` and `./` paths from the model now resolve to the real workspace directory.
+- Expanded JVM unit tests for direct actions, shell-command extraction, reply formatting, grounded summaries, and the screenshot echo case.
+
+---
+
 ## [v2.0.0-agy-engine.46] — Conversational Prose-to-Code Harness (`ConversationalHarness`), Raw `<write_file>` Authoring, Auto-Syntax & Execution Verification
 
 ### Added & Improved

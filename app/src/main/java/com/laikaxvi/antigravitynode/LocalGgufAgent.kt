@@ -319,6 +319,7 @@ class LocalGgufAgent(
         abortOnToolCall: Boolean = false,
         holdAllProseDeltas: Boolean = false,
         stopOnCompleteToolCall: Boolean = false,
+        bufferAllProse: Boolean = false,
         onEngineStatus: ((String) -> Unit)? = null,
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
@@ -473,7 +474,7 @@ class LocalGgufAgent(
                             if (!suppressLiveStream && firstActionTagIndex(bufStr) >= 0) {
                                 suppressLiveStream = true
                                 onEngineStatus?.invoke("Working…")
-                            } else if (!suppressLiveStream && !bufStr.contains("<") && !bufStr.contains("{")) {
+                            } else if (!suppressLiveStream && !bufferAllProse && !bufStr.contains("<") && !bufStr.contains("{")) {
                                 val mightBeActionClaim = Regex(
                                     "^\\s*(?:(?:okay|ok|sure|alright)\\s*[,!.]?\\s*)?(?:i(?:'ve|'ll|\\s+have|\\s+will|\\s+just)|here(?:'|’)s\\s+the\\s+output|the\\s+(?:file|script|code)\\s+(?:has\\s+been|was))\\b",
                                     RegexOption.IGNORE_CASE
@@ -593,9 +594,18 @@ class LocalGgufAgent(
     }
 
     private fun resolveWorkspaceFile(rawPath: String): File {
-        val clean = rawPath.trim()
+        var clean = rawPath.trim().replace('\\', '/')
         if (clean.isBlank()) return agy.workspaceDir
+        // Models often refer to the workspace as "/workspace", "~" or "./" -> map onto the real workspace dir
+        val wsAbs = agy.workspaceDir.absolutePath.replace('\\', '/')
+        if (!clean.startsWith(wsAbs)) {
+            clean = clean.replace(Regex("^(?:/workspace|~|\\.)(?=/|$)"), "").trimStart('/')
+            if (clean.isBlank()) return agy.workspaceDir
+        }
         val f = File(clean)
+        if (f.isAbsolute && !f.exists() && !(f.parentFile?.exists() ?: false)) {
+            return File(agy.workspaceDir, clean.trimStart('/'))
+        }
         return if (f.isAbsolute) f else File(agy.workspaceDir, clean)
     }
 
@@ -1234,7 +1244,7 @@ class LocalGgufAgent(
         when (name) {
             "list_dir" -> {
                 var p = firstStr("path", "dir", "directory", "folder", "filepath", "file")
-                if (p == "." || p == "./" || p.equals("workspace", ignoreCase = true) || p.equals("root", ignoreCase = true)) {
+                if (p == "." || p == "./" || p == "~" || p.equals("workspace", ignoreCase = true) || p.equals("/workspace", ignoreCase = true) || p.equals("/workspace/", ignoreCase = true) || p.equals("root", ignoreCase = true)) {
                     p = ""
                 }
                 norm.put("path", p)
@@ -1664,7 +1674,6 @@ class LocalGgufAgent(
         val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: ("gguf_" + UUID.randomUUID().toString().take(12))
         val toolsLog = JSONArray()
         var activePlanSteps = JSONArray()
-        var hasExplicitPlan = false
 
         fun stepTitleFromTool(fnName: String, argsObj: JSONObject): String {
             val raw = actionLabel(fnName, argsObj).replace(Regex("(?:\\.\\.\\.|…)+$"), "").trim()
@@ -1683,8 +1692,7 @@ class LocalGgufAgent(
             val arr = argsObj.optJSONArray("steps") ?: return out
             val curIdx = argsObj.optInt("current", -1)
             for (i in 0 until minOf(arr.length(), 10)) {
-                val item = arr.opt(i)
-                when (item) {
+                when (val item = arr.opt(i)) {
                     is JSONObject -> {
                         val title = item.optString("title", item.optString("label", "")).trim()
                         val st = item.optString("status", if (i == 0) "in_progress" else "pending").trim().lowercase()
@@ -1710,40 +1718,102 @@ class LocalGgufAgent(
             return out
         }
 
-        fun syncAutoMultiStepPlan(runningTitle: String? = null, markFinalDone: Boolean = false) {
-            if (hasExplicitPlan) {
-                if (markFinalDone && activePlanSteps.length() > 0) {
-                    val updated = JSONArray()
-                    for (i in 0 until activePlanSteps.length()) {
-                        val o = activePlanSteps.optJSONObject(i) ?: continue
-                        val st = o.optString("status", "pending")
-                        updated.put(JSONObject().put("title", o.optString("title")).put("status", if (st == "failed") "failed" else "done"))
-                    }
-                    activePlanSteps = updated
-                    onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+        // ---------------- Unified live checklist tracker ----------------
+        // Each step: [title, status, touched("1" once a real tool ran for it)]
+        val planSteps = mutableListOf<Array<String>>()
+        val summaryTitleRx = Regex("^(?:summarize|verify\\s+and\\s+summarize|report|explain)", RegexOption.IGNORE_CASE)
+        fun isSummaryStep(t: String) = summaryTitleRx.containsMatchIn(t)
+        fun stepCategory(t: String): String = when {
+            isSummaryStep(t) -> "summary"
+            Regex("^(?:write|update|rewrite|edit|fix|create|convert|save)", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "write"
+            Regex("^(?:run|test|verify|execute)", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "run"
+            else -> "other"
+        }
+        fun toolCategory(fn: String): String = when (fn) {
+            "write_file", "edit_file" -> "write"
+            "run_command", "run_python" -> "run"
+            else -> "other"
+        }
+        fun emitPlan() {
+            val arr = JSONArray()
+            for (s in planSteps) arr.put(JSONObject().put("title", s[0]).put("status", s[1]))
+            activePlanSteps = arr
+            onEvent(JSONObject().put("steps", JSONArray(arr.toString())))
+        }
+        fun planToolStart(fn: String, title: String) {
+            if (planSteps.isEmpty()) {
+                // A single tool needs no checklist; show one as soon as a second step starts
+                if (toolsLog.length() == 0) return
+                for (i in 0 until toolsLog.length()) {
+                    val t = toolsLog.optJSONObject(i) ?: continue
+                    val tn = t.optString("name")
+                    if (tn == "update_plan") continue
+                    val st = if (t.optString("status") == "error") "failed" else "done"
+                    planSteps.add(arrayOf(stepTitleFromTool(tn, t.optJSONObject("args") ?: JSONObject()), st, "1"))
                 }
+                planSteps.add(arrayOf(title, "in_progress", "1"))
+                planSteps.add(arrayOf("Summarize result", "pending", "0"))
+                emitPlan()
                 return
             }
-            val totalSteps = toolsLog.length() + (if (runningTitle != null) 1 else 0)
-            if (totalSteps < 2 && activePlanSteps.length() == 0) return
-            val arr = JSONArray()
-            for (i in 0 until toolsLog.length()) {
-                val t = toolsLog.optJSONObject(i) ?: continue
-                val tName = t.optString("name", "tool")
-                val tArgs = t.optJSONObject("args") ?: JSONObject()
-                val tSt = if (t.optString("status") == "error") "failed" else "done"
-                arr.put(JSONObject().put("title", stepTitleFromTool(tName, tArgs)).put("status", tSt))
+            for (s in planSteps) if (isSummaryStep(s[0]) && s[1] == "in_progress") s[1] = "pending"
+            val cat = toolCategory(fn)
+            // Retry of the step that just failed (e.g. rewrite after a syntax error)
+            val lastFinished = planSteps.indexOfLast { it[1] == "done" || it[1] == "failed" }
+            if (lastFinished >= 0 && planSteps[lastFinished][1] == "failed" &&
+                stepCategory(planSteps[lastFinished][0]) == cat &&
+                planSteps.subList(lastFinished + 1, planSteps.size).none { it[2] == "1" }
+            ) {
+                for (s in planSteps) if (s[1] == "in_progress" && s[2] == "0") s[1] = "pending"
+                planSteps[lastFinished][1] = "in_progress"
+                emitPlan()
+                return
             }
-            if (runningTitle != null) {
-                arr.put(JSONObject().put("title", runningTitle).put("status", "in_progress"))
-                arr.put(JSONObject().put("title", "Verify and summarize result").put("status", "pending"))
-            } else if (markFinalDone) {
-                arr.put(JSONObject().put("title", "Verify and summarize result").put("status", "done"))
+            for (s in planSteps) if (s[1] == "in_progress" && s[2] == "0") s[1] = "pending"
+            val claimable = planSteps.indexOfFirst { it[1] == "pending" && it[2] == "0" && !isSummaryStep(it[0]) }
+            if (claimable >= 0 && stepCategory(planSteps[claimable][0]).let { it == cat || it == "other" }) {
+                planSteps[claimable][1] = "in_progress"
+                planSteps[claimable][2] = "1"
             } else {
-                arr.put(JSONObject().put("title", "Verify and summarize result").put("status", "in_progress"))
+                val sIdx = planSteps.indexOfFirst { isSummaryStep(it[0]) }
+                val insertAt = when {
+                    claimable >= 0 -> claimable
+                    sIdx >= 0 -> sIdx
+                    else -> planSteps.size
+                }
+                planSteps.add(insertAt, arrayOf(title, "in_progress", "1"))
             }
-            activePlanSteps = arr
-            onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+            emitPlan()
+        }
+        fun planToolDone(ok: Boolean) {
+            val idx = planSteps.indexOfFirst { it[1] == "in_progress" && it[2] == "1" && !isSummaryStep(it[0]) }
+            if (idx < 0) return
+            planSteps[idx][1] = if (ok) "done" else "failed"
+            emitPlan()
+        }
+        fun planSummaryStart() {
+            if (planSteps.isEmpty()) return
+            if (planSteps.any { it[1] == "in_progress" && it[2] == "1" && !isSummaryStep(it[0]) }) return
+            val sIdx = planSteps.indexOfFirst { isSummaryStep(it[0]) }
+            if (sIdx >= 0 && planSteps[sIdx][1] != "in_progress") {
+                planSteps[sIdx][1] = "in_progress"
+                planSteps[sIdx][2] = "1"
+                emitPlan()
+            }
+        }
+        fun planFinalize() {
+            if (planSteps.isEmpty()) return
+            // Drop steps that never actually ran so the checklist only shows real work
+            planSteps.removeAll { !isSummaryStep(it[0]) && it[2] == "0" }
+            if (planSteps.none { !isSummaryStep(it[0]) }) {
+                planSteps.clear()
+                emitPlan()
+                return
+            }
+            for (s in planSteps) {
+                if (isSummaryStep(s[0]) || s[1] == "in_progress" || s[1] == "pending") s[1] = "done"
+            }
+            emitPlan()
         }
 
         // Keep Cloudflare / remote SSE streams alive during model load and long prompt prefill
@@ -1780,7 +1850,7 @@ class LocalGgufAgent(
         val rawHistory = mutableListOf<JSONObject>()
         var lastPriorAssistantText: String? = null
         if (priorMessages != null) {
-            // Preserve full conversation context + compact summaries of executed tools so follow-ups never suffer amnesia!
+            // Preserve conversation context + compact summaries of executed tools so follow-ups never suffer amnesia
             val total = priorMessages.length()
             val epochStart = if (total > 12) ((total - 1) / 6) * 6 - 4 else 0
             val startIdx = epochStart.coerceAtLeast(0)
@@ -1790,11 +1860,7 @@ class LocalGgufAgent(
                 val role = pm.optString("role")
                 val content = pm.optString("content")
                 if ((role == "user" || role == "assistant") && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
-                    val cleaned = if (role == "assistant") {
-                        stripPromptLeakArtifacts(content)
-                    } else {
-                        content
-                    }
+                    val cleaned = if (role == "assistant") stripPromptLeakArtifacts(content) else content
                     val toolMem = if (role == "assistant") {
                         ConversationalHarness.formatPriorToolsMemory(pm.optJSONArray("tools"))
                     } else ""
@@ -1823,15 +1889,16 @@ class LocalGgufAgent(
         val isRuntimeCapabilityQuestion = intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
         val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
         val isImperativeToolRequest = intentPlan.forceInitialPrefill
+        val isModifyIntent = intentPlan.kind == ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE ||
+            intentPlan.kind == ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE
         val recentFile = intentPlan.activeFile
+        val isCodeFlow = intentPlan.kind == ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE ||
+            intentPlan.kind == ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE ||
+            intentPlan.kind == ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE
 
         if (intentPlan.initialPlanSteps.size >= 2) {
-            val initArr = JSONArray()
-            for ((title, st) in intentPlan.initialPlanSteps) {
-                initArr.put(JSONObject().put("title", title).put("status", st))
-            }
-            activePlanSteps = initArr
-            onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+            for ((title, st) in intentPlan.initialPlanSteps) planSteps.add(arrayOf(title, st, "0"))
+            emitPlan()
         }
 
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
@@ -1866,6 +1933,7 @@ class LocalGgufAgent(
         var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = toolDefinitions()
         var finalReply = ""
+        var replyEmitted = false
         val seenToolCalls = HashSet<String>()
         var forcePlainText = false
         var forceToolCallPrefill = false
@@ -1873,16 +1941,180 @@ class LocalGgufAgent(
         var autoVerifyCount = 0
         var autoFixCount = 0
         var echoRetryCount = 0
+        var turnComplete = false
 
-        for (step in 0 until 12) {
-            if (isCancelled()) break
+        fun appendAssistantToolCalls(calls: List<Triple<String, String, JSONObject>>) {
+            if (useCompat) {
+                val summary = calls.joinToString("\n") { (_, n, a) ->
+                    if (n == "write_file") {
+                        "<write_file path=\"${a.optString("path")}\">\n${a.optString("content").take(2600)}\n</write_file>"
+                    } else {
+                        "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
+                    }
+                }
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", summary))
+            } else {
+                val tc = JSONArray()
+                for ((id, n, a) in calls) {
+                    tc.put(
+                        JSONObject().put("id", id).put("type", "function")
+                            .put("function", JSONObject().put("name", n).put("arguments", a.toString()))
+                    )
+                }
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", "").put("tool_calls", tc))
+            }
+        }
+
+        fun appendToolResult(callId: String, fnName: String, argsObj: JSONObject, ok: Boolean, output: String, hint: String) {
+            val compactArgs = if (fnName == "write_file") {
+                JSONObject().put("path", argsObj.optString("path")).toString()
+            } else {
+                argsObj.toString().take(240)
+            }
+            rawHistory.add(
+                JSONObject()
+                    .put("role", "tool")
+                    .put("tool_call_id", callId)
+                    .put("name", fnName)
+                    .put("tool_ok", ok)
+                    .put("tool_args", compactArgs)
+                    .put("tool_hint", hint)
+                    .put("user_goal", cleanUserText.take(160))
+                    .put("content", output.take(12_000))
+            )
+        }
+
+        /** Executes one real tool call with live UI events, console tracing, and checklist tracking. */
+        fun runTool(fnName: String, argsObj: JSONObject): Pair<Boolean, String> {
+            val label = actionLabel(fnName, argsObj)
+            planToolStart(fnName, stepTitleFromTool(fnName, argsObj))
+            onEvent(JSONObject().put("status", label))
             onEvent(
                 JSONObject().put(
-                    "status",
-                    if (step == 0) "Thinking…" else "Analyzing…"
+                    "tool",
+                    JSONObject().put("status", "running").put("name", fnName).put("label", label).put("args", argsObj)
                 )
             )
+            val t0 = System.currentTimeMillis()
+            val logSummary = when (fnName) {
+                "run_python" -> "python3 << ${argsObj.optString("code").replace("\n", "; ").take(180)}"
+                "run_command" -> "$ ${argsObj.optString("command").take(180)}"
+                "write_file" -> "write_file ${argsObj.optString("path")} (${argsObj.optString("content").length} chars)"
+                else -> "$fnName ${argsObj.toString().take(180)}"
+            }
+            NodeLog.add("[tool] $logSummary")
+            val (ok, output) = executeTool(fnName, argsObj, isCancelled)
+            val toolMs = maxOf(0L, System.currentTimeMillis() - t0)
+            val outTag = when (fnName) {
+                "run_python" -> "python"
+                "run_command" -> "sh"
+                "web_search", "fetch_url" -> "web"
+                else -> "tool"
+            }
+            logToolOutputToConsole(outTag, output)
+            NodeLog.add("[tool] ${if (ok) "OK" else "FAILED"} $fnName (${toolMs}ms)")
+            val doneTool = JSONObject()
+                .put("status", if (ok) "done" else "error")
+                .put("name", fnName)
+                .put("label", label)
+                .put("args", argsObj)
+                .put("output", output.take(4000))
+                .put("durationMs", toolMs)
+            toolsLog.put(doneTool)
+            onEvent(JSONObject().put("tool", doneTool))
+            planToolDone(ok)
+            return ok to output
+        }
+
+        fun scheduleFix(path: String) {
+            autoFixCount++
+            forceToolCallPrefill = true
+            activeToolPrefill = "<write_file path=\"$path\">\n"
+        }
+
+        /**
+         * After a runnable script is saved, the harness itself runs it (no extra model round): fast,
+         * exact command, real output.
+         */
+        fun verifyWrittenScript(step: Int, path: String) {
+            val writtenFile = resolveWorkspaceFile(path)
+            val body = try { writtenFile.readText(Charsets.UTF_8) } catch (_: Exception) { "" }
+            val runCmd = ConversationalHarness.runCommandForFile(path)
+            if (!ConversationalHarness.isSafeToAutoVerify(path, body) || autoVerifyCount >= 3) {
+                turnComplete = true
+                return
+            }
+            if (ConversationalHarness.scriptUsesInteractiveStdin(path, body)) {
+                if (useCompat) {
+                    autoVerifyCount++
+                    forceToolCallPrefill = true
+                    activeToolPrefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"printf '"
+                    rawHistory.add(
+                        JSONObject().put("role", "user").put(
+                            "content",
+                            "$path reads input from stdin. Test it now with run_command by piping realistic sample input, e.g. printf 'Alice\\n' | $runCmd"
+                        )
+                    )
+                } else {
+                    turnComplete = true
+                }
+                return
+            }
+            autoVerifyCount++
+            val runArgs = JSONObject().put("command", runCmd)
+            val runId = "auto_${step}_$autoVerifyCount"
+            appendAssistantToolCalls(listOf(Triple(runId, "run_command", runArgs)))
+            seenToolCalls.add("run_command:$runArgs")
+            val (rok, rout) = runTool("run_command", runArgs)
+            if (rok) {
+                appendToolResult(runId, "run_command", runArgs, true, rout, "")
+                turnComplete = true
+            } else if (useCompat && autoFixCount < 2) {
+                scheduleFix(path)
+                appendToolResult(
+                    runId, "run_command", runArgs, false, rout,
+                    "Running `$runCmd` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$path\">...</write_file>."
+                )
+            } else {
+                appendToolResult(runId, "run_command", runArgs, false, rout, "")
+                turnComplete = true
+            }
+        }
+
+        // ---------------- Direct (model-free) action: args fully known from the user's words ----------------
+        val direct = if (!isPureCapabilitiesQuestion) {
+            ConversationalHarness.directActionFor(intentPlan, cleanUserText, agy.workspaceDir)
+        } else null
+        if (direct != null && !isCancelled()) {
+            val callId = "direct_0"
+            appendAssistantToolCalls(listOf(Triple(callId, direct.tool, direct.args)))
+            seenToolCalls.add("${direct.tool}:${direct.args}")
+            val (ok, output) = runTool(direct.tool, direct.args)
+            val fixTarget = intentPlan.activeFile
+            if (!ok && direct.fixOnFailure && useCompat && !fixTarget.isNullOrBlank()) {
+                lastWrittenScript = fixTarget
+                scheduleFix(fixTarget)
+                appendToolResult(
+                    callId, direct.tool, direct.args, false, output,
+                    "Running `$fixTarget` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$fixTarget\">...</write_file>."
+                )
+            } else {
+                appendToolResult(callId, direct.tool, direct.args, ok, output, "")
+                finalReply = ConversationalHarness.formatDirectReply(direct.tool, direct.args, ok, output, intentPlan.kind)
+                onEvent(JSONObject().put("delta", finalReply))
+                replyEmitted = true
+                turnComplete = true
+            }
+        }
+
+        for (step in 0 until 10) {
+            if (turnComplete || isCancelled()) break
+            onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
             onHeartbeat?.invoke()
+            if (toolsLog.length() > 0 && !forceToolCallPrefill) planSummaryStart()
+
+            val usePrefillNow = (step == 0 && isImperativeToolRequest) || forceToolCallPrefill
+            val bufferFinalProse = toolsLog.length() > 0
 
             fun buildReq(compat: Boolean): JSONObject {
                 val msgs = buildNormalizedMessages(
@@ -1895,7 +2127,7 @@ class LocalGgufAgent(
                     !forcePlainText &&
                     !isPureCapabilitiesQuestion &&
                     activeToolPrefill.isNotBlank() &&
-                    ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill)
+                    usePrefillNow
                 val useToolListPrefill = compat &&
                     gguf.engineBackend == "agy-engine" &&
                     step == 0 &&
@@ -1915,10 +2147,10 @@ class LocalGgufAgent(
                     }
                     val stepTemp = when {
                         isCodeWritePrefill -> 0.25
-                        useAssistantPrefill -> 0.18
+                        useAssistantPrefill -> 0.15
                         useToolListPrefill -> 0.25
                         echoRetryCount > 0 -> 0.45
-                        step > 0 -> 0.35
+                        bufferFinalProse -> 0.3
                         else -> 0.65
                     }
                     put("temperature", stepTemp)
@@ -1927,16 +2159,13 @@ class LocalGgufAgent(
                     put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
                     val maxTok = when {
                         isCodeWritePrefill -> 960
-                        useAssistantPrefill -> 240
+                        useAssistantPrefill -> 200
+                        bufferFinalProse -> 360
                         else -> 768
                     }
                     put("max_tokens", maxTok)
                     if (compat) {
-                        val stops = JSONArray()
-                            .put("</tool_call>")
-                            .put("</write_file>")
-                            .put("</edit_file>")
-                        put("stop", stops)
+                        put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                     }
                     if (useAssistantPrefill) {
                         put("assistant_prefill", activeToolPrefill)
@@ -1954,10 +2183,7 @@ class LocalGgufAgent(
                 val abortEarly = forcePlainText
                 val canChainTools = !forcePlainText && !isPureCapabilitiesQuestion
                 val holdProse = useCompat && canChainTools && (
-                    (isImperativeToolRequest && step == 0) ||
-                        forceToolCallPrefill ||
-                        step > 0 ||
-                        (needsTools && !recentFile.isNullOrBlank())
+                    usePrefillNow || step > 0 || bufferFinalProse || (needsTools && !recentFile.isNullOrBlank())
                     )
                 val stopOnJson = useCompat && canChainTools
                 var res = callLlamaServerStream(
@@ -1965,8 +2191,9 @@ class LocalGgufAgent(
                     isCancelled,
                     onHeartbeat,
                     abortOnToolCall = abortEarly,
-                    holdAllProseDeltas = holdProse,
+                    holdAllProseDeltas = holdProse || bufferFinalProse,
                     stopOnCompleteToolCall = stopOnJson,
+                    bufferAllProse = bufferFinalProse,
                     onEngineStatus = handleEngineStatus
                 ) { tok ->
                     onEvent(JSONObject().put("delta", tok))
@@ -1980,8 +2207,9 @@ class LocalGgufAgent(
                         isCancelled,
                         onHeartbeat,
                         abortOnToolCall = abortEarly,
-                        holdAllProseDeltas = (isImperativeToolRequest && step == 0) || forceToolCallPrefill || (step > 0 && canChainTools),
+                        holdAllProseDeltas = true,
                         stopOnCompleteToolCall = canChainTools,
+                        bufferAllProse = bufferFinalProse,
                         onEngineStatus = handleEngineStatus
                     ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
@@ -1994,14 +2222,13 @@ class LocalGgufAgent(
             } catch (e: Exception) {
                 finalReply = "Local GGUF inference error: ${e.message}"
                 onEvent(JSONObject().put("delta", finalReply))
+                replyEmitted = true
                 break
             }
             forceToolCallPrefill = false
 
             val contentText = turnRes.content
             val nativeCalls = turnRes.toolCalls
-            val msg = JSONObject().put("role", "assistant").put("content", contentText)
-            if (nativeCalls.length() > 0) msg.put("tool_calls", nativeCalls)
 
             val callsToRun = mutableListOf<Triple<String, String, JSONObject>>() // callId, name, args
             if (!forcePlainText && !isPureCapabilitiesQuestion) {
@@ -2011,8 +2238,7 @@ class LocalGgufAgent(
                         val fn = tc.optJSONObject("function") ?: continue
                         val callId = tc.optString("id").ifBlank { "call_${step}_$i" }
                         val canonical = canonicalToolName(fn.optString("name").trim()) ?: continue
-                        val rawArgs = fn.optString("arguments", "{}")
-                        val argsObj = try { JSONObject(rawArgs) } catch (_: Exception) { JSONObject() }
+                        val argsObj = try { JSONObject(fn.optString("arguments", "{}")) } catch (_: Exception) { JSONObject() }
                         val normArgs = normalizeToolArgs(canonical, argsObj)
                         if (!isPlaceholderToolCall(canonical, normArgs)) {
                             callsToRun.add(Triple(callId, canonical, normArgs))
@@ -2048,11 +2274,19 @@ class LocalGgufAgent(
                     continue
                 }
                 var stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
-                if (!turnRes.streamedDeltas && echoRetryCount == 0 && !isPureCapabilitiesQuestion &&
+                if (toolsLog.length() > 0) {
+                    // Final answer after real tools: never trust an echo or a claim about work that didn't happen
+                    if (isCodeFlow || !ConversationalHarness.isGroundedFinalReply(stripped, cleanUserText, lastPriorAssistantText, toolsLog)) {
+                        val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
+                        if (grounded.isNotBlank()) {
+                            if (stripped.isNotBlank()) NodeLog.add("[gguf] Replaced ungrounded final reply with tool-verified summary.")
+                            stripped = grounded
+                        }
+                    }
+                } else if (!turnRes.streamedDeltas && echoRetryCount == 0 && !isPureCapabilitiesQuestion &&
                     ConversationalHarness.isDegenerateEchoReply(stripped, cleanUserText, lastPriorAssistantText)
                 ) {
                     echoRetryCount++
-                    forcePlainText = toolsLog.length() > 0
                     rawHistory.add(
                         JSONObject().put("role", "user").put(
                             "content",
@@ -2086,6 +2320,7 @@ class LocalGgufAgent(
                 if (!turnRes.streamedDeltas) {
                     onEvent(JSONObject().put("delta", finalReply))
                 }
+                replyEmitted = true
                 break
             }
 
@@ -2098,170 +2333,106 @@ class LocalGgufAgent(
 
             val freshCalls = callsToRun.filter { (_, n, a) -> seenToolCalls.add("$n:${a}") }
             if (freshCalls.isEmpty()) {
+                if (toolsLog.length() > 0) {
+                    // Repeating an identical action adds nothing: finish with what actually happened
+                    turnComplete = true
+                    break
+                }
                 rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { "(duplicate tool call)" }))
-                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; summarize your work and answer the user directly in plain text."))
+                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; answer the user directly in plain text."))
                 forcePlainText = true
                 continue
             }
 
-            // Append canonical assistant tool-call message (matching <write_file> or <tool_call> syntax)
-            if (useCompat) {
-                val summary = freshCalls.joinToString("\n") { (_, n, a) ->
-                    if (n == "write_file") {
-                        "<write_file path=\"${a.optString("path")}\">\n${a.optString("content").take(2600)}\n</write_file>"
-                    } else {
-                        "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
-                    }
-                }
-                rawHistory.add(JSONObject().put("role", "assistant").put("content", summary))
-            } else {
-                rawHistory.add(msg)
-            }
+            appendAssistantToolCalls(freshCalls)
 
             for ((callId, fnName, argsObj) in freshCalls) {
                 if (isCancelled()) break
                 if (fnName == "update_plan") {
                     val parsed = normalizePlanSteps(argsObj)
                     if (parsed.length() > 0) {
-                        hasExplicitPlan = true
-                        activePlanSteps = parsed
-                        onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+                        planSteps.clear()
+                        for (i in 0 until parsed.length()) {
+                            val o = parsed.optJSONObject(i) ?: continue
+                            val st = o.optString("status", "pending")
+                            planSteps.add(arrayOf(o.optString("title"), st, if (st == "done" || st == "failed") "1" else "0"))
+                        }
+                        if (planSteps.none { isSummaryStep(it[0]) }) planSteps.add(arrayOf("Summarize result", "pending", "0"))
+                        emitPlan()
                     }
-                    rawHistory.add(
-                        JSONObject()
-                            .put("role", "tool")
-                            .put("tool_call_id", callId)
-                            .put("name", fnName)
-                            .put("tool_ok", true)
-                            .put("tool_args", "")
-                            .put("user_goal", cleanUserText.take(160))
-                            .put("content", "Plan updated (${activePlanSteps.length()} steps). Execute the next in_progress step now.")
-                    )
+                    appendToolResult(callId, fnName, JSONObject(), true, "Plan updated (${planSteps.size} steps). Execute the next step now.", "")
                     continue
                 }
-                val label = actionLabel(fnName, argsObj)
-                syncAutoMultiStepPlan(runningTitle = stepTitleFromTool(fnName, argsObj), markFinalDone = false)
-                onEvent(JSONObject().put("status", label))
-                onEvent(
-                    JSONObject().put(
-                        "tool",
-                        JSONObject()
-                            .put("status", "running")
-                            .put("name", fnName)
-                            .put("label", label)
-                            .put("args", argsObj)
-                    )
-                )
 
-                val t0 = System.currentTimeMillis()
-                val logSummary = when (fnName) {
-                    "run_python" -> "python3 << ${argsObj.optString("code").replace("\n", "; ").take(180)}"
-                    "run_command" -> "$ ${argsObj.optString("command").take(180)}"
-                    "write_file" -> "write_file ${argsObj.optString("path")} (${argsObj.optString("content").length} chars)"
-                    else -> "$fnName ${argsObj.toString().take(180)}"
-                }
-                NodeLog.add("[tool] $logSummary")
+                val (ok, output) = runTool(fnName, argsObj)
 
-                val (ok, output) = executeTool(fnName, argsObj, isCancelled)
-                val toolMs = maxOf(0L, System.currentTimeMillis() - t0)
-                val outTag = when (fnName) {
-                    "run_python" -> "python"
-                    "run_command" -> "sh"
-                    "web_search", "fetch_url" -> "web"
-                    else -> "tool"
-                }
-                logToolOutputToConsole(outTag, output)
-                NodeLog.add("[tool] ${if (ok) "OK" else "FAILED"} $fnName (${toolMs}ms)")
-
-                val doneTool = JSONObject()
-                    .put("status", if (ok) "done" else "error")
-                    .put("name", fnName)
-                    .put("label", label)
-                    .put("args", argsObj)
-                    .put("output", output.take(4000))
-                    .put("durationMs", toolMs)
-                toolsLog.put(doneTool)
-                onEvent(JSONObject().put("tool", doneTool))
-                syncAutoMultiStepPlan(runningTitle = null, markFinalDone = false)
-
-                // Drive automatic syntax-fix & post-write verification for runnable scripts!
-                var toolHint = ""
-                if (fnName == "write_file" || fnName == "edit_file") {
-                    // File contents changed -> allow re-running & re-reading this file in subsequent verification steps
-                    seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
-                    val writtenPath = argsObj.optString("path").trim()
-                    if (writtenPath.isNotBlank() && ConversationalHarness.isRunnableScript(writtenPath)) {
-                        lastWrittenScript = writtenPath
+                when (fnName) {
+                    "write_file", "edit_file" -> {
+                        // File contents changed -> allow re-running & re-reading it in later verification steps
+                        seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
+                        val writtenPath = argsObj.optString("path").trim()
+                        val runnable = ConversationalHarness.isRunnableScript(writtenPath)
+                        if (runnable) lastWrittenScript = writtenPath
                         if (ok) {
-                            val writtenFile = resolveWorkspaceFile(writtenPath)
-                            val writtenBody = try { writtenFile.readText(Charsets.UTF_8) } catch (_: Exception) { argsObj.optString("content") }
-                            if (useCompat && intentPlan.preferAutoVerifyWrite && autoVerifyCount < 2 &&
-                                ConversationalHarness.isSafeToAutoVerify(writtenPath, writtenBody)
-                            ) {
-                                autoVerifyCount++
-                                forceToolCallPrefill = true
-                                val baseRunCmd = ConversationalHarness.runCommandForFile(writtenPath)
-                                if (ConversationalHarness.scriptUsesInteractiveStdin(writtenPath, writtenBody)) {
-                                    activeToolPrefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
-                                    toolHint = "File saved and syntax-checked. Because this script reads stdin, test it now using run_command with piped sample input (for example: printf 'test\\n' | $baseRunCmd)."
-                                } else {
-                                    activeToolPrefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"$baseRunCmd"
-                                    toolHint = "File saved and syntax-checked. Run `$baseRunCmd` now to verify it executes cleanly and inspect its real output."
-                                }
-                            } else {
-                                toolHint = "File saved and syntax-checked. Summarize concisely what you wrote and how to run it."
+                            appendToolResult(callId, fnName, argsObj, true, output, "File saved and syntax-checked.")
+                            if (runnable && (intentPlan.preferAutoVerifyWrite || isCodeFlow)) {
+                                verifyWrittenScript(step, writtenPath)
+                            } else if (isCodeFlow || runnable) {
+                                turnComplete = true
                             }
-                        } else if (useCompat && autoFixCount < 2) {
-                            autoFixCount++
-                            forceToolCallPrefill = true
-                            activeToolPrefill = "<write_file path=\"$writtenPath\">\n"
-                            toolHint = "Fix the error above and output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
+                        } else if (useCompat && autoFixCount < 2 && writtenPath.isNotBlank()) {
+                            scheduleFix(writtenPath)
+                            appendToolResult(
+                                callId, fnName, argsObj, false, output,
+                                "Fix the problem above and output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
+                            )
+                        } else {
+                            appendToolResult(callId, fnName, argsObj, false, output, "")
+                            turnComplete = true
                         }
                     }
-                } else if (fnName == "run_command") {
-                    val cmd = argsObj.optString("command")
-                    val targetScript = lastWrittenScript ?: recentFile
-                    if (ok) {
-                        if (!targetScript.isNullOrBlank() && cmd.contains(targetScript)) {
-                            toolHint = "Execution succeeded (exit code 0). Reply directly to the user with a concise, factual summary of what `$targetScript` does and the exact output shown above."
-                        }
-                    } else {
-                        if (output.contains("EOFError", ignoreCase = true)) {
-                            toolHint = "The script raised EOFError because stdin is closed in non-interactive runs. Either test it with piped sample input (e.g. printf 'Alice\\n' | python3 ...) OR update the script with <write_file path=\"${targetScript ?: ""}\"> to handle EOFError / CLI arguments cleanly."
-                        } else if (useCompat && autoFixCount < 2 && !targetScript.isNullOrBlank() && cmd.contains(targetScript) && ConversationalHarness.isRunnableScript(targetScript)) {
-                            autoFixCount++
-                            forceToolCallPrefill = true
-                            activeToolPrefill = "<write_file path=\"$targetScript\">\n"
-                            toolHint = "Running `$targetScript` failed with the error above. Fix the bug by writing the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
+                    "run_command" -> {
+                        val cmd = argsObj.optString("command")
+                        val targetScript = lastWrittenScript ?: recentFile
+                        val targetsScript = !targetScript.isNullOrBlank() && cmd.contains(targetScript)
+                        if (ok) {
+                            appendToolResult(callId, fnName, argsObj, true, output, "")
+                            if (targetsScript || isCodeFlow) turnComplete = true
+                        } else if (output.contains("EOFError", ignoreCase = true) && targetsScript) {
+                            appendToolResult(
+                                callId, fnName, argsObj, false, output,
+                                "The script raised EOFError because stdin is closed. Re-run it with piped sample input (e.g. printf 'Alice\\n' | $cmd), or update it with <write_file path=\"$targetScript\"> to handle EOFError."
+                            )
+                        } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
+                            scheduleFix(targetScript)
+                            appendToolResult(
+                                callId, fnName, argsObj, false, output,
+                                "Running `$targetScript` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
+                            )
+                        } else {
+                            appendToolResult(callId, fnName, argsObj, ok, output, "")
                         }
                     }
+                    else -> appendToolResult(callId, fnName, argsObj, ok, output, "")
                 }
-
-                val compactArgs = if (fnName == "write_file") {
-                    JSONObject().put("path", argsObj.optString("path")).toString()
-                } else {
-                    argsObj.toString().take(240)
-                }
-                rawHistory.add(
-                    JSONObject()
-                        .put("role", "tool")
-                        .put("tool_call_id", callId)
-                        .put("name", fnName)
-                        .put("tool_ok", ok)
-                        .put("tool_args", compactArgs)
-                        .put("tool_hint", toolHint)
-                        .put("user_goal", cleanUserText.take(160))
-                        .put("content", output.take(12_000))
-                )
+                if (forceToolCallPrefill) break // a corrective step is queued; handle it before any further calls
             }
+            if (turnComplete && forceToolCallPrefill) turnComplete = false
         }
 
-        syncAutoMultiStepPlan(runningTitle = null, markFinalDone = true)
+        if (!replyEmitted && !isCancelled()) {
+            planSummaryStart()
+            val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
+            finalReply = grounded.ifBlank { finalReply.ifBlank { "(Empty response from local GGUF model)" } }
+            onEvent(JSONObject().put("delta", finalReply))
+        }
+
+        planFinalize()
         return JSONObject().apply {
             put("reply", finalReply)
             put("conversationId", cid)
             put("tools", toolsLog)
-            if (activePlanSteps.length() > 0) put("steps", activePlanSteps)
+            put("steps", activePlanSteps)
         }
         } finally {
             hbTask?.cancel(true)

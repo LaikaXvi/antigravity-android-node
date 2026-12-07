@@ -403,7 +403,7 @@ object ConversationalHarness {
             ).containsMatchIn(t)
         ) && !Regex("\\b(add|change|edit|modify|update|rewrite|create|make\\s+it\\s+(?:ask|print|take|handle|return|also|save|read|do))\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
 
-        if (wantsVerifyOrRunActive && activeFile != null) {
+        if (wantsVerifyOrRunActive) {
             val baseCmd = runCommandForFile(activeFile)
             val prefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"$baseCmd"
             return IntentPlan(
@@ -497,9 +497,9 @@ object ConversationalHarness {
 
         val targetForModify = explicitFile ?: activeFile
         val targetFileExistsOnDisk = targetForModify != null && workspaceDir != null && File(workspaceDir, targetForModify).let { it.exists() && it.isFile }
-        val targetFileSize = if (targetFileExistsOnDisk && workspaceDir != null && targetForModify != null) File(workspaceDir, targetForModify).length() else 0L
+        val targetFileSize = if (targetFileExistsOnDisk) File(workspaceDir, targetForModify).length() else 0L
 
-        if (wantsLanguageSwitch && activeFile != null) {
+        if (wantsLanguageSwitch) {
             val baseStem = activeFile.substringBeforeLast('.')
             val newPath = if (preferredLang == "bash") "$baseStem.sh" else "$baseStem.py"
             val langLabel = if (preferredLang == "bash") "Bash" else "Python"
@@ -612,7 +612,7 @@ object ConversationalHarness {
                 includeWorkspaceListing = false
             )
         }
-        if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|files?))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+        if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|files?)|what\\s+(?:files?|folders?))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
             !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
         ) {
             return IntentPlan(
@@ -864,7 +864,317 @@ object ConversationalHarness {
         if (Regex("^here(?:'|’)s\\s+the\\s+output,?\\s+ready\\s+for\\s+your\\s+evaluation!?$", RegexOption.IGNORE_CASE).matches(normCand)) {
             return true
         }
+        // Fuzzy re-hash of the previous assistant answer (e.g. "Okay, here's the list..." -> "Here's the list...")
+        if (normPrev.isNotBlank()) {
+            val prevWords = wordSet(normPrev)
+            val candWords = wordSet(normCand)
+            if (prevWords.size >= 8 && candWords.size >= 6) {
+                val overlap = candWords.count { it in prevWords }.toDouble() / candWords.size.toDouble()
+                if (overlap >= 0.72) return true
+            }
+        }
         return false
+    }
+
+    private fun wordSet(s: String): Set<String> =
+        Regex("[a-z0-9_.]{2,}").findAll(s.lowercase()).map { it.value }.toSet()
+
+    // ------------------------------------------------------------------------------------------
+    // Direct (model-free) tool actions & grounded replies: fast, accurate, zero hallucination
+    // ------------------------------------------------------------------------------------------
+
+    data class DirectAction(
+        val tool: String,
+        val args: JSONObject,
+        val deterministicReply: Boolean,
+        val fixOnFailure: Boolean = false
+    )
+
+    private val SHELL_BIN_REGEX = Regex(
+        "^(?:ls|pwd|cat|echo|python3?|pip3?|bash|sh|uname|whoami|df|free|ps|env|printenv|date|uptime|mkdir|rm|rmdir|touch|head|tail|wc|grep|find|curl|ping|which|agy|cp|mv|du|id|hostname|printf|sort|uniq|tree|stat|chmod|getprop|nproc|ip|ifconfig|netstat)(?:\\s|$)"
+    )
+
+    /** Extracts an explicit shell command the user asked to run ("run ls -la", "execute `pip list`"). */
+    fun extractShellCommand(text: String): String? {
+        val t = text.trim()
+        fun accept(raw: String): String? {
+            var c = raw.trim()
+            if (c.length >= 2 && c.first() == c.last() && (c.first() == '"' || c.first() == '\'')) {
+                c = c.substring(1, c.length - 1).trim()
+            }
+            if (c.isBlank() || c.length > 300) return null
+            if (Regex("^(?:python3?|bash|sh)$").matches(c)) return null // interactive REPLs
+            return if (SHELL_BIN_REGEX.containsMatchIn(c)) c else null
+        }
+        Regex("`([^`\\n]{1,300})`").find(t)?.let { m -> accept(m.groupValues[1])?.let { return it } }
+        val m = Regex(
+            "^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+|go\\s+ahead\\s+and\\s+)?(?:run|execute|exec)\\s+(?:the\\s+)?(?:command\\s+|cmd\\s+)?(.+?)\\s*(?:for\\s+me)?\\s*[?.!]*$",
+            RegexOption.IGNORE_CASE
+        ).find(t) ?: return null
+        return accept(m.groupValues[1])
+    }
+
+    private fun resolveIn(workspaceDir: File?, path: String): File {
+        val f = File(path)
+        return if (f.isAbsolute || workspaceDir == null) f else File(workspaceDir, path)
+    }
+
+    /** Picks a workspace sub-directory explicitly mentioned by the user (else the workspace root). */
+    fun extractListPath(text: String, workspaceDir: File?): String {
+        if (workspaceDir == null) return ""
+        val low = text.lowercase()
+        val dirs = workspaceDir.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }.orEmpty()
+        for (d in dirs.sortedByDescending { it.name.length }) {
+            val n = d.name.lowercase()
+            if (n.length >= 2 && Regex("(?:^|[\\s/'\"`])" + Regex.escape(n) + "(?:$|[\\s/?.!,'\"`])").containsMatchIn(low)) {
+                return d.name
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Returns a tool action whose arguments are already fully determined by the user's words, so it
+     * can run immediately without a slow (and error-prone) tool-selection generation round.
+     */
+    fun directActionFor(plan: IntentPlan, cleanUserText: String, workspaceDir: File?): DirectAction? {
+        return when (plan.kind) {
+            IntentKind.VERIFY_OR_RUN_ACTIVE -> {
+                val path = plan.activeFile ?: return null
+                val f = resolveIn(workspaceDir, path)
+                if (!f.isFile) return null
+                val body = try { f.readText(Charsets.UTF_8) } catch (_: Exception) { return null }
+                if (!isSafeToAutoVerify(path, body) || scriptUsesInteractiveStdin(path, body)) return null
+                DirectAction(
+                    tool = "run_command",
+                    args = JSONObject().put("command", runCommandForFile(path)),
+                    deterministicReply = true,
+                    fixOnFailure = true
+                )
+            }
+            IntentKind.INSPECT_FILE -> {
+                val path = plan.activeFile ?: return null
+                if (!resolveIn(workspaceDir, path).isFile) return null
+                DirectAction("read_file", JSONObject().put("path", path), deterministicReply = true)
+            }
+            IntentKind.DEVICE_INFO -> DirectAction("device_info", JSONObject(), deterministicReply = true)
+            IntentKind.LIST_OR_SEARCH_WORKSPACE -> {
+                if (!plan.initialPrefill.contains("\"list_dir\"")) return null
+                DirectAction("list_dir", JSONObject().put("path", extractListPath(cleanUserText, workspaceDir)), deterministicReply = true)
+            }
+            IntentKind.RUN_SHELL_COMMAND -> {
+                val cmd = extractShellCommand(cleanUserText) ?: return null
+                DirectAction("run_command", JSONObject().put("command", cmd), deterministicReply = true)
+            }
+            else -> null
+        }
+    }
+
+    /** Strips the harness's `Exit code 0` / `Command failed (exit code N):` header from subprocess output. */
+    fun commandOutputBody(output: String): String {
+        val o = output.replace("\r\n", "\n")
+        val body = when {
+            o.startsWith("Exit code 0") -> o.substringAfter("\n", "")
+            o.startsWith("Command failed") || o.startsWith("Command timed out") || o.startsWith("Python subprocess reported") ->
+                o.substringAfter("\n", "")
+            else -> o
+        }.trimEnd()
+        return if (body == "(no output)") "" else body
+    }
+
+    private fun humanSize(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    private fun codeFenceLang(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
+        "py" -> "python"
+        "sh", "bash", "zsh" -> "bash"
+        "js" -> "javascript"
+        "ts" -> "typescript"
+        "kt" -> "kotlin"
+        "json" -> "json"
+        "md" -> "markdown"
+        "html" -> "html"
+        "css" -> "css"
+        "yml", "yaml" -> "yaml"
+        "toml" -> "toml"
+        "sql" -> "sql"
+        else -> "text"
+    }
+
+    private fun fenced(body: String, lang: String = "text", maxChars: Int = 3000): String {
+        val clipped = if (body.length > maxChars) body.take(maxChars).trimEnd() + "\n… (truncated)" else body
+        return "```$lang\n${clipped.trimEnd()}\n```"
+    }
+
+    /** Formats an accurate, model-free reply for a direct tool action using the tool's real output. */
+    fun formatDirectReply(tool: String, args: JSONObject, ok: Boolean, output: String, kind: IntentKind): String {
+        return when (tool) {
+            "run_command" -> {
+                val cmd = args.optString("command").trim()
+                val body = commandOutputBody(output)
+                if (ok) {
+                    val lead = if (kind == IntentKind.VERIFY_OR_RUN_ACTIVE) {
+                        "Yes — `$cmd` runs cleanly (exit code 0)."
+                    } else {
+                        "Ran `$cmd` (exit code 0)."
+                    }
+                    if (body.isBlank()) "$lead It didn't print any output." else "$lead Output:\n\n${fenced(body)}"
+                } else {
+                    val code = Regex("exit code (-?\\d+)").find(output)?.groupValues?.get(1)
+                    val lead = when {
+                        output.startsWith("Command timed out") -> "`$cmd` timed out."
+                        output.startsWith("Command cancelled") -> "`$cmd` was cancelled."
+                        code != null -> "`$cmd` failed (exit code $code)."
+                        else -> "`$cmd` failed."
+                    }
+                    lead + if (body.isNotBlank()) "\n\n${fenced(body)}" else ""
+                }
+            }
+            "list_dir" -> {
+                if (!ok) return "I couldn't list that folder: ${output.lineSequence().firstOrNull().orEmpty()}"
+                val lines = output.lines()
+                val dirLabel = args.optString("path").ifBlank { "workspace" }
+                val entries = lines.drop(1).map { it.trim() }.filter { it.isNotBlank() && it != "(empty)" }
+                if (entries.isEmpty()) return "The `$dirLabel` folder is empty."
+                val bullets = entries.take(60).map { e ->
+                    val m = Regex("^(.*) \\((\\[DIR\\]|(\\d+) B)\\)$").find(e)
+                    if (m == null) {
+                        "- `$e`"
+                    } else if (m.groupValues[2] == "[DIR]") {
+                        "- `${m.groupValues[1]}/`"
+                    } else {
+                        "- `${m.groupValues[1]}` — ${humanSize(m.groupValues[3].toLongOrNull() ?: 0L)}"
+                    }
+                }
+                val more = if (entries.size > 60) "\n- … and ${entries.size - 60} more" else ""
+                "Here's what's in `$dirLabel` (${entries.size} item${if (entries.size == 1) "" else "s"}):\n\n${bullets.joinToString("\n")}$more"
+            }
+            "read_file" -> {
+                val path = args.optString("path")
+                if (!ok) return "I couldn't open `$path`: ${output.lineSequence().firstOrNull().orEmpty()}"
+                val n = output.trimEnd().lines().size
+                "Here's `$path` ($n line${if (n == 1) "" else "s"}):\n\n${fenced(output, codeFenceLang(path), 4000)}"
+            }
+            "device_info" -> {
+                if (!ok) return "I couldn't read device status: $output"
+                "Here's the current device status:\n\n" + output.lines().filter { it.isNotBlank() }.joinToString("\n") { "- $it" }
+            }
+            else -> output
+        }
+    }
+
+    private fun definedNames(path: String, body: String): List<String> {
+        val low = path.lowercase()
+        val rx = when {
+            low.endsWith(".py") -> Regex("(?m)^\\s*(?:async\\s+)?(?:def|class)\\s+([A-Za-z_][A-Za-z0-9_]*)")
+            low.endsWith(".sh") || low.endsWith(".bash") -> Regex("(?m)^\\s*(?:function\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(\\)\\s*\\{")
+            else -> return emptyList()
+        }
+        return rx.findAll(body).map { it.groupValues[1] }.distinct().take(4).toList()
+    }
+
+    /**
+     * Builds a factual end-of-turn summary strictly from executed tool results (what was written,
+     * what ran, real exit status and output). Used for code flows and as a fallback whenever the
+     * model's own summary is an echo, hallucinated, or ungrounded.
+     */
+    fun buildGroundedSummary(toolsLog: JSONArray, workspaceDir: File?, isModify: Boolean): String {
+        data class T(val idx: Int, val name: String, val args: JSONObject, val ok: Boolean, val output: String)
+        val tools = (0 until toolsLog.length()).mapNotNull { i ->
+            val o = toolsLog.optJSONObject(i) ?: return@mapNotNull null
+            T(i, o.optString("name"), o.optJSONObject("args") ?: JSONObject(), o.optString("status") != "error", o.optString("output"))
+        }.filter { it.name != "update_plan" }
+        if (tools.isEmpty()) return ""
+
+        val writes = tools.filter { it.name == "write_file" || it.name == "edit_file" }
+        val runs = tools.filter { it.name == "run_command" || it.name == "run_python" }
+        val lastGoodWrite = writes.lastOrNull { it.ok }
+
+        if (lastGoodWrite != null) {
+            val path = lastGoodWrite.args.optString("path")
+            val f = resolveIn(workspaceDir, path)
+            val body = try { if (f.isFile) f.readText(Charsets.UTF_8) else lastGoodWrite.args.optString("content") } catch (_: Exception) { "" }
+            val lineCount = body.trimEnd().lines().size
+            val verb = if (isModify || lastGoodWrite.name == "edit_file") "Updated" else "Created"
+            val names = definedNames(path, body)
+            val hadFailure = tools.any { !it.ok && it.idx < lastGoodWrite.idx }
+            val sb = StringBuilder()
+            sb.append(verb).append(" `").append(path).append("` (").append(lineCount).append(" line").append(if (lineCount == 1) "" else "s").append(")")
+            if (names.isNotEmpty()) sb.append(" with ").append(names.joinToString(", ") { "`$it`" })
+            val runAfter = runs.lastOrNull { it.idx > lastGoodWrite.idx }
+            if (runAfter != null) {
+                val cmd = if (runAfter.name == "run_python") "python" else runAfter.args.optString("command")
+                val outBody = commandOutputBody(runAfter.output)
+                if (runAfter.ok) {
+                    sb.append(" and verified it runs with `").append(cmd).append("`")
+                    if (hadFailure) sb.append(" after fixing an error")
+                    sb.append(".")
+                    if (outBody.isNotBlank()) sb.append(" Output:\n\n").append(fenced(outBody)) else sb.append(" It ran without printing output.")
+                } else {
+                    sb.append(", but `").append(cmd).append("` still fails:")
+                    if (outBody.isNotBlank()) sb.append("\n\n").append(fenced(outBody))
+                }
+            } else if (isRunnableScript(path)) {
+                sb.append(". Run it with `").append(runCommandForFile(path)).append("`.")
+            } else {
+                sb.append(".")
+            }
+            return sb.toString()
+        }
+
+        if (writes.isNotEmpty()) {
+            val w = writes.last()
+            return "I couldn't save `${w.args.optString("path")}`:\n\n${fenced(w.output.take(1200))}"
+        }
+
+        val lastRun = runs.lastOrNull()
+        if (lastRun != null && tools.size == 1) {
+            val cmdArgs = JSONObject().put("command", lastRun.args.optString("command").ifBlank { "python" })
+            return formatDirectReply("run_command", cmdArgs, lastRun.ok, lastRun.output, IntentKind.RUN_SHELL_COMMAND)
+        }
+
+        val sb = StringBuilder("Here's what I did:\n")
+        for (t in tools.take(6)) {
+            val first = commandOutputBody(t.output).lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty().take(140)
+            val label = when (t.name) {
+                "read_file" -> "Read `${t.args.optString("path")}`"
+                "list_dir" -> "Listed `${t.args.optString("path").ifBlank { "workspace" }}`"
+                "search_files" -> "Searched files for `${t.args.optString("query")}`"
+                "run_command" -> "Ran `${t.args.optString("command")}`"
+                "run_python" -> "Ran Python"
+                "web_search" -> "Searched the web for “${t.args.optString("query")}”"
+                "fetch_url" -> "Read ${t.args.optString("url")}"
+                "device_info" -> "Checked device status"
+                else -> t.name
+            }
+            sb.append("- ").append(label).append(if (t.ok) "" else " (failed)")
+            if (first.isNotBlank()) sb.append(": ").append(first)
+            sb.append("\n")
+        }
+        return sb.toString().trimEnd()
+    }
+
+    /**
+     * Validates a model-written final answer against what actually happened this turn: rejects echoes
+     * of earlier answers and claims about files/commands that were never touched.
+     */
+    fun isGroundedFinalReply(reply: String, userText: String, lastAssistantText: String?, toolsLog: JSONArray): Boolean {
+        if (reply.isBlank()) return false
+        if (isDegenerateEchoReply(reply, userText, lastAssistantText)) return false
+        if (toolsLog.length() == 0) return true
+        val touched = StringBuilder()
+        for (i in 0 until toolsLog.length()) {
+            val o = toolsLog.optJSONObject(i) ?: continue
+            touched.append(' ').append(o.optJSONObject("args")?.toString().orEmpty())
+            touched.append(' ').append(o.optString("output").take(1500))
+        }
+        val touchedStr = touched.toString()
+        val mentionedFiles = WORKSPACE_FILE_REGEX.findAll(reply).map { it.groupValues[1] }.toSet()
+        if (mentionedFiles.any { !touchedStr.contains(it) } && claimsUnexecutedAction(reply)) return false
+        return true
     }
 
     /**

@@ -229,6 +229,97 @@ class ConversationalHarnessTest {
     }
 
     @Test
+    fun directActionsRunWithoutModelRound() {
+        val ws = tmpDir.root
+        File(ws, "bin").mkdirs()
+        File(ws, "notes.txt").writeText("hello\n")
+
+        val listPlan = ConversationalHarness.analyze("Can you list the files in /workspace?", null, ws)
+        assertEquals(ConversationalHarness.IntentKind.LIST_OR_SEARCH_WORKSPACE, listPlan.kind)
+        val listAct = ConversationalHarness.directActionFor(listPlan, "Can you list the files in /workspace?", ws)
+        assertNotNull(listAct)
+        assertEquals("list_dir", listAct!!.tool)
+        assertEquals("", listAct.args.getString("path"))
+        assertTrue(listAct.deterministicReply)
+
+        val binPlan = ConversationalHarness.analyze("What files are in the bin folder?", null, ws)
+        val binAct = ConversationalHarness.directActionFor(binPlan, "What files are in the bin folder?", ws)
+        assertEquals("bin", binAct?.args?.getString("path"))
+
+        File(ws, "test.py").writeText("print('Hello!')\n")
+        val prior = priorTurnWriting("test.py")
+        val verifyPlan = ConversationalHarness.analyze("Will that actually run?", prior, ws)
+        val verifyAct = ConversationalHarness.directActionFor(verifyPlan, "Will that actually run?", ws)
+        assertEquals("run_command", verifyAct?.tool)
+        assertEquals("python3 test.py", verifyAct?.args?.getString("command"))
+        assertTrue(verifyAct!!.fixOnFailure)
+
+        // Interactive scripts are left to the model so it can pipe realistic input
+        File(ws, "ask.py").writeText("name = input('Name: ')\nprint(name)\n")
+        val askPlan = ConversationalHarness.analyze("Run ask.py", null, ws)
+        assertNull(ConversationalHarness.directActionFor(askPlan, "Run ask.py", ws))
+    }
+
+    @Test
+    fun extractsExplicitShellCommandsOnly() {
+        assertEquals("ls -la", ConversationalHarness.extractShellCommand("run ls -la"))
+        assertEquals("pip list", ConversationalHarness.extractShellCommand("Can you execute `pip list` for me?"))
+        assertEquals("uname -a", ConversationalHarness.extractShellCommand("please run uname -a"))
+        assertNull(ConversationalHarness.extractShellCommand("run python"))
+        assertNull(ConversationalHarness.extractShellCommand("run it"))
+        assertNull(ConversationalHarness.extractShellCommand("Can you run my tests later?"))
+    }
+
+    @Test
+    fun formatsDirectRepliesFromRealToolOutput() {
+        val list = ConversationalHarness.formatDirectReply(
+            "list_dir", JSONObject().put("path", ""), true,
+            "Directory: /data/ws\nagy_users.json (143 B)\nbin ([DIR])\ntest.py (2048 B)",
+            ConversationalHarness.IntentKind.LIST_OR_SEARCH_WORKSPACE
+        )
+        assertTrue(list.contains("3 items"))
+        assertTrue(list.contains("- `bin/`"))
+        assertTrue(list.contains("- `test.py` — 2.0 KB"))
+
+        val run = ConversationalHarness.formatDirectReply(
+            "run_command", JSONObject().put("command", "python3 test.py"), true,
+            "Exit code 0\nHello!", ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE
+        )
+        assertTrue(run.startsWith("Yes — `python3 test.py` runs cleanly"))
+        assertTrue(run.contains("Hello!"))
+        assertFalse(run.contains("Exit code 0\n"))
+
+        val fail = ConversationalHarness.formatDirectReply(
+            "run_command", JSONObject().put("command", "python3 bad.py"), false,
+            "Command failed (exit code 1):\nNameError: name 'x' is not defined", ConversationalHarness.IntentKind.RUN_SHELL_COMMAND
+        )
+        assertTrue(fail.contains("exit code 1"))
+        assertTrue(fail.contains("NameError"))
+    }
+
+    @Test
+    fun groundedSummaryReflectsOnlyWhatActuallyRan() {
+        val ws = tmpDir.root
+        File(ws, "test.py").writeText("def greet():\n    print('Hello!')\n\ngreet()\n")
+        val tools = JSONArray()
+            .put(JSONObject().put("name", "write_file").put("status", "done").put("args", JSONObject().put("path", "test.py")).put("output", "Wrote test.py (+4/-0 lines) · syntax OK"))
+            .put(JSONObject().put("name", "run_command").put("status", "done").put("args", JSONObject().put("command", "python3 test.py")).put("output", "Exit code 0\nHello!"))
+        val summary = ConversationalHarness.buildGroundedSummary(tools, ws, isModify = false)
+        assertTrue(summary.startsWith("Created `test.py` (4 lines) with `greet`"))
+        assertTrue(summary.contains("verified it runs with `python3 test.py`"))
+        assertTrue(summary.contains("Hello!"))
+
+        // Exact screenshot failure: final reply re-hashed the previous listing instead of describing test.py
+        val prevListing = "Okay, here's the list of files in /workspace:\n- agy_conversations.json (165503 B)\n- agy_node_id.txt (15 B)\n- agy_users.json (143 B)\n- bin ([DIR])"
+        val echoed = "Here's the list of files in /workspace:\n- agy_conversations.json (165503 B)\n- agy_node_id.txt (15 B)\n- agy_users.json (143 B)\n- bin ([DIR])"
+        assertFalse(ConversationalHarness.isGroundedFinalReply(echoed, "Can you create a file called test.py?", prevListing, tools))
+        assertTrue(ConversationalHarness.isGroundedFinalReply("I created test.py and it printed Hello!", "Can you create a file called test.py?", prevListing, tools))
+
+        // Claims about files that were never touched are rejected
+        assertFalse(ConversationalHarness.isGroundedFinalReply("I've created app.py and config.json for you.", "make an app", null, tools))
+    }
+
+    @Test
     fun formatsPriorToolMemoryAndWorkspaceContext() {
         val ws = tmpDir.root
         File(ws, "test.py").writeText("def hello():\n    print('hi')\n\nhello()\n")
