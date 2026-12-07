@@ -182,30 +182,14 @@ class LocalGgufAgent(
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
             if (includeCompatTools) {
-                val skillsSummary = loadSkillsBrief().ifBlank { "none" }
-                append("\n\n<tools>\n")
-                append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
-                append("Pre-bundled locally: Python 3.14, pip, bash, sh, agy. NOT installed: node, npm, npx, yarn, apt, brew, docker.\n")
-                append("Installed skills: ").append(skillsSummary).append("\n")
-                append("Tool call format — output ONLY: <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>\n")
-                append("Files:\n")
-                append("- write_file: {\"path\":\"hello.txt\",\"content\":\"Hello!\"}\n")
-                append("- edit_file: {\"path\":\"hello.txt\",\"target\":\"old\",\"replacement\":\"new\"}\n")
-                append("- read_file: {\"path\":\"hello.txt\"}\n")
-                append("- list_dir: {\"path\":\"\"}\n")
-                append("- search_files: {\"query\":\"text\"}\n")
-                append("Code, Shell & Device:\n")
-                append("- run_python: {\"code\":\"print(2 + 2)\"} (preferred for Python code, math, scripts, JSON/data)\n")
-                append("- run_command: {\"command\":\"ls -la\"} (non-interactive bash/sh, `pip install <pkg>`, `python3 --version`, `agy`; NEVER run bare `python3`/`bash`/`sh` without args)\n")
-                append("- device_info: {} (Android battery, temp, RAM, storage & runtime status)\n")
-                append("Skills:\n")
-                append("- read_skill: {\"name\":\"self-extend\"}\n")
-                append("- write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
-                append("- propose_learning: {\"title\":\"...\",\"kind\":\"rule\",\"rationale\":\"...\",\"content\":\"...\"}\n")
-                append("Rules:\n")
-                append("1. For capability questions (\"What are your tools?\", \"Can you use Python?\", \"Do you have npm?\"), answer directly in plain sentences WITHOUT <tool_call>.\n")
-                append("2. For concrete actions (create/read/edit/list files, run Python/shell code, install a pip package, check battery/RAM, create a skill), output ONLY one <tool_call> and wait for its result.\n")
-                append("</tools>")
+                val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                append("\n\nAvailable local tools (workspace: ").append(agy.workspaceDir.absolutePath)
+                append("; bundled: Python 3.14, pip, bash, sh, agy; not installed: node, npm, docker):\n")
+                append("- list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query)\n")
+                append("- run_python(code), run_command(command), device_info()\n")
+                append("- read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)\n")
+                append("Installed skills: ").append(skillNames).append("\n")
+                append("When asked to perform an action, reply ONLY with <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. For greetings or questions about your tools, reply naturally in plain sentences.")
             }
         }
     }
@@ -329,20 +313,19 @@ class LocalGgufAgent(
                 val tName = m.optString("name", "tool")
                 val tArgs = m.optString("tool_args", "")
                 val tOk = m.optBoolean("tool_ok", true)
-                val uGoal = m.optString("user_goal", "")
-                val statusWord = if (tOk) "SUCCEEDED" else "FAILED"
+                val statusWord = if (tOk) "succeeded" else "failed"
                 val callSig = if (tArgs.isNotBlank()) "$tName($tArgs)" else tName
-                val goalLine = if (uGoal.isNotBlank()) {
-                    "\n\nRespond directly to the user's request (\"$uGoal\") based strictly on the tool output above."
+                val followUp = if (tOk) {
+                    "Summarize this result clearly for the user in 1-2 helpful sentences."
                 } else {
-                    "\n\nRespond directly to the user based strictly on the tool output above."
+                    "Explain clearly to the user why this failed and suggest a helpful next step."
                 }
-                content = "Tool $callSig $statusWord:\n$content$goalLine"
+                content = "Tool output from $callSig ($statusWord):\n$content\n\n$followUp"
             }
             if (content.isBlank() && !m.has("tool_calls")) continue
 
             if (pendingSystem.isNotBlank() && role == "user") {
-                content = "<system>\n${pendingSystem.trim()}\n</system>\n\n$content"
+                content = "${pendingSystem.trim()}\n\n$content"
                 pendingSystem = ""
             }
 
@@ -385,6 +368,7 @@ class LocalGgufAgent(
         onHeartbeat: (() -> Unit)?,
         abortOnToolCall: Boolean = false,
         holdAllProseDeltas: Boolean = false,
+        stopOnCompleteToolCall: Boolean = false,
         onEngineStatus: ((String) -> Unit)? = null,
         onEnginePhase: ((JSONObject) -> Unit)? = null,
         onTokenDelta: (String) -> Unit
@@ -546,6 +530,13 @@ class LocalGgufAgent(
                             flushPending(force = false)
                         }
                         if (suppressLiveStream && abortOnToolCall) break
+                        if (stopOnCompleteToolCall && textDelta.contains('}')) {
+                            val tcIdx = contentBuf.indexOf(toolCallTag)
+                            if (tcIdx >= 0) {
+                                val afterTag = contentBuf.substring(tcIdx + toolCallTag.length)
+                                if (extractBalancedJsonObjects(afterTag).isNotEmpty()) break
+                            }
+                        }
                     }
 
                     val tcArr = delta.optJSONArray("tool_calls")
@@ -1595,9 +1586,11 @@ class LocalGgufAgent(
                     put("top_k", 64)
                     put("top_p", 0.95)
                     put("repeat_penalty", 1.08)
-                    put("max_tokens", 768)
+                    put("max_tokens", if (useAssistantPrefill) 320 else 768)
                     if (compat) {
-                        put("stop", JSONArray().put("</tool_call>"))
+                        val stops = JSONArray().put("</tool_call>")
+                        if (useAssistantPrefill) stops.put("\n\n")
+                        put("stop", stops)
                     }
                     if (useAssistantPrefill) {
                         put("assistant_prefill", step0ToolPrefill)
@@ -1623,12 +1616,14 @@ class LocalGgufAgent(
             val turnRes = try {
                 val abortEarly = isPureCapabilitiesQuestion || forcePlainText
                 val holdProse = useCompat && ((isImperativeToolRequest && step == 0) || forceToolCallPrefill)
+                val stopOnJson = useCompat && gguf.engineBackend == "agy-engine" && !forcePlainText && !isPureCapabilitiesQuestion && ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill)
                 var res = callLlamaServerStream(
                     buildReq(useCompat),
                     isCancelled,
                     onHeartbeat,
                     abortOnToolCall = abortEarly,
                     holdAllProseDeltas = holdProse,
+                    stopOnCompleteToolCall = stopOnJson,
                     onEngineStatus = handleEngineStatus,
                     onEnginePhase = handleEnginePhase
                 ) { tok ->
@@ -1644,6 +1639,7 @@ class LocalGgufAgent(
                         onHeartbeat,
                         abortOnToolCall = abortEarly,
                         holdAllProseDeltas = (isImperativeToolRequest && step == 0) || forceToolCallPrefill,
+                        stopOnCompleteToolCall = gguf.engineBackend == "agy-engine" && !forcePlainText && !isPureCapabilitiesQuestion && ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill),
                         onEngineStatus = handleEngineStatus,
                         onEnginePhase = handleEnginePhase
                     ) { tok ->
@@ -1723,17 +1719,12 @@ class LocalGgufAgent(
                 continue
             }
 
-            // Append assistant tool-call message
+            // Append canonical assistant tool-call message (never pollute history with trailing prose)
             if (useCompat) {
-                val cleanToolMsg = if (contentText.contains("</tool_call>")) {
-                    contentText.substringBefore("</tool_call>") + "</tool_call>"
-                } else {
-                    contentText.trim()
-                }
                 val summary = freshCalls.joinToString("\n") { (_, n, a) ->
                     "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
                 }
-                rawHistory.add(JSONObject().put("role", "assistant").put("content", cleanToolMsg.ifBlank { summary }))
+                rawHistory.add(JSONObject().put("role", "assistant").put("content", summary))
             } else {
                 rawHistory.add(msg)
             }

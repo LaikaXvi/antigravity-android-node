@@ -4,6 +4,20 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.40] — Ultra-Compact Tool Prompt, Instant Balanced-JSON Cutoff & Clean Tool-Result Synthesis
+
+### Fixed & Improved
+- **Slashed Turn-1 Prompt Size ~3.5× & Fixed Echo Regression (`LocalGgufAgent.kt`):**
+  - Removed fake `<system>` / `<tools>` XML wrappers and verbose per-tool JSON examples (which bloated Turn 1 to 512 tokens / 51s and caused Gemma-3-4B to copy-complete tool docs or echo `"User: Hello?"`).
+  - Replaced with a ~145-token natural-language tool guide (`list_dir(path)`, `run_python(code)`, `device_info()`, etc.) listing skill names concisely, cutting Turn-1 prefill ~3–4× while keeping full tool awareness warm in KV cache.
+- **Instant Balanced-JSON Tool-Call Cutoff & Canonical Tool History (`LocalGgufAgent.kt`):**
+  - Added `stopOnCompleteToolCall` to `callLlamaServerStream()`: as soon as a prefilled `<tool_call>{...}` reaches a complete balanced JSON object, streaming stops immediately instead of decoding 30+ trailing tokens of prose.
+  - Stored canonical `<tool_call>{"name":...,"arguments":...}</tool_call>` JSON in conversation history so Step-1 prefill stays clean and compact.
+- **Clean Step-1 Tool-Result Synthesis (`LocalGgufAgent.kt`):**
+  - Rewrote Step-1 tool-result prompts to `Tool output from <name>(<args>) (succeeded/failed): ... Summarize this result clearly for the user in 1-2 helpful sentences.` (removing the quoted raw user prompt at the end that caused 2-word echo replies like `"Run python"`).
+
+---
+
 ## [v2.0.0-agy-engine.39] — Non-Blocking Subprocess Execution, First-Class `run_python` & `device_info` Tools, and Smarter Tool Context
 
 ### Fixed & Added
