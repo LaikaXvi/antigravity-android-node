@@ -40,6 +40,7 @@ private:
     std::unordered_map<std::string, int32_t> merge_rank_;
     std::unordered_set<int32_t> eos_ids_;
     std::unordered_set<int32_t> special_ids_;
+    std::unordered_set<int32_t> hidden_control_ids_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
 
     int32_t bos_id_ = -1;

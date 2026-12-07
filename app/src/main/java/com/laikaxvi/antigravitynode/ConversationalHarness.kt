@@ -690,21 +690,24 @@ object ConversationalHarness {
     }
 
     /**
-     * Parses native `<write_file path="...">...</write_file>` and
-     * `<edit_file path="..."><target>...</target><replacement>...</replacement></edit_file>` blocks
+     * Parses native `<write_file ...>...</write_file>` and
+     * `<edit_file ...><target>...</target><replacement>...</replacement></edit_file>` blocks
      * (zero JSON escaping needed -> dramatically higher code quality on 4B local models).
      */
     fun parseCodeTagCalls(text: String): List<Pair<String, JSONObject>> {
         val out = mutableListOf<Pair<String, JSONObject>>()
+        val placeholders = setOf("path", "filename", "filename.ext", "filename.py", "<path>", "file")
 
-        // 1. <write_file path="...">raw content</write_file> (also tolerates truncated closing tag)
+        // 1. <write_file path="..."> | <write_file file="..."> | <write_file name="..."> | <write_file path=foo.py> | <write_file="foo.py">
         val writeRegex = Regex(
-            "(?is)<write_file\\s+[^>]*?path\\s*=\\s*[\"']([^\"'<>\\n]+)[\"'][^>]*>([\\s\\S]*?)(?:</write_file>|$)"
+            "(?is)<write_file(?:\\s+[^>]*?(?:path|file|name)\\s*=\\s*(?:[\"']([^\"'<>\\n]+)[\"']|([^\\s\"'<>\\n]+))|\\s*=\\s*[\"']([^\"'<>\\n]+)[\"']|\\s+[\"']([^\"'<>\\n]+)[\"'])[^>]*>([\\s\\S]*?)(?:</write_file>|$)"
         )
         for (m in writeRegex.findAll(text)) {
-            val rawPath = m.groupValues[1].trim()
-            if (rawPath.isBlank() || rawPath in setOf("path", "filename", "filename.ext", "filename.py", "<path>")) continue
-            val content = cleanExtractedCodeBody(m.groupValues[2])
+            val rawPath = listOf(1, 2, 3, 4).firstNotNullOfOrNull { idx ->
+                m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() }
+            }?.trim() ?: continue
+            if (rawPath.lowercase() in placeholders) continue
+            val content = cleanExtractedCodeBody(m.groupValues[5])
             if (content.isNotBlank()) {
                 out.add("write_file" to JSONObject().put("path", rawPath).put("content", content))
             }
@@ -713,14 +716,17 @@ object ConversationalHarness {
 
         // 2. <edit_file path="..."><target>...</target><replacement>...</replacement></edit_file>
         val editRegex = Regex(
-            "(?is)<edit_file\\s+[^>]*?path\\s*=\\s*[\"']([^\"'<>\\n]+)[\"'][^>]*>([\\s\\S]*?)(?:</edit_file>|$)"
+            "(?is)<edit_file(?:\\s+[^>]*?(?:path|file|name)\\s*=\\s*(?:[\"']([^\"'<>\\n]+)[\"']|([^\\s\"'<>\\n]+))|\\s*=\\s*[\"']([^\"'<>\\n]+)[\"']|\\s+[\"']([^\"'<>\\n]+)[\"'])[^>]*>([\\s\\S]*?)(?:</edit_file>|$)"
         )
         for (m in editRegex.findAll(text)) {
-            val rawPath = m.groupValues[1].trim()
-            val body = m.groupValues[2]
+            val rawPath = listOf(1, 2, 3, 4).firstNotNullOfOrNull { idx ->
+                m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() }
+            }?.trim() ?: continue
+            if (rawPath.lowercase() in placeholders) continue
+            val body = m.groupValues[5]
             val target = Regex("(?is)<target>([\\s\\S]*?)</target>").find(body)?.groupValues?.get(1)?.let { trimOuterSingleNewlines(it) }
             val replacement = Regex("(?is)<replacement>([\\s\\S]*?)(?:</replacement>|$)").find(body)?.groupValues?.get(1)?.let { trimOuterSingleNewlines(it) }
-            if (rawPath.isNotBlank() && !target.isNullOrEmpty() && replacement != null) {
+            if (!target.isNullOrEmpty() && replacement != null) {
                 out.add(
                     "edit_file" to JSONObject()
                         .put("path", rawPath)
@@ -730,6 +736,97 @@ object ConversationalHarness {
             }
         }
         return out
+    }
+
+    /**
+     * Recovers malformed `<tool_call>` JSON emitted by small models (raw control chars inside strings,
+     * truncated closing braces, or unescaped inner quotes like `"command":"python3 -c "print('hi')""`).
+     */
+    fun repairMalformedToolJson(raw: String): JSONObject? {
+        val trimmed = raw.trim()
+        val start = trimmed.indexOf('{')
+        if (start < 0) return null
+        val slice = trimmed.substring(start)
+
+        fun sanitize(src: String): String {
+            val sb = StringBuilder(src.length + 16)
+            var inStr = false
+            var esc = false
+            for (c in src) {
+                if (inStr) {
+                    if (esc) {
+                        sb.append(c); esc = false
+                    } else when (c) {
+                        '\\' -> { sb.append(c); esc = true }
+                        '"' -> { sb.append(c); inStr = false }
+                        '\n' -> sb.append("\\n")
+                        '\r' -> sb.append("\\r")
+                        '\t' -> sb.append("\\t")
+                        else -> sb.append(c)
+                    }
+                } else {
+                    if (c == '"') inStr = true
+                    sb.append(c)
+                }
+            }
+            return sb.toString()
+        }
+
+        fun closeTruncated(src: String): String {
+            var depth = 0
+            var inStr = false
+            var esc = false
+            for (c in src) {
+                if (inStr) {
+                    if (esc) esc = false
+                    else if (c == '\\') esc = true
+                    else if (c == '"') inStr = false
+                } else when (c) {
+                    '"' -> inStr = true
+                    '{' -> depth++
+                    '}' -> if (depth > 0) depth--
+                }
+            }
+            if (depth <= 0 && !inStr) return src
+            val sb = StringBuilder(src)
+            if (inStr) sb.append('"')
+            repeat(depth.coerceIn(0, 4)) { sb.append('}') }
+            return sb.toString()
+        }
+
+        // Fast path: sanitize + close braces
+        try {
+            val sanitized = sanitize(slice)
+            return JSONObject(closeTruncated(sanitized))
+        } catch (_: Exception) {}
+
+        // Recovery path for unescaped inner quotes inside argument string values
+        val nameMatch = Regex("\"(?:name|tool|function)\"\\s*:\\s*\"([A-Za-z0-9_]+)\"").find(slice) ?: return null
+        val toolName = nameMatch.groupValues[1].trim()
+        if (toolName.isBlank()) return null
+
+        val argsObj = JSONObject()
+        val candidateKeys = listOf(
+            "command", "code", "content", "path", "target", "replacement",
+            "query", "url", "name", "description", "instructions", "title", "kind", "rationale"
+        )
+        for (key in candidateKeys) {
+            val keyMatch = Regex("\"${Regex.escape(key)}\"\\s*:\\s*\"").find(slice) ?: continue
+            val valStart = keyMatch.range.last + 1
+            if (valStart >= slice.length) continue
+            val after = slice.substring(valStart)
+            // Find the structural end quote followed by `, "otherKey":` or closing `}` / `}}`
+            val endMatch = Regex("\"\\s*(?:,\\s*\"[A-Za-z0-9_]+\"\\s*:|\\}\\s*\\}?\\s*(?:</tool_call>)?\\s*$)").find(after)
+            val rawVal = if (endMatch != null) after.substring(0, endMatch.range.first) else after.trimEnd('}', '"', ' ')
+            val unescaped = rawVal
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+            argsObj.put(key, unescaped)
+        }
+        return JSONObject().put("name", toolName).put("arguments", argsObj)
     }
 
     /**
@@ -917,16 +1014,126 @@ object ConversationalHarness {
         RegexOption.IGNORE_CASE
     )
 
+    private val PY_STDLIB_NAMES = setOf(
+        "os", "sys", "json", "math", "re", "time", "datetime", "csv", "sqlite3", "urllib",
+        "pathlib", "subprocess", "argparse", "random", "collections", "itertools", "functools",
+        "hashlib", "unittest", "io", "typing", "shutil", "glob", "tempfile", "asyncio",
+        "threading", "logging", "html", "xml", "http", "email", "base64", "socket", "struct",
+        "statistics", "decimal", "fractions", "copy", "enum", "dataclasses", "abc", "contextlib",
+        "string", "textwrap", "difflib", "zipfile", "tarfile", "gzip", "configparser", "pickle",
+        "getpass", "platform", "inspect", "ast", "python", "python3"
+    )
+
+    private val NON_PKG_STOPWORDS = setOf(
+        "a", "an", "the", "my", "your", "our", "this", "that", "some", "any", "new",
+        "code", "file", "script", "standard", "built", "builtin", "local", "external", "third", "party"
+    )
+
+    private val CLI_FALLBACK_MAP = mapOf(
+        "jq" to "python3 json module (import json / python3 -m json.tool)",
+        "sqlite3" to "python3 built-in sqlite3 module (import sqlite3)",
+        "curl" to "fetch_url(url) tool or Python urllib.request",
+        "wget" to "fetch_url(url) tool or Python urllib.request",
+        "zip" to "python3 zipfile module",
+        "unzip" to "python3 zipfile module",
+        "tar" to "python3 tarfile module",
+        "node" to "Python 3.14 or bash for runnable scripts",
+        "npm" to "Python 3.14 or bash for runnable scripts",
+        "npx" to "Python 3.14 or bash for runnable scripts",
+        "docker" to "pip install for pure-Python packages/CLIs in \$PYTHON_SITE",
+        "apt" to "pip install for pure-Python packages/CLIs in \$PYTHON_SITE",
+        "brew" to "pip install for pure-Python packages/CLIs in \$PYTHON_SITE"
+    )
+
+    private val CLI_TOOL_REGEX = Regex(
+        "\\b(jq|sqlite3|curl|wget|git|tar|unzip|zip|awk|sed|ffmpeg|node|npm|npx|ruby|go|cargo|rustc|gcc|clang|make|cmake|docker|apt|brew)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
     /** Python modules explicitly named in the user's request (import names). */
     fun requestedPythonModules(text: String): List<String> {
-        return LIBRARY_MENTION_REGEX.findAll(text).map { m ->
-            when (m.value.lowercase()) {
+        val out = LinkedHashSet<String>()
+        LIBRARY_MENTION_REGEX.findAll(text).forEach { m ->
+            val norm = when (m.value.lowercase()) {
                 "beautifulsoup", "beautifulsoup4" -> "bs4"
                 "pyyaml" -> "yaml"
                 "pillow", "pil" -> "PIL"
                 else -> m.value.lowercase()
             }
-        }.distinct().toList()
+            out.add(norm)
+        }
+        val pkgPhraseRx = Regex(
+            "\\b(?:using|with|via|import|use)\\s+([a-z][a-z0-9_]{1,24})\\s+(?:package|library|module|lib)\\b|\\binstall\\s+([a-z][a-z0-9_-]{1,24})\\b",
+            RegexOption.IGNORE_CASE
+        )
+        for (m in pkgPhraseRx.findAll(text)) {
+            val cand = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim().lowercase().replace('-', '_')
+            if (cand.isNotBlank() && cand !in PY_STDLIB_NAMES && cand !in NON_PKG_STOPWORDS) {
+                out.add(cand)
+            }
+        }
+        return out.toList()
+    }
+
+    /** CLI binaries mentioned in the user's request. */
+    fun requestedCliTools(text: String): List<String> =
+        CLI_TOOL_REGEX.findAll(text).map { it.groupValues[1].lowercase() }.distinct().toList()
+
+    fun cliFallbackFor(tool: String): String? = CLI_FALLBACK_MAP[tool.lowercase()]
+
+    /** Returns up to 2 relevant workspace files paired with a compact 6-line preview when mentioned or matching data words. */
+    fun discoverRelevantWorkspaceFiles(text: String, workspaceDir: File?): List<Pair<String, String>> {
+        if (workspaceDir == null || !workspaceDir.exists() || !workspaceDir.isDirectory) return emptyList()
+        val low = text.lowercase()
+        val wantsCsv = Regex("\\bcsv\\b|spreadsheet|table\\b", RegexOption.IGNORE_CASE).containsMatchIn(low)
+        val wantsJson = Regex("\\bjson\\b|config\\b", RegexOption.IGNORE_CASE).containsMatchIn(low)
+        val wantsLog = Regex("\\blogs?\\b", RegexOption.IGNORE_CASE).containsMatchIn(low)
+        val wantsNotes = Regex("\\bnotes?\\b|markdown\\b|txt\\b|readme\\b", RegexOption.IGNORE_CASE).containsMatchIn(low)
+        val wantsData = Regex("\\bdata(?:set|\\s+file)?\\b|database|sqlite|records?|rows?\\b", RegexOption.IGNORE_CASE).containsMatchIn(low)
+        val explicitNames = WORKSPACE_FILE_REGEX.findAll(text).map { it.groupValues[1].lowercase() }.toSet()
+
+        if (!wantsCsv && !wantsJson && !wantsLog && !wantsNotes && !wantsData && explicitNames.isEmpty()) {
+            return emptyList()
+        }
+
+        val candidates = workspaceDir.listFiles()
+            ?.filter { f -> f.isFile && !f.name.startsWith(".") && f.length() in 1L..200_000L }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+
+        val matched = mutableListOf<Pair<String, String>>()
+        for (f in candidates) {
+            if (matched.size >= 2) break
+            val fn = f.name.lowercase()
+            val ext = fn.substringAfterLast('.', "")
+            val hit = fn in explicitNames ||
+                (wantsCsv && ext == "csv") ||
+                (wantsJson && ext == "json") ||
+                (wantsLog && ext == "log") ||
+                (wantsNotes && (ext == "txt" || ext == "md")) ||
+                (wantsData && ext in setOf("csv", "json", "txt", "sql", "db", "tsv"))
+            if (!hit) continue
+            val preview = try {
+                f.readLines(Charsets.UTF_8).take(6).joinToString("\n") { it.take(140) }
+            } catch (_: Exception) {
+                ""
+            }
+            if (preview.isNotBlank()) matched.add(f.name to preview)
+        }
+        return matched
+    }
+
+    /** Extracts a URL from a coding/automation prompt when the user wants to use its content. */
+    fun extractPrefetchUrl(text: String): String? =
+        Regex("https?://[^\\s\"'<>)]+", RegexOption.IGNORE_CASE).find(text)?.value
+
+    /** Returns a search query when a coding prompt explicitly asks to look up / research online first. */
+    fun needsWebResearchBeforeCode(text: String): String? {
+        val m = Regex(
+            "(?:look\\s+up|search\\s+(?:the\\s+web|online)\\s+for|research)\\s+([^,.?!\\n]{4,80})",
+            RegexOption.IGNORE_CASE
+        ).find(text) ?: return null
+        return m.groupValues[1].trim().ifBlank { null }
     }
 
     /** Top-level module names imported by a Python source file. */
@@ -965,26 +1172,50 @@ object ConversationalHarness {
     }
 
     data class ExploreReport(
-        val installed: List<String>,
-        val unavailable: List<String>,
-        val foreignRuntime: String?
+        val availableClis: List<String> = emptyList(),
+        val missingClis: List<String> = emptyList(),
+        val installedModules: List<String> = emptyList(),
+        val unavailableModules: List<String> = emptyList(),
+        val foreignRuntime: String? = null,
+        val matchedFiles: List<Pair<String, String>> = emptyList(),
+        val matchedSkill: String = "",
+        val fetchedContext: String = ""
     )
 
-    /** Compact environment brief injected before the model acts, so it knows its real options. */
+    /** Compact [Explore & Strategy] brief injected before the model acts, so it knows its real options & resources. */
     fun buildExploreBrief(report: ExploreReport): String {
-        val sb = StringBuilder("[Environment check]\n")
-        sb.append("Available: python3 (3.14 stdlib), pip (pure-Python packages), bash/sh, web_search, fetch_url.\n")
-        if (report.installed.isNotEmpty()) {
-            sb.append("Installed for this task: ").append(report.installed.joinToString(", ")).append(".\n")
+        val sb = StringBuilder("[Explore & Strategy]\n")
+        sb.append("Available: python3 (3.14 stdlib), pip, bash/sh, web_search, fetch_url")
+        if (report.availableClis.isNotEmpty()) {
+            sb.append(", ").append(report.availableClis.joinToString(", "))
         }
-        for (m in report.unavailable) {
+        sb.append(".\n")
+        if (report.installedModules.isNotEmpty()) {
+            sb.append("Installed Python packages: ").append(report.installedModules.joinToString(", ")).append(".\n")
+        }
+        for (m in report.unavailableModules) {
             val alt = stdlibAlternativeFor(m)
-            sb.append("Unavailable on this device: ").append(m)
+            sb.append("Unavailable Python package: ").append(m)
             if (alt != null) sb.append(" -> use ").append(alt).append(" instead")
+            sb.append(".\n")
+        }
+        for (cli in report.missingClis) {
+            val fb = cliFallbackFor(cli)
+            sb.append("Missing CLI: ").append(cli)
+            if (fb != null) sb.append(" -> use ").append(fb).append(" instead")
             sb.append(".\n")
         }
         if (report.foreignRuntime != null) {
             sb.append(report.foreignRuntime).append(" is not installed here: write the file as requested, and use Python or bash when it needs to run.\n")
+        }
+        if (report.matchedSkill.isNotBlank()) {
+            sb.append("Relevant skill: ").append(report.matchedSkill).append(".\n")
+        }
+        for ((name, preview) in report.matchedFiles) {
+            sb.append("[File preview: ").append(name).append("]\n").append(preview.trimEnd()).append("\n[/File preview]\n")
+        }
+        if (report.fetchedContext.isNotBlank()) {
+            sb.append("[Fetched reference]\n").append(report.fetchedContext.take(1200).trimEnd()).append("\n[/Fetched reference]\n")
         }
         sb.append("Use 4-space indentation for every Python block.\n")
         return sb.toString()
@@ -1084,6 +1315,88 @@ object ConversationalHarness {
         return false
     }
 
+    /** Appends missing `:` to single-line Python headers (`def foo()`, `if x == 1`, `else`, etc.). */
+    fun repairMissingPythonColons(code: String): String {
+        fun parensBalanced(s: String): Boolean {
+            var d = 0
+            var inQ: Char? = null
+            var esc = false
+            for (c in s) {
+                if (inQ != null) {
+                    if (esc) esc = false
+                    else if (c == '\\') esc = true
+                    else if (c == inQ) inQ = null
+                } else when (c) {
+                    '"', '\'' -> inQ = c
+                    '(', '[', '{' -> d++
+                    ')', ']', '}' -> if (d > 0) d--
+                }
+            }
+            return d == 0 && inQ == null
+        }
+        val headerRx = Regex(
+            "^(?:(?:async\\s+)?def\\s+[A-Za-z_]\\w*\\s*\\(.*\\)(?:\\s*->\\s*[^#\\n:]+)?|class\\s+[A-Za-z_]\\w*(?:\\s*\\(.*\\))?|(?:if|elif|while)\\s+.+|else|try|finally|for\\s+.+\\s+in\\s+.+|except(?:\\s+.+)?|with\\s+.+)$"
+        )
+        val out = StringBuilder()
+        for (raw in code.replace("\r\n", "\n").lines()) {
+            val lead = raw.takeWhile { it == ' ' || it == '\t' }
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                out.append(raw).append('\n')
+                continue
+            }
+            val codeOnly = stripPyComment(trimmed)
+            val commentSuffix = trimmed.substring(codeOnly.length)
+            val tailChar = codeOnly.lastOrNull()
+            if (codeOnly.isNotEmpty() &&
+                tailChar !in setOf(':', ',', '\\', '(', '[', '{') &&
+                parensBalanced(codeOnly) &&
+                headerRx.matches(codeOnly)
+            ) {
+                out.append(lead).append(codeOnly).append(':').append(commentSuffix).append('\n')
+            } else {
+                out.append(raw).append('\n')
+            }
+        }
+        return out.toString().trimEnd() + "\n"
+    }
+
+    /** Fixes Python-2 `print "hi"` statements and closes truncated string/paren on the final line. */
+    fun repairSimplePythonPrintAndQuotes(code: String): String {
+        val py2PrintRx = Regex("^(\\s*)print\\s+(\"[^\"\\n]*\"|'[^'\\n]*')\\s*$")
+        val lines = code.replace("\r\n", "\n").lines().map { line ->
+            val m = py2PrintRx.find(line)
+            if (m != null) "${m.groupValues[1]}print(${m.groupValues[2]})" else line
+        }.toMutableList()
+
+        // Close unclosed trailing quote/paren on truncated last non-blank line
+        val lastIdx = lines.indexOfLast { it.isNotBlank() }
+        if (lastIdx >= 0) {
+            val last = lines[lastIdx]
+            var inQ: Char? = null
+            var esc = false
+            var parenD = 0
+            for (c in last) {
+                if (inQ != null) {
+                    if (esc) esc = false
+                    else if (c == '\\') esc = true
+                    else if (c == inQ) inQ = null
+                } else when (c) {
+                    '"', '\'' -> inQ = c
+                    '(' -> parenD++
+                    ')' -> if (parenD > 0) parenD--
+                }
+            }
+            if (inQ != null || parenD > 0) {
+                val fixedLast = StringBuilder(last)
+                if (inQ != null) fixedLast.append(inQ)
+                repeat(parenD.coerceAtMost(3)) { fixedLast.append(')') }
+                lines[lastIdx] = fixedLast.toString()
+            }
+        }
+        return lines.joinToString("\n").trimEnd() + "\n"
+    }
+
     /** Ordered repair candidates for a Python file that failed `ast.parse` (verified by the caller). */
     fun pythonRepairCandidates(code: String): List<String> {
         val out = LinkedHashSet<String>()
@@ -1094,12 +1407,25 @@ object ConversationalHarness {
             out.add(reindentPython(tabsFixed, resetOnBlankLine = true))
             out.add(reindentPython(tabsFixed, resetOnBlankLine = false))
         }
+        val printFixed = repairSimplePythonPrintAndQuotes(tabsFixed)
+        if (printFixed != tabsFixed) {
+            out.add(printFixed)
+            if (looksFlattenedPython(printFixed)) out.add(reindentPython(printFixed, resetOnBlankLine = true))
+        }
+        val colonFixed = repairMissingPythonColons(printFixed)
+        if (colonFixed != printFixed) {
+            out.add(colonFixed)
+            if (looksFlattenedPython(colonFixed)) {
+                out.add(reindentPython(colonFixed, resetOnBlankLine = true))
+                out.add(reindentPython(colonFixed, resetOnBlankLine = false))
+            }
+        }
         // Smart quotes / non-breaking spaces copied from prose
-        val normalized = tabsFixed
+        val normalized = colonFixed
             .replace('\u201C', '"').replace('\u201D', '"')
             .replace('\u2018', '\'').replace('\u2019', '\'')
             .replace('\u00A0', ' ')
-        if (normalized != tabsFixed) {
+        if (normalized != colonFixed) {
             out.add(normalized)
             if (looksFlattenedPython(normalized)) out.add(reindentPython(normalized, resetOnBlankLine = true))
         }

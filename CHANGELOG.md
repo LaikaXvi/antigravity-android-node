@@ -4,6 +4,24 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.49] — Tokenizer Indentation Preservation, Atomic Syntax Auto-Repair & True Explore Phase
+
+### Fixed & Improved
+- **C++ Engine Multi-Space Indentation Decoding (`native/agy-engine/src/tokenizer.hpp`, `tokenizer.cpp`):**
+  - Fixed a bug where `Tokenizer::init` classified `token_type == 4` (`USER_DEFINED`) tokens into `special_ids_` and `decode_token()` returned `""` for all of them — silently stripping Gemma multi-space indentation tokens (`▁▁▁▁`) and causing `IndentationError` on generated Python code.
+  - Separated `hidden_control_ids_` from prompt matching `special_ids_`, preserved `<tool_call>`/`</tool_call>` and all indentation tokens during decode, and added a greedy multi-metaspace collapse pass in `encode_segment_spm()`.
+- **True Explore & Resource-Acquisition Phase (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):**
+  - Upgraded the Explore phase to check requested CLI binaries against actual device `PATH` (mapping missing tools like `jq`, `sqlite3`, `curl`, `zip` to bundled Python/tool alternatives), detect requested Python libraries beyond a fixed list, inspect matching workspace data files (e.g. `.csv`, `.json`, `.log`, `.txt`) with compact previews, install missing pure-Python wheels or provide stdlib alternatives, and pre-fetch URLs/web search context when requested before writing code.
+- **Hardened Auto-Repair, Tool Parsing & Atomic File Rollback (`ConversationalHarness.kt`, `LocalGgufAgent.kt`, `app.html`):**
+  - Expanded Python/Bash auto-repair to recover missing block colons, Python-2 `print "..."`, unclosed trailing quotes/parens, lost indentation, tabs, smart quotes, leaked prose/fences, and unclosed `if`/`do` blocks.
+  - Added `repairMalformedToolJson`, relaxed `<write_file file=...>`, `<write_file path=hello.py>`, and triple-quoted Pythonic call parsing, bumped prefill `max_tokens` to `384`, raised retry temperature, and allowed 1 retry of failed tool calls before duplicate-call termination.
+  - Added atomic file rollback so unrepairable `write_file`/`edit_file` attempts never leave broken syntax on disk, and hid failed edits from the green `Edited 1 file` card in `app.html`.
+- **Instant Tool Inventory Replies (`LocalGgufAgent.kt`):**
+  - Tool-list questions (*"Can you list your current tools?"*) now answer in milliseconds directly from live runtime capabilities and installed skills without a 31s prefill or stray empty bullet.
+- Expanded JVM unit tests (`ConversationalHarnessTest.kt`) covering CLI/stdlib fallbacks, workspace file discovery, missing-colon/quote repairs, malformed tool JSON recovery, and lenient `<write_file>` tags.
+
+---
+
 ## [v2.0.0-agy-engine.48] — Explore Phase, Local Syntax Auto-Repair & Automatic Resource Acquisition
 
 ### Added & Fixed

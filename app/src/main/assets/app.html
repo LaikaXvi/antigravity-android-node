@@ -3595,6 +3595,7 @@
       }
 
       function normalizeToolEdit(t) {
+        if (!t || t.status === "error" || t.status === "running") return null;
         const n = String(t.name || "").toLowerCase();
         const args = t.args || {};
         const rawPath = t.filePath || pickArgKey(args, ["AbsolutePath", "Path", "TargetFile", "path", "file_path", "filePath", "target_file", "file"]);

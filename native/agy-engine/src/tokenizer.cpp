@@ -105,14 +105,34 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
         if (id >= 0) eos_ids_.insert(id);
     }
 
-    // Collect control/special tokens for exact matching before BPE/SPM splitting
+    // Collect hidden control/chat IDs (suppressed during decode_token) vs special <...> tokens (matched atomically during encode).
+    // IMPORTANT: Do NOT put token_type == 4 (USER_DEFINED) multi-space tokens like "▁▁▁▁" into hidden_control_ids_,
+    // or decode_token() will swallow all Python/code indentation!
+    if (bos_id_ >= 0) hidden_control_ids_.insert(bos_id_);
+    for (int32_t id : eos_ids_) hidden_control_ids_.insert(id);
+
+    auto is_bracketed_special = [](const std::string& tok) {
+        return tok.size() >= 3 && tok.front() == '<' && tok.back() == '>';
+    };
+
     if (const auto* ttypes = gguf.get_int_array("tokenizer.ggml.token_type")) {
         for (size_t i = 0; i < ttypes->size() && i < vocab_.size(); ++i) {
-            if ((*ttypes)[i] == 3 || (*ttypes)[i] == 4) { // CONTROL or USER_DEFINED
-                if (!vocab_[i].empty() && vocab_[i].size() >= 3) {
-                    special_ids_.insert(static_cast<int32_t>(i));
-                    special_tokens_.emplace_back(vocab_[i], static_cast<int32_t>(i));
+            const int32_t tid = static_cast<int32_t>(i);
+            const auto tt = (*ttypes)[i];
+            const std::string& tok = vocab_[i];
+            if (tt == 3 || tt == 4) { // CONTROL or USER_DEFINED
+                if (is_bracketed_special(tok)) {
+                    special_ids_.insert(tid);
+                    special_tokens_.emplace_back(tok, tid);
                 }
+            }
+            if (tt == 2 || tt == 3) { // UNKNOWN or CONTROL
+                if (tok != "<tool_call>" && tok != "</tool_call>") {
+                    hidden_control_ids_.insert(tid);
+                }
+            }
+            if (tok.rfind("<unused", 0) == 0 && !tok.empty() && tok.back() == '>') {
+                hidden_control_ids_.insert(tid);
             }
         }
     }
@@ -121,12 +141,33 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
         "<bos>", "<eos>", "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
         "<think>", "</think>"
     };
+    static const char* kHiddenControlNames[] = {
+        "<|im_start|>", "<|im_end|>", "<start_of_turn>", "<end_of_turn>",
+        "<bos>", "<eos>", "<s>", "</s>", "<pad>", "<unk>",
+        "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
+        "<think>", "</think>"
+    };
     for (const char* s : kChatSpecials) {
         int32_t id = find_token(s);
         if (id >= 0 && !special_ids_.count(id)) {
             special_ids_.insert(id);
             special_tokens_.emplace_back(s, id);
         }
+    }
+    static const char* kToolSpecials[] = { "<tool_call>", "</tool_call>" };
+    for (const char* s : kToolSpecials) {
+        int32_t id = find_token(s);
+        if (id >= 0) {
+            hidden_control_ids_.erase(id);
+            if (!special_ids_.count(id)) {
+                special_ids_.insert(id);
+                special_tokens_.emplace_back(s, id);
+            }
+        }
+    }
+    for (const char* s : kHiddenControlNames) {
+        int32_t id = find_token(s);
+        if (id >= 0) hidden_control_ids_.insert(id);
     }
     // Sort longest first so greedy match picks the longest special token
     std::sort(special_tokens_.begin(), special_tokens_.end(),
@@ -163,6 +204,41 @@ void Tokenizer::encode_segment_bpe(const std::string& seg, std::vector<int32_t>&
             syms[best_idx] += syms[best_idx + 1];
             syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
         }
+        // Collapse consecutive metaspace symbols ("▁") into Gemma multi-space indentation tokens when present in vocab
+        {
+            const std::string ms = "\xE2\x96\x81";
+            size_t i = 0;
+            while (i < syms.size()) {
+                if (syms[i] != ms) {
+                    ++i;
+                    continue;
+                }
+                size_t run = 1;
+                while (i + run < syms.size() && syms[i + run] == ms && run < 32) {
+                    ++run;
+                }
+                if (run >= 2) {
+                    size_t matched_run = 0;
+                    for (size_t try_run = run; try_run >= 2; --try_run) {
+                        std::string merged;
+                        merged.reserve(try_run * 3);
+                        for (size_t k = 0; k < try_run; ++k) merged += ms;
+                        if (find_token(merged) >= 0) {
+                            syms[i] = std::move(merged);
+                            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                                       syms.begin() + static_cast<std::ptrdiff_t>(i + try_run));
+                            matched_run = try_run;
+                            break;
+                        }
+                    }
+                    if (matched_run == 0) i += run;
+                    else ++i;
+                } else {
+                    ++i;
+                }
+            }
+        }
+
         for (const auto& s : syms) {
             int32_t id = find_token(s);
             if (id >= 0) {
@@ -257,6 +333,41 @@ void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>&
             }
         }
 
+        // Collapse consecutive metaspace symbols ("▁") into Gemma multi-space indentation tokens when present in vocab
+        {
+            const std::string ms = "\xE2\x96\x81";
+            size_t i = 0;
+            while (i < syms.size()) {
+                if (syms[i] != ms) {
+                    ++i;
+                    continue;
+                }
+                size_t run = 1;
+                while (i + run < syms.size() && syms[i + run] == ms && run < 32) {
+                    ++run;
+                }
+                if (run >= 2) {
+                    size_t matched_run = 0;
+                    for (size_t try_run = run; try_run >= 2; --try_run) {
+                        std::string merged;
+                        merged.reserve(try_run * 3);
+                        for (size_t k = 0; k < try_run; ++k) merged += ms;
+                        if (find_token(merged) >= 0) {
+                            syms[i] = std::move(merged);
+                            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                                       syms.begin() + static_cast<std::ptrdiff_t>(i + try_run));
+                            matched_run = try_run;
+                            break;
+                        }
+                    }
+                    if (matched_run == 0) i += run;
+                    else ++i;
+                } else {
+                    ++i;
+                }
+            }
+        }
+
         for (const auto& s : syms) {
             int32_t id = find_token(s);
             if (id >= 0) {
@@ -326,7 +437,7 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
 
 std::string Tokenizer::decode_token(int32_t id) const {
     if (id < 0 || static_cast<size_t>(id) >= vocab_.size()) return "";
-    if (special_ids_.count(id) || eos_ids_.count(id)) return "";
+    if (hidden_control_ids_.count(id) || eos_ids_.count(id)) return "";
     const std::string& piece = vocab_[id];
 
     // Byte token <0xXX>

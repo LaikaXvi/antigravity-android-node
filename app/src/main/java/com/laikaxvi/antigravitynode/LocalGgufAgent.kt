@@ -933,6 +933,18 @@ class LocalGgufAgent(
         }
     }
 
+    private fun isCliOnDevicePath(bin: String): Boolean {
+        if (bin.isBlank()) return false
+        val candidates = listOf(
+            File(agy.binDir, bin),
+            File(agy.pythonRuntime.sitePackages, "bin/$bin"),
+            File(agy.workspaceDir, ".agents/bin/$bin"),
+            File("/system/bin/$bin"),
+            File("/system/xbin/$bin")
+        )
+        return candidates.any { it.exists() && it.isFile }
+    }
+
     /**
      * Syntax-checks a just-written script; on failure tries deterministic local repairs (lost
      * indentation, tabs, smart quotes, leaked prose/fences, unclosed bash blocks) and keeps the first
@@ -979,7 +991,9 @@ class LocalGgufAgent(
                     if (ConversationalHarness.isEmptyOrCommentOnlyCode(f.name, newText)) {
                         return false to "File ${f.name} has no runnable code (only blank or comment lines). Write complete, functional code using <write_file path=\"$rawPath\">...</write_file>."
                     }
-                    val oldLines = if (f.exists() && f.isFile) f.readLines(Charsets.UTF_8).size else 0
+                    val existedBefore = f.exists() && f.isFile
+                    val prevContent = if (existedBefore) try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null } else null
+                    val oldLines = if (prevContent != null) prevContent.lines().size else 0
                     val newLines = if (newText.isEmpty()) 0 else newText.lines().size
                     f.parentFile?.mkdirs()
                     f.writeText(newText, Charsets.UTF_8)
@@ -993,8 +1007,12 @@ class LocalGgufAgent(
                     val removed = if (oldLines > newLines) oldLines - newLines else 0
                     val (synOk, synErr, repairNote) = checkAndRepairScript(f, isCancelled)
                     if (!synOk) {
+                        // Atomic rollback so broken syntax is never left on disk to poison follow-up turns
+                        try {
+                            if (prevContent != null) f.writeText(prevContent, Charsets.UTF_8) else f.delete()
+                        } catch (_: Exception) {}
                         val numbered = newText.lines().take(40).mapIndexed { i, l -> "${(i + 1).toString().padStart(3)}| $l" }.joinToString("\n")
-                        return false to "Saved ${f.name} (+$added/-$removed lines), but it has a syntax error:\n$synErr\n\nCurrent file:\n$numbered\n\nRewrite the complete corrected file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
+                        return false to "Syntax error in ${f.name} (file was not saved with broken syntax):\n$synErr\n\nAttempted code:\n$numbered\n\nRewrite the complete valid file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
                     }
                     val synNote = when {
                         repairNote.isNotBlank() -> " · syntax OK ($repairNote)"
@@ -1022,7 +1040,8 @@ class LocalGgufAgent(
                     val removed = if (target.isEmpty()) 0 else target.lines().size
                     val (synOk, synErr, repairNote) = checkAndRepairScript(f, isCancelled)
                     if (!synOk) {
-                        return false to "Edited ${f.name} (+$added/-$removed lines), but it has a syntax error:\n$synErr\nRewrite the complete corrected file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
+                        try { f.writeText(cur, Charsets.UTF_8) } catch (_: Exception) {}
+                        return false to "Syntax error after editing ${f.name} (reverted to previous valid version):\n$synErr\nRewrite the complete valid file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
                     }
                     val synNote = when {
                         repairNote.isNotBlank() -> " · syntax OK ($repairNote)"
@@ -1454,7 +1473,11 @@ class LocalGgufAgent(
         val out = mutableListOf<Pair<String, JSONObject>>()
         fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
             try {
-                val obj = JSONObject(sanitizeJsonControlChars(raw.trim()))
+                val obj = try {
+                    JSONObject(sanitizeJsonControlChars(raw.trim()))
+                } catch (_: Exception) {
+                    ConversationalHarness.repairMalformedToolJson(raw) ?: return
+                }
                 val rawName = obj.optString("name", "")
                     .ifBlank { obj.optString("tool", "") }
                     .ifBlank { obj.optString("function", "") }
@@ -1534,17 +1557,36 @@ class LocalGgufAgent(
                 val openIdx = pm.range.last
                 var j = openIdx + 1
                 var depth = 1
-                var inQuote: Char? = null
+                var inQuote: String? = null
                 var esc = false
                 while (j < segment.length && depth > 0) {
                     val c = segment[j]
                     if (inQuote != null) {
-                        if (esc) esc = false
-                        else if (c == '\\') esc = true
-                        else if (c == inQuote) inQuote = null
+                        if (inQuote.length == 3) {
+                            if (segment.startsWith(inQuote, j)) {
+                                inQuote = null
+                                j += 3
+                                continue
+                            }
+                        } else if (esc) {
+                            esc = false
+                        } else if (c == '\\') {
+                            esc = true
+                        } else if (c == inQuote[0]) {
+                            inQuote = null
+                        }
                     } else {
+                        if (segment.startsWith("\"\"\"", j)) {
+                            inQuote = "\"\"\""
+                            j += 3
+                            continue
+                        } else if (segment.startsWith("'''", j)) {
+                            inQuote = "'''"
+                            j += 3
+                            continue
+                        }
                         when (c) {
-                            '"', '\'' -> inQuote = c
+                            '"', '\'' -> inQuote = c.toString()
                             '(' -> depth++
                             ')' -> depth--
                         }
@@ -1555,22 +1597,42 @@ class LocalGgufAgent(
                 val inner = segment.substring(openIdx + 1, j - 1).trim()
                 if (inner.startsWith("{")) continue // already handled by prefixed JSON extractor
 
-                // Split top-level comma arguments
+                // Split top-level comma arguments (respecting triple-quoted strings too)
                 val parts = mutableListOf<String>()
                 val curPart = StringBuilder()
                 inQuote = null
                 esc = false
                 var parenDepth = 0
-                for (ch in inner) {
+                var k = 0
+                while (k < inner.length) {
+                    val ch = inner[k]
                     if (inQuote != null) {
+                        if (inQuote.length == 3 && inner.startsWith(inQuote, k)) {
+                            curPart.append(inQuote)
+                            inQuote = null
+                            k += 3
+                            continue
+                        }
                         curPart.append(ch)
-                        if (esc) esc = false
-                        else if (ch == '\\') esc = true
-                        else if (ch == inQuote) inQuote = null
+                        if (inQuote.length == 1) {
+                            if (esc) esc = false
+                            else if (ch == '\\') esc = true
+                            else if (ch == inQuote[0]) inQuote = null
+                        }
+                    } else if (inner.startsWith("\"\"\"", k)) {
+                        inQuote = "\"\"\""
+                        curPart.append("\"\"\"")
+                        k += 3
+                        continue
+                    } else if (inner.startsWith("'''", k)) {
+                        inQuote = "'''"
+                        curPart.append("'''")
+                        k += 3
+                        continue
                     } else {
                         when (ch) {
                             '"', '\'' -> {
-                                inQuote = ch
+                                inQuote = ch.toString()
                                 curPart.append(ch)
                             }
                             '(' -> { parenDepth++; curPart.append(ch) }
@@ -1584,11 +1646,15 @@ class LocalGgufAgent(
                             else -> curPart.append(ch)
                         }
                     }
+                    k++
                 }
                 if (curPart.isNotEmpty()) parts.add(curPart.toString().trim())
 
                 fun unquote(rawVal: String): String {
                     val v = rawVal.trim()
+                    if (v.length >= 6 && ((v.startsWith("\"\"\"") && v.endsWith("\"\"\"")) || (v.startsWith("'''") && v.endsWith("'''")))) {
+                        return v.substring(3, v.length - 3)
+                    }
                     if (v.length >= 2 && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
                         return v.substring(1, v.length - 1)
                             .replace("\\\"", "\"")
@@ -1661,6 +1727,9 @@ class LocalGgufAgent(
             val prevCount = out.size
             for (jsonStr in extractBalancedJsonObjects(inner)) {
                 tryAddJson(jsonStr, inferFromArgs = true)
+            }
+            if (out.size == prevCount) {
+                tryAddJson(inner, inferFromArgs = true)
             }
             if (out.size == prevCount) {
                 tryRepairTruncatedJson(inner)?.let { tryAddJson(it, inferFromArgs = true) }
@@ -1960,6 +2029,29 @@ class LocalGgufAgent(
             intentPlan.kind == ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE ||
             intentPlan.kind == ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE
 
+        // Fast, exact response for tool-inventory questions (<10ms, zero prefill delay, zero formatting glitch)
+        if (isToolListQuestion) {
+            val skillsBrief = loadSkillsBrief().ifBlank { "none installed yet" }
+            val pyReady = agy.pythonRuntime.pythonBin.exists()
+            val listReply = buildString {
+                append("Here are my on-device tools:\n\n")
+                append("- **Files:** `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`\n")
+                append("- **Code & Shell:** ")
+                append(if (pyReady) "`run_python` (Python 3.14), " else "")
+                append("`run_command` (`bash`, `sh`, `pip`, `agy`)\n")
+                append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
+                append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_plan`\n")
+                append("- **Installed skills:** $skillsBrief")
+            }
+            onEvent(JSONObject().put("delta", listReply))
+            return JSONObject().apply {
+                put("reply", listReply)
+                put("conversationId", cid)
+                put("tools", toolsLog)
+                put("steps", activePlanSteps)
+            }
+        }
+
         if (intentPlan.initialPlanSteps.size >= 2) {
             for ((title, st) in intentPlan.initialPlanSteps) planSteps.add(arrayOf(title, st, "0"))
             emitPlan()
@@ -2000,6 +2092,7 @@ class LocalGgufAgent(
         var finalReply = ""
         var replyEmitted = false
         val seenToolCalls = HashSet<String>()
+        val failedToolSigs = HashSet<String>()
         var forcePlainText = false
         var forceToolCallPrefill = false
         var lastWrittenScript: String? = null
@@ -2088,6 +2181,13 @@ class LocalGgufAgent(
             toolsLog.put(doneTool)
             onEvent(JSONObject().put("tool", doneTool))
             planToolDone(ok)
+            if (!ok) {
+                val sig = "$fnName:$argsObj"
+                if (failedToolSigs.add(sig)) {
+                    // Allow one retry of a fixed/retried signature instead of aborting via duplicate guard
+                    seenToolCalls.remove(sig)
+                }
+            }
             return ok to output
         }
 
@@ -2227,36 +2327,99 @@ class LocalGgufAgent(
             ConversationalHarness.IntentKind.GENERAL_AGENTIC
         )
         if (direct == null && !isPureCapabilitiesQuestion && intentPlan.kind in exploreKinds && !isCancelled()) {
+            val exploreT0 = System.currentTimeMillis()
             onEvent(JSONObject().put("status", "Exploring options…"))
-            val requested = LinkedHashSet<String>(ConversationalHarness.requestedPythonModules(cleanUserText))
+            val requestedMods = LinkedHashSet<String>(ConversationalHarness.requestedPythonModules(cleanUserText))
             if (isModifyIntent && recentFile != null && recentFile.endsWith(".py", ignoreCase = true)) {
                 val activeBody = try { resolveWorkspaceFile(recentFile).readText(Charsets.UTF_8) } catch (_: Exception) { "" }
-                requested.addAll(ConversationalHarness.pythonImports(activeBody))
+                requestedMods.addAll(ConversationalHarness.pythonImports(activeBody))
             }
+            val requestedClis = ConversationalHarness.requestedCliTools(cleanUserText)
+            val availableClis = requestedClis.filter { isCliOnDevicePath(it) }
+            val missingClis = requestedClis.filter { !isCliOnDevicePath(it) }
             val foreign = ConversationalHarness.requestedForeignRuntime(cleanUserText)
-            val showExploreStep = isCodeFlow || requested.isNotEmpty() || foreign != null
+            val matchedFiles = ConversationalHarness.discoverRelevantWorkspaceFiles(cleanUserText, agy.workspaceDir)
+            val matchedSkillName = Regex("\\[Skill hint:\\s*([^\\]]+)\\]").find(matchedSkillCtx)?.groupValues?.get(1)?.trim().orEmpty()
+            val prefetchUrl = ConversationalHarness.extractPrefetchUrl(cleanUserText)
+            val researchQuery = if (prefetchUrl == null) ConversationalHarness.needsWebResearchBeforeCode(cleanUserText) else null
+
+            val showExploreStep = isCodeFlow || requestedMods.isNotEmpty() || requestedClis.isNotEmpty() ||
+                foreign != null || matchedFiles.isNotEmpty() || prefetchUrl != null || researchQuery != null
             if (showExploreStep) {
                 if (planSteps.isEmpty()) planSteps.add(arrayOf("Summarize result", "pending", "0"))
                 for (s in planSteps) if (s[1] == "in_progress" && s[2] == "0") s[1] = "pending"
                 planSteps.add(0, arrayOf("Explore workspace and tools", "in_progress", "1"))
                 emitPlan()
             }
-            val missing = findMissingPythonModules(requested.toList(), isCancelled)
+            val missingMods = findMissingPythonModules(requestedMods.toList(), isCancelled)
             if (showExploreStep) {
+                // Close the assessment row before any pip/fetch/search tool runs so planToolStart/Done track them cleanly
                 planSteps[0][1] = "done"
                 emitPlan()
             }
-            val installed = mutableListOf<String>()
-            val unavailable = mutableListOf<String>()
-            if (missing.isNotEmpty()) {
-                if (installModules(missing)) installed.addAll(missing) else {
-                    val stillMissing = findMissingPythonModules(missing, isCancelled)
-                    installed.addAll(missing - stillMissing.toSet())
-                    unavailable.addAll(stillMissing)
+
+            val installedMods = mutableListOf<String>()
+            val unavailableMods = mutableListOf<String>()
+            if (missingMods.isNotEmpty()) {
+                if (installModules(missingMods)) {
+                    installedMods.addAll(missingMods)
+                } else {
+                    val stillMissing = findMissingPythonModules(missingMods, isCancelled)
+                    installedMods.addAll(missingMods - stillMissing.toSet())
+                    unavailableMods.addAll(stillMissing)
                 }
             }
+
+            var fetchedCtx = ""
+            if (!isCancelled() && !prefetchUrl.isNullOrBlank()) {
+                val fArgs = JSONObject().put("url", prefetchUrl)
+                val fid = "explore_fetch"
+                appendAssistantToolCalls(listOf(Triple(fid, "fetch_url", fArgs)))
+                seenToolCalls.add("fetch_url:$fArgs")
+                val (fok, fout) = runTool("fetch_url", fArgs)
+                appendToolResult(fid, "fetch_url", fArgs, fok, fout, "")
+                if (fok) fetchedCtx = fout.take(1200)
+            } else if (!isCancelled() && !researchQuery.isNullOrBlank()) {
+                val sArgs = JSONObject().put("query", researchQuery)
+                val sid = "explore_search"
+                appendAssistantToolCalls(listOf(Triple(sid, "web_search", sArgs)))
+                seenToolCalls.add("web_search:$sArgs")
+                val (sok, sout) = runTool("web_search", sArgs)
+                appendToolResult(sid, "web_search", sArgs, sok, sout, "")
+                if (sok) fetchedCtx = sout.take(1200)
+            }
+
+            val exploreMs = maxOf(0L, System.currentTimeMillis() - exploreT0)
+            val assessParts = buildList {
+                add("Assessed tools")
+                if (matchedFiles.isNotEmpty()) add("${matchedFiles.size} file(s)")
+                if (installedMods.isNotEmpty()) add("installed ${installedMods.joinToString(", ")}")
+                if (unavailableMods.isNotEmpty()) add("stdlib fallback for ${unavailableMods.joinToString(", ")}")
+                if (missingClis.isNotEmpty()) add("fallback for ${missingClis.joinToString(", ")}")
+                if (fetchedCtx.isNotBlank()) add("web context")
+            }
+            onEvent(
+                JSONObject().put(
+                    "phase",
+                    JSONObject()
+                        .put("id", "explore")
+                        .put("status", "done")
+                        .put("label", assessParts.joinToString(" · "))
+                        .put("durationMs", exploreMs)
+                )
+            )
+
             val brief = ConversationalHarness.buildExploreBrief(
-                ConversationalHarness.ExploreReport(installed = installed, unavailable = unavailable, foreignRuntime = foreign)
+                ConversationalHarness.ExploreReport(
+                    availableClis = availableClis,
+                    missingClis = missingClis,
+                    installedModules = installedMods,
+                    unavailableModules = unavailableMods,
+                    foreignRuntime = foreign,
+                    matchedFiles = matchedFiles,
+                    matchedSkill = matchedSkillName,
+                    fetchedContext = fetchedCtx
+                )
             )
             userMsgObj.put("content", brief + "\n" + userMsgObj.optString("content"))
             // Restore the first planned action as the active step
@@ -2343,7 +2506,7 @@ class LocalGgufAgent(
                         put("tool_choice", "auto")
                     }
                     val stepTemp = when {
-                        isCodeWritePrefill -> 0.25
+                        isCodeWritePrefill -> if (autoFixCount > 0) 0.42 else 0.25
                         useAssistantPrefill -> 0.15
                         useToolListPrefill -> 0.25
                         echoRetryCount > 0 -> 0.45
@@ -2356,7 +2519,7 @@ class LocalGgufAgent(
                     put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
                     val maxTok = when {
                         isCodeWritePrefill -> 960
-                        useAssistantPrefill -> 200
+                        useAssistantPrefill -> 384
                         bufferFinalProse -> 360
                         else -> 768
                     }

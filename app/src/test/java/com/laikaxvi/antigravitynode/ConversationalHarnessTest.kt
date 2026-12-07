@@ -352,8 +352,14 @@ class ConversationalHarnessTest {
     }
 
     @Test
-    fun exploreDetectsLibrariesImportsAndRuntimes() {
+    fun exploreDetectsLibrariesImportsCliAndWorkspaceFiles() {
+        val ws = tmpDir.root
+        File(ws, "sales.csv").writeText("date,amount\n2026-01-01,42.5\n")
+
         assertEquals(listOf("requests", "bs4"), ConversationalHarness.requestedPythonModules("Use requests and BeautifulSoup to scrape a page"))
+        assertEquals(listOf("tabulate"), ConversationalHarness.requestedPythonModules("Make a script using tabulate package to format data"))
+        assertFalse(ConversationalHarness.requestedPythonModules("Use json module and argparse").contains("json"))
+
         assertEquals(
             setOf("os", "requests", "bs4", "json"),
             ConversationalHarness.pythonImports("import os\nimport requests\nfrom bs4 import BeautifulSoup\nimport json, os.path\n").toSet()
@@ -363,12 +369,78 @@ class ConversationalHarnessTest {
         assertEquals("Node.js", ConversationalHarness.requestedForeignRuntime("write a javascript file that adds numbers"))
         assertNull(ConversationalHarness.requestedForeignRuntime("write a python file"))
 
+        assertEquals(listOf("jq", "sqlite3", "curl"), ConversationalHarness.requestedCliTools("Use curl, jq, and sqlite3 to parse that"))
+        assertTrue(ConversationalHarness.cliFallbackFor("jq")!!.contains("python3 json module"))
+        assertTrue(ConversationalHarness.cliFallbackFor("sqlite3")!!.contains("sqlite3 module"))
+        assertTrue(ConversationalHarness.cliFallbackFor("curl")!!.contains("fetch_url"))
+
+        val discovered = ConversationalHarness.discoverRelevantWorkspaceFiles("Write a python script to summarize my CSV data", ws)
+        assertEquals(1, discovered.size)
+        assertEquals("sales.csv", discovered[0].first)
+        assertTrue(discovered[0].second.contains("date,amount"))
+
         val brief = ConversationalHarness.buildExploreBrief(
-            ConversationalHarness.ExploreReport(installed = listOf("rich"), unavailable = listOf("numpy"), foreignRuntime = null)
+            ConversationalHarness.ExploreReport(
+                availableClis = listOf("git"),
+                missingClis = listOf("jq"),
+                installedModules = listOf("rich"),
+                unavailableModules = listOf("numpy"),
+                foreignRuntime = null,
+                matchedFiles = discovered
+            )
         )
-        assertTrue(brief.contains("Installed for this task: rich"))
-        assertTrue(brief.contains("numpy -> use math, statistics and plain lists instead"))
+        assertTrue(brief.contains("[Explore & Strategy]"))
+        assertTrue(brief.contains("Installed Python packages: rich"))
+        assertTrue(brief.contains("Unavailable Python package: numpy -> use math, statistics and plain lists instead"))
+        assertTrue(brief.contains("Missing CLI: jq -> use python3 json module"))
+        assertTrue(brief.contains("[File preview: sales.csv]"))
         assertTrue(brief.contains("4-space indentation"))
+    }
+
+    @Test
+    fun repairsMissingColonsPrintQuotesAndMalformedToolCalls() {
+        val missingColon = "def say_hello()\n    print \"hi\"\nif True\n    print(\"ok\n"
+        val printFixed = ConversationalHarness.repairSimplePythonPrintAndQuotes(missingColon)
+        val colonFixed = ConversationalHarness.repairMissingPythonColons(printFixed)
+        assertTrue(colonFixed.contains("def say_hello():"))
+        assertTrue(colonFixed.contains("print(\"hi\")"))
+        assertTrue(colonFixed.contains("if True:"))
+        assertTrue(colonFixed.contains("print(\"ok\")"))
+
+        // Combined colon + lost indentation repair
+        val flatNoColon = "def greet(name)\nprint(f\"Hello {name}\")\ngreet(\"World\")\n"
+        val cands = ConversationalHarness.pythonRepairCandidates(flatNoColon)
+        assertTrue(cands.any { it.contains("def greet(name):\n    print(f\"Hello {name}\")\ngreet(\"World\")") })
+
+        // Unescaped inner quotes inside JSON tool call
+        val badCmd = """{"name":"run_command","arguments":{"command":"python3 -c "print('hi')""}}"""
+        val repairedCmd = ConversationalHarness.repairMalformedToolJson(badCmd)
+        assertNotNull(repairedCmd)
+        assertEquals("run_command", repairedCmd!!.getString("name"))
+        assertEquals("python3 -c \"print('hi')\"", repairedCmd.getJSONObject("arguments").getString("command"))
+
+        // Truncated JSON missing closing quote & brace
+        val trunc = """{"name":"list_dir","arguments":{"path":"notes"""
+        val repairedTrunc = ConversationalHarness.repairMalformedToolJson(trunc)
+        assertNotNull(repairedTrunc)
+        assertEquals("notes", repairedTrunc!!.getJSONObject("arguments").getString("path"))
+
+        // Lenient <write_file> attribute forms
+        val altTags = """
+            <write_file path=hello.py>
+            print("hello")
+            </write_file>
+        """.trimIndent()
+        val parsedAlt = ConversationalHarness.parseCodeTagCalls(altTags)
+        assertEquals(1, parsedAlt.size)
+        assertEquals("hello.py", parsedAlt[0].second.getString("path"))
+
+        val fileAttrTag = """<write_file file="hi.py">
+print("hi")
+</write_file>"""
+        val parsedFileAttr = ConversationalHarness.parseCodeTagCalls(fileAttrTag)
+        assertEquals(1, parsedFileAttr.size)
+        assertEquals("hi.py", parsedFileAttr[0].second.getString("path"))
     }
 
     @Test
