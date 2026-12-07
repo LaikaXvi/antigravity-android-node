@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agentic_fsm.hpp"
 #include "gguf.hpp"
 #include "kernels.hpp"
 #include "opencl_backend.hpp"
@@ -20,6 +21,8 @@ struct SamplerConfig {
     float top_p = 0.95f;
     float repeat_penalty = 1.08f;
     int max_tokens = 512;
+    int pinned_head_tokens = 512;
+    AgyGrammarMode grammar_mode = AgyGrammarMode::NONE;
     std::vector<std::string> stop;
     std::string assistant_prefill;
 };

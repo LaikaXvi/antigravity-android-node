@@ -2290,6 +2290,8 @@ class NativeChatController(
             .replace(Regex("^Exploring\\b", RegexOption.IGNORE_CASE), "Explored")
             .replace(Regex("^Installing\\b", RegexOption.IGNORE_CASE), "Installed")
             .replace(Regex("^Fetching\\b", RegexOption.IGNORE_CASE), "Fetched")
+            .replace(Regex("^Planning\\b", RegexOption.IGNORE_CASE), "Planned")
+            .replace(Regex("^Re-planning\\b", RegexOption.IGNORE_CASE), "Re-planned")
     }
 
     private fun formatMarkdownLite(raw: String): CharSequence {

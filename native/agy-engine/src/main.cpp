@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.38 (Generated-Only Repeat Penalty + Grounded Tool Calling + Adreno/NEON Co-Exec) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.3.0 (Systematic 5-Stage Agentic FSM + Pinned-Head KV Context + Adreno/NEON Co-Exec) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
@@ -371,9 +371,10 @@ int main(int argc, char** argv) {
 
         if (method == "GET" && path == "/health") {
             std::ostringstream js;
-            js << "{\"status\":\"ok\",\"engine\":\"agy-engine\",\"version\":\"0.2.0\",\"arch\":\""
+            js << "{\"status\":\"ok\",\"engine\":\"agy-engine\",\"version\":\"0.3.0\",\"arch\":\""
                << json_escape(cfg.arch) << "\",\"gpu_layers\":" << model.gpu_layers_loaded()
-               << ",\"tok_per_sec\":" << model.last_tok_per_sec() << "}";
+               << ",\"tok_per_sec\":" << model.last_tok_per_sec()
+               << ",\"agentic_features\":[\"kv_prefix_rollback\",\"pinned_head_ctx\",\"tool_json_fsm\",\"code_tag_guard\",\"plan_mode\"]}";
             std::string payload = js.str();
             std::ostringstream resp;
             resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
@@ -394,6 +395,7 @@ int main(int argc, char** argv) {
             sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
             sc.stop           = extract_json_stop(body);
             sc.assistant_prefill = extract_json_string(body, "assistant_prefill");
+            sc.grammar_mode   = agy::parse_agy_grammar_mode(extract_json_string(body, "agy_mode"));
 
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"

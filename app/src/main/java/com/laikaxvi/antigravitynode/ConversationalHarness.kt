@@ -84,15 +84,9 @@ object ConversationalHarness {
             .firstOrNull { !it.startsWith("http", ignoreCase = true) }
     }
 
-    fun findActiveWorkspaceFile(
-        cleanUserText: String,
-        priorMessages: JSONArray?,
-        workspaceDir: File?
-    ): String? {
-        // 1. Explicitly named file in the current message
+    /** Resolves active file only from current text or conversation history (never disk-mtime guess). */
+    fun findConversationActiveFile(cleanUserText: String, priorMessages: JSONArray?): String? {
         extractExplicitFilename(cleanUserText)?.let { return it }
-
-        // 2. Most recently touched file in recent conversation history (tools first, then message text)
         if (priorMessages != null) {
             val start = (priorMessages.length() - 8).coerceAtLeast(0)
             for (i in (priorMessages.length() - 1) downTo start) {
@@ -117,6 +111,16 @@ object ConversationalHarness {
                 if (m != null) return m.groupValues[1]
             }
         }
+        return null
+    }
+
+    fun findActiveWorkspaceFile(
+        cleanUserText: String,
+        priorMessages: JSONArray?,
+        workspaceDir: File?
+    ): String? {
+        // 1. Explicitly named file or recent conversation file
+        findConversationActiveFile(cleanUserText, priorMessages)?.let { return it }
 
         // 3. Fallback: most recently modified user code/script file on disk in workspaceDir
         if (workspaceDir != null && workspaceDir.exists() && workspaceDir.isDirectory) {
@@ -1239,7 +1243,8 @@ object ConversationalHarness {
         val matchedFiles: List<Pair<String, String>> = emptyList(),
         val matchedSkill: String = "",
         val fetchedContext: String = "",
-        val moduleApis: List<String> = emptyList()
+        val moduleApis: List<String> = emptyList(),
+        val learnedHints: List<String> = emptyList()
     )
 
     /** Compact [Explore & Strategy] brief injected before the model acts, so it knows its real options & resources. */
@@ -1255,6 +1260,9 @@ object ConversationalHarness {
         }
         for (api in report.moduleApis) {
             sb.append("Module API — ").append(api).append("\n")
+        }
+        for (hint in report.learnedHints) {
+            sb.append(hint).append("\n")
         }
         for (m in report.unavailableModules) {
             val alt = stdlibAlternativeFor(m)
@@ -1749,7 +1757,12 @@ object ConversationalHarness {
      * what ran, real exit status and output). Used for code flows and as a fallback whenever the
      * model's own summary is an echo, hallucinated, or ungrounded.
      */
-    fun buildGroundedSummary(toolsLog: JSONArray, workspaceDir: File?, isModify: Boolean): String {
+    fun buildGroundedSummary(
+        toolsLog: JSONArray,
+        workspaceDir: File?,
+        isModify: Boolean,
+        replanNotes: List<String> = emptyList()
+    ): String {
         data class T(val idx: Int, val name: String, val args: JSONObject, val ok: Boolean, val output: String)
         val tools = (0 until toolsLog.length()).mapNotNull { i ->
             val o = toolsLog.optJSONObject(i) ?: return@mapNotNull null
@@ -1760,6 +1773,7 @@ object ConversationalHarness {
         val writes = tools.filter { it.name == "write_file" || it.name == "edit_file" }
         val runs = tools.filter { it.name == "run_command" || it.name == "run_python" }
         val lastGoodWrite = writes.lastOrNull { it.ok }
+        val replanSuffix = if (replanNotes.isNotEmpty()) "\n\n*(Adapted strategy: ${replanNotes.last()})*" else ""
 
         if (lastGoodWrite != null) {
             val path = lastGoodWrite.args.optString("path")
@@ -1786,22 +1800,26 @@ object ConversationalHarness {
                     if (outBody.isNotBlank()) sb.append("\n\n").append(fenced(outBody))
                 }
             } else if (isRunnableScript(path)) {
-                sb.append(". Run it with `").append(runCommandForFile(path)).append("`.")
+                if (!isSafeToAutoVerify(path, body)) {
+                    sb.append(" (syntax verified; live run skipped for long-running or blocking script — run with `").append(runCommandForFile(path)).append("`).")
+                } else {
+                    sb.append(". Run it with `").append(runCommandForFile(path)).append("`.")
+                }
             } else {
                 sb.append(".")
             }
-            return sb.toString()
+            return sb.toString() + replanSuffix
         }
 
         if (writes.isNotEmpty()) {
             val w = writes.last()
-            return "I couldn't save `${w.args.optString("path")}`:\n\n${fenced(w.output.take(1200))}"
+            return "I couldn't save `${w.args.optString("path")}`:\n\n${fenced(w.output.take(1200))}$replanSuffix"
         }
 
         val lastRun = runs.lastOrNull()
         if (lastRun != null && tools.size == 1) {
             val cmdArgs = JSONObject().put("command", lastRun.args.optString("command").ifBlank { if (lastRun.name == "run_python") "python" else lastRun.name })
-            return formatDirectReply("run_command", cmdArgs, lastRun.ok, lastRun.output, IntentKind.RUN_SHELL_COMMAND)
+            return formatDirectReply("run_command", cmdArgs, lastRun.ok, lastRun.output, IntentKind.RUN_SHELL_COMMAND) + replanSuffix
         }
 
         val pipInstalled = if (lastRun != null) {
@@ -1825,10 +1843,10 @@ object ConversationalHarness {
             val pkgStr = pipInstalled.joinToString(", ") { "`$it`" }
             return if (lastRun.ok) {
                 val lead = "Installed $pkgStr via `pip` and ran $runnerLabel."
-                if (outBody.isBlank()) "$lead It ran without printing output." else "$lead Output:\n\n${fenced(outBody)}"
+                (if (outBody.isBlank()) "$lead It ran without printing output." else "$lead Output:\n\n${fenced(outBody)}") + replanSuffix
             } else {
                 val lead = "Installed $pkgStr via `pip`, but running $runnerLabel failed."
-                if (outBody.isBlank()) lead else "$lead\n\n${fenced(outBody)}"
+                (if (outBody.isBlank()) lead else "$lead\n\n${fenced(outBody)}") + replanSuffix
             }
         }
 
@@ -1854,7 +1872,7 @@ object ConversationalHarness {
         if (multiOut.contains('\n')) {
             sb.append("\nOutput:\n\n").append(fenced(multiOut))
         }
-        return sb.toString().trimEnd()
+        return sb.toString().trimEnd() + replanSuffix
     }
 
     /**
@@ -1927,5 +1945,298 @@ object ConversationalHarness {
             }
         }
         return sb.toString()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Systematic 5-Stage Antigravity Problem-Solving Architecture (Stages 1, 2, 4, 5)
+    // ------------------------------------------------------------------------------------------
+
+    enum class SolveDepth {
+        INSTANT,
+        DIRECT_TOOL,
+        STANDARD,
+        DEEP_SYSTEMATIC
+    }
+
+    fun classifySolveDepth(plan: IntentPlan, cleanUserText: String, hasDirectAction: Boolean): SolveDepth {
+        if (!plan.needsTools) return SolveDepth.INSTANT
+        if (hasDirectAction) return SolveDepth.DIRECT_TOOL
+        val deepKinds = setOf(
+            IntentKind.CREATE_OR_BUILD_CODE,
+            IntentKind.MODIFY_ACTIVE_CODE,
+            IntentKind.GENERAL_AGENTIC
+        )
+        if (plan.kind in deepKinds) {
+            val distinctFiles = WORKSPACE_FILE_REGEX.findAll(cleanUserText)
+                .map { it.groupValues[1].lowercase() }
+                .distinct()
+                .count()
+            val architecturalCue = Regex(
+                "\\b(unit\\s+tests?|test\\s+suite|pytest|unittest|sqlite|database|cli\\s+app|multi[- ]?step|end[- ]?to[- ]?end|refactor|architecture|module|class\\s+and|with\\s+tests?|subcommands?|crud|api\\s+and)\\b",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(cleanUserText)
+            val wordCount = cleanUserText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+            if (distinctFiles >= 2 || architecturalCue || wordCount >= 22) {
+                return SolveDepth.DEEP_SYSTEMATIC
+            }
+        }
+        return SolveDepth.STANDARD
+    }
+
+    /** Asks one concise disambiguation question when an unqualified mutation hits 2+ matching workspace files. */
+    fun checkWorkspaceAmbiguity(
+        cleanUserText: String,
+        explicitFile: String?,
+        recentConvFile: String?,
+        workspaceDir: File?
+    ): String? {
+        if (explicitFile != null || recentConvFile != null) return null
+        if (workspaceDir == null || !workspaceDir.exists() || !workspaceDir.isDirectory) return null
+        val m = Regex(
+            "^\\s*(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)?(delete|remove|wipe|overwrite|reset|fix|edit|update|modify|refactor)\\s+(?:the|my)\\s+(script|file|python\\s+file|bash\\s+script|config(?:\\s+file)?)\\s*[?.!]*$",
+            RegexOption.IGNORE_CASE
+        ).find(cleanUserText) ?: return null
+        val verb = m.groupValues[1].lowercase()
+        val noun = m.groupValues[2].lowercase()
+        val systemFiles = setOf("agy_conversations.json", "agy_users.json", "agy_node_id.txt")
+        val allUserFiles = workspaceDir.listFiles()
+            ?.filter { f -> f.isFile && !f.name.startsWith(".") && f.name.lowercase() !in systemFiles }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        val candidates = when {
+            noun.contains("python") -> allUserFiles.filter { it.name.endsWith(".py", ignoreCase = true) }
+            noun.contains("bash") -> allUserFiles.filter { it.name.endsWith(".sh", ignoreCase = true) || it.name.endsWith(".bash", ignoreCase = true) }
+            noun.contains("script") -> allUserFiles.filter { isRunnableScript(it.name) }
+            noun.contains("config") -> allUserFiles.filter {
+                val ext = it.name.substringAfterLast('.', "").lowercase()
+                ext in setOf("json", "yaml", "yml", "toml", "ini")
+            }
+            else -> allUserFiles
+        }.map { it.name }
+        if (candidates.size < 2) return null
+        val listStr = candidates.take(4).joinToString(", ") { "`$it`" }
+        return "I found multiple matching files in your workspace ($listStr) — which one would you like me to $verb?"
+    }
+
+    data class StructuredPlan(
+        val steps: List<String>,
+        val targetFiles: List<String>,
+        val verifyCommand: String?,
+        val replanTriggers: List<String>
+    )
+
+    fun buildPlannerPrompt(userGoal: String, exploreSummary: String = ""): String = buildString {
+        append("Write a concise <plan> before executing any tools for this goal:\n")
+        append(userGoal.trim().take(400))
+        if (exploreSummary.isNotBlank()) {
+            append("\n\nEnvironment:\n").append(exploreSummary.trim().take(500))
+        }
+        append("\n\nFormat strictly inside <plan>...</plan>:\n")
+        append("1. <short imperative step>\n2. <short imperative step>\n3. <verify step>\n")
+        append("Verify: <exact command or test>\n")
+        append("Re-plan if: <condition meaning assumption failed>")
+    }
+
+    fun parseStructuredPlan(raw: String): StructuredPlan? {
+        val inner = Regex("(?is)<plan>([\\s\\S]*?)(?:</plan>|$)").find(raw)?.groupValues?.get(1) ?: raw
+        val steps = mutableListOf<String>()
+        var verifyCmd: String? = null
+        val replanTriggers = mutableListOf<String>()
+        for (rawLine in inner.lines()) {
+            val s = rawLine.trim()
+            if (s.isBlank() || s.startsWith("<")) continue
+            when {
+                s.startsWith("Verify:", ignoreCase = true) -> {
+                    verifyCmd = s.substringAfter(':').trim().removeSurrounding("`").ifBlank { null }
+                }
+                s.startsWith("Re-plan if:", ignoreCase = true) || s.startsWith("Replan if:", ignoreCase = true) -> {
+                    s.substringAfter(':').trim().takeIf { it.isNotBlank() }?.let { replanTriggers.add(it) }
+                }
+                else -> {
+                    val stepMatch = Regex("^(?:\\d+[.)]|[-*•])\\s+(.+)$").find(s)
+                    val clean = (stepMatch?.groupValues?.get(1) ?: if (steps.isEmpty()) "" else s)
+                        .trim()
+                        .removeSurrounding("`")
+                    if (clean.length in 3..80 && !clean.startsWith("Format strictly", ignoreCase = true)) {
+                        steps.add(clean)
+                    }
+                }
+            }
+        }
+        if (steps.size < 2) return null
+        val targetFiles = WORKSPACE_FILE_REGEX.findAll(inner).map { it.groupValues[1] }.distinct().toList()
+        return StructuredPlan(
+            steps = steps.take(6),
+            targetFiles = targetFiles,
+            verifyCommand = verifyCmd,
+            replanTriggers = replanTriggers.take(3)
+        )
+    }
+
+    /** Context-isolates large tool outputs (web, search, reads) so head, error/match lines, and tail survive compaction. */
+    fun compactToolObservation(toolName: String, output: String, maxChars: Int = 1800): String {
+        val clean = output.replace("\r\n", "\n")
+        if (clean.length <= maxChars) return clean
+        val headBudget = (maxChars * 3) / 5
+        val tailBudget = maxChars / 4
+        val head = clean.take(headBudget).trimEnd()
+        val tail = clean.takeLast(tailBudget).trimStart()
+        val middle = clean.substring(head.length, (clean.length - tail.length).coerceAtLeast(head.length))
+        val signalRx = Regex("(?:Error|Exception|Traceback|FAILED|SyntaxError|AssertionError|Exit code|line \\d+|ModuleNotFoundError)", RegexOption.IGNORE_CASE)
+        val signalLines = middle.lines()
+            .filter { signalRx.containsMatchIn(it) }
+            .take(5)
+            .joinToString("\n") { it.take(140) }
+        val omitted = (clean.length - head.length - tail.length).coerceAtLeast(0)
+        return buildString {
+            append(head)
+            append("\n\n[... compacted ").append(omitted).append(" chars of ").append(toolName).append(" output ...]\n")
+            if (signalLines.isNotBlank()) {
+                append(signalLines).append("\n...\n")
+            }
+            append(tail)
+        }
+    }
+
+    enum class FailureKind {
+        SYNTAX_ERROR,
+        MISSING_MODULE,
+        MISSING_CLI,
+        WRONG_API_SIGNATURE,
+        ANDROID_SANDBOX_PATH,
+        INTERACTIVE_EOF,
+        ASSERTION_OR_LOGIC,
+        EMPTY_OUTPUT_UNINVOKED,
+        UNKNOWN
+    }
+
+    data class FailureDiagnosis(
+        val kind: FailureKind,
+        val summary: String,
+        val repairGuidance: String,
+        val shouldEscalateReplan: Boolean
+    )
+
+    fun diagnoseFailure(toolName: String, args: JSONObject, output: String, attemptCount: Int): FailureDiagnosis {
+        val low = output.lowercase()
+        val cmd = args.optString("command").trim()
+        val path = args.optString("path").trim()
+        val targetLabel = path.ifBlank { cmd.ifBlank { toolName } }
+        val lastErrLine = output.replace("\r\n", "\n").lines()
+            .map { it.trim() }
+            .lastOrNull { Regex("(?:Error|Exception|error:|FAILED|denied|not found)", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+            .orEmpty()
+            .take(140)
+
+        val (kind, summary, guidance) = when {
+            Regex("SyntaxError|IndentationError|TabError|syntax error", RegexOption.IGNORE_CASE).containsMatchIn(output) -> Triple(
+                FailureKind.SYNTAX_ERROR,
+                "Syntax/indentation error in $targetLabel",
+                "Fix the exact syntax line shown above${if (lastErrLine.isNotBlank()) " ($lastErrLine)" else ""} using 4-space Python indentation."
+            )
+            missingModuleFromError(output) != null -> {
+                val mod = missingModuleFromError(output)!!
+                Triple(
+                    FailureKind.MISSING_MODULE,
+                    "Missing Python module `$mod`",
+                    "Install `$mod` with pip or switch to the Python standard library${stdlibAlternativeFor(mod)?.let { " ($it)" } ?: ""}."
+                )
+            }
+            low.contains("command not found") || low.contains(": not found") || low.contains("exit code 127") -> Triple(
+                FailureKind.MISSING_CLI,
+                "CLI binary unavailable on Android PATH ($targetLabel)",
+                "Do not invoke that missing binary directly; switch to Python 3.14, bash built-ins, or fetch_url/web_search."
+            )
+            Regex("AttributeError|TypeError:.*(?:unexpected keyword|positional argument|required|takes \\d+)", RegexOption.IGNORE_CASE).containsMatchIn(output) -> Triple(
+                FailureKind.WRONG_API_SIGNATURE,
+                "Wrong function/argument API (${lastErrLine.ifBlank { "TypeError/AttributeError" }})",
+                "Use the exact callable name and parameter signature from the Module API hint instead of guessing."
+            )
+            low.contains("read-only file system") || low.contains("permission denied") || low.contains("operation not permitted") -> Triple(
+                FailureKind.ANDROID_SANDBOX_PATH,
+                "Android sandbox permission/noexec restriction",
+                "Write only using relative filenames inside the workspace directory, and run scripts via `python3 file.py` or `bash file.sh` rather than direct `./file`."
+            )
+            low.contains("eoferror") -> Triple(
+                FailureKind.INTERACTIVE_EOF,
+                "Script blocked/failed reading closed stdin (EOFError)",
+                "Pipe sample input (e.g. `printf 'sample\\n' | ...`) or guard `input()` with `try/except EOFError` / CLI args."
+            )
+            Regex("AssertionError|FAILED \\((?:failures|errors)=|Traceback", RegexOption.IGNORE_CASE).containsMatchIn(output) -> Triple(
+                FailureKind.ASSERTION_OR_LOGIC,
+                lastErrLine.ifBlank { "Runtime/test assertion failure in $targetLabel" },
+                "Trace why `$targetLabel` raised ${lastErrLine.ifBlank { "that error" }} and correct the logic or edge-case handling."
+            )
+            else -> Triple(
+                FailureKind.UNKNOWN,
+                lastErrLine.ifBlank { "Execution failed for $targetLabel" },
+                "Inspect the full command output and address the root cause cleanly."
+            )
+        }
+        val escalate = attemptCount >= 2 || kind == FailureKind.MISSING_CLI
+        return FailureDiagnosis(
+            kind = kind,
+            summary = summary,
+            repairGuidance = guidance,
+            shouldEscalateReplan = escalate
+        )
+    }
+
+    /**
+     * Appends `if __name__ == "__main__": <entry>()` when a runnable Python file defines a single
+     * zero-arg function (or `main()`) but has no top-level call, so executing it actually produces output.
+     */
+    fun repairUninvokedPythonEntry(code: String): String? {
+        if (code.contains("if __name__")) return null
+        val norm = code.replace("\r\n", "\n")
+        val hasTopLevelCall = norm.lines().any { ln ->
+            ln.isNotEmpty() && !ln.first().isWhitespace() &&
+                !ln.startsWith("#") && !ln.startsWith("import ") && !ln.startsWith("from ") &&
+                !ln.startsWith("def ") && !ln.startsWith("async def ") &&
+                !ln.startsWith("class ") && !ln.startsWith("@") &&
+                Regex("[A-Za-z_]\\w*\\s*\\(").containsMatchIn(ln)
+        }
+        if (hasTopLevelCall) return null
+        val zeroArgDefs = Regex("(?m)^def\\s+([A-Za-z_]\\w*)\\s*\\(\\s*\\)\\s*(?:->[^:\\n]+)?:")
+            .findAll(norm)
+            .map { it.groupValues[1] }
+            .filter { !it.startsWith("test_") }
+            .toList()
+        val entry = zeroArgDefs.firstOrNull { it == "main" }
+            ?: if (zeroArgDefs.size == 1) zeroArgDefs.first() else return null
+        return norm.trimEnd() + "\n\nif __name__ == \"__main__\":\n    $entry()\n"
+    }
+
+    /** Extracts relevant environment learnings from `.agents/learned_memory.json` for Stage 1 Explore. */
+    fun formatLearnedMemoryHints(cleanUserText: String, memoryJson: JSONObject?): List<String> {
+        if (memoryJson == null) return emptyList()
+        val low = cleanUserText.lowercase()
+        val reqMods = requestedPythonModules(cleanUserText).map { it.lowercase() }.toSet()
+        val out = mutableListOf<String>()
+        val apis = memoryJson.optJSONObject("moduleApis")
+        if (apis != null) {
+            val keys = apis.keys()
+            while (keys.hasNext()) {
+                val pkg = keys.next()
+                val pl = pkg.lowercase()
+                if (pl in reqMods || Regex("\\b" + Regex.escape(pl) + "\\b").containsMatchIn(low)) {
+                    val sig = apis.optString(pkg).trim()
+                    if (sig.isNotBlank()) out.add("Learned API — $pkg: $sig")
+                }
+            }
+        }
+        val fallbacks = memoryJson.optJSONObject("stdlibFallbacks")
+        if (fallbacks != null) {
+            val keys = fallbacks.keys()
+            while (keys.hasNext()) {
+                val pkg = keys.next()
+                val pl = pkg.lowercase()
+                if (pl in reqMods || Regex("\\b" + Regex.escape(pl) + "\\b").containsMatchIn(low)) {
+                    val alt = fallbacks.optString(pkg).trim()
+                    if (alt.isNotBlank()) out.add("Learned Android fallback — $pkg -> $alt")
+                }
+            }
+        }
+        return out.distinct().take(4)
     }
 }

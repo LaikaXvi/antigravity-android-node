@@ -10,6 +10,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -32,8 +33,57 @@ class LocalGgufAgent(
     private val rulesDir: File get() = File(agy.workspaceDir, ".agents/rules").apply { mkdirs() }
     private val proposalsDir: File get() = File(agy.workspaceDir, ".agents/proposals").apply { mkdirs() }
     private val systemPromptFile: File get() = File(agy.workspaceDir, ".agents/system_prompt.txt")
+    private val learnedMemoryFile: File get() = File(agy.workspaceDir, ".agents/learned_memory.json")
     // Cache models whose Jinja template rejects native OpenAI `tools` or `system` role
     private val compatModeModels = ConcurrentHashMap<String, Boolean>()
+
+    @Synchronized
+    private fun loadLearnedMemory(): JSONObject {
+        return try {
+            if (learnedMemoryFile.exists() && learnedMemoryFile.isFile) {
+                JSONObject(learnedMemoryFile.readText(Charsets.UTF_8))
+            } else {
+                JSONObject()
+            }
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    @Synchronized
+    private fun recordLearnedMemory(moduleApis: List<String>, unavailableMods: List<String>) {
+        if (moduleApis.isEmpty() && unavailableMods.isEmpty()) return
+        try {
+            val mem = loadLearnedMemory()
+            val apisObj = mem.optJSONObject("moduleApis") ?: JSONObject()
+            for (entry in moduleApis) {
+                val pkg = entry.substringBefore(':').trim()
+                val sig = entry.substringAfter(':', "").trim()
+                if (pkg.isNotBlank() && sig.isNotBlank()) {
+                    apisObj.put(pkg, sig.take(260))
+                }
+            }
+            while (apisObj.length() > 40) {
+                val firstKey = apisObj.keys().takeIf { it.hasNext() }?.next() ?: break
+                apisObj.remove(firstKey)
+            }
+            mem.put("moduleApis", apisObj)
+
+            val fbObj = mem.optJSONObject("stdlibFallbacks") ?: JSONObject()
+            for (m in unavailableMods) {
+                val alt = ConversationalHarness.stdlibAlternativeFor(m) ?: "Python standard library"
+                fbObj.put(m, alt)
+            }
+            while (fbObj.length() > 40) {
+                val firstKey = fbObj.keys().takeIf { it.hasNext() }?.next() ?: break
+                fbObj.remove(firstKey)
+            }
+            mem.put("stdlibFallbacks", fbObj)
+            learnedMemoryFile.parentFile?.mkdirs()
+            learnedMemoryFile.writeText(mem.toString(2), Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
+    }
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
@@ -2108,6 +2158,21 @@ class LocalGgufAgent(
         val cleanUserText = prompt.substringAfterLast("[User message]\n")
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
+        val ambiguityQuestion = ConversationalHarness.checkWorkspaceAmbiguity(
+            cleanUserText = cleanUserText,
+            explicitFile = ConversationalHarness.extractExplicitFilename(cleanUserText),
+            recentConvFile = ConversationalHarness.findConversationActiveFile(cleanUserText, priorMessages),
+            workspaceDir = agy.workspaceDir
+        )
+        if (ambiguityQuestion != null) {
+            onEvent(JSONObject().put("delta", ambiguityQuestion))
+            return JSONObject().apply {
+                put("reply", ambiguityQuestion)
+                put("conversationId", cid)
+                put("tools", toolsLog)
+                put("steps", activePlanSteps)
+            }
+        }
         val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
         val needsTools = intentPlan.needsTools
         val isToolListQuestion = intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
@@ -2191,6 +2256,9 @@ class LocalGgufAgent(
         var autoVerifyCount = 0
         var autoFixCount = 0
         var echoRetryCount = 0
+        var replanCount = 0
+        val replanNotes = mutableListOf<String>()
+        var historyCheckpoint = rawHistory.size
         var turnComplete = false
 
         fun appendAssistantToolCalls(calls: List<Triple<String, String, JSONObject>>) {
@@ -2230,12 +2298,12 @@ class LocalGgufAgent(
                     .put("tool_args", compactArgs)
                     .put("tool_hint", hint)
                     .put("user_goal", cleanUserText.take(160))
-                    .put("content", output.take(12_000))
+                    .put("content", ConversationalHarness.compactToolObservation(fnName, output))
             )
         }
 
         /** Executes one real tool call with live UI events, console tracing, and checklist tracking. */
-        fun runTool(fnName: String, argsObj: JSONObject): Pair<Boolean, String> {
+        fun runTool(fnName: String, argsObj: JSONObject, precomputed: Pair<Boolean, String>? = null): Pair<Boolean, String> {
             val label = actionLabel(fnName, argsObj)
             planToolStart(fnName, stepTitleFromTool(fnName, argsObj))
             onEvent(JSONObject().put("status", label))
@@ -2253,7 +2321,7 @@ class LocalGgufAgent(
                 else -> "$fnName ${argsObj.toString().take(180)}"
             }
             NodeLog.add("[tool] $logSummary")
-            val (ok, output) = executeTool(fnName, argsObj, isCancelled)
+            val (ok, output) = precomputed ?: executeTool(fnName, argsObj, isCancelled)
             val toolMs = maxOf(0L, System.currentTimeMillis() - t0)
             val outTag = when (fnName) {
                 "run_python" -> "python"
@@ -2313,6 +2381,39 @@ class LocalGgufAgent(
             activeToolPrefill = "<write_file path=\"$path\">\n"
         }
 
+        /** Escalates repeated or structural failures into a fresh KV-rolled-back Re-plan turn. */
+        fun escalateToReplan(diagnosis: ConversationalHarness.FailureDiagnosis, targetPath: String?) {
+            replanCount++
+            replanNotes.add(diagnosis.summary)
+            onEvent(JSONObject().put("status", "Re-planning strategy…"))
+            onEvent(
+                JSONObject().put(
+                    "phase",
+                    JSONObject()
+                        .put("id", "replan")
+                        .put("status", "done")
+                        .put("label", "Re-planned: ${diagnosis.summary.take(72)}")
+                        .put("durationMs", 0L)
+                )
+            )
+            while (rawHistory.size > historyCheckpoint) {
+                rawHistory.removeAt(rawHistory.size - 1)
+            }
+            rawHistory.add(
+                JSONObject().put("role", "user").put(
+                    "content",
+                    "[Re-plan Diagnosis]\nRoot cause: ${diagnosis.summary}\nNew strategy: ${diagnosis.repairGuidance}"
+                )
+            )
+            if (!targetPath.isNullOrBlank()) {
+                forceToolCallPrefill = true
+                activeToolPrefill = "<write_file path=\"$targetPath\">\n"
+            } else if (intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                forceToolCallPrefill = true
+                activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+            }
+        }
+
         /**
          * After a runnable script is saved, the harness itself runs it (no extra model round): fast,
          * exact command, real output.
@@ -2361,6 +2462,22 @@ class LocalGgufAgent(
             seenToolCalls.add("run_command:$runArgs")
             val (rok, rout) = runTool("run_command", runArgs)
             if (rok) {
+                if (path.endsWith(".py", ignoreCase = true) &&
+                    ConversationalHarness.commandOutputBody(rout).isBlank() &&
+                    Regex("\\b(print|say|show|display|output|greet|calculate|compute|list|count|format|draw)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+                ) {
+                    val entryFixed = ConversationalHarness.repairUninvokedPythonEntry(body)
+                    if (entryFixed != null) {
+                        writtenFile.writeText(entryFixed, Charsets.UTF_8)
+                        appendToolResult(runId, "run_command", runArgs, true, rout, "")
+                        val reverifyId = "auto_entry_${step}_$autoVerifyCount"
+                        appendAssistantToolCalls(listOf(Triple(reverifyId, "run_command", runArgs)))
+                        val (rok2, rout2) = runTool("run_command", runArgs)
+                        appendToolResult(reverifyId, "run_command", runArgs, rok2, rout2, "")
+                        turnComplete = true
+                        return
+                    }
+                }
                 appendToolResult(runId, "run_command", runArgs, true, rout, "")
                 turnComplete = true
                 return
@@ -2379,10 +2496,21 @@ class LocalGgufAgent(
                 }
                 return
             }
-            if (useCompat && autoFixCount < 2) {
+            val baseDiag = ConversationalHarness.diagnoseFailure("run_command", runArgs, rout, autoFixCount + 1)
+            val diag = if (baseDiag.kind == ConversationalHarness.FailureKind.WRONG_API_SIGNATURE && path.endsWith(".py", ignoreCase = true)) {
+                val apis = inspectPythonModules(ConversationalHarness.pythonImports(body), isCancelled)
+                if (apis.isNotEmpty()) {
+                    baseDiag.copy(repairGuidance = "${baseDiag.repairGuidance} Available module API: ${apis.joinToString("; ")}.")
+                } else baseDiag
+            } else baseDiag
+
+            if (useCompat && diag.shouldEscalateReplan && replanCount == 0) {
+                appendToolResult(runId, "run_command", runArgs, false, rout, "")
+                autoFixCount++
+                escalateToReplan(diag, path)
+            } else if (useCompat && autoFixCount < 2) {
                 var researchNote = ""
-                val isSimpleSyntax = Regex("SyntaxError|IndentationError|TabError").containsMatchIn(rout)
-                if (autoFixCount >= 1 && !isSimpleSyntax) {
+                if (autoFixCount >= 1 && diag.kind != ConversationalHarness.FailureKind.SYNTAX_ERROR) {
                     // The first fix didn't work: research the error with the web before trying again
                     val errLine = rout.lines().map { it.trim() }.lastOrNull { Regex("(?:Error|Exception|error:)").containsMatchIn(it) }.orEmpty().take(140)
                     if (errLine.isNotBlank()) {
@@ -2398,7 +2526,7 @@ class LocalGgufAgent(
                 scheduleFix(path)
                 appendToolResult(
                     runId, "run_command", runArgs, false, rout,
-                    "Running `$runCmd` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$path\">...</write_file>.$researchNote"
+                    "Running `$runCmd` failed (${diag.summary}). ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$path\">...</write_file>.$researchNote"
                 )
             } else {
                 appendToolResult(runId, "run_command", runArgs, false, rout, "")
@@ -2410,8 +2538,10 @@ class LocalGgufAgent(
         val direct = if (!isPureCapabilitiesQuestion) {
             ConversationalHarness.directActionFor(intentPlan, cleanUserText, agy.workspaceDir)
         } else null
+        val solveDepth = ConversationalHarness.classifySolveDepth(intentPlan, cleanUserText, direct != null)
+        var exploreBriefText = ""
 
-        // ---------------- Explore phase: assess options & acquire missing resources before acting ----------------
+        // ---------------- Stage 1: Parallel Read-Only Explore & Resource Acquisition ----------------
         val exploreKinds = setOf(
             ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE,
             ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE,
@@ -2434,10 +2564,19 @@ class LocalGgufAgent(
             val availableClis = requestedClis.filter { isCliOnDevicePath(it) }
             val missingClis = requestedClis.filter { !isCliOnDevicePath(it) }
             val foreign = ConversationalHarness.requestedForeignRuntime(cleanUserText)
-            val matchedFiles = ConversationalHarness.discoverRelevantWorkspaceFiles(cleanUserText, agy.workspaceDir)
             val matchedSkillName = Regex("\\[Skill hint:\\s*([^\\]]+)\\]").find(matchedSkillCtx)?.groupValues?.get(1)?.trim().orEmpty()
             val prefetchUrl = ConversationalHarness.extractPrefetchUrl(cleanUserText)
             val researchQuery = if (prefetchUrl == null) ConversationalHarness.needsWebResearchBeforeCode(cleanUserText) else null
+
+            val filesFuture = CompletableFuture.supplyAsync {
+                ConversationalHarness.discoverRelevantWorkspaceFiles(cleanUserText, agy.workspaceDir)
+            }
+            val memoryFuture = CompletableFuture.supplyAsync { loadLearnedMemory() }
+            val missingModsFuture = CompletableFuture.supplyAsync {
+                findMissingPythonModules(requestedMods.toList(), isCancelled)
+            }
+            val matchedFiles = filesFuture.join()
+            val learnedJson = memoryFuture.join()
 
             val showExploreStep = isCodeFlow || requestedMods.isNotEmpty() || requestedClis.isNotEmpty() ||
                 foreign != null || matchedFiles.isNotEmpty() || prefetchUrl != null || researchQuery != null
@@ -2447,7 +2586,7 @@ class LocalGgufAgent(
                 planSteps.add(0, arrayOf("Explore workspace and tools", "in_progress", "1"))
                 emitPlan()
             }
-            val missingMods = findMissingPythonModules(requestedMods.toList(), isCancelled)
+            val missingMods = missingModsFuture.join()
             if (showExploreStep) {
                 // Close the assessment row before any pip/fetch/search tool runs so planToolStart/Done track them cleanly
                 planSteps[0][1] = "done"
@@ -2489,6 +2628,13 @@ class LocalGgufAgent(
             val moduleApis = if (!isCancelled() && availableRequestedMods.isNotEmpty()) {
                 inspectPythonModules(availableRequestedMods, isCancelled)
             } else emptyList()
+            recordLearnedMemory(moduleApis, unavailableMods)
+            val liveApiPkgs = moduleApis.map { it.substringBefore(':').trim().lowercase() }.toSet()
+            val learnedHints = ConversationalHarness.formatLearnedMemoryHints(cleanUserText, learnedJson)
+                .filterNot { hint ->
+                    hint.startsWith("Learned API — ") &&
+                        hint.removePrefix("Learned API — ").substringBefore(':').trim().lowercase() in liveApiPkgs
+                }
 
             val exploreMs = maxOf(0L, System.currentTimeMillis() - exploreT0)
             val assessParts = buildList {
@@ -2520,9 +2666,11 @@ class LocalGgufAgent(
                     matchedFiles = matchedFiles,
                     matchedSkill = matchedSkillName,
                     fetchedContext = fetchedCtx,
-                    moduleApis = moduleApis
+                    moduleApis = moduleApis,
+                    learnedHints = learnedHints
                 )
             )
+            exploreBriefText = brief
             userMsgObj.put("content", brief + "\n" + userMsgObj.optString("content"))
             // Restore the first planned action as the active step
             planSteps.firstOrNull { it[1] == "pending" && it[2] == "0" && !isSummaryStep(it[0]) }?.let {
@@ -2530,6 +2678,82 @@ class LocalGgufAgent(
                 emitPlan()
             }
         }
+
+        // ---------------- Stage 2: Explicit Plan -> Execute Split (DEEP_SYSTEMATIC) ----------------
+        if (solveDepth == ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC &&
+            direct == null &&
+            gguf.engineBackend == "agy-engine" &&
+            useCompat &&
+            !isCancelled()
+        ) {
+            val planT0 = System.currentTimeMillis()
+            onEvent(JSONObject().put("status", "Planning approach…"))
+            val planHistory = ArrayList(rawHistory.dropLast(1))
+            planHistory.add(
+                JSONObject().put("role", "user")
+                    .put("content", ConversationalHarness.buildPlannerPrompt(cleanUserText, exploreBriefText))
+            )
+            val planReq = JSONObject().apply {
+                put("model", gguf.loadedModelName ?: "local-gguf")
+                put("conversation_id", cid)
+                put("messages", buildNormalizedMessages(sysPrompt, planHistory, true))
+                put("temperature", 0.2)
+                put("top_k", 40)
+                put("top_p", 0.9)
+                put("repeat_penalty", 1.08)
+                put("max_tokens", 180)
+                put("stop", JSONArray().put("</plan>"))
+                put("assistant_prefill", "<plan>\n1. ")
+                put("agy_mode", "plan")
+                put("cache_prompt", true)
+                put("stream", true)
+            }
+            try {
+                val planRes = callLlamaServerStream(
+                    planReq,
+                    isCancelled,
+                    onHeartbeat,
+                    holdAllProseDeltas = true,
+                    bufferAllProse = true,
+                    onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
+                ) {}
+                val structured = ConversationalHarness.parseStructuredPlan(planRes.content)
+                val planMs = maxOf(0L, System.currentTimeMillis() - planT0)
+                if (structured != null) {
+                    planSteps.clear()
+                    structured.steps.forEachIndexed { idx, sTitle ->
+                        planSteps.add(arrayOf(sTitle, if (idx == 0) "in_progress" else "pending", "0"))
+                    }
+                    if (planSteps.none { isSummaryStep(it[0]) }) {
+                        planSteps.add(arrayOf("Summarize verified result", "pending", "0"))
+                    }
+                    emitPlan()
+                    onEvent(
+                        JSONObject().put(
+                            "phase",
+                            JSONObject()
+                                .put("id", "plan")
+                                .put("status", "done")
+                                .put("label", "Planned ${structured.steps.size} steps")
+                                .put("durationMs", planMs)
+                        )
+                    )
+                    val planBlock = buildString {
+                        append("[Execution Plan]\n")
+                        structured.steps.forEachIndexed { idx, st -> append("${idx + 1}. $st\n") }
+                        structured.verifyCommand?.let { append("Verify: $it\n") }
+                        if (structured.replanTriggers.isNotEmpty()) {
+                            append("Re-plan if: ").append(structured.replanTriggers.joinToString("; ")).append("\n")
+                        }
+                        append("[/Execution Plan]\n\n")
+                    }
+                    userMsgObj.put("content", planBlock + userMsgObj.optString("content"))
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        historyCheckpoint = rawHistory.size
 
         if (direct != null && !isCancelled()) {
             val callId = "direct_0"
@@ -2631,6 +2855,15 @@ class LocalGgufAgent(
                     }
                     if (useAssistantPrefill) {
                         put("assistant_prefill", activeToolPrefill)
+                        if (compat && gguf.engineBackend == "agy-engine") {
+                            if (activeToolPrefill.startsWith("<write_file", ignoreCase = true) ||
+                                activeToolPrefill.startsWith("<edit_file", ignoreCase = true)
+                            ) {
+                                put("agy_mode", "code_tag")
+                            } else if (activeToolPrefill.startsWith("<tool_call>")) {
+                                put("agy_mode", "tool_json")
+                            }
+                        }
                     } else if (useToolListPrefill) {
                         put("assistant_prefill", "Here are my on-device tools:\n- ")
                     }
@@ -2808,6 +3041,16 @@ class LocalGgufAgent(
 
             appendAssistantToolCalls(freshCalls)
 
+            val readOnlyTools = setOf("read_file", "list_dir", "search_files", "device_info", "web_search", "fetch_url", "read_skill")
+            val precomputedReads: Map<String, Pair<Boolean, String>> =
+                if (freshCalls.size >= 2 && freshCalls.all { it.second in readOnlyTools } && !isCancelled()) {
+                    freshCalls.map { (cidItem, fnItem, argsItem) ->
+                        cidItem to CompletableFuture.supplyAsync { executeTool(fnItem, argsItem, isCancelled) }
+                    }.associate { (cidItem, fut) -> cidItem to fut.join() }
+                } else {
+                    emptyMap()
+                }
+
             for ((callId, fnName, argsObj) in freshCalls) {
                 if (isCancelled()) break
                 if (fnName == "update_plan") {
@@ -2826,7 +3069,7 @@ class LocalGgufAgent(
                     continue
                 }
 
-                val (ok, output) = runTool(fnName, argsObj)
+                val (ok, output) = runTool(fnName, argsObj, precomputedReads[callId])
 
                 when (fnName) {
                     "write_file", "edit_file" -> {
@@ -2842,12 +3085,22 @@ class LocalGgufAgent(
                             } else if (isCodeFlow || runnable) {
                                 turnComplete = true
                             }
-                        } else if (useCompat && autoFixCount < 2 && writtenPath.isNotBlank()) {
-                            scheduleFix(writtenPath)
-                            appendToolResult(
-                                callId, fnName, argsObj, false, output,
-                                "Fix the problem above and output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
-                            )
+                        } else if (useCompat && writtenPath.isNotBlank()) {
+                            val diag = ConversationalHarness.diagnoseFailure(fnName, argsObj, output, autoFixCount + 1)
+                            if (diag.shouldEscalateReplan && replanCount == 0) {
+                                appendToolResult(callId, fnName, argsObj, false, output, "")
+                                autoFixCount++
+                                escalateToReplan(diag, writtenPath)
+                            } else if (autoFixCount < 2) {
+                                scheduleFix(writtenPath)
+                                appendToolResult(
+                                    callId, fnName, argsObj, false, output,
+                                    "${diag.summary}. ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
+                                )
+                            } else {
+                                appendToolResult(callId, fnName, argsObj, false, output, "")
+                                turnComplete = true
+                            }
                         } else {
                             appendToolResult(callId, fnName, argsObj, false, output, "")
                             turnComplete = true
@@ -2885,18 +3138,27 @@ class LocalGgufAgent(
                                         )
                                     )
                                 }
-                            } else if (useCompat && autoFixCount < 2) {
-                                val apis = inspectPythonModules(ConversationalHarness.pythonImports(pyCode), isCancelled)
-                                val apiNote = if (apis.isNotEmpty()) " Available module API: ${apis.joinToString("; ")}." else ""
-                                autoFixCount++
-                                forceToolCallPrefill = true
-                                activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
-                                appendToolResult(
-                                    callId, fnName, argsObj, false, output,
-                                    "Fix the Python error above and re-run with run_python.$apiNote"
-                                )
                             } else {
-                                appendToolResult(callId, fnName, argsObj, false, output, "")
+                                val baseDiag = ConversationalHarness.diagnoseFailure("run_python", argsObj, output, autoFixCount + 1)
+                                val apis = inspectPythonModules(ConversationalHarness.pythonImports(pyCode), isCancelled)
+                                val diag = if (apis.isNotEmpty()) {
+                                    baseDiag.copy(repairGuidance = "${baseDiag.repairGuidance} Available module API: ${apis.joinToString("; ")}.")
+                                } else baseDiag
+                                if (useCompat && diag.shouldEscalateReplan && replanCount == 0) {
+                                    appendToolResult(callId, fnName, argsObj, false, output, "")
+                                    autoFixCount++
+                                    escalateToReplan(diag, null)
+                                } else if (useCompat && autoFixCount < 2) {
+                                    autoFixCount++
+                                    forceToolCallPrefill = true
+                                    activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+                                    appendToolResult(
+                                        callId, fnName, argsObj, false, output,
+                                        "${diag.summary}. ${diag.repairGuidance} Re-run with run_python."
+                                    )
+                                } else {
+                                    appendToolResult(callId, fnName, argsObj, false, output, "")
+                                }
                             }
                         }
                     }
@@ -2921,19 +3183,26 @@ class LocalGgufAgent(
                                 scheduleFix(targetScript)
                                 rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(targetScript, listOf(mod))))
                             }
-                        } else if (output.contains("EOFError", ignoreCase = true) && targetsScript) {
-                            appendToolResult(
-                                callId, fnName, argsObj, false, output,
-                                "The script raised EOFError because stdin is closed. Re-run it with piped sample input (e.g. printf 'Alice\\n' | $cmd), or update it with <write_file path=\"$targetScript\"> to handle EOFError."
-                            )
-                        } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
-                            scheduleFix(targetScript)
-                            appendToolResult(
-                                callId, fnName, argsObj, false, output,
-                                "Running `$targetScript` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
-                            )
                         } else {
-                            appendToolResult(callId, fnName, argsObj, ok, output, "")
+                            val diag = ConversationalHarness.diagnoseFailure("run_command", argsObj, output, autoFixCount + 1)
+                            if (useCompat && diag.shouldEscalateReplan && replanCount == 0 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
+                                appendToolResult(callId, fnName, argsObj, false, output, "")
+                                autoFixCount++
+                                escalateToReplan(diag, targetScript)
+                            } else if (diag.kind == ConversationalHarness.FailureKind.INTERACTIVE_EOF && targetsScript) {
+                                appendToolResult(
+                                    callId, fnName, argsObj, false, output,
+                                    "The script raised EOFError because stdin is closed. Re-run it with piped sample input (e.g. printf 'Alice\\n' | $cmd), or update it with <write_file path=\"$targetScript\"> to handle EOFError."
+                                )
+                            } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
+                                scheduleFix(targetScript)
+                                appendToolResult(
+                                    callId, fnName, argsObj, false, output,
+                                    "Running `$targetScript` failed (${diag.summary}). ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
+                                )
+                            } else {
+                                appendToolResult(callId, fnName, argsObj, ok, output, "")
+                            }
                         }
                     }
                     else -> appendToolResult(callId, fnName, argsObj, ok, output, "")
@@ -2945,7 +3214,7 @@ class LocalGgufAgent(
 
         if (!replyEmitted && !isCancelled()) {
             planSummaryStart()
-            val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
+            val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent, replanNotes)
             finalReply = grounded.ifBlank { finalReply.ifBlank { "(Empty response from local GGUF model)" } }
             onEvent(JSONObject().put("delta", finalReply))
         }

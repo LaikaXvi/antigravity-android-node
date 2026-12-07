@@ -1191,9 +1191,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         ~GenBusyGuard() { flag.store(false, std::memory_order_relaxed); }
     } busy_guard(in_flight_gen_);
     const int max_prompt = std::max(1, cfg_.max_ctx - 64);
-    if (static_cast<int>(prompt.size()) > max_prompt) {
-        prompt.erase(prompt.begin(), prompt.end() - max_prompt);
-    }
+    compact_prompt_preserving_head(prompt, max_prompt, sampler.pinned_head_tokens);
 
     // Prefix KV-cache reuse: find longest matching prefix with cached_tokens_
     size_t common = 0;
@@ -1287,6 +1285,14 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     }
     auto t0 = std::chrono::steady_clock::now();
 
+    ToolJsonFsm json_fsm;
+    CodeTagGuard code_guard;
+    if (sampler.grammar_mode == AgyGrammarMode::TOOL_JSON) {
+        json_fsm.seed(sampler.assistant_prefill);
+    } else if (sampler.grammar_mode == AgyGrammarMode::CODE_TAG) {
+        code_guard.seed(sampler.assistant_prefill);
+    }
+
     const size_t V = static_cast<size_t>(cfg_.vocab_size);
     auto emit_token = [&](int32_t tid) -> bool {
         std::string piece = tokenizer_.decode_token(tid);
@@ -1312,17 +1318,32 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                 on_progress(dl, make_phase_json("decode", "running", dl));
             }
         }
+        bool fsm_stop = false;
+        if (!piece.empty()) {
+            if (sampler.grammar_mode == AgyGrammarMode::TOOL_JSON) {
+                piece = json_fsm.feed(piece, fsm_stop);
+            } else if (sampler.grammar_mode == AgyGrammarMode::CODE_TAG) {
+                piece = code_guard.feed(piece);
+            }
+        }
         if (!piece.empty()) {
             if (!on_token(piece)) return false;
             gen_tail += piece;
             if (gen_tail.size() > 256) {
                 gen_tail.erase(0, gen_tail.size() - 256);
             }
+            if (fsm_stop) return false;
+            if (sampler.grammar_mode == AgyGrammarMode::PLAN &&
+                gen_tail.find("</plan>") != std::string::npos) {
+                return false;
+            }
             for (const auto& s : sampler.stop) {
                 if (!s.empty() && gen_tail.find(s) != std::string::npos) {
                     return false;
                 }
             }
+        } else if (fsm_stop) {
+            return false;
         }
         return true;
     };

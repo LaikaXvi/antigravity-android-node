@@ -4,6 +4,22 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.51] — Native C++ `agy-engine` v0.3.0 Systematic 5-Stage Antigravity Problem-Solving Loop
+
+### Added & Improved
+- **Native C++20 `agy-engine` v0.3.0 Agentic Primitives (`native/agy-engine/src/agentic_fsm.hpp`, `model.hpp`, `model.cpp`, `main.cpp`):**
+  - **Pinned-Head KV Context Compaction:** Deep multi-step loops compact middle history tokens while keeping the system prompt / tool schema head pinned (`[0, keep_head)`) and preserving flash KV prefix hits.
+  - **`agy_mode` Streaming Output State Machines:** Added `ToolJsonFsm` (`"tool_json"`, tracks RFC-8259 brace depth, auto-escapes raw `\n`/`\r`/`\t` inside string values, stops at exact root `}`), `CodeTagGuard` (`"code_tag"`, drops leaked opening Markdown fences right after `<write_file ...>`), and `PlanModeGuard` (`"plan"`, fast `<plan>` cutoff).
+- **Stage 1 — Early Disambiguation & Parallel Explore (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):**
+  - Added `SolveDepth` classification (`INSTANT`, `DIRECT_TOOL`, `STANDARD`, `DEEP_SYSTEMATIC`), early workspace disambiguation when ambiguous mutations target multiple unspecified files, and concurrent `CompletableFuture` Explore probes.
+- **Stage 2 & 3 — Explicit `Plan -> Execute` Split, Context Isolation & Parallel Reads:**
+  - `DEEP_SYSTEMATIC` coding/architecture tasks now run a fast KV-cached `<plan>` decomposition pass with `Verify:` and `Re-plan if:` triggers before executing tools under `agy_mode`, compacting noisy tool outputs via `compactToolObservation()` and running read-only batches in parallel.
+- **Stage 4 & 5 — Empirical Verification, Root-Cause Re-Plan Escalation & Persistent Learned Memory:**
+  - Added `diagnoseFailure()` root-cause classifier (`SYNTAX_ERROR`, `MISSING_MODULE`, `MISSING_CLI`, `WRONG_API_SIGNATURE`, `ANDROID_SANDBOX_PATH`, `INTERACTIVE_EOF`, `ASSERTION_OR_LOGIC`), automatic top-level `if __name__ == "__main__":` repair for zero-output scripts, KV-rolled-back Re-plan escalation (`Re-plan Diagnosis`), verified-vs-unverified grounded provenance, and `.agents/learned_memory.json` persistence for discovered Python APIs and Android fallbacks.
+- Aligned `Planning -> Planned` / `Re-planning -> Re-planned` labels in `app.html` & `NativeChatController.kt`, and added JVM unit tests covering Stages 1–5.
+
+---
+
 ## [v2.0.0-agy-engine.50] — Package Install-and-Run Flows, Module API Introspection & `$PYTHON_SITE/bin` Shims
 
 ### Fixed & Improved

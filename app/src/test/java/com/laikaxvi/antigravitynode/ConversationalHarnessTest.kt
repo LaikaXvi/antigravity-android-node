@@ -498,6 +498,126 @@ print("hi")
     }
 
     @Test
+    fun stage1_adaptiveDepthAndEarlyAmbiguityDisambiguation() {
+        val ws = tmpDir.root
+        File(ws, "a.py").writeText("print('a')\n")
+        File(ws, "b.py").writeText("print('b')\n")
+
+        val chatPlan = ConversationalHarness.analyze("Hello!", null, ws)
+        assertEquals(ConversationalHarness.SolveDepth.INSTANT, ConversationalHarness.classifySolveDepth(chatPlan, "Hello!", false))
+
+        val listPlan = ConversationalHarness.analyze("List files in workspace", null, ws)
+        assertEquals(ConversationalHarness.SolveDepth.DIRECT_TOOL, ConversationalHarness.classifySolveDepth(listPlan, "List files in workspace", true))
+
+        val simpleBuild = ConversationalHarness.analyze("Create a script that prints hi", null, ws)
+        assertEquals(ConversationalHarness.SolveDepth.STANDARD, ConversationalHarness.classifySolveDepth(simpleBuild, "Create a script that prints hi", false))
+
+        val deepPrompt = "Build a sqlite database CLI app in notes_cli.py with unit tests in test_notes.py"
+        val deepPlan = ConversationalHarness.analyze(deepPrompt, null, ws)
+        assertEquals(ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC, ConversationalHarness.classifySolveDepth(deepPlan, deepPrompt, false))
+
+        // Early ambiguity disambiguation catches ambiguous mutations when 2+ workspace files exist
+        val q = ConversationalHarness.checkWorkspaceAmbiguity("delete the script", null, null, ws)
+        assertNotNull(q)
+        assertTrue(q!!.contains("`a.py`"))
+        assertTrue(q.contains("`b.py`"))
+
+        // No ambiguity question if recent conversation file OR explicit filename exists
+        assertNull(ConversationalHarness.checkWorkspaceAmbiguity("delete a.py", "a.py", null, ws))
+        assertNull(ConversationalHarness.checkWorkspaceAmbiguity("fix the script", null, "a.py", ws))
+    }
+
+    @Test
+    fun stage2_parsesStructuredPlanAndCompactsObservations() {
+        val rawPlan = """
+            <plan>
+            1. Inspect existing schema in app.py
+            2. Add unit tests in test_app.py
+            3. Run python3 test_app.py to verify
+            Verify: python3 test_app.py
+            Re-plan if: unittest exits non-zero after first fix
+            </plan>
+        """.trimIndent()
+        val parsed = ConversationalHarness.parseStructuredPlan(rawPlan)
+        assertNotNull(parsed)
+        assertEquals(3, parsed!!.steps.size)
+        assertEquals(listOf("app.py", "test_app.py"), parsed.targetFiles)
+        assertEquals("python3 test_app.py", parsed.verifyCommand)
+        assertEquals(listOf("unittest exits non-zero after first fix"), parsed.replanTriggers)
+
+        val huge = "head log line OK\n".repeat(120) +
+            "AssertionError: mismatch at row 42\n" +
+            "trailing summary line\n".repeat(45)
+        val compacted = ConversationalHarness.compactToolObservation("run_command", huge, maxChars = 1200)
+        assertTrue(compacted.length < huge.length)
+        assertTrue(compacted.contains("AssertionError: mismatch at row 42"))
+        assertTrue(compacted.contains("compacted"))
+        assertTrue(compacted.contains("trailing summary line"))
+    }
+
+    @Test
+    fun stage4_diagnosesRootCausesEscalatesReplanAndFixesUninvokedEntry() {
+        val cliMissing = ConversationalHarness.diagnoseFailure(
+            "run_command",
+            JSONObject().put("command", "jq . data.json"),
+            "Command failed (exit code 127):\n/system/bin/sh: jq: not found",
+            attemptCount = 1
+        )
+        assertEquals(ConversationalHarness.FailureKind.MISSING_CLI, cliMissing.kind)
+        assertTrue(cliMissing.shouldEscalateReplan)
+
+        val wrongApi = ConversationalHarness.diagnoseFailure(
+            "run_python",
+            JSONObject().put("code", "import cowsay; cowsay.cowsay('hi')"),
+            "Traceback:\nAttributeError: module 'cowsay' has no attribute 'cowsay'",
+            attemptCount = 1
+        )
+        assertEquals(ConversationalHarness.FailureKind.WRONG_API_SIGNATURE, wrongApi.kind)
+        assertFalse(wrongApi.shouldEscalateReplan)
+
+        val attempt2 = ConversationalHarness.diagnoseFailure(
+            "run_command",
+            JSONObject().put("command", "python3 calc.py"),
+            "AssertionError: expected 42",
+            attemptCount = 2
+        )
+        assertEquals(ConversationalHarness.FailureKind.ASSERTION_OR_LOGIC, attempt2.kind)
+        assertTrue(attempt2.shouldEscalateReplan)
+
+        val noMainCall = "def say_hello():\n    print(\"hello\")\n"
+        val repaired = ConversationalHarness.repairUninvokedPythonEntry(noMainCall)
+        assertNotNull(repaired)
+        assertTrue(repaired!!.contains("if __name__ == \"__main__\":\n    say_hello()"))
+
+        // Scripts already invoked at top level or with __main__ stay untouched
+        assertNull(ConversationalHarness.repairUninvokedPythonEntry("def say_hello():\n    print(\"hello\")\n\nsay_hello()\n"))
+        assertNull(ConversationalHarness.repairUninvokedPythonEntry("def test_ok():\n    assert True\n"))
+    }
+
+    @Test
+    fun stage5_learnedMemoryRetrievalAndGroundedProvenance() {
+        val ws = tmpDir.root
+        val mem = JSONObject()
+            .put("moduleApis", JSONObject().put("cowsay", "cow(text), tux(text)").put("rich", "print(*objects)"))
+            .put("stdlibFallbacks", JSONObject().put("numpy", "math, statistics and plain lists"))
+        val hints = ConversationalHarness.formatLearnedMemoryHints("Use cowsay and numpy to draw stats", mem)
+        assertEquals(2, hints.size)
+        assertTrue(hints[0].contains("Learned API — cowsay: cow(text)"))
+        assertTrue(hints[1].contains("Learned Android fallback — numpy -> math, statistics"))
+
+        File(ws, "srv.py").writeText("def run():\n    while True:\n        pass\n")
+        val tools = JSONArray().put(
+            JSONObject().put("name", "write_file").put("status", "done").put("args", JSONObject().put("path", "srv.py")).put("output", "Wrote srv.py")
+        )
+        val summary = ConversationalHarness.buildGroundedSummary(
+            tools, ws, isModify = false,
+            replanNotes = listOf("CLI binary unavailable on Android PATH")
+        )
+        assertTrue(summary.contains("syntax verified; live run skipped"))
+        assertTrue(summary.contains("Adapted strategy: CLI binary unavailable on Android PATH"))
+    }
+
+    @Test
     fun formatsPriorToolMemoryAndWorkspaceContext() {
         val ws = tmpDir.root
         File(ws, "test.py").writeText("def hello():\n    print('hi')\n\nhello()\n")
