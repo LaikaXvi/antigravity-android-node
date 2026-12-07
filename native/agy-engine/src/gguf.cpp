@@ -404,6 +404,9 @@ void GgufFile::set_normal_access() {
 #ifdef MADV_HUGEPAGE
         ::madvise(mmap_base_, file_size_, MADV_HUGEPAGE);
 #endif
+#if defined(__linux__)
+        if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_WILLNEED);
+#endif
     }
 }
 

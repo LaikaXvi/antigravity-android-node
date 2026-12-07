@@ -164,6 +164,7 @@ void compute_rope_cs(float* cos_out, float* sin_out, const float* inv_freq, int 
 void apply_rope_neox_cs(float* vec, const float* cos_v, const float* sin_v, int head_dim);
 void silu_mul(float* gate, const float* up, int n);
 void geglu_mul(float* gate, const float* up, int n);
+void ffn_act_quant_q8_k(ThreadPool& pool, float* gate, const float* up, BlockQ8_K* out_q8k, int n, bool use_geglu);
 void softmax_inplace(float* x, int n);
 
 // Fast NEON FP32 / Q8_0 <-> Q8_0 KV-cache attention helpers (n_blocks * 32 elements)

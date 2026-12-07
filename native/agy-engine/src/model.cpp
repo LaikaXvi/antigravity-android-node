@@ -29,17 +29,16 @@ inline bool uses_q8k(const TensorView* tv) {
 bool find_ngram_draft(const std::vector<int32_t>& hist,
                       int32_t cur_tok,
                       int32_t draft[3]) {
-    constexpr size_t kSkipHeader = 48;
-    if (hist.size() < kSkipHeader + 8) return false;
-    const size_t min_scan = std::max(kSkipHeader + 3, (hist.size() > 1024) ? (hist.size() - 1024) : (kSkipHeader + 3));
+    constexpr size_t kSkipHeader = 64;
+    if (hist.size() < kSkipHeader + 7) return false;
+    const size_t min_scan = std::max(kSkipHeader + 2, (hist.size() > 1024) ? (hist.size() - 1024) : (kSkipHeader + 2));
     const size_t start_m = hist.size() - 4;
     if (start_m < min_scan) return false;
     const int32_t p1 = hist[hist.size() - 1];
     const int32_t p2 = hist[hist.size() - 2];
-    const int32_t p3 = hist[hist.size() - 3];
 
     for (size_t m = start_m; m >= min_scan; --m) {
-        if (hist[m] == cur_tok && hist[m - 1] == p1 && hist[m - 2] == p2 && hist[m - 3] == p3) {
+        if (hist[m] == cur_tok && hist[m - 1] == p1 && hist[m - 2] == p2) {
             draft[0] = hist[m + 1];
             draft[1] = hist[m + 2];
             draft[2] = hist[m + 3];
@@ -482,18 +481,29 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     if (gpu_layers_loaded_ == 0 && init_avail > 1400 && gguf_.file_size() > 0) {
         warmup_thread_ = std::thread([this]() {
             ::setpriority(PRIO_PROCESS, 0, 19);
-            constexpr size_t kChunkBytes = 16ULL * 1024ULL * 1024ULL;
             const size_t total = gguf_.file_size();
-            for (size_t off = 0; off < total; off += kChunkBytes) {
-                if (stop_warmup_.load(std::memory_order_acquire)) break;
-                while (in_flight_gen_.load(std::memory_order_relaxed)) {
-                    if (stop_warmup_.load(std::memory_order_acquire)) return;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            auto run_pass = [&](size_t chunk_bytes, int pause_ms, size_t ram_floor) -> bool {
+                for (size_t off = 0; off < total; off += chunk_bytes) {
+                    if (stop_warmup_.load(std::memory_order_acquire)) return false;
+                    while (in_flight_gen_.load(std::memory_order_relaxed)) {
+                        if (stop_warmup_.load(std::memory_order_acquire)) return false;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    }
+                    const size_t cur_avail = avail_ram_mb();
+                    if (cur_avail > 0 && cur_avail < ram_floor) return true;
+                    gguf_.warmup_range(off, chunk_bytes);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
                 }
-                const size_t cur_avail = avail_ram_mb();
-                if (cur_avail > 0 && cur_avail < 1100) break;
-                gguf_.warmup_range(off, kChunkBytes);
-                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                return true;
+            };
+            // Initial aggressive warmup + periodic background retention so kswapd/FUSE never evicts pages
+            if (!run_pass(16ULL * 1024ULL * 1024ULL, 10, 1150)) return;
+            while (!stop_warmup_.load(std::memory_order_acquire)) {
+                for (int t = 0; t < 150; ++t) {
+                    if (stop_warmup_.load(std::memory_order_acquire)) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (!run_pass(32ULL * 1024ULL * 1024ULL, 20, 1400)) return;
             }
         });
     }
@@ -584,24 +594,15 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const int t_len = pos - t_start + 1;
 
         pool_->parallel_for(cfg_.n_kv_heads, [&](int kv0, int kv1) {
-            const bool use_q8_attn = (gqa_ratio <= 8 && head_blocks <= 16);
-            BlockQ8_0_F32 qg_q8[8 * 16];
             for (int kvh = kv0; kvh < kv1; ++kvh) {
                 const int h_base = kvh * gqa_ratio;
-                if (use_q8_attn) {
-                    for (int g = 0; g < gqa_ratio; ++g) {
-                        quantize_row_q8_0(q_.data() + (h_base + g) * cfg_.head_dim, qg_q8 + g * head_blocks, cfg_.head_dim);
-                    }
-                }
                 for (int t = t_start; t <= pos; ++t) {
                     const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
                     for (int g = 0; g < gqa_ratio; ++g) {
                         const int h = h_base + g;
+                        const float* qh = q_.data() + h * cfg_.head_dim;
                         float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
-                        const float dot = use_q8_attn
-                            ? dot_q8_0_q8_0_blocks(qg_q8 + g * head_blocks, kt, head_blocks)
-                            : dot_f32_q8_0_blocks(q_.data() + h * cfg_.head_dim, kt, head_blocks);
-                        att_h[t - t_start] = dot * attn_scale;
+                        att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
                     }
                 }
                 for (int g = 0; g < gqa_ratio; ++g) {
@@ -649,15 +650,17 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             }
         }
 
-        if (cfg_.use_geglu) {
-            geglu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
+        if (!cl_.has_tensor(lw.w_down) && uses_q8k(lw.w_down)) {
+            ffn_act_quant_q8_k(*pool_, h1_.data(), h2_.data(), q8k_buf_.data(), cfg_.n_ff, cfg_.use_geglu);
         } else {
-            silu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
-        }
-
-        if (!cl_.has_tensor(lw.w_down)) {
-            if (uses_q8k(lw.w_down)) quantize_row_q8_k(h1_.data(), q8k_buf_.data(), cfg_.n_ff);
-            else quantize_row_q8_0(h1_.data(), q8_buf_.data(), cfg_.n_ff);
+            if (cfg_.use_geglu) {
+                geglu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
+            } else {
+                silu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
+            }
+            if (!cl_.has_tensor(lw.w_down)) {
+                quantize_row_q8_0(h1_.data(), q8_buf_.data(), cfg_.n_ff);
+            }
         }
         linear(*lw.w_down, h1_.data(), q8_buf_.data(), q8k_buf_.data(), xb2_.data(), cfg_.n_embd, cfg_.n_ff);
         if (!lw.post_ffn_norm.empty()) {
@@ -832,24 +835,15 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
             float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
 
             pool_->parallel_for(cfg_.n_kv_heads, [&](int kv0, int kv1) {
-                const bool use_q8_attn = (gqa_ratio <= 8 && head_blocks <= 16);
-                BlockQ8_0_F32 qg_q8[8 * 16];
                 for (int kvh = kv0; kvh < kv1; ++kvh) {
                     const int h_base = kvh * gqa_ratio;
-                    if (use_q8_attn) {
-                        for (int g = 0; g < gqa_ratio; ++g) {
-                            quantize_row_q8_0(qb + (h_base + g) * cfg_.head_dim, qg_q8 + g * head_blocks, cfg_.head_dim);
-                        }
-                    }
                     for (int t = t_start; t <= pos; ++t) {
                         const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
                         for (int g = 0; g < gqa_ratio; ++g) {
                             const int h = h_base + g;
+                            const float* qh = qb + h * cfg_.head_dim;
                             float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
-                            const float dot = use_q8_attn
-                                ? dot_q8_0_q8_0_blocks(qg_q8 + g * head_blocks, kt, head_blocks)
-                                : dot_f32_q8_0_blocks(qb + h * cfg_.head_dim, kt, head_blocks);
-                            att_h[t - t_start] = dot * attn_scale;
+                            att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
                         }
                     }
                     for (int g = 0; g < gqa_ratio; ++g) {
@@ -986,7 +980,7 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
             if (dup) continue;
             const float orig = logits_[tid];
             saved_pen[n_saved++] = {tid, orig};
-            logits_[tid] = (orig > 0.0f) ? (orig / sc.repeat_penalty) : (orig * sc.repeat_penalty);
+            logits_[tid] = ((orig > 0.0f) ? (orig / sc.repeat_penalty) : (orig * sc.repeat_penalty)) - 0.35f;
         }
     }
     auto restore_logits = [&]() {

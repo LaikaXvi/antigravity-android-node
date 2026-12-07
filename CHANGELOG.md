@@ -4,6 +4,21 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.31] — Restore Exact FP32 Q-Attention + `dot4x4` L2-Tiled Batch + Fused Parallel GeGLU+Q8_K + Pre-Prompt Tools
+
+### Fixed & Improved
+- **Fixed Multi-Turn Attention Collapse / Repetition & Restored Exact FP32 `qh` (`src/kernels.cpp`, `src/model.cpp`):**
+  - Reverted `Q8_0` query quantization in `forward_token()` and `forward_batch()` back to exact FP32 `dot_f32_q8_0_blocks()` (eliminating outlier truncation in Gemma-3's `attn_q_norm` that caused multi-turn greeting repetition and ignored tool requests), while optimizing `dot_f32_q8_0_blocks` to defer `vaddvq_f32` until after all KV blocks accumulate.
+  - Added a `-0.35f` presence penalty alongside `repeat_penalty` in `sample_logits()`.
+- **Decode & Prefill Throughput (`src/kernels.hpp`, `src/kernels.cpp`, `src/gguf.cpp`, `src/model.cpp`):**
+  - Eliminated Store-to-Load Forwarding (STLF) stack stalls in `Q4_K` decoding via pure-register `unpack_q4_k_scales_mins()`, switched GEMV dispatch back to 4 hardware prefetcher streams (`dot4_q4_k_q8_k` / `dot4_q6_k_q8_k`) with `+576` / `+630` byte L2 TLB prefetching.
+  - Added 4x4 batch micro-kernels (`dot4x4_q4_k_q8_k`, `dot4x4_q6_k_q8_k`) with `B_tile = 16` L2-resident batch tiling in `matmul_batch()`.
+  - Parallelized GeGLU/SiLU activation + `BlockQ8_K` quantization across all 4 performance cores via `ffn_act_quant_q8_k()`, added `posix_fadvise(..., POSIX_FADV_WILLNEED)` + periodic background page retention in `warmup_thread_`, and enabled exact 3-gram speculative lookup past the first 64 header tokens.
+- **Pre-Prompt `<tools>` Ordering & Step-0 Imperative Tool Retry (`LocalGgufAgent.kt`):**
+  - Placed `<tools>...</tools>` *before* the user message (removing post-prompt recency bias toward listing tool names), expanded `promptNeedsTools` (`pwd`, `cwd`, `print`, etc.), and added `holdAllProseDeltas` + automatic Step-0 `<tool_call>` retry when imperative tool requests receive short tool-avoidance chatter.
+
+---
+
 ## [v2.0.0-agy-engine.30] — Fix 1-Core Pinning Bug (`X1+A78` 4-Core Restore) + `dot8` `Q8_K` + 1-Pass Prefill + `<system>` Delimiters & Bulletproof Tool Calling
 
 ### Fixed & Improved

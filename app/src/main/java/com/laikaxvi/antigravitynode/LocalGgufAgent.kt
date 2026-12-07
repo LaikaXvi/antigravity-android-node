@@ -116,7 +116,7 @@ class LocalGgufAgent(
 
     private fun promptNeedsTools(prompt: String, priorMessages: JSONArray? = null): Boolean {
         val toolWordRegex = Regex(
-            "\\b(file|files|read|write|edit|code|run|python|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do it|go ahead|try it)\\b",
+            "\\b(file|files|read|write|edit|code|run|python|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do it|go ahead|try it|pwd|cwd|working|uname|whoami|hostname|df|free|ps|env|print|path|tree|head|tail|wc|curl|ping|ip|apk|gguf)\\b",
             RegexOption.IGNORE_CASE
         )
         if (toolWordRegex.containsMatchIn(prompt)) return true
@@ -142,6 +142,7 @@ class LocalGgufAgent(
 
     private fun stripPromptLeakArtifacts(raw: String): String {
         var s = raw.replace(Regex("<system>[\\s\\S]*?</system>"), "")
+        s = s.replace(Regex("<tools>[\\s\\S]*?</tools>"), "")
         s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
         return s.trim()
     }
@@ -255,6 +256,7 @@ class LocalGgufAgent(
         isCancelled: () -> Boolean,
         onHeartbeat: (() -> Unit)?,
         abortOnToolCall: Boolean = false,
+        holdAllProseDeltas: Boolean = false,
         onEngineStatus: ((String) -> Unit)? = null,
         onEnginePhase: ((JSONObject) -> Unit)? = null,
         onTokenDelta: (String) -> Unit
@@ -397,7 +399,12 @@ class LocalGgufAgent(
                             }
                         }
                         contentBuf.append(textDelta)
-                        if (!suppressLiveStream) {
+                        if (holdAllProseDeltas) {
+                            if (!suppressLiveStream && contentBuf.contains(toolCallTag)) {
+                                suppressLiveStream = true
+                                onEngineStatus?.invoke("Formatting tool call…")
+                            }
+                        } else if (!suppressLiveStream) {
                             streamPending.append(textDelta)
                             flushPending(force = false)
                         }
@@ -1010,6 +1017,10 @@ class LocalGgufAgent(
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText) &&
             !Regex("\\b(read|write|create|edit|run|execute|test|use\\s+(a\\s+)?tool|call\\s+(a\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+        val isImperativeToolRequest = !isPureCapabilitiesQuestion && needsTools && Regex(
+            "\\b(print|show|check|get|what(?:'s|\\s+is)\\s+(?:my|your|the)\\s+(?:current\\s+)?(?:working\\s+)?(?:dir|directory|path|cwd|files)|list|read|view|cat|open|write|create|save|edit|modify|search|grep|find|run|execute|pwd|ls|uname|python3?)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(cleanUserText)
         val effectiveUserPrompt = when {
             isPureCapabilitiesQuestion -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
@@ -1017,7 +1028,12 @@ class LocalGgufAgent(
             }
             useCompat && needsTools -> {
                 val skillsInline = loadSkillNames().joinToString(", ").ifBlank { "none" }
-                "${prompt.take(2000)}\n\n[Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14). Installed skills: $skillsInline\nTo inspect/edit files or run commands, output ONLY a <tool_call> JSON block and stop:\n<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\nExample shell command: <tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\nTools: list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query), run_command(command), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)]"
+                "<tools>\nWorkspace: ${agy.workspaceDir.absolutePath} (Python 3.14). Skills: $skillsInline.\n" +
+                    "When asked to run commands, print/check directory or system info, or read/write/list files, do NOT describe your tools — output ONLY a <tool_call> block:\n" +
+                    "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n" +
+                    "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\n" +
+                    "Tools: list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query), run_command(command), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)\n" +
+                    "</tools>\n\n${prompt.take(2000)}"
             }
             else ->
                 prompt.take(2400)
@@ -1082,11 +1098,13 @@ class LocalGgufAgent(
 
             val turnRes = try {
                 val abortEarly = isPureCapabilitiesQuestion || forcePlainText
+                val holdProse = useCompat && isImperativeToolRequest && step == 0
                 var res = callLlamaServerStream(
                     buildReq(useCompat),
                     isCancelled,
                     onHeartbeat,
                     abortOnToolCall = abortEarly,
+                    holdAllProseDeltas = holdProse,
                     onEngineStatus = handleEngineStatus,
                     onEnginePhase = handleEnginePhase
                 ) { tok ->
@@ -1101,6 +1119,7 @@ class LocalGgufAgent(
                         isCancelled,
                         onHeartbeat,
                         abortOnToolCall = abortEarly,
+                        holdAllProseDeltas = isImperativeToolRequest && step == 0,
                         onEngineStatus = handleEngineStatus,
                         onEnginePhase = handleEnginePhase
                     ) { tok ->
@@ -1145,6 +1164,16 @@ class LocalGgufAgent(
             }
 
             if (callsToRun.isEmpty()) {
+                if (step == 0 && useCompat && isImperativeToolRequest && contentText.isNotBlank() && contentText.length < 220) {
+                    rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.trim()))
+                    rawHistory.add(
+                        JSONObject().put("role", "user").put(
+                            "content",
+                            "Execute the request now by outputting ONLY a <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> block (for example run_command or list_dir). Do not explain your tools."
+                        )
+                    )
+                    continue
+                }
                 val stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
                 finalReply = stripped.ifBlank { "(Empty response from local GGUF model)" }
                 if (!turnRes.streamedDeltas) {
