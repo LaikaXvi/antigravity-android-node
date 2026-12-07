@@ -25,6 +25,40 @@ bool load_norm_vec(const GgufFile& gguf, const std::string& name, int expected, 
     return true;
 }
 
+std::string json_escape_local(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+std::string make_phase_json(const std::string& id, const std::string& state, const std::string& label, int64_t dur_ms = -1) {
+    std::string js = "{\"id\":\"" + json_escape_local(id) +
+                     "\",\"status\":\"" + json_escape_local(state) +
+                     "\",\"label\":\"" + json_escape_local(label) + "\"";
+    if (dur_ms >= 0) {
+        js += ",\"durationMs\":" + std::to_string(dur_ms);
+    }
+    js += "}";
+    return js;
+}
+
 } // namespace
 
 TransformerModel::~TransformerModel() {
@@ -834,7 +868,9 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
 int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                const SamplerConfig& sampler,
                                const std::function<bool(const std::string& piece)>& on_token,
-                               const std::function<bool()>& should_abort) {
+                               const std::function<bool()>& should_abort,
+                               const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress) {
+    if (on_progress) on_progress("Tokenizing prompt…", "");
     std::vector<int32_t> prompt = tokenizer_.format_chat(messages, cfg_.arch);
     if (prompt.empty()) return 0;
 
@@ -862,23 +898,56 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     std::cerr << "[agy-engine] Generate: msgs=" << messages.size()
               << " prompt_tok=" << prompt.size() << " cached=" << common
               << " to_prefill=" << n_prefill << "\n";
+
+    auto fmt_tps = [](double tps) -> std::string {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.1f", tps);
+        return std::string(buf);
+    };
+
+    if (on_progress) {
+        std::string st = (common == 0)
+            ? ("First-turn prefill: 0 / " + std::to_string(n_prefill) + " tokens (0% · warming weights)…")
+            : ("KV cache hit (" + std::to_string(common) + " cached) · prefilling 0 / " + std::to_string(n_prefill) + " new tokens…");
+        on_progress(st, make_phase_json("prefill", "running", st));
+    }
+
     auto tp0 = std::chrono::steady_clock::now();
-    // Keep chunks at 32 tokens so prefill stays responsive and respects client aborts cleanly
+    // Keep chunks <= 32 tokens (and first chunk 16 tokens) so progress telemetry updates rapidly
     constexpr size_t kChunk = static_cast<size_t>(kBatchChunk);
     size_t idx = common;
     while (idx < prompt.size()) {
         if (should_abort && should_abort()) return 0;
-        const size_t chunk = std::min(kChunk, prompt.size() - idx);
+        const size_t rem = prompt.size() - idx;
+        const size_t chunk = (idx == common && rem > 16) ? 16 : std::min(kChunk, rem);
         const bool is_last = (idx + chunk == prompt.size());
         forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last);
         for (size_t k = 0; k < chunk; ++k) cached_tokens_.push_back(prompt[idx + k]);
         idx += chunk;
+        if (on_progress && !is_last && n_prefill > 0) {
+            const size_t done_prefill = idx - common;
+            const int pct = static_cast<int>((done_prefill * 100ULL) / n_prefill);
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            const double cur_tps = elapsed_ms > 1.0 ? (done_prefill * 1000.0 / elapsed_ms) : 0.0;
+            std::string st = "Prefilling prompt: " + std::to_string(done_prefill) + " / " +
+                             std::to_string(n_prefill) + " tokens (" + std::to_string(pct) + "% · " +
+                             fmt_tps(cur_tps) + " tok/s)…";
+            on_progress(st, make_phase_json("prefill", "running", st));
+        }
     }
     auto tp1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    double prefill_tps = prefill_ms > 0.1 ? (n_prefill * 1000.0 / prefill_ms) : 0.0;
     std::cerr << "[agy-engine] Prefill " << n_prefill << " tok in "
-              << static_cast<int>(prefill_ms) << " ms ("
-              << (prefill_ms > 0.1 ? (n_prefill * 1000.0 / prefill_ms) : 0.0) << " tok/s)\n";
+              << static_cast<int>(prefill_ms) << " ms (" << prefill_tps << " tok/s)\n";
+
+    if (on_progress) {
+        std::string plabel = (common > 0)
+            ? ("Prefilled " + std::to_string(n_prefill) + " tokens (" + std::to_string(common) + " cached · " + fmt_tps(prefill_tps) + " tok/s)")
+            : ("Prefilled " + std::to_string(n_prefill) + " prompt tokens (" + fmt_tps(prefill_tps) + " tok/s)");
+        on_progress("Sampling first token…", make_phase_json("prefill", "done", plabel, static_cast<int64_t>(prefill_ms)));
+        on_progress("Sampling first token…", make_phase_json("decode", "running", "Sampling first token…"));
+    }
 
     int pos = static_cast<int>(prompt.size());
     int generated = 0;
@@ -901,6 +970,18 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         }
 
         ++generated;
+        if (on_progress) {
+            if (generated == 1) {
+                on_progress("Generating response · 1st token ready…",
+                            make_phase_json("decode", "running", "Generating response · 1st token ready…"));
+            } else if ((generated % 4) == 0) {
+                const double gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const double gen_tps = gen_s > 0.01 ? (static_cast<double>(generated) / gen_s) : 0.0;
+                std::string dl = "Generating response · " + std::to_string(generated) +
+                                 " tokens (" + fmt_tps(gen_tps) + " tok/s)…";
+                on_progress(dl, make_phase_json("decode", "running", dl));
+            }
+        }
         if (!piece.empty()) {
             if (!on_token(piece)) break;
             gen_tail += piece;
@@ -925,6 +1006,11 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     double secs = std::chrono::duration<double>(t1 - t0).count();
     if (generated > 0 && secs > 1e-4) {
         last_tok_per_sec_ = static_cast<double>(generated) / secs;
+    }
+    if (on_progress) {
+        const double done_tps = (generated > 0 && secs > 1e-4) ? (static_cast<double>(generated) / secs) : 0.0;
+        std::string dlabel = "Generated " + std::to_string(generated) + " tokens (" + fmt_tps(done_tps) + " tok/s)";
+        on_progress(dlabel, make_phase_json("decode", "done", dlabel, static_cast<int64_t>(secs * 1000.0)));
     }
     return generated;
 }
@@ -960,9 +1046,9 @@ bool TransformerModel::save_kv_snapshot(const std::string& path) const {
     return true;
 }
 
-bool TransformerModel::load_kv_snapshot(const std::string& path) {
+int TransformerModel::load_kv_snapshot(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
+    if (!ifs) return 0;
     struct Header {
         uint32_t magic;
         uint32_t version;
@@ -978,7 +1064,7 @@ bool TransformerModel::load_kv_snapshot(const std::string& path) {
         hdr.n_layers != static_cast<uint32_t>(cfg_.n_layers) ||
         hdr.kv_blocks_per_pos != static_cast<uint32_t>(kv_blocks_per_pos_) ||
         hdr.n_tokens == 0 || hdr.n_tokens > static_cast<uint32_t>(cfg_.max_ctx)) {
-        return false;
+        return 0;
     }
     ensure_kv_capacity(static_cast<int>(hdr.n_tokens));
     std::vector<int32_t> toks(hdr.n_tokens);
@@ -990,10 +1076,10 @@ bool TransformerModel::load_kv_snapshot(const std::string& path) {
         ifs.read(reinterpret_cast<char*>(k_cache_[l].data()), layer_bytes);
         ifs.read(reinterpret_cast<char*>(v_cache_[l].data()), layer_bytes);
     }
-    if (!ifs.good()) return false;
+    if (!ifs.good()) return 0;
     cached_tokens_ = std::move(toks);
     std::cerr << "[agy-engine] Restored flash KV snapshot (" << cached_tokens_.size() << " tokens) from " << path << "\n";
-    return true;
+    return static_cast<int>(cached_tokens_.size());
 }
 
 } // namespace agy

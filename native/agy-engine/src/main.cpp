@@ -1,6 +1,7 @@
 #include "model.hpp"
 
 #include <arpa/inet.h>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -288,7 +289,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.27 (Spin-Park ThreadPool + Hardware FP16 + Fused QKV/FFN + Native Stop) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.28 (Live Prefill/Decode Telemetry + Clean Direct Persona) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
@@ -385,13 +386,6 @@ int main(int argc, char** argv) {
         if (method == "POST" && path == "/v1/chat/completions") {
             auto msgs = extract_messages(body);
             std::string req_cid = sanitize_id(extract_json_string(body, "conversation_id"));
-            if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
-                if (!active_conv_id.empty()) {
-                    model.save_kv_snapshot(kv_dir + "/" + active_conv_id + ".kv");
-                }
-                model.load_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
-                active_conv_id = req_cid;
-            }
             agy::SamplerConfig sc;
             sc.temperature    = static_cast<float>(extract_json_number(body, "temperature", 0.7));
             sc.top_k          = static_cast<int>(extract_json_number(body, "top_k", 64));
@@ -410,15 +404,47 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
+                if (!active_conv_id.empty()) {
+                    send_str(cli, "data: {\"agy_status\":\"Saving previous conversation KV cache…\"}\n\n");
+                    model.save_kv_snapshot(kv_dir + "/" + active_conv_id + ".kv");
+                }
+                send_str(cli, "data: {\"agy_status\":\"Checking flash KV cache…\"}\n\n");
+                auto tkv0 = std::chrono::steady_clock::now();
+                int restored = model.load_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
+                auto kv_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - tkv0).count();
+                if (restored > 0) {
+                    send_str(cli,
+                             "data: {\"agy_phase\":{\"id\":\"kv_restore\",\"status\":\"done\",\"label\":\"Restored " +
+                             std::to_string(restored) + " cached tokens from flash\",\"durationMs\":" +
+                             std::to_string(kv_ms) + "}}\n\n");
+                }
+                active_conv_id = req_cid;
+            }
+
             auto client_gone = [&]() -> bool {
                 char c = 0;
                 ssize_t r = ::recv(cli, &c, 1, MSG_PEEK | MSG_DONTWAIT);
                 return r == 0;
             };
-            int n_gen = model.generate(msgs, sc, [&](const std::string& piece) {
-                std::string ev = "data: {\"choices\":[{\"delta\":{\"content\":\"" + json_escape(piece) + "\"}}]}\n\n";
-                return send_str(cli, ev);
-            }, client_gone);
+            int n_gen = model.generate(
+                msgs,
+                sc,
+                [&](const std::string& piece) {
+                    std::string ev = "data: {\"choices\":[{\"delta\":{\"content\":\"" + json_escape(piece) + "\"}}]}\n\n";
+                    return send_str(cli, ev);
+                },
+                client_gone,
+                [&](const std::string& status, const std::string& phase_json) {
+                    if (!status.empty()) {
+                        send_str(cli, "data: {\"agy_status\":\"" + json_escape(status) + "\"}\n\n");
+                    }
+                    if (!phase_json.empty()) {
+                        send_str(cli, "data: {\"agy_phase\":" + phase_json + "}\n\n");
+                    }
+                }
+            );
             send_str(cli, "data: [DONE]\n\n");
             ::close(cli);
             // Persist updated KV cache snapshot AFTER closing client socket -> zero user-facing latency!

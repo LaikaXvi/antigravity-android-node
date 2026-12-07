@@ -27,7 +27,8 @@ class NodeConversationStore(baseDir: File) {
         val sender: SenderInfo?,
         var status: String = "Thinking…",
         val textBuf: StringBuilder = StringBuilder(),
-        val tools: MutableList<JSONObject> = mutableListOf()
+        val tools: MutableList<JSONObject> = mutableListOf(),
+        val phases: MutableList<JSONObject> = mutableListOf()
     )
 
     private val file = File(baseDir, "agy_conversations.json")
@@ -355,6 +356,20 @@ class NodeConversationStore(baseDir: File) {
             }
 
             ev.optString("status").takeIf { it.isNotBlank() }?.let { lt.status = it }
+            val phase = ev.optJSONObject("phase")
+            if (phase != null) {
+                val pid = phase.optString("id")
+                val pCopy = JSONObject(phase.toString())
+                val idx = if (pid.isNotBlank()) lt.phases.indexOfFirst { it.optString("id") == pid } else -1
+                if (idx >= 0) {
+                    val prevStart = lt.phases[idx].optLong("startedAt", 0L)
+                    if (prevStart > 0L && !pCopy.has("startedAt")) pCopy.put("startedAt", prevStart)
+                    lt.phases[idx] = pCopy
+                } else {
+                    if (!pCopy.has("startedAt")) pCopy.put("startedAt", System.currentTimeMillis())
+                    lt.phases.add(pCopy)
+                }
+            }
             val delta = ev.optString("delta")
             if (delta.isNotEmpty() && lt.textBuf.length < 32_000) {
                 lt.textBuf.append(delta)
@@ -381,7 +396,8 @@ class NodeConversationStore(baseDir: File) {
         tools: JSONArray?,
         priorMessages: JSONArray?,
         sender: SenderInfo? = null,
-        isGroup: Boolean = false
+        isGroup: Boolean = false,
+        phases: JSONArray? = null
     ) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
@@ -418,6 +434,9 @@ class NodeConversationStore(baseDir: File) {
                     put("durationMs", maxOf(0L, now - startedAt))
                     if (tools != null && tools.length() > 0) {
                         put("tools", tools)
+                    }
+                    if (phases != null && phases.length() > 0) {
+                        put("phases", phases)
                     }
                 })
             }
@@ -489,6 +508,8 @@ class NodeConversationStore(baseDir: File) {
                 }
                 val liveTools = JSONArray()
                 for (t in lt.tools) liveTools.put(t)
+                val livePhases = JSONArray()
+                for (p in lt.phases) livePhases.put(p)
                 msgs.put(JSONObject().apply {
                     put("role", "assistant")
                     put("content", lt.textBuf.toString().ifBlank { "…" })
@@ -496,6 +517,7 @@ class NodeConversationStore(baseDir: File) {
                     put("startedAt", lt.startedAt)
                     put("createdAt", lt.startedAt)
                     put("tools", liveTools)
+                    if (livePhases.length() > 0) put("phases", livePhases)
                 })
             }
             return copy

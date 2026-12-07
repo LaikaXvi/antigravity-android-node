@@ -34,10 +34,11 @@ class LocalGgufAgent(
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are Antigravity, a knowledgeable and friendly AI assistant running locally on this Android device. Give natural, helpful, complete answers in full sentences."
+            "You are Antigravity, a friendly and knowledgeable AI assistant running locally on this Android device. Speak directly and naturally in complete sentences, and never begin replies with meta preambles such as \"Here's my response:\"."
         private val LEGACY_SYSTEM_PROMPTS = setOf(
             "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks.",
-            "You are Antigravity, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely."
+            "You are Antigravity, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely.",
+            "You are Antigravity, a knowledgeable and friendly AI assistant running locally on this Android device. Give natural, helpful, complete answers in full sentences."
         )
 
         private val KNOWN_TOOLS = setOf(
@@ -124,31 +125,47 @@ class LocalGgufAgent(
         return false
     }
 
-    private fun buildSystemPrompt(includeTextToolSpec: Boolean = false): String {
+    private fun buildSystemPrompt(): String {
         val basePrompt = getSystemPrompt()
         val skillNames = skillsDir.listFiles()?.filter { it.isDirectory && File(it, "SKILL.md").exists() }
             ?.map { it.name }?.sorted().orEmpty()
         val rules = loadRulesSummary()
         return buildString {
             append(basePrompt).append("\n")
-            append("Workspace directory: ${agy.workspaceDir.absolutePath} (includes Python 3.14).\n")
-            if (includeTextToolSpec) {
-                append("Workspace tools (ONLY call a tool when asked to inspect files/folders or execute commands — NEVER call tools for greetings, chat, or explaining what tools you have):\n")
-                append("- list_dir: {\"path\":\"\"} (blank for root, or relative subpath)\n")
-                append("- read_file: {\"path\":\"<file>\"}\n")
-                append("- write_file: {\"path\":\"<file>\",\"content\":\"<text>\"}\n")
-                append("- edit_file: {\"path\":\"<file>\",\"target\":\"<exact>\",\"replacement\":\"<new>\"}\n")
-                append("- search_files: {\"query\":\"<text>\"}\n")
-                append("- run_command: {\"command\":\"<shell or python3 command>\"}\n")
-                append("- write_skill: {\"name\":\"<slug>\",\"description\":\"<desc>\",\"instructions\":\"<md>\"}\n")
-                append("- propose_learning: {\"title\":\"<title>\",\"kind\":\"rule|skill\",\"rationale\":\"<why>\",\"content\":\"<md>\"}\n")
-                append("To invoke a tool, output strictly: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
-            }
+            append("Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14 available).\n")
             if (skillNames.isNotEmpty()) {
                 append("Skills (.agents/skills/<name>/SKILL.md): ").append(skillNames.take(10).joinToString(", ")).append("\n")
             }
             if (rules.isNotBlank()) append("Rules:\n").append(rules)
         }
+    }
+
+    private fun stripLeadingMetaPreamble(raw: String): String {
+        var s = raw
+        val leadRegex = Regex(
+            "^\\s*(?:(?:Right|Okay|OK|Sure|Alright|Well|Certainly)\\s*[,!.]\\s*)?here(?:'|’|\\s+i)s\\s+(?:my|the|your)\\s+(?:response|reply|answer)(?:\\s*[-—:]+\\s*(?:no\\s+tools!?\\s*[-—:]*\\s*)?|\\s*[.!]+\\s*|\\s*\\n+)\\s*",
+            RegexOption.IGNORE_CASE
+        )
+        val afterGreetingRegex = Regex(
+            "^(\\s*(?:Hello|Hi|Hey)[!,.]?\\s+)here(?:'|’|\\s+i)s\\s+(?:my|the|your)\\s+(?:response|reply|answer)(?:\\s*[-—:]+\\s*|\\s*[.!]+\\s*)\\s*",
+            RegexOption.IGNORE_CASE
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            val m1 = leadRegex.find(s)
+            if (m1 != null) {
+                s = s.substring(m1.range.last + 1)
+                changed = true
+                continue
+            }
+            val m2 = afterGreetingRegex.find(s)
+            if (m2 != null) {
+                s = m2.groupValues[1] + s.substring(m2.range.last + 1)
+                changed = true
+            }
+        }
+        return s.trimStart()
     }
 
     /**
@@ -232,6 +249,8 @@ class LocalGgufAgent(
         isCancelled: () -> Boolean,
         onHeartbeat: (() -> Unit)?,
         abortOnToolCall: Boolean = false,
+        onEngineStatus: ((String) -> Unit)? = null,
+        onEnginePhase: ((JSONObject) -> Unit)? = null,
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
         val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
@@ -256,10 +275,36 @@ class LocalGgufAgent(
         val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
         var streamedAny = false
         var suppressLiveStream = false
+        var preambleChecked = false
+        var sawEngineTelemetry = false
+        var fallbackChunks = 0
         var lastHb = System.currentTimeMillis()
+        val suspectPrefixes = listOf(
+            "here", "right", "okay", "ok", "sure", "alright", "well", "certainly", "hello", "hi", "hey"
+        )
 
         fun flushPending(force: Boolean) {
             if (suppressLiveStream || streamPending.isEmpty()) return
+
+            if (!preambleChecked) {
+                val curRaw = streamPending.toString()
+                val trimLower = curRaw.trimStart().lowercase()
+                val looksSuspect = suspectPrefixes.any { trimLower.startsWith(it) || it.startsWith(trimLower) }
+                if (!force && looksSuspect) {
+                    val isGreetingLead = trimLower.startsWith("hello") || trimLower.startsWith("hi") || trimLower.startsWith("hey")
+                    val readyAfterGreeting = isGreetingLead && curRaw.length >= 24 && !trimLower.contains("here")
+                    val readyOther = curRaw.length >= 52 || (curRaw.contains("\n") && curRaw.length >= 16)
+                    if (!readyAfterGreeting && !readyOther) {
+                        return
+                    }
+                }
+                val cleanedStart = stripLeadingMetaPreamble(curRaw)
+                streamPending.clear()
+                streamPending.append(cleanedStart)
+                preambleChecked = true
+                if (streamPending.isEmpty()) return
+            }
+
             val cur = streamPending.toString()
             val tagIdx = cur.indexOf(toolCallTag)
             if (tagIdx >= 0) {
@@ -269,6 +314,7 @@ class LocalGgufAgent(
                 }
                 streamPending.clear()
                 suppressLiveStream = true
+                onEngineStatus?.invoke("Formatting tool call…")
                 return
             }
             if (force) {
@@ -294,6 +340,9 @@ class LocalGgufAgent(
         }
 
         try {
+            if (!sawEngineTelemetry) {
+                onEngineStatus?.invoke("Prefilling prompt…")
+            }
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 while (!isCancelled()) {
                     val line = reader.readLine() ?: break
@@ -306,10 +355,41 @@ class LocalGgufAgent(
                     val payload = line.removePrefix("data:").trim()
                     if (payload.isEmpty() || payload == "[DONE]") break
                     val chunk = try { JSONObject(payload) } catch (_: Exception) { continue }
+
+                    val agyStatus = chunk.optString("agy_status", "").trim()
+                    if (agyStatus.isNotEmpty()) {
+                        sawEngineTelemetry = true
+                        val displayStatus = if (suppressLiveStream && agyStatus.startsWith("Generating")) {
+                            "Formatting tool call…"
+                        } else {
+                            agyStatus
+                        }
+                        onEngineStatus?.invoke(displayStatus)
+                    }
+                    val agyPhase = chunk.optJSONObject("agy_phase")
+                    if (agyPhase != null) {
+                        sawEngineTelemetry = true
+                        if (suppressLiveStream &&
+                            agyPhase.optString("id") == "decode" &&
+                            agyPhase.optString("status") == "running"
+                        ) {
+                            agyPhase.put("label", "Formatting tool call…")
+                        }
+                        onEnginePhase?.invoke(agyPhase)
+                    }
+
                     val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
 
                     val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
                     if (textDelta.isNotEmpty()) {
+                        if (!sawEngineTelemetry) {
+                            fallbackChunks++
+                            if (fallbackChunks == 1) {
+                                onEngineStatus?.invoke("Generating response…")
+                            } else if (fallbackChunks % 4 == 0 && !suppressLiveStream) {
+                                onEngineStatus?.invoke("Generating response · $fallbackChunks tokens…")
+                            }
+                        }
                         contentBuf.append(textDelta)
                         if (!suppressLiveStream) {
                             streamPending.append(textDelta)
@@ -321,6 +401,7 @@ class LocalGgufAgent(
                     val tcArr = delta.optJSONArray("tool_calls")
                     if (tcArr != null) {
                         suppressLiveStream = true
+                        onEngineStatus?.invoke("Formatting tool call…")
                         for (i in 0 until tcArr.length()) {
                             val tc = tcArr.optJSONObject(i) ?: continue
                             val idx = tc.optInt("index", i)
@@ -796,6 +877,17 @@ class LocalGgufAgent(
     ): JSONObject {
         val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: ("gguf_" + UUID.randomUUID().toString().take(12))
         val toolsLog = JSONArray()
+        val phasesMap = LinkedHashMap<String, JSONObject>()
+
+        fun emitPhase(id: String, status: String, label: String, durationMs: Long? = null) {
+            val ph = JSONObject()
+                .put("id", id)
+                .put("status", status)
+                .put("label", label)
+            if (durationMs != null && durationMs >= 0L) ph.put("durationMs", durationMs)
+            phasesMap[id] = ph
+            onEvent(JSONObject().put("phase", JSONObject(ph.toString())))
+        }
 
         // Keep Cloudflare / remote SSE streams alive during model load and long prompt prefill
         val hbExec = Executors.newSingleThreadScheduledExecutor()
@@ -808,7 +900,12 @@ class LocalGgufAgent(
         } else null
 
         try {
-        onEvent(JSONObject().put("status", "Preparing local GGUF model…"))
+        val wasRunning = gguf.isRunning()
+        val loadT0 = System.currentTimeMillis()
+        onEvent(JSONObject().put("status", if (wasRunning) "Preparing local GGUF model…" else "Loading local GGUF engine…"))
+        if (!wasRunning) {
+            emitPhase("load", "running", "Loading local GGUF engine…")
+        }
         val (loaded, loadMsg) = gguf.ensureModelLoaded(
             modelSpec = modelSpec,
             tempC = tempC,
@@ -816,11 +913,19 @@ class LocalGgufAgent(
             charging = charging
         ) { st ->
             onEvent(JSONObject().put("status", st))
+            if (!wasRunning) emitPhase("load", "running", st)
         }
         if (!loaded) {
+            if (!wasRunning) emitPhase("load", "error", "Failed to load model", System.currentTimeMillis() - loadT0)
             val errReply = "Local GGUF error: $loadMsg"
             onEvent(JSONObject().put("delta", errReply))
             return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
+        }
+        val mLabel = gguf.loadedModelName ?: "local GGUF"
+        if (!wasRunning) {
+            emitPhase("load", "done", "Loaded $mLabel", System.currentTimeMillis() - loadT0)
+        } else {
+            emitPhase("load", "done", "Model warm ($mLabel)", 0L)
         }
 
         val modelKey = gguf.loadedModelPath ?: modelSpec
@@ -862,10 +967,13 @@ class LocalGgufAgent(
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText) &&
             !Regex("\\b(read|write|edit|run|execute|test|use\\s+(a\\s+)?tool|call\\s+(a\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
-        val effectiveUserPrompt = if (isPureCapabilitiesQuestion) {
-            "${prompt.take(2200)}\n(Reply in friendly complete sentences listing all 8 of your workspace tools and briefly what each one does, without emitting <tool_call>.)"
-        } else {
-            prompt.take(2400)
+        val effectiveUserPrompt = when {
+            isPureCapabilitiesQuestion ->
+                "${prompt.take(2200)}\n\n(Your 8 workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command, write_skill, and propose_learning. Describe them naturally in full sentences without outputting <tool_call> or starting with \"Here's my response:\".)"
+            useCompat && needsTools ->
+                "${prompt.take(2000)}\n\n[Workspace tools — output ONLY <tool_call>{\"name\":\"<tool>\",\"arguments\":{...}}</tool_call> when you need to inspect/edit files or run a command:\nlist_dir {\"path\":\"\"}, read_file {\"path\":\"<file>\"}, write_file {\"path\":\"<file>\",\"content\":\"<text>\"}, edit_file {\"path\":\"<file>\",\"target\":\"<old>\",\"replacement\":\"<new>\"}, search_files {\"query\":\"<text>\"}, run_command {\"command\":\"<cmd>\"}, write_skill {\"name\":\"<slug>\",\"description\":\"<desc>\",\"instructions\":\"<md>\"}, propose_learning {\"title\":\"<t>\",\"kind\":\"rule\",\"rationale\":\"<why>\",\"content\":\"<md>\"}]"
+            else ->
+                prompt.take(2400)
         }
         rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
@@ -876,12 +984,17 @@ class LocalGgufAgent(
 
         for (step in 0 until 12) {
             if (isCancelled()) break
-            onEvent(JSONObject().put("status", if (step == 0) "Thinking locally…" else "Working locally…"))
+            onEvent(
+                JSONObject().put(
+                    "status",
+                    if (step == 0) "Preparing prompt…" else "Analyzing tool output (step ${step + 1})…"
+                )
+            )
             onHeartbeat?.invoke()
 
             fun buildReq(compat: Boolean): JSONObject {
                 val msgs = buildNormalizedMessages(
-                    buildSystemPrompt(includeTextToolSpec = compat),
+                    buildSystemPrompt(),
                     rawHistory,
                     compat
                 )
@@ -906,16 +1019,43 @@ class LocalGgufAgent(
                 }
             }
 
+            val phasePrefix = "s${step}_"
+            val handleEngineStatus: (String) -> Unit = { st -> onEvent(JSONObject().put("status", st)) }
+            val handleEnginePhase: (JSONObject) -> Unit = { ph ->
+                val rawId = ph.optString("id", "step")
+                val phId = if (step == 0 && rawId == "kv_restore") "kv_restore" else "$phasePrefix$rawId"
+                emitPhase(
+                    phId,
+                    ph.optString("status", "running"),
+                    ph.optString("label", "Working…"),
+                    if (ph.has("durationMs")) ph.optLong("durationMs") else null
+                )
+            }
+
             val turnRes = try {
                 val abortEarly = isPureCapabilitiesQuestion || forcePlainText
-                var res = callLlamaServerStream(buildReq(useCompat), isCancelled, onHeartbeat, abortOnToolCall = abortEarly) { tok ->
+                var res = callLlamaServerStream(
+                    buildReq(useCompat),
+                    isCancelled,
+                    onHeartbeat,
+                    abortOnToolCall = abortEarly,
+                    onEngineStatus = handleEngineStatus,
+                    onEnginePhase = handleEnginePhase
+                ) { tok ->
                     onEvent(JSONObject().put("delta", tok))
                 }
                 if (res.httpCode == 400 && !useCompat) {
                     NodeLog.add("[gguf] Template rejected native tools/roles (HTTP 400); switching ${gguf.loadedModelName} to universal compat mode.")
                     useCompat = true
                     compatModeModels[modelKey] = true
-                    res = callLlamaServerStream(buildReq(true), isCancelled, onHeartbeat, abortOnToolCall = abortEarly) { tok ->
+                    res = callLlamaServerStream(
+                        buildReq(true),
+                        isCancelled,
+                        onHeartbeat,
+                        abortOnToolCall = abortEarly,
+                        onEngineStatus = handleEngineStatus,
+                        onEnginePhase = handleEnginePhase
+                    ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
                     }
                 }
@@ -957,7 +1097,8 @@ class LocalGgufAgent(
             }
 
             if (callsToRun.isEmpty()) {
-                finalReply = contentText.trim().ifBlank { "(Empty response from local GGUF model)" }
+                val stripped = stripLeadingMetaPreamble(contentText).trim()
+                finalReply = stripped.ifBlank { "(Empty response from local GGUF model)" }
                 if (!turnRes.streamedDeltas) {
                     onEvent(JSONObject().put("delta", finalReply))
                 }
@@ -1029,10 +1170,13 @@ class LocalGgufAgent(
             }
         }
 
+        val phasesArr = JSONArray()
+        for (p in phasesMap.values) phasesArr.put(p)
         return JSONObject().apply {
             put("reply", finalReply)
             put("conversationId", cid)
             put("tools", toolsLog)
+            if (phasesArr.length() > 0) put("phases", phasesArr)
         }
         } finally {
             hbTask?.cancel(true)

@@ -75,7 +75,8 @@ public:
     int generate(const std::vector<ChatMessage>& messages,
                  const SamplerConfig& sampler,
                  const std::function<bool(const std::string& piece)>& on_token,
-                 const std::function<bool()>& should_abort = nullptr);
+                 const std::function<bool()>& should_abort = nullptr,
+                 const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress = nullptr);
 
     const ModelConfig& config() const { return cfg_; }
     double last_tok_per_sec() const { return last_tok_per_sec_; }
@@ -84,7 +85,7 @@ public:
     size_t cached_token_count() const { return cached_tokens_.size(); }
 
     bool save_kv_snapshot(const std::string& path) const;
-    bool load_kv_snapshot(const std::string& path);
+    int load_kv_snapshot(const std::string& path);
 
 private:
     GgufFile gguf_;

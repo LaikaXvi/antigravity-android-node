@@ -9,6 +9,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Discovers on-disk GGUF models (internal workspace/models + external storage Download/Models)
@@ -509,27 +510,56 @@ class LocalGgufManager(
                     loadedBackend = modeLabel
                     lastEffectiveProfile = tuning.effectiveProfile
                     lastCoreMask = coreMask ?: "auto"
+                    val progressRef = AtomicReference(onProgress)
+                    val lastProgressAt = AtomicReference(System.currentTimeMillis())
                     logExecutor.execute {
                         try {
                             proc.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
-                                if (line.isNotBlank()) NodeLog.add("[agy-engine] ${line.take(220)}")
+                                if (line.isNotBlank()) {
+                                    NodeLog.add("[agy-engine] ${line.take(220)}")
+                                    val cb = progressRef.get()
+                                    if (cb != null) {
+                                        val msg = when {
+                                            line.contains("loading ") -> "Mapping ${formatSize(file.length())} GGUF weights (${file.name})…"
+                                            line.contains("Backend benchmark") -> "Benchmarking GPU vs NEON CPU kernels…"
+                                            line.contains("Normal readahead mmap") -> "Initializing KV cache & scratchpads…"
+                                            line.contains("Ready!") -> "Model ready · binding local engine port $port…"
+                                            else -> null
+                                        }
+                                        if (msg != null) {
+                                            lastProgressAt.set(System.currentTimeMillis())
+                                            cb.invoke(msg)
+                                        }
+                                    }
+                                }
                             }
                         } catch (_: Exception) {}
                     }
-                    val deadline = System.currentTimeMillis() + 60_000L
-                    while (System.currentTimeMillis() < deadline) {
-                        if (!proc.isAlive) {
-                            val code = try { proc.exitValue() } catch (_: Exception) { -1 }
-                            lastError = "agy-engine exited early (code $code); falling back to llama.cpp…"
-                            NodeLog.add("[agy-engine] $lastError")
-                            stopLocked()
-                            break
+                    try {
+                        val loadStartMs = System.currentTimeMillis()
+                        val deadline = loadStartMs + 60_000L
+                        while (System.currentTimeMillis() < deadline) {
+                            if (!proc.isAlive) {
+                                val code = try { proc.exitValue() } catch (_: Exception) { -1 }
+                                lastError = "agy-engine exited early (code $code); falling back to llama.cpp…"
+                                NodeLog.add("[agy-engine] $lastError")
+                                stopLocked()
+                                break
+                            }
+                            if (checkHealth()) {
+                                NodeLog.add("[agy-engine] Model ready (zero-copy mmap): ${file.name}")
+                                return true to targetPath
+                            }
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressAt.get() > 1500L) {
+                                lastProgressAt.set(now)
+                                val elapsedSec = ((now - loadStartMs) / 1000L).coerceAtLeast(1L)
+                                progressRef.get()?.invoke("Starting engine for ${file.name} (${elapsedSec}s)…")
+                            }
+                            Thread.sleep(250)
                         }
-                        if (checkHealth()) {
-                            NodeLog.add("[agy-engine] Model ready (zero-copy mmap): ${file.name}")
-                            return true to targetPath
-                        }
-                        Thread.sleep(250)
+                    } finally {
+                        progressRef.set(null)
                     }
                 } catch (e: Exception) {
                     NodeLog.add("[agy-engine] Launch error: ${e.message}; falling back to llama.cpp")

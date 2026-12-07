@@ -4,6 +4,19 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.28] — Live Prefill/Load/Decode Progress Telemetry + Direct Replies (No `"Here's my response:"` / Turn-1 Tool Bloat)
+
+### Improved
+- **Granular Live Status & Expandable Step Telemetry (`src/model.hpp`, `src/model.cpp`, `src/main.cpp`, `LocalGgufManager.kt`, `LocalGgufAgent.kt`, `NodeConversationStore.kt`, `BridgeHttpServer.kt`, `app.html`):**
+  - Streamed real-time `agy_status` and `agy_phase` SSE events directly from `agy-engine` for KV cache saves/flash restores, prompt tokenization, first-turn & incremental prefill (`done / total tokens · % · tok/s`), first-token sampling, and live decode (`generated tokens · tok/s`).
+  - Used an adaptive 16-token initial batch chunk so Turn-1 progress appears within ~1.4s instead of sitting silently for 30s, and forwarded GGUF startup milestones (`Mapping weights…`, `Benchmarking kernels…`, `Initializing KV cache…`) from `LocalGgufManager.kt`.
+  - Upgraded the chat UI work block and live conversation sync to update status in-place cleanly without DOM flicker and persist completed phase steps inside collapsible `Thought for ...` timelines.
+- **No More `"Here's my response:"` Preamble & Shrunk Turn-1 Prompt (`LocalGgufAgent.kt`):**
+  - Updated `DEFAULT_SYSTEM_PROMPT` (auto-upgrading `.26`/`.27` defaults) to speak directly without meta preambles, and added a streaming + final `stripLeadingMetaPreamble()` safeguard that removes `"Here's my response:"` / `"Right, here's my response - "` preambles without delaying normal replies.
+  - Moved the `<tool_call>` JSON spec out of the always-present system prompt into turn-local user turns only when tool keywords/follow-ups apply, cutting Turn-1 chat prompts from `324` tokens back down to concise direct chat without spurious JSON tool suggestions.
+
+---
+
 ## [v2.0.0-agy-engine.27] — Spin-Park ThreadPool + Hardware `__fp16` + Fused QKV/FFN + Background Warmup + End-to-End Tool Calling
 
 ### Improved

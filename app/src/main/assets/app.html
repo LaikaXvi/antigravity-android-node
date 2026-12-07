@@ -3948,14 +3948,16 @@
 
       function renderWorkBlock(m, msgIdx) {
         const tools = Array.isArray(m.tools) ? m.tools : [];
+        const phases = Array.isArray(m.phases) ? m.phases : [];
         const hasTools = tools.length > 0;
+        const hasPhases = phases.length > 0;
         const summary = hasTools ? summarizeToolGroup(tools) : null;
         const isWorking = Boolean(m.status) || Boolean(summary?.isRunning);
         const durMs = typeof m.durationMs === "number"
           ? m.durationMs
           : (m.startedAt ? Math.max(0, Date.now() - m.startedAt) : 0);
 
-        if (!isWorking && !hasTools) {
+        if (!isWorking && !hasTools && !hasPhases) {
           if (durMs >= 1000 && !m.isError && m.content && m.content !== "…") {
             return `<div class="work-status-only"><span class="work-summary-text">Thought for ${esc(formatElapsed(durMs))}</span></div>`;
           }
@@ -3964,21 +3966,36 @@
 
         const headingText = isWorking
           ? (summary?.isRunning ? summary.title : (m.status || "Working…"))
-          : summary.title;
+          : (hasTools ? summary.title : (durMs >= 1000 ? `Thought for ${formatElapsed(durMs)}` : "Completed"));
 
+        const showTopDur = isWorking || hasTools;
         const durSpan = isWorking && m.startedAt
           ? `<span class="work-dur" data-work-start="${m.startedAt}">${esc(formatElapsed(Date.now() - m.startedAt))}</span>`
-          : (!isWorking && durMs >= 500
+          : (showTopDur && !isWorking && durMs >= 500
               ? `<span class="work-dur">${esc(formatElapsed(durMs))}</span>`
               : "");
 
         const shimmerStyle = ` style="animation-delay:${-((Date.now() % 1800) / 1000).toFixed(3)}s"`;
 
-        if (!hasTools) {
+        if (!hasTools && !hasPhases) {
           return `<div class="work-status-only"><span class="work-shimmer"${shimmerStyle}>${esc(headingText)}</span>${durSpan}</div>`;
         }
 
-        const stepsHtml = tools.map((t) => {
+        const phasesHtml = phases.map((p) => {
+          const pRun = p.status === "running";
+          const pErr = p.status === "error";
+          const mark = pRun ? "•" : (pErr ? "✕" : "✓");
+          const labelCls = pRun ? "work-step-label work-shimmer" : "work-step-label";
+          const stepStyle = pRun ? shimmerStyle : "";
+          const pDur = pRun && p.startedAt
+            ? `<span class="work-step-dur" data-work-start="${p.startedAt}">${esc(formatElapsed(Date.now() - p.startedAt))}</span>`
+            : (typeof p.durationMs === "number"
+                ? `<span class="work-step-dur">${esc(formatStepElapsed(p.durationMs))}</span>`
+                : "");
+          return `<div class="work-step"><div class="work-step-plain"><span class="work-step-mark${pErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${esc(p.label || "Working…")}</span>${pDur}</div></div>`;
+        }).join("");
+
+        const toolsHtml = tools.map((t) => {
           const label = formatPlaintextStep(t);
           const isRunning = t.status === "running";
           const isErr = t.status === "error" || t.status === "denied";
@@ -4011,6 +4028,7 @@
           }
           return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
         }).join("");
+        const stepsHtml = phasesHtml + toolsHtml;
 
         const openAttr = m._workOpen ? " open" : "";
         const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
@@ -4279,6 +4297,7 @@
           role: "assistant",
           content: "…",
           tools: [],
+          phases: [],
           status: text.startsWith("/agy") ? "Running agy CLI…" : "Thinking…",
           createdAt: nowMs,
           startedAt: nowMs,
@@ -4362,6 +4381,16 @@
                 chatEl.scrollTop = chatEl.scrollHeight;
                 return true;
               };
+              const patchWorkStatusInPlace = () => {
+                const lastRow = chatEl.lastElementChild;
+                if (!lastRow || !lastRow.classList.contains("msg-assistant")) return false;
+                const summary = lastRow.querySelector(".work-group > summary .work-summary-text")
+                  || lastRow.querySelector(".work-status-only > .work-shimmer");
+                if (!summary) return false;
+                const runningTool = aMsg.tools.find((t) => t.status === "running");
+                summary.textContent = runningTool ? formatPlaintextStep(runningTool) : (aMsg.status || "Working…");
+                return true;
+              };
               const scheduleStreamRender = (urgentFull = false) => {
                 if (urgentFull) {
                   if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
@@ -4388,7 +4417,34 @@
                   try {
                     const ev = JSON.parse(raw);
                     let urgent = false;
-                    if (ev.status) { aMsg.status = ev.status; urgent = true; }
+                    let patchedStatusOnly = false;
+                    if (ev.status) {
+                      aMsg.status = ev.status;
+                      if (!ev.phase && !ev.tool && !ev.delta && !ev.reply && patchWorkStatusInPlace()) {
+                        patchedStatusOnly = true;
+                      } else {
+                        urgent = true;
+                      }
+                    }
+                    if (ev.phase) {
+                      urgent = true;
+                      const pNow = Date.now();
+                      const pid = ev.phase.id || "";
+                      const pidx = pid ? aMsg.phases.findIndex((p) => p.id === pid) : -1;
+                      if (pidx !== -1) {
+                        const prevStart = aMsg.phases[pidx].startedAt || pNow;
+                        aMsg.phases[pidx] = {
+                          ...ev.phase,
+                          startedAt: prevStart,
+                          durationMs: typeof ev.phase.durationMs === "number" ? ev.phase.durationMs : undefined,
+                        };
+                      } else {
+                        aMsg.phases.push({
+                          ...ev.phase,
+                          startedAt: ev.phase.startedAt || pNow,
+                        });
+                      }
+                    }
                     if (ev.tool) {
                       urgent = true;
                       const tNow = Date.now();
@@ -4410,7 +4466,7 @@
                     }
                     if (ev.reply) { finalReply = ev.reply; urgent = true; }
                     if (ev.conversationId) activeConversationId = ev.conversationId;
-                    scheduleStreamRender(urgent);
+                    if (!patchedStatusOnly) scheduleStreamRender(urgent);
                   } catch {}
                 }
               }

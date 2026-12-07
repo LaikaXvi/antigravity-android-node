@@ -1099,7 +1099,8 @@ class BridgeHttpServer(
                 tools = result.optJSONArray("tools"),
                 priorMessages = priorMessages,
                 sender = sender,
-                isGroup = isGroup
+                isGroup = isGroup,
+                phases = result.optJSONArray("phases")
             )
 
             if (!disconnected.get()) {
@@ -1139,7 +1140,8 @@ class BridgeHttpServer(
                 tools = result.optJSONArray("tools"),
                 priorMessages = priorMessages,
                 sender = sender,
-                isGroup = isGroup
+                isGroup = isGroup,
+                phases = result.optJSONArray("phases")
             )
             writeJson(out, 200, result)
         }
