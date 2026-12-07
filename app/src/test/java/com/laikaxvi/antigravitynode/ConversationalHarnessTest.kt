@@ -1,0 +1,250 @@
+package com.laikaxvi.antigravitynode
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class ConversationalHarnessTest {
+
+    @get:Rule
+    val tmpDir = TemporaryFolder()
+
+    private fun priorTurnWriting(filePath: String, assistantReply: String = "Created $filePath."): JSONArray {
+        return JSONArray()
+            .put(JSONObject().put("role", "user").put("content", "Create $filePath"))
+            .put(
+                JSONObject()
+                    .put("role", "assistant")
+                    .put("content", assistantReply)
+                    .put(
+                        "tools",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("name", "write_file")
+                                .put("args", JSONObject().put("path", filePath))
+                                .put("output", "Wrote $filePath (+12/-0 lines) · syntax OK")
+                        )
+                    )
+            )
+    }
+
+    @Test
+    fun pureChatAndConceptualDoNotForceTools() {
+        val ws = tmpDir.root
+        for (msg in listOf("Hello?", "Hi!", "Thanks!", "Cool, got it.", "How are you?")) {
+            val plan = ConversationalHarness.analyze(msg, null, ws)
+            assertEquals("Expected PURE_CHAT for: $msg", ConversationalHarness.IntentKind.PURE_CHAT, plan.kind)
+            assertFalse("Should not force prefill for: $msg", plan.forceInitialPrefill)
+            assertFalse("Should not need tools for: $msg", plan.needsTools)
+        }
+
+        for (msg in listOf("Write me a short poem about rain", "Tell me a joke", "Explain how recursion works")) {
+            val plan = ConversationalHarness.analyze(msg, null, ws)
+            assertEquals("Expected CONCEPTUAL_CREATIVE for: $msg", ConversationalHarness.IntentKind.CONCEPTUAL_CREATIVE, plan.kind)
+            assertFalse("Should not force prefill for: $msg", plan.forceInitialPrefill)
+        }
+    }
+
+    @Test
+    fun capabilitiesQuestionsRemainFastPlainText() {
+        val ws = tmpDir.root
+        val toolsQ = ConversationalHarness.analyze("What are your current tools?", null, ws)
+        assertEquals(ConversationalHarness.IntentKind.TOOL_LIST_QUESTION, toolsQ.kind)
+        assertFalse(toolsQ.forceInitialPrefill)
+
+        val npmQ = ConversationalHarness.analyze("Can you use npm to install a package?", null, ws)
+        assertEquals(ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION, npmQ.kind)
+        assertFalse(npmQ.forceInitialPrefill)
+    }
+
+    @Test
+    fun exactScreenshotScenario_CreateThenVerifyRun() {
+        val ws = tmpDir.root
+        // Turn 1: "Create a test python file"
+        val plan1 = ConversationalHarness.analyze("Create a test python file", null, ws)
+        assertEquals(ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE, plan1.kind)
+        assertTrue(plan1.forceInitialPrefill)
+        assertEquals("<write_file path=\"", plan1.initialPrefill)
+        assertTrue(plan1.preferAutoVerifyWrite)
+        assertTrue(plan1.initialPlanSteps.size >= 2)
+
+        // Simulate test.py written on disk + prior turn with vacuous reply
+        File(ws, "test.py").writeText("def greet():\n    print('Hello!')\n\nif __name__ == '__main__':\n    greet()\n")
+        val prior = priorTurnWriting("test.py", "Here's the output, ready for your evaluation!")
+
+        // Turn 2: "Will that actually run?" -> MUST run python3 test.py, NOT echo!
+        val plan2 = ConversationalHarness.analyze("Will that actually run?", prior, ws)
+        assertEquals(ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE, plan2.kind)
+        assertEquals("test.py", plan2.activeFile)
+        assertTrue(plan2.forceInitialPrefill)
+        assertTrue(plan2.initialPrefill.contains("python3 test.py"))
+        assertTrue(plan2.includeActiveFileContent)
+    }
+
+    @Test
+    fun everydayConversationalBuildRequestsWithoutTechnicalJargon() {
+        val ws = tmpDir.root
+        val prompts = listOf(
+            "Can you make something that converts Celsius to Fahrenheit?",
+            "I need a quick script to count words in a text file",
+            "Build me a simple password generator",
+            "Let's make a little number guessing game",
+            "Write a bash script that backs up my notes"
+        )
+        for (p in prompts) {
+            val plan = ConversationalHarness.analyze(p, null, ws)
+            assertEquals("Failed to classify as CREATE_OR_BUILD_CODE: $p", ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE, plan.kind)
+            assertTrue("Should prefill <write_file for: $p", plan.initialPrefill.startsWith("<write_file path="))
+            assertTrue("Should enable auto-verify for: $p", plan.preferAutoVerifyWrite)
+        }
+    }
+
+    @Test
+    fun everydayFollowUpModificationsTargetActiveFileWithoutClobberingNewBuilds() {
+        val ws = tmpDir.root
+        File(ws, "test.py").writeText("print('hi')\n")
+        val prior = priorTurnWriting("test.py")
+
+        val followUps = listOf(
+            "Can you add a small function to it that says hello into the console?",
+            "Actually make it ask for my name first and greet me",
+            "Can you add error handling so it doesn't crash?",
+            "Make it handle negative numbers too",
+            "That's broken, fix it",
+            "A python function silly"
+        )
+        for (p in followUps) {
+            val plan = ConversationalHarness.analyze(p, prior, ws)
+            assertEquals("Expected MODIFY_ACTIVE_CODE for: $p", ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE, plan.kind)
+            assertEquals("test.py", plan.activeFile)
+            assertEquals("<write_file path=\"test.py\">\n", plan.initialPrefill)
+            assertTrue(plan.includeActiveFileContent)
+        }
+
+        // Brand-new script request in the SAME conversation must NOT clobber test.py!
+        val newScript = ConversationalHarness.analyze("Now make a script that converts Celsius to Fahrenheit", prior, ws)
+        assertEquals(ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE, newScript.kind)
+        assertEquals("<write_file path=\"", newScript.initialPrefill)
+    }
+
+    @Test
+    fun everydayLanguageSwitchCreatesNewExtensionInsteadOfOverwriting() {
+        val ws = tmpDir.root
+        File(ws, "converter.py").writeText("print(32)\n")
+        val prior = priorTurnWriting("converter.py")
+
+        val plan = ConversationalHarness.analyze("Turn that into a bash script instead", prior, ws)
+        assertEquals(ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE, plan.kind)
+        assertEquals("<write_file path=\"converter.sh\">\n", plan.initialPrefill)
+        assertTrue(plan.includeActiveFileContent)
+    }
+
+    @Test
+    fun everydayInspectionAndVerificationPhrasings() {
+        val ws = tmpDir.root
+        File(ws, "backup.sh").writeText("#!/usr/bin/env bash\necho ok\n")
+        val prior = priorTurnWriting("backup.sh")
+
+        val runQ = ConversationalHarness.analyze("Does it actually work?", prior, ws)
+        assertEquals(ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE, runQ.kind)
+        assertTrue(runQ.initialPrefill.contains("bash backup.sh"))
+
+        val inspectQ = ConversationalHarness.analyze("Show me what you wrote", prior, ws)
+        assertEquals(ConversationalHarness.IntentKind.INSPECT_FILE, inspectQ.kind)
+        assertTrue(inspectQ.initialPrefill.contains("backup.sh"))
+    }
+
+    @Test
+    fun parsesWriteFileAndEditFileTagsCleanlyWithoutJsonEscaping() {
+        val raw = """
+            <write_file path="temp_conv.py">
+            ```python
+            #!/usr/bin/env python3
+            def c_to_f(c: float) -> float:
+                return c * 9.0 / 5.0 + 32.0
+
+            if __name__ == "__main__":
+                for c in [0, 20, 100]:
+                    print(f"{c}C = {c_to_f(c):.1f}F")
+            ```
+            </write_file>
+        """.trimIndent()
+        val parsed = ConversationalHarness.parseCodeTagCalls(raw)
+        assertEquals(1, parsed.size)
+        assertEquals("write_file", parsed[0].first)
+        assertEquals("temp_conv.py", parsed[0].second.getString("path"))
+        val body = parsed[0].second.getString("content")
+        assertFalse("Should strip outer markdown fences", body.contains("```"))
+        assertTrue(body.contains("def c_to_f(c: float) -> float:"))
+        assertTrue(body.contains("print(f\"{c}C = {c_to_f(c):.1f}F\")"))
+
+        val editRaw = """
+            <edit_file path="temp_conv.py">
+            <target>
+            for c in [0, 20, 100]:
+            </target>
+            <replacement>
+            for c in [-40, 0, 20, 100]:
+            </replacement>
+            </edit_file>
+        """.trimIndent()
+        val parsedEdit = ConversationalHarness.parseCodeTagCalls(editRaw)
+        assertEquals(1, parsedEdit.size)
+        assertEquals("edit_file", parsedEdit[0].first)
+        assertEquals("for c in [0, 20, 100]:", parsedEdit[0].second.getString("target"))
+        assertEquals("for c in [-40, 0, 20, 100]:", parsedEdit[0].second.getString("replacement"))
+    }
+
+    @Test
+    fun detectsEmptyStubsEchoLoopsAndSafetyGuards() {
+        assertTrue(ConversationalHarness.isEmptyOrCommentOnlyCode("test.py", "# TODO: implement\npass\n"))
+        assertFalse(ConversationalHarness.isEmptyOrCommentOnlyCode("test.py", "print('hello')\n"))
+        assertFalse(ConversationalHarness.isEmptyOrCommentOnlyCode("notes.txt", ""))
+
+        assertFalse(ConversationalHarness.isSafeToAutoVerify("srv.py", "while True:\n    pass\n"))
+        assertFalse(ConversationalHarness.isSafeToAutoVerify("clean.sh", "rm -rf /\n"))
+        assertTrue(ConversationalHarness.isSafeToAutoVerify("calc.py", "print(2 + 2)\n"))
+
+        assertTrue(ConversationalHarness.scriptUsesInteractiveStdin("ask.py", "name = input('Name: ')\nprint(name)\n"))
+        assertFalse(ConversationalHarness.scriptUsesInteractiveStdin("ask.py", "try:\n    name = input()\nexcept EOFError:\n    name = 'World'\n"))
+
+        assertTrue(
+            ConversationalHarness.isDegenerateEchoReply(
+                candidate = "Here's the output, ready for your evaluation!\n\nWill that actually run?",
+                userText = "Will that actually run?",
+                lastAssistantText = "Here's the output, ready for your evaluation!"
+            )
+        )
+        assertFalse(
+            ConversationalHarness.isDegenerateEchoReply(
+                candidate = "Yes, I ran python3 test.py and it exited with code 0 printing Hello, World!",
+                userText = "Will that actually run?",
+                lastAssistantText = "I created test.py with a greeting function."
+            )
+        )
+    }
+
+    @Test
+    fun formatsPriorToolMemoryAndWorkspaceContext() {
+        val ws = tmpDir.root
+        File(ws, "test.py").writeText("def hello():\n    print('hi')\n\nhello()\n")
+        val prior = priorTurnWriting("test.py")
+        val mem = ConversationalHarness.formatPriorToolsMemory(prior.getJSONObject(1).getJSONArray("tools"))
+        assertTrue(mem.contains("write_file(test.py)"))
+        assertTrue(mem.contains("syntax OK"))
+
+        val ctx = ConversationalHarness.buildWorkspaceContextBlock(
+            workspaceDir = ws,
+            activeFile = "test.py",
+            includeListing = true,
+            includeActiveFileContent = true
+        )
+        assertTrue(ctx.contains("[Workspace files:"))
+        assertTrue(ctx.contains("[Active file: test.py"))
+        assertTrue(ctx.contains("def hello():"))
+    }
+}

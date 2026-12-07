@@ -4,6 +4,23 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.46] — Conversational Prose-to-Code Harness (`ConversationalHarness`), Raw `<write_file>` Authoring, Auto-Syntax & Execution Verification
+
+### Added & Improved
+- **Conversational Prose-to-Code Decomposition (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):**
+  - Added a dedicated, unit-tested `ConversationalHarness` layer that maps regular everyday conversational verbiage (*"Create a test python file"*, *"Will that actually run?"*, *"Can you make something that converts Celsius to Fahrenheit?"*, *"Actually make it handle negative numbers too"*, *"Turn that into a bash script instead"*, *"Show me what you wrote"*) into concrete multi-step file, code, and shell actions without breaking casual chat or conceptual questions.
+  - Eliminated multi-turn context amnesia: prior assistant tool actions (`[Tools used: ...]`) are now preserved in conversation history, and compact grounded `[Workspace files]` + `[Active file]` contents are injected on the current turn (keeping the system prompt 100% static so KV-cache prefix reuse remains hot).
+- **Zero-JSON-Escaping `<write_file>` & `<edit_file>` Code Authoring (`LocalGgufAgent.kt`, `ConversationalHarness.kt`):**
+  - Added native raw-code `<write_file path="...">...</write_file>` and `<edit_file path="..."><target>...</target><replacement>...</replacement></edit_file>` tags with automatic Markdown fence stripping, streaming tag suppression, higher `max_tokens` (960) for multi-line code, and removal of the premature `\n\n` stop sequence that was truncating multi-line scripts into 1-line stubs.
+- **Automatic Static Syntax Checking, Execution Verification & Self-Correction (`LocalGgufAgent.kt`):**
+  - `write_file` and `edit_file` now reject empty/comment-only Python/Bash stubs and automatically run fast static syntax checks (`python3 -B -c "import ast..."` for `.py`, `/system/bin/sh -n` for `.sh`/`.bash`), automatically triggering a corrective rewrite if syntax fails.
+  - Newly written or modified runnable scripts are automatically verified via `run_command` (`python3 <file>` / `bash <file>`), with interactive `input()`/`EOFError` handling hints and automatic bug-fix + re-verification retries when execution fails.
+  - Replaced the `"Evaluate this output"` tool-result prompt wording (which caused 4B models to parrot *"Here's the output, ready for your evaluation!"*) and added a degenerate echo-reply guard.
+- **Automated JVM Unit Tests (`ConversationalHarnessTest.kt`, `build-apk.yml`):**
+  - Added JUnit tests covering conversational build requests, verification follow-ups, iterative edits, language switches, raw `<write_file>`/`<edit_file>` parsing, stub/echo detection, and workspace context grounding, executed on every CI build via `gradle testDebugUnitTest`.
+
+---
+
 ## [v2.0.0-agy-engine.45] — Live Web Search (`web_search` & `fetch_url`), Executable Bash Scripts & Extensible `PATH`
 
 ### Added & Improved

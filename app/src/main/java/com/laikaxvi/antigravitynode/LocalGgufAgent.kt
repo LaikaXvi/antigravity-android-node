@@ -119,23 +119,6 @@ class LocalGgufAgent(
         return sb.toString()
     }
 
-    private fun promptNeedsTools(prompt: String, priorMessages: JSONArray? = null): Boolean {
-        val toolWordRegex = Regex(
-            "\\b(file|files|read|write|edit|code|run|python|bash|sh|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do it|go ahead|try it|pwd|cwd|working|uname|whoami|hostname|df|free|ps|env|print|path|tree|head|tail|wc|curl|ping|ip|apk|gguf|web|google|internet|online|website|url|http|https|news|weather|latest|current|today|price|look\\s+up|lookup|fetch|browse|research)\\b",
-            RegexOption.IGNORE_CASE
-        )
-        if (toolWordRegex.containsMatchIn(prompt)) return true
-        // If recent conversation already involved files/tools, keep tools enabled for follow-ups like "yes" or "do it"
-        if (priorMessages != null) {
-            val start = (priorMessages.length() - 4).coerceAtLeast(0)
-            for (i in start until priorMessages.length()) {
-                val c = priorMessages.optJSONObject(i)?.optString("content").orEmpty()
-                if (c.contains("<tool_call>") || toolWordRegex.containsMatchIn(c)) return true
-            }
-        }
-        return false
-    }
-
     private fun matchRelevantSkillContext(cleanUserText: String): String {
         val lower = cleanUserText.lowercase()
         val matched = mutableListOf<Pair<String, String>>()
@@ -188,125 +171,24 @@ class LocalGgufAgent(
                 val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
                 append("\n\nAvailable local tools (workspace: ").append(agy.workspaceDir.absolutePath)
                 append("; bundled: Python 3.14, pip, bash, sh, agy; not installed: node, npm, docker):\n")
-                append("- list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query)\n")
-                append("- run_python(code), run_command(command), device_info()\n")
-                append("- web_search(query), fetch_url(url) (search the live web and read web pages for current/unknown info)\n")
-                append("- read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
+                append("- Create or update a file with raw code (no JSON escaping, no markdown fences):\n")
+                append("  <write_file path=\"filename.py\">\n  ...complete runnable code...\n  </write_file>\n")
+                append("- Replace an exact block in a large existing file:\n")
+                append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
+                append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
                 append("Installed skills: ").append(skillNames).append("\n")
-                append("Work step-by-step to solve tasks completely: use web_search/fetch_url when you lack up-to-date facts, run bash/sh or python3 scripts via run_command/run_python (and install pure-Python libraries or language interpreters via pip), and call one tool at a time with <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. If a step fails, diagnose the error and try a corrective step before answering. Only reply in plain text once the task is verified complete or for normal conversation/questions about your tools.")
+                append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
-    }
-
-    private fun findRecentWorkspaceFile(priorMessages: JSONArray?): String? {
-        if (priorMessages == null) return null
-        val fileRegex = Regex("\\b([A-Za-z0-9_.-]+\\.(?:py|sh|bash|zsh|txt|md|json|js|ts|jsx|tsx|kt|java|c|cpp|h|go|rs|rb|lua|sql|html|css|yml|yaml|toml|csv|log))\\b")
-        val start = (priorMessages.length() - 6).coerceAtLeast(0)
-        for (i in (priorMessages.length() - 1) downTo start) {
-            val pm = priorMessages.optJSONObject(i) ?: continue
-            val tools = pm.optJSONArray("tools")
-            if (tools != null) {
-                for (ti in (tools.length() - 1) downTo 0) {
-                    val t = tools.optJSONObject(ti) ?: continue
-                    val tn = t.optString("name")
-                    if (tn in setOf("write_file", "edit_file", "read_file", "view_file")) {
-                        val p = t.optJSONObject("args")?.optString("path")?.trim().orEmpty()
-                        if (p.isNotBlank()) return p
-                    }
-                }
-            }
-            val content = pm.optString("content")
-            val m = fileRegex.findAll(content).lastOrNull()
-            if (m != null) return m.groupValues[1]
-        }
-        return null
-    }
-
-    private fun inferToolPrefill(cleanUserText: String, recentFile: String? = null): String {
-        val t = cleanUserText.trim()
-        if (Regex("\\b(fetch_url|read_url)\\b|https?://\\S+", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"fetch_url\",\"arguments\":{\"url\":\""
-        }
-        if (Regex("\\b(web_search|search_web)\\b|\\b(search\\s+the\\s+web|web\\s+search|search\\s+online|google\\b|look\\s+up\\b[^?!\\n]{0,40}\\b(online|web|internet)?|latest\\s+news|current\\s+price|weather\\s+in|find\\s+out\\s+online|research\\s+online)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(workspace|files?|dir|directory|folder)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\""
-        }
-        if (Regex("\\bwrite_skill\\b|\\b(create|write|make|add|save|build|new)\\b[^?!\\n]{0,35}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"write_skill\",\"arguments\":{\"name\":\""
-        }
-        if (Regex("\\bread_skill\\b|\\b(read|load|open|inspect|view|show)\\b[^?!\\n]{0,30}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(what|which|list|current|installed)\\b[^?!\\n]{0,25}\\bskills\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"read_skill\",\"arguments\":{\"name\":\""
-        }
-        if (Regex("\\bpropose_learning\\b|\\bpropose\\b[^?!\\n]{0,30}\\b(rule|skill|learning)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"propose_learning\",\"arguments\":{\"title\":\""
-        }
-        if (Regex("\\bdevice_info\\b|\\b(battery|ram|memory|thermal|temperature|storage|disk\\s+space|device\\s+status|telemetry|phone\\s+status)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(run|execute|df|free|ps|bash|shell|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"device_info\",\"arguments\":{"
-        }
-        val namesExplicitFile = Regex("\\b[\\w-]+\\.[a-z0-9]{1,5}\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
-        val wantsAddOrModifyCode = Regex(
-            "\\b(add|put|insert|append|prepend|implement|define|include|edit|modify|update|replace|change|patch|fix)\\b[^?!\\n]{0,55}\\b(function|method|class|loop|code|snippet|line|lines|print|console|to\\s+it|in\\s+it|into\\s+it|file|script|note|[\\w-]+\\.[a-z0-9]{1,5})\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(t)
-        if (wantsAddOrModifyCode) {
-            if (!namesExplicitFile && !recentFile.isNullOrBlank()) {
-                val rf = resolveWorkspaceFile(recentFile)
-                val safePath = JSONObject.quote(recentFile)
-                return if (rf.exists() && rf.length() > 2500L) {
-                    "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":$safePath,\"target\":\""
-                } else {
-                    "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":$safePath,\"content\":\""
-                }
-            }
-            if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-                return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
-            }
-            return "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\""
-        }
-        if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b[^?!\\n]{0,40}\\b(file|script|code|note|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
-        }
-        if (Regex("\\bwrite_file\\b|\\b(write|create|make|save|generate)\\b[^?!\\n]{0,40}\\b(text\\s+file|test\\s+file|python\\s+file|bash\\s+file|bash\\s+script|shell\\s+script|sh\\s+file|file|note|script|document|doc|markdown|json|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\""
-        }
-        if (Regex("\\b(read_file|view_file)\\b|\\b(read|view|open|cat|show|print|display|contents?\\s+of)\\b[^?!\\n]{0,40}\\b(file|readme|log|script|code|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\""
-        }
-        if (Regex("\\bsearch_files\\b|\\b(search|grep|find)\\b[^?!\\n]{0,40}\\b(for|in|across|files?|workspace|code|text|pattern)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"search_files\",\"arguments\":{\"query\":\""
-        }
-        if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\""
-        }
-        if (!namesExplicitFile && !recentFile.isNullOrBlank() &&
-            Regex("\\b(run|execute|test)\\s+(?:it|that|the\\s+(?:file|script))\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
-        ) {
-            if (recentFile.endsWith(".py", ignoreCase = true)) {
-                return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"python3 $recentFile"
-            }
-            if (recentFile.endsWith(".sh", ignoreCase = true) || recentFile.endsWith(".bash", ignoreCase = true)) {
-                return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"bash $recentFile"
-            }
-            return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
-        }
-        val wantsPythonExec = Regex("\\brun_python\\b|\\b(?:use|with|in|using|run|execute)\\s+python3?\\b|\\bpython3?\\s+(?:code|script|snippet)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(pip|install|--version|-V|npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|[\\w-]+\\.py)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
-        if (wantsPythonExec) {
-            return "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
-        }
-        if (Regex("\\brun_command\\b|\\b(run|execute|exec|bash|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|install|python3?|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
-            return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
-        }
-        return "<tool_call>{\"name\":\""
     }
 
     private fun stripPromptLeakArtifacts(raw: String): String {
         var s = raw.replace(Regex("<system>[\\s\\S]*?</system>"), "")
         s = s.replace(Regex("<tools>[\\s\\S]*?</tools>"), "")
         s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
+        s = s.replace(Regex("(?is)<write_file\\b[^>]*>[\\s\\S]*?(?:</write_file>|$)"), "")
+        s = s.replace(Regex("(?is)<edit_file\\b[^>]*>[\\s\\S]*?(?:</edit_file>|$)"), "")
         s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
         return s.trim()
     }
@@ -365,6 +247,7 @@ class LocalGgufAgent(
                 val copy = JSONObject(m.toString())
                 copy.remove("tool_ok")
                 copy.remove("tool_args")
+                copy.remove("tool_hint")
                 copy.remove("user_goal")
                 out.add(copy)
                 continue
@@ -379,13 +262,14 @@ class LocalGgufAgent(
                 val tName = m.optString("name", "tool")
                 val tArgs = m.optString("tool_args", "")
                 val tOk = m.optBoolean("tool_ok", true)
+                val tHint = m.optString("tool_hint", "").trim()
                 val callSig = if (tArgs.isNotBlank()) "$tName($tArgs)" else tName
-                val followUp = if (tOk) {
-                    "Evaluate this output against the user's goal. If another tool step is needed to complete or verify the task, output ONLY the next <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>. Otherwise, give a clear, helpful final answer."
-                } else {
-                    "Diagnose why this failed. If you can fix the issue or try a different tool/approach, output ONLY a corrective <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>. Otherwise, explain the limitation clearly and suggest an alternative."
+                val followUp = when {
+                    tHint.isNotBlank() -> tHint
+                    tOk -> "If another tool step is needed to finish or verify the user's request, emit ONLY the next <tool_call>...</tool_call> or <write_file path=\"...\">...</write_file>. Otherwise, reply directly to the user with a concise, factual summary of what you did and the actual result."
+                    else -> "That step failed with the error above. Diagnose the cause and emit ONLY a corrective <write_file path=\"...\">...</write_file> or <tool_call>...</tool_call>, or explain the error clearly if it cannot be resolved."
                 }
-                val header = if (tOk) "Tool output from $callSig:" else "Tool error from $callSig:"
+                val header = if (tOk) "Result from $callSig:" else "Error from $callSig:"
                 content = "$header\n$content\n\n$followUp"
             }
             if (content.isBlank() && !m.has("tool_calls")) continue
@@ -456,7 +340,7 @@ class LocalGgufAgent(
 
         val contentBuf = StringBuilder()
         val streamPending = StringBuilder()
-        val toolCallTag = "<tool_call>"
+        val actionOpenTags = listOf("<tool_call>", "<write_file", "<edit_file")
         val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
         var streamedAny = false
         var suppressLiveStream = false
@@ -468,6 +352,15 @@ class LocalGgufAgent(
         val suspectPrefixes = listOf(
             "here", "right", "okay", "ok", "sure", "alright", "well", "certainly", "hello", "hi", "hey"
         )
+
+        fun firstActionTagIndex(s: String): Int {
+            var best = -1
+            for (tag in actionOpenTags) {
+                val idx = s.indexOf(tag, ignoreCase = true)
+                if (idx >= 0 && (best < 0 || idx < best)) best = idx
+            }
+            return best
+        }
 
         fun flushPending(force: Boolean) {
             if (suppressLiveStream || streamPending.isEmpty()) return
@@ -492,7 +385,7 @@ class LocalGgufAgent(
             }
 
             val cur = streamPending.toString()
-            val tagIdx = cur.indexOf(toolCallTag)
+            val tagIdx = firstActionTagIndex(cur)
             if (tagIdx >= 0) {
                 if (tagIdx > 0) {
                     streamedAny = true
@@ -510,11 +403,14 @@ class LocalGgufAgent(
                 return
             }
             var hold = 0
-            val maxCheck = minOf(cur.length, toolCallTag.length - 1)
-            for (len in maxCheck downTo 1) {
-                if (toolCallTag.startsWith(cur.substring(cur.length - len))) {
-                    hold = len
-                    break
+            val curLower = cur.lowercase()
+            for (tag in actionOpenTags) {
+                val maxCheck = minOf(curLower.length, tag.length - 1)
+                for (len in maxCheck downTo 1) {
+                    if (tag.startsWith(curLower.substring(curLower.length - len))) {
+                        if (len > hold) hold = len
+                        break
+                    }
                 }
             }
             val emitLen = cur.length - hold
@@ -573,13 +469,16 @@ class LocalGgufAgent(
                         }
                         contentBuf.append(textDelta)
                         if (holdProseMutable) {
-                            if (!suppressLiveStream && contentBuf.contains(toolCallTag)) {
+                            val bufStr = contentBuf.toString()
+                            if (!suppressLiveStream && firstActionTagIndex(bufStr) >= 0) {
                                 suppressLiveStream = true
                                 onEngineStatus?.invoke("Working…")
-                            } else if (!suppressLiveStream && !contentBuf.contains("<") && !contentBuf.contains("{")) {
-                                val bufStr = contentBuf.toString()
-                                val mightBeActionClaim = Regex("^\\s*(?:(?:okay|ok|sure|alright)\\s*[,!.]?\\s*)?i(?:'ve|'ll|\\s+have|\\s+will)\\b", RegexOption.IGNORE_CASE).containsMatchIn(bufStr)
-                                val minRelease = if (mightBeActionClaim) 120 else 32
+                            } else if (!suppressLiveStream && !bufStr.contains("<") && !bufStr.contains("{")) {
+                                val mightBeActionClaim = Regex(
+                                    "^\\s*(?:(?:okay|ok|sure|alright)\\s*[,!.]?\\s*)?(?:i(?:'ve|'ll|\\s+have|\\s+will|\\s+just)|here(?:'|’)s\\s+the\\s+output|the\\s+(?:file|script|code)\\s+(?:has\\s+been|was))\\b",
+                                    RegexOption.IGNORE_CASE
+                                ).containsMatchIn(bufStr)
+                                val minRelease = if (mightBeActionClaim) 160 else 48
                                 if (bufStr.length >= minRelease) {
                                     streamPending.append(bufStr)
                                     flushPending(force = true)
@@ -591,11 +490,21 @@ class LocalGgufAgent(
                             flushPending(force = false)
                         }
                         if (suppressLiveStream && abortOnToolCall) break
-                        if (stopOnCompleteToolCall && textDelta.contains('}')) {
-                            val tcIdx = contentBuf.indexOf(toolCallTag)
-                            if (tcIdx >= 0) {
-                                val afterTag = contentBuf.substring(tcIdx + toolCallTag.length)
-                                if (extractBalancedJsonObjects(afterTag).isNotEmpty()) break
+                        if (stopOnCompleteToolCall) {
+                            if (textDelta.contains('>')) {
+                                val curAll = contentBuf.toString()
+                                if (curAll.contains("</write_file>", ignoreCase = true) ||
+                                    curAll.contains("</edit_file>", ignoreCase = true)
+                                ) {
+                                    break
+                                }
+                            }
+                            if (textDelta.contains('}')) {
+                                val tcIdx = contentBuf.indexOf("<tool_call>")
+                                if (tcIdx >= 0) {
+                                    val afterTag = contentBuf.substring(tcIdx + "<tool_call>".length)
+                                    if (extractBalancedJsonObjects(afterTag).isNotEmpty()) break
+                                }
                             }
                         }
                     }
@@ -961,6 +870,36 @@ class LocalGgufAgent(
         }
     }
 
+    private fun validateScriptSyntax(f: File, isCancelled: () -> Boolean): Pair<Boolean, String> {
+        val low = f.name.lowercase()
+        return try {
+            when {
+                low.endsWith(".py") -> {
+                    val pyBin = agy.pythonRuntime.pythonBin
+                    if (!pyBin.exists()) return true to ""
+                    val checkCode = "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])"
+                    val (ok, out) = runSubprocess(
+                        listOf(pyBin.absolutePath, "-B", "-c", checkCode, f.absolutePath),
+                        timeoutSec = 8L,
+                        isCancelled = isCancelled
+                    )
+                    if (ok) true to "" else false to out.removePrefix("Command failed (exit code 1):\n").trim()
+                }
+                low.endsWith(".sh") || low.endsWith(".bash") -> {
+                    val (ok, out) = runSubprocess(
+                        listOf("/system/bin/sh", "-n", f.absolutePath),
+                        timeoutSec = 8L,
+                        isCancelled = isCancelled
+                    )
+                    if (ok) true to "" else false to out.trim()
+                }
+                else -> true to ""
+            }
+        } catch (_: Exception) {
+            true to ""
+        }
+    }
+
     private fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> {
         return try {
             when (name) {
@@ -972,8 +911,12 @@ class LocalGgufAgent(
                     true to trimmed
                 }
                 "write_file" -> {
-                    val f = resolveWorkspaceFile(args.optString("path"))
+                    val rawPath = args.optString("path").trim()
+                    val f = resolveWorkspaceFile(rawPath)
                     val newText = args.optString("content")
+                    if (ConversationalHarness.isEmptyOrCommentOnlyCode(f.name, newText)) {
+                        return false to "File ${f.name} has no runnable code (only blank or comment lines). Write complete, functional code using <write_file path=\"$rawPath\">...</write_file>."
+                    }
                     val oldLines = if (f.exists() && f.isFile) f.readLines(Charsets.UTF_8).size else 0
                     val newLines = if (newText.isEmpty()) 0 else newText.lines().size
                     f.parentFile?.mkdirs()
@@ -986,22 +929,33 @@ class LocalGgufAgent(
                     }
                     val added = if (oldLines == 0) newLines else (newLines - oldLines).coerceAtLeast(1)
                     val removed = if (oldLines > newLines) oldLines - newLines else 0
-                    true to "Wrote ${f.path} (+$added/-$removed lines)"
+                    val (synOk, synErr) = validateScriptSyntax(f, isCancelled)
+                    if (!synOk) {
+                        return false to "Saved ${f.name} (+$added/-$removed lines), but syntax check failed:\n$synErr\nFix the syntax error now using <write_file path=\"$rawPath\">...</write_file>."
+                    }
+                    val synNote = if (ConversationalHarness.isRunnableScript(f.name)) " · syntax OK" else ""
+                    true to "Wrote ${f.path} (+$added/-$removed lines)$synNote"
                 }
                 "edit_file" -> {
-                    val f = resolveWorkspaceFile(args.optString("path"))
+                    val rawPath = args.optString("path").trim()
+                    val f = resolveWorkspaceFile(rawPath)
                     if (!f.exists() || !f.isFile) return false to "File not found: ${f.path}"
                     val target = args.optString("target")
                     val replacement = args.optString("replacement")
                     val cur = f.readText(Charsets.UTF_8)
                     if (target.isEmpty() || !cur.contains(target)) {
-                        return false to "Target text not found in ${f.name}. Current file contents (${f.length()} B):\n${cur.take(2000)}\n\nRetry edit_file with an exact target from above, or call write_file to write the full updated file."
+                        return false to "Target text not found in ${f.name}. Current file contents (${f.length()} B):\n${cur.take(2000)}\n\nRetry with an exact target or write the full updated file with <write_file path=\"$rawPath\">...</write_file>."
                     }
                     val updated = cur.replace(target, replacement)
                     f.writeText(updated, Charsets.UTF_8)
                     val added = if (replacement.isEmpty()) 0 else replacement.lines().size
                     val removed = if (target.isEmpty()) 0 else target.lines().size
-                    true to "Edited ${f.path} (+$added/-$removed lines)"
+                    val (synOk, synErr) = validateScriptSyntax(f, isCancelled)
+                    if (!synOk) {
+                        return false to "Edited ${f.name} (+$added/-$removed lines), but syntax check failed:\n$synErr\nFix the syntax error now using <write_file path=\"$rawPath\">...</write_file>."
+                    }
+                    val synNote = if (ConversationalHarness.isRunnableScript(f.name)) " · syntax OK" else ""
+                    true to "Edited ${f.path} (+$added/-$removed lines)$synNote"
                 }
                 "list_dir" -> {
                     val dir = resolveWorkspaceFile(args.optString("path"))
@@ -1616,6 +1570,16 @@ class LocalGgufAgent(
             }
         }
 
+        // 0. Native raw-code tags: <write_file path="...">...</write_file> & <edit_file path="...">...</edit_file>
+        val codeTagCalls = ConversationalHarness.parseCodeTagCalls(text)
+        for ((n, a) in codeTagCalls) {
+            val normArgs = normalizeToolArgs(n, a)
+            if (!isPlaceholderToolCall(n, normArgs)) {
+                out.add(n to normArgs)
+            }
+        }
+        if (out.isNotEmpty()) return out
+
         // 1. Standard or unclosed <tool_call>{...}(</tool_call>)?
         val xmlSegmentRegex = Regex("<tool_call>([\\s\\S]*?)(?:</tool_call>|$)")
         for (m in xmlSegmentRegex.findAll(text)) {
@@ -1810,14 +1774,13 @@ class LocalGgufAgent(
         }
 
         val modelKey = gguf.loadedModelPath ?: modelSpec
-        // Default to compact <tool_call> mode (saves ~650 OpenAI JSON schema tokens per turn -> 3-5x faster prefill)
+        // Default to compact <tool_call> / <write_file> mode (saves ~650 OpenAI JSON schema tokens per turn -> 3-5x faster prefill)
         var useCompat = compatModeModels[modelKey] ?: true
-        val needsTools = promptNeedsTools(prompt, priorMessages)
 
         val rawHistory = mutableListOf<JSONObject>()
+        var lastPriorAssistantText: String? = null
         if (priorMessages != null) {
-            // Preserve full conversation context (persistent flash KV snapshots in agy-engine make
-            // prefix restore ~40ms instead of re-prefilling!), stripping only stale error bubbles.
+            // Preserve full conversation context + compact summaries of executed tools so follow-ups never suffer amnesia!
             val total = priorMessages.length()
             val epochStart = if (total > 12) ((total - 1) / 6) * 6 - 4 else 0
             val startIdx = epochStart.coerceAtLeast(0)
@@ -1826,15 +1789,26 @@ class LocalGgufAgent(
                 val pm = priorMessages.optJSONObject(i) ?: continue
                 val role = pm.optString("role")
                 val content = pm.optString("content")
-                if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
+                if ((role == "user" || role == "assistant") && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
                     val cleaned = if (role == "assistant") {
                         stripPromptLeakArtifacts(content)
                     } else {
                         content
                     }
-                    if (cleaned.isBlank()) continue
-                    val clipped = cleaned.take(900)
-                    if (totalChars + clipped.length > 3600) continue
+                    val toolMem = if (role == "assistant") {
+                        ConversationalHarness.formatPriorToolsMemory(pm.optJSONArray("tools"))
+                    } else ""
+                    val combined = when {
+                        toolMem.isNotBlank() && cleaned.isNotBlank() -> "$toolMem\n$cleaned"
+                        toolMem.isNotBlank() -> toolMem
+                        else -> cleaned
+                    }
+                    if (combined.isBlank()) continue
+                    if (role == "assistant" && cleaned.isNotBlank()) {
+                        lastPriorAssistantText = cleaned
+                    }
+                    val clipped = combined.take(960)
+                    if (totalChars + clipped.length > 3800) continue
                     totalChars += clipped.length
                     rawHistory.add(JSONObject().put("role", role).put("content", clipped))
                 }
@@ -1843,47 +1817,32 @@ class LocalGgufAgent(
         val cleanUserText = prompt.substringAfterLast("[User message]\n")
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
-        val isToolListQuestion = Regex(
-            "\\b(what|which|list|tell me|describe|show)\\b[^?!\\n]{0,40}\\b(?:(?:current|installed|available|my|your)\\s+)?(tools?|skills?|capabilities|functions?)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText) &&
-            !Regex("\\b(read|write|create|edit|run|execute|test|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
-        val isRuntimeCapabilityQuestion = Regex(
-            "^\\s*(?:can|could|do|are|is|will|would)\\s+(?:you|we|this\\s+(?:device|app|node))\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText) &&
-            !Regex("\\b(check\\s+if|verify|test\\s+if|run\\s+[a-z0-9_./-]+\\s+[-\\w]|execute\\s+[a-z0-9_./-]+\\s+[-\\w])\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) &&
-            (
-                Regex("^\\s*(?:can|could|do|are|will|would)\\s+(?:you|we)\\s+(?:use|run|execute|access|work\\s+with)\\s+(?:a\\s+|the\\s+)?(?:python3?|bash|sh|shell|pip|npm|node|nodejs|git|docker|code|scripts?|commands?|tools?|skills?|terminal)(?:\\s+(?:here|locally|on\\s+this\\s+device|now))?\\s*[?!.]*$", RegexOption.IGNORE_CASE).matches(cleanUserText) ||
-                Regex("\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo|rustc)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) ||
-                Regex("\\b(have|support|able\\s+to\\s+(?:use|run|install))\\b[^?!\\n]{0,40}\\b(bash|sh|python3?|pip|git|npm|node|packages?|commands?|scripts?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) ||
-                Regex("\\buse\\s+(?:npm|node|pip|bash|python3?)\\s+to\\s+(?:install|run)\\s+(?:a\\s+)?(?:package|packages|script|scripts|command|commands)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
-            )
+        val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
+        val needsTools = intentPlan.needsTools
+        val isToolListQuestion = intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
+        val isRuntimeCapabilityQuestion = intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
         val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
-        val isConceptualOnly = Regex(
-            "\\b(poem|story|joke|haiku|essay|novel|lyrics|explain\\s+how|what\\s+does\\b[^?]*\\bmean|translate)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-        val hasDirectToolOrShellCue = Regex(
-            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_python|run_command|device_info|web_search|fetch_url|search\\s+the\\s+web|web\\s+search|search\\s+online|google|read_skill|write_skill|propose_learning)\\b|https?://\\S+",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-        val recentFile = findRecentWorkspaceFile(priorMessages)
-        val hasActionVerb = Regex(
-            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|look\\s+up|lookup|fetch|browse|research|run|execute|test|install|build|add|put|insert|append|prepend|implement|refactor|fix|debug|define|include|rename|move|copy|use|calculate|compute)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-        val hasWorkspaceTarget = Regex(
-            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network|telemetry|function|method|class|loop|variable|import|line|lines|code|snippet|console|stdout|program|app|module|web|online|internet|website|url|news|weather|latest|price)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-        val hasPronounFileRef = !recentFile.isNullOrBlank() && Regex(
-            "\\b(to\\s+it|in\\s+it|into\\s+it|from\\s+it|on\\s+it|run\\s+it|edit\\s+it|update\\s+it|fix\\s+it|read\\s+it|show\\s+it|test\\s+it|that\\s+file|the\\s+file|that\\s+script|the\\s+script)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-        val isImperativeToolRequest = !isPureCapabilitiesQuestion && !isConceptualOnly && needsTools &&
-            (hasDirectToolOrShellCue || (hasActionVerb && (hasWorkspaceTarget || hasPronounFileRef)))
+        val isImperativeToolRequest = intentPlan.forceInitialPrefill
+        val recentFile = intentPlan.activeFile
+
+        if (intentPlan.initialPlanSteps.size >= 2) {
+            val initArr = JSONArray()
+            for ((title, st) in intentPlan.initialPlanSteps) {
+                initArr.put(JSONObject().put("title", title).put("status", st))
+            }
+            activePlanSteps = initArr
+            onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+        }
+
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
+        val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
+            ConversationalHarness.buildWorkspaceContextBlock(
+                workspaceDir = agy.workspaceDir,
+                activeFile = recentFile,
+                includeListing = intentPlan.includeWorkspaceListing,
+                includeActiveFileContent = intentPlan.includeActiveFileContent
+            )
+        } else ""
         val effectiveUserPrompt = when {
             isRuntimeCapabilityQuestion -> {
                 "${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
@@ -1892,20 +1851,28 @@ class LocalGgufAgent(
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
                 "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
-            matchedSkillCtx.isNotBlank() ->
-                "$matchedSkillCtx${prompt.take(2000)}"
-            else ->
-                prompt.take(2400)
+            else -> buildString {
+                if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
+                if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
+                append(prompt.take(2200))
+                if (intentPlan.taskGuidance.isNotBlank()) {
+                    append("\n\n").append(intentPlan.taskGuidance)
+                }
+            }
         }
         rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
         val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat)
-        var activeToolPrefill = inferToolPrefill(cleanUserText, recentFile)
+        var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = toolDefinitions()
         var finalReply = ""
         val seenToolCalls = HashSet<String>()
         var forcePlainText = false
         var forceToolCallPrefill = false
+        var lastWrittenScript: String? = null
+        var autoVerifyCount = 0
+        var autoFixCount = 0
+        var echoRetryCount = 0
 
         for (step in 0 until 12) {
             if (isCancelled()) break
@@ -1927,11 +1894,17 @@ class LocalGgufAgent(
                     gguf.engineBackend == "agy-engine" &&
                     !forcePlainText &&
                     !isPureCapabilitiesQuestion &&
+                    activeToolPrefill.isNotBlank() &&
                     ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill)
                 val useToolListPrefill = compat &&
                     gguf.engineBackend == "agy-engine" &&
                     step == 0 &&
                     isToolListQuestion
+                val isCodeWritePrefill = useAssistantPrefill && (
+                    activeToolPrefill.startsWith("<write_file", ignoreCase = true) ||
+                        activeToolPrefill.startsWith("<edit_file", ignoreCase = true) ||
+                        activeToolPrefill.contains("\"run_python\"")
+                    )
                 return JSONObject().apply {
                     put("model", gguf.loadedModelName ?: "local-gguf")
                     put("conversation_id", cid)
@@ -1941,19 +1914,28 @@ class LocalGgufAgent(
                         put("tool_choice", "auto")
                     }
                     val stepTemp = when {
-                        useAssistantPrefill -> 0.2
+                        isCodeWritePrefill -> 0.25
+                        useAssistantPrefill -> 0.18
                         useToolListPrefill -> 0.25
+                        echoRetryCount > 0 -> 0.45
                         step > 0 -> 0.35
                         else -> 0.65
                     }
                     put("temperature", stepTemp)
                     put("top_k", 64)
                     put("top_p", 0.95)
-                    put("repeat_penalty", 1.08)
-                    put("max_tokens", if (useAssistantPrefill) 320 else 768)
+                    put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
+                    val maxTok = when {
+                        isCodeWritePrefill -> 960
+                        useAssistantPrefill -> 240
+                        else -> 768
+                    }
+                    put("max_tokens", maxTok)
                     if (compat) {
-                        val stops = JSONArray().put("</tool_call>")
-                        if (useAssistantPrefill) stops.put("\n\n")
+                        val stops = JSONArray()
+                            .put("</tool_call>")
+                            .put("</write_file>")
+                            .put("</edit_file>")
                         put("stop", stops)
                     }
                     if (useAssistantPrefill) {
@@ -2036,7 +2018,13 @@ class LocalGgufAgent(
                             callsToRun.add(Triple(callId, canonical, normArgs))
                         }
                     }
-                } else if (contentText.contains("<tool_call>") || contentText.contains("```") || needsTools) {
+                } else if (
+                    contentText.contains("<write_file", ignoreCase = true) ||
+                    contentText.contains("<edit_file", ignoreCase = true) ||
+                    contentText.contains("<tool_call>") ||
+                    contentText.contains("```") ||
+                    needsTools
+                ) {
                     parseFallbackToolCalls(contentText, allowBareJson = needsTools).forEachIndexed { idx, (n, a) ->
                         callsToRun.add(Triple("xml_${step}_$idx", n, a))
                     }
@@ -2044,24 +2032,35 @@ class LocalGgufAgent(
             }
 
             if (callsToRun.isEmpty()) {
-                val claimsUnexecutedAction = toolsLog.length() == 0 && !isPureCapabilitiesQuestion && !forcePlainText &&
-                    Regex(
-                        "\\b(?:I(?:'ve|\\s+have|'ll|\\s+will)\\s+(?:added|add|created|create|written|write|edited|edit|updated|update|modified|modify|saved|save|made|make|deleted|delete|ran|run|executed|execute|installed|install|checked|check|listed|list|fixed|fix))\\b",
-                        RegexOption.IGNORE_CASE
-                    ).containsMatchIn(contentText)
-                if (step == 0 && useCompat && (isImperativeToolRequest || claimsUnexecutedAction) && contentText.isNotBlank() && contentText.length < 900) {
-                    activeToolPrefill = inferToolPrefill("$cleanUserText $contentText", recentFile)
+                val claimsUnexecuted = toolsLog.length() == 0 && !isPureCapabilitiesQuestion && !forcePlainText &&
+                    ConversationalHarness.claimsUnexecutedAction(contentText)
+                if (step == 0 && useCompat && (isImperativeToolRequest || claimsUnexecuted) && contentText.isNotBlank() && contentText.length < 900) {
+                    val rePlan = ConversationalHarness.analyze("$cleanUserText $contentText", priorMessages, agy.workspaceDir)
+                    activeToolPrefill = rePlan.initialPrefill.ifBlank { "<tool_call>{\"name\":\"" }
                     forceToolCallPrefill = true
                     rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.trim()))
                     rawHistory.add(
                         JSONObject().put("role", "user").put(
                             "content",
-                            "You have not executed any tool yet. Perform the action now by outputting ONLY a <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> block."
+                            "You have not executed any tool yet. Perform the action now using <write_file path=\"...\">...</write_file> or <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>."
                         )
                     )
                     continue
                 }
                 var stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
+                if (!turnRes.streamedDeltas && echoRetryCount == 0 && !isPureCapabilitiesQuestion &&
+                    ConversationalHarness.isDegenerateEchoReply(stripped, cleanUserText, lastPriorAssistantText)
+                ) {
+                    echoRetryCount++
+                    forcePlainText = toolsLog.length() > 0
+                    rawHistory.add(
+                        JSONObject().put("role", "user").put(
+                            "content",
+                            "Do not repeat earlier messages or echo the question. Give a clear, direct, factual answer to the user's latest message now."
+                        )
+                    )
+                    continue
+                }
                 if (isToolListQuestion) {
                     val toolMentions = listOf(
                         "read_file", "write_file", "edit_file", "list_dir", "search_files",
@@ -2100,15 +2099,19 @@ class LocalGgufAgent(
             val freshCalls = callsToRun.filter { (_, n, a) -> seenToolCalls.add("$n:${a}") }
             if (freshCalls.isEmpty()) {
                 rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { "(duplicate tool call)" }))
-                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; answer the user's question directly in plain text."))
+                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; summarize your work and answer the user directly in plain text."))
                 forcePlainText = true
                 continue
             }
 
-            // Append canonical assistant tool-call message (never pollute history with trailing prose)
+            // Append canonical assistant tool-call message (matching <write_file> or <tool_call> syntax)
             if (useCompat) {
                 val summary = freshCalls.joinToString("\n") { (_, n, a) ->
-                    "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
+                    if (n == "write_file") {
+                        "<write_file path=\"${a.optString("path")}\">\n${a.optString("content").take(2600)}\n</write_file>"
+                    } else {
+                        "<tool_call>${JSONObject().put("name", n).put("arguments", a)}</tool_call>"
+                    }
                 }
                 rawHistory.add(JSONObject().put("role", "assistant").put("content", summary))
             } else {
@@ -2154,6 +2157,7 @@ class LocalGgufAgent(
                 val logSummary = when (fnName) {
                     "run_python" -> "python3 << ${argsObj.optString("code").replace("\n", "; ").take(180)}"
                     "run_command" -> "$ ${argsObj.optString("command").take(180)}"
+                    "write_file" -> "write_file ${argsObj.optString("path")} (${argsObj.optString("content").length} chars)"
                     else -> "$fnName ${argsObj.toString().take(180)}"
                 }
                 NodeLog.add("[tool] $logSummary")
@@ -2180,13 +2184,72 @@ class LocalGgufAgent(
                 onEvent(JSONObject().put("tool", doneTool))
                 syncAutoMultiStepPlan(runningTitle = null, markFinalDone = false)
 
+                // Drive automatic syntax-fix & post-write verification for runnable scripts!
+                var toolHint = ""
+                if (fnName == "write_file" || fnName == "edit_file") {
+                    // File contents changed -> allow re-running & re-reading this file in subsequent verification steps
+                    seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
+                    val writtenPath = argsObj.optString("path").trim()
+                    if (writtenPath.isNotBlank() && ConversationalHarness.isRunnableScript(writtenPath)) {
+                        lastWrittenScript = writtenPath
+                        if (ok) {
+                            val writtenFile = resolveWorkspaceFile(writtenPath)
+                            val writtenBody = try { writtenFile.readText(Charsets.UTF_8) } catch (_: Exception) { argsObj.optString("content") }
+                            if (useCompat && intentPlan.preferAutoVerifyWrite && autoVerifyCount < 2 &&
+                                ConversationalHarness.isSafeToAutoVerify(writtenPath, writtenBody)
+                            ) {
+                                autoVerifyCount++
+                                forceToolCallPrefill = true
+                                val baseRunCmd = ConversationalHarness.runCommandForFile(writtenPath)
+                                if (ConversationalHarness.scriptUsesInteractiveStdin(writtenPath, writtenBody)) {
+                                    activeToolPrefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
+                                    toolHint = "File saved and syntax-checked. Because this script reads stdin, test it now using run_command with piped sample input (for example: printf 'test\\n' | $baseRunCmd)."
+                                } else {
+                                    activeToolPrefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"$baseRunCmd"
+                                    toolHint = "File saved and syntax-checked. Run `$baseRunCmd` now to verify it executes cleanly and inspect its real output."
+                                }
+                            } else {
+                                toolHint = "File saved and syntax-checked. Summarize concisely what you wrote and how to run it."
+                            }
+                        } else if (useCompat && autoFixCount < 2) {
+                            autoFixCount++
+                            forceToolCallPrefill = true
+                            activeToolPrefill = "<write_file path=\"$writtenPath\">\n"
+                            toolHint = "Fix the error above and output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
+                        }
+                    }
+                } else if (fnName == "run_command") {
+                    val cmd = argsObj.optString("command")
+                    val targetScript = lastWrittenScript ?: recentFile
+                    if (ok) {
+                        if (!targetScript.isNullOrBlank() && cmd.contains(targetScript)) {
+                            toolHint = "Execution succeeded (exit code 0). Reply directly to the user with a concise, factual summary of what `$targetScript` does and the exact output shown above."
+                        }
+                    } else {
+                        if (output.contains("EOFError", ignoreCase = true)) {
+                            toolHint = "The script raised EOFError because stdin is closed in non-interactive runs. Either test it with piped sample input (e.g. printf 'Alice\\n' | python3 ...) OR update the script with <write_file path=\"${targetScript ?: ""}\"> to handle EOFError / CLI arguments cleanly."
+                        } else if (useCompat && autoFixCount < 2 && !targetScript.isNullOrBlank() && cmd.contains(targetScript) && ConversationalHarness.isRunnableScript(targetScript)) {
+                            autoFixCount++
+                            forceToolCallPrefill = true
+                            activeToolPrefill = "<write_file path=\"$targetScript\">\n"
+                            toolHint = "Running `$targetScript` failed with the error above. Fix the bug by writing the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
+                        }
+                    }
+                }
+
+                val compactArgs = if (fnName == "write_file") {
+                    JSONObject().put("path", argsObj.optString("path")).toString()
+                } else {
+                    argsObj.toString().take(240)
+                }
                 rawHistory.add(
                     JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", callId)
                         .put("name", fnName)
                         .put("tool_ok", ok)
-                        .put("tool_args", argsObj.toString().take(240))
+                        .put("tool_args", compactArgs)
+                        .put("tool_hint", toolHint)
                         .put("user_goal", cleanUserText.take(160))
                         .put("content", output.take(12_000))
                 )
