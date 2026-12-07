@@ -30,7 +30,7 @@ object AgyConsoleHandler {
         if (plain.contains("https://")) return false
         val m = logPrefixRegex.matchEntire(plain)
         val tagLow = m?.groupValues?.get(2)?.lowercase().orEmpty()
-        if (tagLow == "[tool]" || tagLow == "[python]" || tagLow == "[sh]") return false
+        if (tagLow == "[tool]" || tagLow == "[python]" || tagLow == "[sh]" || tagLow == "[web]") return false
         if (boxBorderOnly.matches(plain)) return true
         if (blockOrBoxChars.findAll(plain).count() >= 3) return true
         // Strip leading [HH:MM:SS] [tag] before checking ASCII-art ratio
@@ -81,7 +81,7 @@ object AgyConsoleHandler {
         if (tag.isNotEmpty()) {
             val tagCls = when (tag.lowercase()) {
                 "[auth]" -> "sol-blue"
-                "[tunnel]" -> "sol-cyan"
+                "[tunnel]", "[web]" -> "sol-cyan"
                 "[node]", "[tool]" -> "sol-green"
                 "[mcp]", "[python]" -> "sol-violet"
                 "[bin]", "[warn]", "[sh]" -> "sol-yellow"

@@ -7,6 +7,8 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -46,6 +48,7 @@ class LocalGgufAgent(
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
             "list_dir", "search_files", "run_python", "run_command", "device_info",
+            "web_search", "fetch_url",
             "read_skill", "write_skill", "propose_learning", "update_plan"
         )
     }
@@ -118,7 +121,7 @@ class LocalGgufAgent(
 
     private fun promptNeedsTools(prompt: String, priorMessages: JSONArray? = null): Boolean {
         val toolWordRegex = Regex(
-            "\\b(file|files|read|write|edit|code|run|python|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do it|go ahead|try it|pwd|cwd|working|uname|whoami|hostname|df|free|ps|env|print|path|tree|head|tail|wc|curl|ping|ip|apk|gguf)\\b",
+            "\\b(file|files|read|write|edit|code|run|python|bash|sh|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do it|go ahead|try it|pwd|cwd|working|uname|whoami|hostname|df|free|ps|env|print|path|tree|head|tail|wc|curl|ping|ip|apk|gguf|web|google|internet|online|website|url|http|https|news|weather|latest|current|today|price|look\\s+up|lookup|fetch|browse|research)\\b",
             RegexOption.IGNORE_CASE
         )
         if (toolWordRegex.containsMatchIn(prompt)) return true
@@ -187,16 +190,17 @@ class LocalGgufAgent(
                 append("; bundled: Python 3.14, pip, bash, sh, agy; not installed: node, npm, docker):\n")
                 append("- list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query)\n")
                 append("- run_python(code), run_command(command), device_info()\n")
+                append("- web_search(query), fetch_url(url) (search the live web and read web pages for current/unknown info)\n")
                 append("- read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
                 append("Installed skills: ").append(skillNames).append("\n")
-                append("Work step-by-step to solve tasks completely: for multi-step problems you can track progress with update_plan({\"steps\":[{\"title\":\"...\",\"status\":\"in_progress|pending|done\"}]}), call one tool at a time with <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>, and inspect each result. If a step fails, diagnose the error and try a corrective step before answering. Only reply in plain text once the task is verified complete or for normal conversation/questions about your tools.")
+                append("Work step-by-step to solve tasks completely: use web_search/fetch_url when you lack up-to-date facts, run bash/sh or python3 scripts via run_command/run_python (and install pure-Python libraries or language interpreters via pip), and call one tool at a time with <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. If a step fails, diagnose the error and try a corrective step before answering. Only reply in plain text once the task is verified complete or for normal conversation/questions about your tools.")
             }
         }
     }
 
     private fun findRecentWorkspaceFile(priorMessages: JSONArray?): String? {
         if (priorMessages == null) return null
-        val fileRegex = Regex("\\b([A-Za-z0-9_.-]+\\.(?:py|txt|md|json|sh|js|ts|kt|java|c|cpp|h|html|css|yml|yaml|csv|log))\\b")
+        val fileRegex = Regex("\\b([A-Za-z0-9_.-]+\\.(?:py|sh|bash|zsh|txt|md|json|js|ts|jsx|tsx|kt|java|c|cpp|h|go|rs|rb|lua|sql|html|css|yml|yaml|toml|csv|log))\\b")
         val start = (priorMessages.length() - 6).coerceAtLeast(0)
         for (i in (priorMessages.length() - 1) downTo start) {
             val pm = priorMessages.optJSONObject(i) ?: continue
@@ -220,6 +224,13 @@ class LocalGgufAgent(
 
     private fun inferToolPrefill(cleanUserText: String, recentFile: String? = null): String {
         val t = cleanUserText.trim()
+        if (Regex("\\b(fetch_url|read_url)\\b|https?://\\S+", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"fetch_url\",\"arguments\":{\"url\":\""
+        }
+        if (Regex("\\b(web_search|search_web)\\b|\\b(search\\s+the\\s+web|web\\s+search|search\\s+online|google\\b|look\\s+up\\b[^?!\\n]{0,40}\\b(online|web|internet)?|latest\\s+news|current\\s+price|weather\\s+in|find\\s+out\\s+online|research\\s+online)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            !Regex("\\b(workspace|files?|dir|directory|folder)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"web_search\",\"arguments\":{\"query\":\""
+        }
         if (Regex("\\bwrite_skill\\b|\\b(create|write|make|add|save|build|new)\\b[^?!\\n]{0,35}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"write_skill\",\"arguments\":{\"name\":\""
         }
@@ -257,7 +268,7 @@ class LocalGgufAgent(
         if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b[^?!\\n]{0,40}\\b(file|script|code|note|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
         }
-        if (Regex("\\bwrite_file\\b|\\b(write|create|make|save|generate)\\b[^?!\\n]{0,40}\\b(text\\s+file|test\\s+file|python\\s+file|file|note|script|document|doc|markdown|json|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+        if (Regex("\\bwrite_file\\b|\\b(write|create|make|save|generate)\\b[^?!\\n]{0,40}\\b(text\\s+file|test\\s+file|python\\s+file|bash\\s+file|bash\\s+script|shell\\s+script|sh\\s+file|file|note|script|document|doc|markdown|json|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\""
         }
         if (Regex("\\b(read_file|view_file)\\b|\\b(read|view|open|cat|show|print|display|contents?\\s+of)\\b[^?!\\n]{0,40}\\b(file|readme|log|script|code|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
@@ -275,6 +286,9 @@ class LocalGgufAgent(
         ) {
             if (recentFile.endsWith(".py", ignoreCase = true)) {
                 return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"python3 $recentFile"
+            }
+            if (recentFile.endsWith(".sh", ignoreCase = true) || recentFile.endsWith(".bash", ignoreCase = true)) {
+                return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"bash $recentFile"
             }
             return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
         }
@@ -661,6 +675,8 @@ class LocalGgufAgent(
             put(fn("run_python", "Execute Python 3.14 code directly using the pre-bundled on-device Python runtime.", mapOf("code" to ("string" to "Python code to execute")), listOf("code")))
             put(fn("run_command", "Execute a non-interactive bundled bash/sh, pip, or agy command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
             put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
+            put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
+            put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
@@ -686,6 +702,8 @@ class LocalGgufAgent(
             "run_python" -> "Running Python…"
             "run_command" -> "Running ${args.optString("command").trim().take(34)}…"
             "device_info" -> "Checking device info…"
+            "web_search" -> "Searching the web…"
+            "fetch_url" -> "Reading web page…"
             "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
             "propose_learning" -> "Creating learning proposal…"
@@ -694,15 +712,180 @@ class LocalGgufAgent(
     }
 
     private fun buildSubprocessEnv(env: MutableMap<String, String>) {
+        val pySiteBin = File(agy.pythonRuntime.sitePackages, "bin").apply { mkdirs() }
+        val agentBin = File(agy.workspaceDir, ".agents/bin").apply { mkdirs() }
         env["HOME"] = agy.homeDir.absolutePath
         env["TMPDIR"] = agy.tmpDir.absolutePath
-        env["PATH"] = "${agy.binDir.absolutePath}:${env["PATH"] ?: "/system/bin:/system/xbin"}"
+        env["PATH"] = listOf(
+            agy.binDir.absolutePath,
+            pySiteBin.absolutePath,
+            agentBin.absolutePath,
+            env["PATH"] ?: "/system/bin:/system/xbin"
+        ).joinToString(":")
         env["AGY_BIN"] = agy.binaryFile.absolutePath
         env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
         env["PYTHONUNBUFFERED"] = "1"
         agy.pythonRuntime.applyEnv(env)
+    }
+
+    private fun decodeHtmlEntities(raw: String): String {
+        return raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&nbsp;", " ")
+            .replace(Regex("&#(\\d+);")) { m ->
+                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
+            }
+    }
+
+    private fun htmlToCleanText(html: String): String {
+        val noScripts = html
+            .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), " ")
+            .replace(Regex("(?is)<style\\b[^>]*>.*?</style>"), " ")
+            .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), " ")
+            .replace(Regex("(?is)<!--.*?-->"), " ")
+            .replace(Regex("(?i)<(?:br|p|div|li|tr|h[1-6])\\b[^>]*>"), "\n")
+            .replace(Regex("<[^>]+>"), " ")
+        return decodeHtmlEntities(noScripts)
+            .replace(Regex("[ \\t\\r]+"), " ")
+            .replace(Regex("\\n\\s*\\n+"), "\n")
+            .trim()
+    }
+
+    private fun performWebSearch(query: String): Pair<Boolean, String> {
+        val q = query.trim()
+        if (q.isBlank()) return false to "Empty search query"
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        val results = mutableListOf<Triple<String, String, String>>() // title, url, snippet
+
+        // 1. DuckDuckGo HTML endpoint (no API key required)
+        try {
+            val conn = (URL("https://html.duckduckgo.com/html/?q=$encoded").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 12_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36")
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(180_000) }
+                val blockRegex = Regex("(?is)<a[^>]+class=\"[^\"]*result__a[^\"]*\"[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>([\\s\\S]{0,1200}?)(?=<a[^>]+class=\"[^\"]*result__a|$)")
+                val snipRegex = Regex("(?is)class=\"[^\"]*result__snippet[^\"]*\"[^>]*>(.*?)</(?:a|div|span)>")
+                for (m in blockRegex.findAll(html)) {
+                    if (results.size >= 5) break
+                    var href = decodeHtmlEntities(m.groupValues[1]).trim()
+                    val uddg = Regex("[?&]uddg=([^&]+)").find(href)?.groupValues?.get(1)
+                    if (!uddg.isNullOrBlank()) {
+                        href = try { URLDecoder.decode(uddg, "UTF-8") } catch (_: Exception) { href }
+                    } else if (href.startsWith("//")) {
+                        href = "https:$href"
+                    }
+                    val title = htmlToCleanText(m.groupValues[2]).replace("\n", " ").trim()
+                    val snipMatch = snipRegex.find(m.groupValues[3])
+                    val snippet = if (snipMatch != null) htmlToCleanText(snipMatch.groupValues[1]).replace("\n", " ").trim() else ""
+                    if (title.isNotBlank() && href.startsWith("http")) {
+                        results.add(Triple(title, href, snippet))
+                    }
+                }
+            }
+            conn.disconnect()
+        } catch (_: Exception) {}
+
+        // 2. Wikipedia OpenSearch / Search API fallback for general knowledge or when DDG throttles
+        if (results.isEmpty()) {
+            try {
+                val conn = (URL("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&format=json&srlimit=5").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 12_000
+                    setRequestProperty("User-Agent", "AntigravityAndroidNode/2.0 (on-device assistant)")
+                }
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val arr = JSONObject(body).optJSONObject("query")?.optJSONArray("search")
+                    if (arr != null) {
+                        for (i in 0 until minOf(arr.length(), 5)) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            val title = item.optString("title").trim()
+                            val snippet = htmlToCleanText(item.optString("snippet")).replace("\n", " ").trim()
+                            val pageUrl = "https://en.wikipedia.org/wiki/${URLEncoder.encode(title.replace(' ', '_'), "UTF-8")}"
+                            if (title.isNotBlank()) results.add(Triple(title, pageUrl, snippet))
+                        }
+                    }
+                }
+                conn.disconnect()
+            } catch (e: Exception) {
+                return false to "Web search failed (check internet connection): ${e.message}"
+            }
+        }
+
+        if (results.isEmpty()) {
+            return false to "No web search results found for \"$q\"."
+        }
+        val formatted = buildString {
+            append("Web search results for \"$q\":\n")
+            results.forEachIndexed { idx, (title, url, snippet) ->
+                append("${idx + 1}. $title\n")
+                append("   URL: $url\n")
+                if (snippet.isNotBlank()) append("   ${snippet.take(260)}\n")
+            }
+        }.trim()
+        return true to formatted.take(2600)
+    }
+
+    private fun performFetchUrl(rawUrl: String): Pair<Boolean, String> {
+        var urlStr = rawUrl.trim()
+        if (urlStr.isBlank()) return false to "Empty URL"
+        if (!urlStr.startsWith("http://", ignoreCase = true) && !urlStr.startsWith("https://", ignoreCase = true)) {
+            urlStr = "https://$urlStr"
+        }
+        return try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 12_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return false to "HTTP $code fetching $urlStr"
+            }
+            val ctype = (conn.contentType ?: "").lowercase()
+            val rawText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                val buf = CharArray(4096)
+                val sb = StringBuilder()
+                while (sb.length < 180_000) {
+                    val n = r.read(buf)
+                    if (n <= 0) break
+                    sb.append(buf, 0, minOf(n, 180_000 - sb.length))
+                }
+                sb.toString()
+            }
+            conn.disconnect()
+            val clean = if (ctype.contains("html") || rawText.trimStart().startsWith("<")) {
+                htmlToCleanText(rawText)
+            } else {
+                rawText.trim()
+            }
+            if (clean.isBlank()) {
+                false to "Fetched $urlStr (HTTP $code) but page contained no readable text."
+            } else {
+                val clipped = if (clean.length > 3600) clean.take(3600) + "\n… [truncated]" else clean
+                true to "URL: $urlStr\n$clipped"
+            }
+        } catch (e: Exception) {
+            false to "Failed to fetch $urlStr: ${e.message}"
+        }
     }
 
     private fun logToolOutputToConsole(tag: String, raw: String) {
@@ -795,6 +978,12 @@ class LocalGgufAgent(
                     val newLines = if (newText.isEmpty()) 0 else newText.lines().size
                     f.parentFile?.mkdirs()
                     f.writeText(newText, Charsets.UTF_8)
+                    if (f.name.endsWith(".sh", ignoreCase = true) ||
+                        f.name.endsWith(".bash", ignoreCase = true) ||
+                        newText.startsWith("#!")
+                    ) {
+                        try { f.setExecutable(true, false) } catch (_: Exception) {}
+                    }
                     val added = if (oldLines == 0) newLines else (newLines - oldLines).coerceAtLeast(1)
                     val removed = if (oldLines > newLines) oldLines - newLines else 0
                     true to "Wrote ${f.path} (+$added/-$removed lines)"
@@ -919,6 +1108,8 @@ class LocalGgufAgent(
                     }
                     true to summary
                 }
+                "web_search" -> performWebSearch(args.optString("query"))
+                "fetch_url" -> performFetchUrl(args.optString("url"))
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
                     if (rawName.isBlank()) {
@@ -1062,6 +1253,8 @@ class LocalGgufAgent(
             "run_python", "python", "python3", "eval_python", "exec_python" -> "run_python"
             "run_command", "exec", "shell", "sh", "bash" -> "run_command"
             "device_info", "device_status", "get_device_status" -> "device_info"
+            "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
+            "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
             "read_skill", "load_skill", "use_skill" -> "read_skill"
             "write_skill", "create_skill", "save_skill" -> "write_skill"
             "propose_learning" -> "propose_learning"
@@ -1118,6 +1311,14 @@ class LocalGgufAgent(
                 if (c.isNotEmpty()) norm.put("command", c)
             }
             "device_info" -> {}
+            "web_search" -> {
+                val q = firstStr("query", "q", "search", "term", "topic")
+                if (q.isNotEmpty()) norm.put("query", q)
+            }
+            "fetch_url" -> {
+                val u = firstStr("url", "link", "href", "uri", "path")
+                if (u.isNotEmpty()) norm.put("url", u)
+            }
             "read_skill" -> {
                 val n = firstStr("name", "skill", "skill_name")
                 if (n.isNotEmpty()) norm.put("name", n)
@@ -1155,9 +1356,13 @@ class LocalGgufAgent(
                 val c = normArgs.optString("command", "").trim().lowercase()
                 c.isBlank() || c in badCmdLiterals
             }
-            "search_files" -> {
+            "search_files", "web_search" -> {
                 val q = normArgs.optString("query", "").trim().lowercase()
                 q.isBlank() || q == "query" || q == "<query>" || q == "<text>" || q == "<pattern>"
+            }
+            "fetch_url" -> {
+                val u = normArgs.optString("url", "").trim().lowercase()
+                u.isBlank() || u == "url" || u == "<url>"
             }
             else -> false
         }
@@ -1228,6 +1433,7 @@ class LocalGgufAgent(
                     .trim()
                 val canonical = canonicalToolName(rawName) ?: if (inferFromArgs && rawName.isBlank()) {
                     when {
+                        obj.has("url") && !obj.has("path") -> "fetch_url"
                         obj.has("code") && !obj.has("path") -> "run_python"
                         obj.has("command") -> "run_command"
                         obj.has("query") && !obj.has("path") -> "search_files"
@@ -1248,7 +1454,8 @@ class LocalGgufAgent(
                             when (canonical) {
                                 "run_python" -> JSONObject().put("code", s)
                                 "run_command" -> JSONObject().put("command", s)
-                                "search_files" -> JSONObject().put("query", s)
+                                "search_files", "web_search" -> JSONObject().put("query", s)
+                                "fetch_url" -> JSONObject().put("url", s)
                                 else -> JSONObject().put("path", s)
                             }
                         } else JSONObject()
@@ -1273,7 +1480,7 @@ class LocalGgufAgent(
         }
 
         val prefixedRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning|update_plan)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
         )
         fun extractPrefixedToolCalls(segment: String) {
             for (pm in prefixedRegex.findAll(segment)) {
@@ -1291,7 +1498,7 @@ class LocalGgufAgent(
         }
 
         val pyCallRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*\\("
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning|update_plan)\\b\\s*\\("
         )
         fun extractPythonicToolCalls(segment: String) {
             for (pm in pyCallRegex.findAll(segment)) {
@@ -1393,6 +1600,8 @@ class LocalGgufAgent(
                     "run_python" -> if (positional.isNotEmpty() && !argsObj.has("code")) argsObj.put("code", positional[0])
                     "run_command" -> if (positional.isNotEmpty() && !argsObj.has("command")) argsObj.put("command", positional[0])
                     "device_info" -> {}
+                    "web_search" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
+                    "fetch_url" -> if (positional.isNotEmpty() && !argsObj.has("url")) argsObj.put("url", positional[0])
                     "read_skill" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
                     "write_skill" -> {
                         if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
@@ -1656,16 +1865,16 @@ class LocalGgufAgent(
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasDirectToolOrShellCue = Regex(
-            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_python|run_command|device_info|read_skill|write_skill|propose_learning)\\b",
+            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_python|run_command|device_info|web_search|fetch_url|search\\s+the\\s+web|web\\s+search|search\\s+online|google|read_skill|write_skill|propose_learning)\\b|https?://\\S+",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val recentFile = findRecentWorkspaceFile(priorMessages)
         val hasActionVerb = Regex(
-            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test|install|build|add|put|insert|append|prepend|implement|refactor|fix|debug|define|include|rename|move|copy|use|calculate|compute)\\b",
+            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|look\\s+up|lookup|fetch|browse|research|run|execute|test|install|build|add|put|insert|append|prepend|implement|refactor|fix|debug|define|include|rename|move|copy|use|calculate|compute)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasWorkspaceTarget = Regex(
-            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network|telemetry|function|method|class|loop|variable|import|line|lines|code|snippet|console|stdout|program|app|module)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
+            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network|telemetry|function|method|class|loop|variable|import|line|lines|code|snippet|console|stdout|program|app|module|web|online|internet|website|url|news|weather|latest|price)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasPronounFileRef = !recentFile.isNullOrBlank() && Regex(
@@ -1681,7 +1890,7 @@ class LocalGgufAgent(
             }
             isToolListQuestion -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
-                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
+                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             matchedSkillCtx.isNotBlank() ->
                 "$matchedSkillCtx${prompt.take(2000)}"
@@ -1856,14 +2065,16 @@ class LocalGgufAgent(
                 if (isToolListQuestion) {
                     val toolMentions = listOf(
                         "read_file", "write_file", "edit_file", "list_dir", "search_files",
-                        "run_python", "run_command", "device_info", "read_skill", "write_skill", "propose_learning"
+                        "run_python", "run_command", "device_info", "web_search", "fetch_url",
+                        "read_skill", "write_skill", "propose_learning"
                     ).count { stripped.contains(it, ignoreCase = true) }
                     if (toolMentions < 3) {
                         val skillsList = loadSkillNames().joinToString(", ").ifBlank { "none" }
                         val inventory = buildString {
                             append("\n\n**Files:** `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`\n")
                             append("**Code & Shell:** `run_python` (bundled Python 3.14), `run_command` (bundled `bash`, `sh`, `pip`, `agy`)\n")
-                            append("**Device & Skills:** `device_info` (battery/RAM/storage), `read_skill`, `write_skill`, `propose_learning`\n")
+                            append("**Web & Device:** `web_search`, `fetch_url`, `device_info` (battery/RAM/storage)\n")
+                            append("**Skills:** `read_skill`, `write_skill`, `propose_learning`\n")
                             append("**Installed skills:** `$skillsList`")
                         }
                         if (turnRes.streamedDeltas) {
@@ -1952,6 +2163,7 @@ class LocalGgufAgent(
                 val outTag = when (fnName) {
                     "run_python" -> "python"
                     "run_command" -> "sh"
+                    "web_search", "fetch_url" -> "web"
                     else -> "tool"
                 }
                 logToolOutputToConsole(outTag, output)

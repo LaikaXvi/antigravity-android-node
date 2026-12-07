@@ -4,6 +4,18 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.45] — Live Web Search (`web_search` & `fetch_url`), Executable Bash Scripts & Extensible `PATH`
+
+### Added & Improved
+- **On-Device Web Search & Page Reading (`LocalGgufAgent.kt`, `AgyConsoleHandler.kt`):**
+  - Added `web_search(query)` (zero-API-key DuckDuckGo HTML search with automatic Wikipedia Search API fallback) and `fetch_url(url)` (clean readable text extraction from any HTTP/HTTPS page) so local models can research unfamiliar or up-to-date subjects and chain `web_search` → `fetch_url` in multi-step reasoning.
+  - Added `[web]` cyan tracing in AGY Console and automatic routing/prefill for web lookups and URLs.
+- **Bash Script Execution & Extensible Runtime `PATH` (`LocalGgufAgent.kt`):**
+  - Automatically marks newly written `.sh`, `.bash`, and `#!` scripts executable in `write_file`, routes follow-up `"run it"` on `.sh`/`.bash` files through bundled `bash <file>`, and extends `findRecentWorkspaceFile` to cover `.sh`, `.bash`, `.zsh`, `.rb`, `.lua`, `.go`, `.rs`, `.ts`, `.sql`, `.toml`, etc.
+  - Added `$PYTHON_SITE/bin` and `$AGY_WORKSPACE/.agents/bin` to subprocess `PATH` so CLI tools and pure-Python language interpreters installed later via `pip` are immediately runnable in `run_command`.
+
+---
+
 ## [v2.0.0-agy-engine.44] — Follow-Up File Context (`to it` / Recent File), Unexecuted-Action Guard & Self-Correcting `edit_file`
 
 ### Fixed & Improved
