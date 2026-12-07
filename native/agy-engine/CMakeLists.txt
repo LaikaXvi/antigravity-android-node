@@ -16,6 +16,8 @@ add_executable(agy-engine
 
 target_include_directories(agy-engine PRIVATE src)
 
+option(AGY_PORTABLE "Build portable binary without -march=native" OFF)
+
 if(ANDROID OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     target_compile_options(agy-engine PRIVATE
         -O3
@@ -31,7 +33,11 @@ if(ANDROID OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     target_link_options(agy-engine PRIVATE -flto=thin)
     target_compile_definitions(agy-engine PRIVATE AGY_ARM64_NEON=1)
 else()
-    target_compile_options(agy-engine PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+    if(AGY_PORTABLE)
+        target_compile_options(agy-engine PRIVATE -O3 -ffast-math -fno-finite-math-only -Wall -Wextra -Wno-unused-parameter)
+    else()
+        target_compile_options(agy-engine PRIVATE -O3 -march=native -ffast-math -fno-finite-math-only -Wall -Wextra -Wno-unused-parameter)
+    endif()
 endif()
 
 find_package(Threads REQUIRED)

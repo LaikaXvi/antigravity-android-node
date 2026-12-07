@@ -14,6 +14,7 @@
 #include <string>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -262,10 +263,15 @@ int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     int port = 8767;
     int ctx_size = 2048;
+#if defined(__ANDROID__)
     int threads = 4;
+#else
+    int threads = std::max(4, static_cast<int>(std::thread::hardware_concurrency()));
+#endif
     int gpu_layers = 0;
     std::string cpu_mask;
     std::string kv_dir;
+    std::string api_key = std::getenv("AGY_API_KEY") ? std::getenv("AGY_API_KEY") : "";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -278,11 +284,18 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-layers" || a == "-ngl") gpu_layers = std::atoi(next().c_str());
         else if (a == "--cpu-mask") cpu_mask = next();
         else if (a == "--kv-dir") kv_dir = next();
+        else if (a == "--api-key") api_key = next();
     }
 
     if (model_path.empty()) {
-        std::cerr << "[agy-engine] Usage: agy-engine --model <path.gguf> [--port 8767] [--ctx-size 2048] [--threads 4] [--gpu-layers 0]\n";
+        std::cerr << "[agy-engine] Usage: agy-engine --model <path.gguf> [--host 127.0.0.1] [--port 8767] [--ctx-size 2048] [--threads N] [--gpu-layers 0] [--api-key TOKEN]\n";
         return 1;
+    }
+
+    std::string model_basename = model_path;
+    {
+        size_t slash = model_basename.find_last_of("/\\");
+        if (slash != std::string::npos) model_basename = model_basename.substr(slash + 1);
     }
 
     // Keep normal priority (0) on performance cores (cpu0..3 LITTLE cores remain isolated for UI & FUSE)
@@ -369,15 +382,73 @@ int main(int argc, char** argv) {
         std::string method, path;
         rl >> method >> path;
 
+        if (method == "OPTIONS") {
+            std::string pre =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Connection: close\r\n\r\n";
+            send_str(cli, pre);
+            ::close(cli);
+            continue;
+        }
+
+        auto is_authorized = [&]() -> bool {
+            if (api_key.empty()) return true;
+            std::string lower_hdr = headers;
+            for (char& ch : lower_hdr) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            size_t pos = lower_hdr.find("\nauthorization:");
+            if (pos == std::string::npos) return false;
+            size_t line_start = pos + 15;
+            size_t line_end = headers.find("\r\n", line_start);
+            std::string val = headers.substr(line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start);
+            size_t first = val.find_first_not_of(" \t");
+            if (first == std::string::npos) return false;
+            val = val.substr(first);
+            size_t last = val.find_last_not_of(" \t\r\n");
+            if (last != std::string::npos) val.resize(last + 1);
+            return val == ("Bearer " + api_key);
+        };
+
         if (method == "GET" && path == "/health") {
             std::ostringstream js;
             js << "{\"status\":\"ok\",\"engine\":\"agy-engine\",\"version\":\"0.3.0\",\"arch\":\""
-               << json_escape(cfg.arch) << "\",\"gpu_layers\":" << model.gpu_layers_loaded()
+               << json_escape(cfg.arch) << "\",\"model\":\"" << json_escape(model_basename)
+               << "\",\"threads\":" << threads
+               << ",\"auth_required\":" << (api_key.empty() ? "false" : "true")
+               << ",\"gpu_layers\":" << model.gpu_layers_loaded()
                << ",\"tok_per_sec\":" << model.last_tok_per_sec()
                << ",\"agentic_features\":[\"kv_prefix_rollback\",\"pinned_head_ctx\",\"tool_json_fsm\",\"code_tag_guard\",\"plan_mode\"]}";
             std::string payload = js.str();
             std::ostringstream resp;
-            resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                 << "Access-Control-Allow-Origin: *\r\nContent-Length: "
+                 << payload.size() << "\r\nConnection: close\r\n\r\n" << payload;
+            send_str(cli, resp.str());
+            ::close(cli);
+            continue;
+        }
+
+        if (!is_authorized()) {
+            std::string err_body = "{\"error\":\"Unauthorized\"}";
+            std::ostringstream resp;
+            resp << "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n"
+                 << "Access-Control-Allow-Origin: *\r\nContent-Length: "
+                 << err_body.size() << "\r\nConnection: close\r\n\r\n" << err_body;
+            send_str(cli, resp.str());
+            ::close(cli);
+            continue;
+        }
+
+        if (method == "GET" && path == "/v1/models") {
+            std::ostringstream js;
+            js << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_basename)
+               << "\",\"object\":\"model\",\"owned_by\":\"agy-engine\"}]}";
+            std::string payload = js.str();
+            std::ostringstream resp;
+            resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                 << "Access-Control-Allow-Origin: *\r\nContent-Length: "
                  << payload.size() << "\r\nConnection: close\r\n\r\n" << payload;
             send_str(cli, resp.str());
             ::close(cli);

@@ -378,6 +378,15 @@ class BridgeHttpServer(
                         for ((id, label) in list) {
                             arr.put(JSONObject().put("id", id).put("label", label))
                         }
+                        if (localGguf.isRemoteEngineActive()) {
+                            arr.put(
+                                JSONObject()
+                                    .put("id", "gguf:remote")
+                                    .put("label", "Cloud Engine · ${localGguf.loadedModelName ?: localGguf.remoteEngineUrl}")
+                                    .put("localGguf", true)
+                                    .put("remote", true)
+                            )
+                        }
                         for (g in localGguf.discoverModels()) {
                             arr.put(
                                 JSONObject()
@@ -476,6 +485,18 @@ class BridgeHttpServer(
                     path == "/gguf/unload" && method == "POST" -> {
                         localGguf.unload()
                         writeJson(out, 200, localGguf.statusJson())
+                    }
+                    path == "/gguf/remote" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (ok, msg) = localGguf.configureRemoteEngine(
+                            rawUrl = body.optString("url", ""),
+                            rawToken = body.optString("token", "")
+                        )
+                        writeJson(
+                            out,
+                            if (ok) 200 else 400,
+                            localGguf.statusJson().put("ok", ok).put("message", msg)
+                        )
                     }
                     path == "/gguf/rpc/worker" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })

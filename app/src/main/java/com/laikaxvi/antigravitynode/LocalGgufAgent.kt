@@ -395,11 +395,14 @@ class LocalGgufAgent(
     ): StreamedTurnResult {
         val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
+            connectTimeout = if (gguf.isRemoteEngineActive()) 25_000 else 15_000
             readTimeout = 0 // stream indefinitely while tokens arrive; cancelled via isCancelled()
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
+            if (gguf.isRemoteEngineActive() && gguf.remoteEngineToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer ${gguf.remoteEngineToken}")
+            }
         }
         conn.outputStream.use { it.write(reqBody.toString().toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode

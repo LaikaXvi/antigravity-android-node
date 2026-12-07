@@ -42,9 +42,14 @@ class LocalGgufManager(
     @Volatile var lastRpcError: String? = null
         private set
 
+    @Volatile var remoteEngineUrl: String = ""
+        private set
+    @Volatile var remoteEngineToken: String = ""
+        private set
+
     val port: Int = 8767
     val rpcPort: Int = 50052
-    val baseUrl: String get() = "http://127.0.0.1:$port"
+    val baseUrl: String get() = if (remoteEngineUrl.isNotBlank()) remoteEngineUrl else "http://127.0.0.1:$port"
 
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libllama_server.so")
@@ -56,7 +61,109 @@ class LocalGgufManager(
         get() = File(workspaceDir, ".agents/rpc_peers.txt")
     private val lastGgufFile: File
         get() = File(workspaceDir, ".agents/last_gguf.txt")
+    private val remoteConfigFile: File
+        get() = File(workspaceDir, ".agents/remote_engine.json")
     private val prewarmAttempted = AtomicBoolean(false)
+
+    init {
+        loadRemoteConfig()
+    }
+
+    fun isRemoteEngineActive(): Boolean = remoteEngineUrl.isNotBlank()
+
+    private fun loadRemoteConfig() {
+        try {
+            if (!remoteConfigFile.exists()) return
+            val obj = JSONObject(remoteConfigFile.readText(Charsets.UTF_8))
+            val u = obj.optString("url", "").trim().trimEnd('/')
+            val t = obj.optString("token", "").trim()
+            val m = obj.optString("model", "").trim()
+            if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+                remoteEngineUrl = u
+                remoteEngineToken = t
+                loadedModelPath = "remote"
+                loadedModelName = m.ifBlank { u }
+                loadedBackend = "Cloud Engine"
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun configureRemoteEngine(rawUrl: String, rawToken: String): Pair<Boolean, String> {
+        val cleanUrl = rawUrl.trim().trimEnd('/')
+        val cleanToken = rawToken.trim()
+        if (cleanUrl.isBlank()) {
+            synchronized(lock) {
+                remoteEngineUrl = ""
+                remoteEngineToken = ""
+                loadedModelPath = null
+                loadedModelName = null
+                loadedBackend = "CPU (KleidiAI)"
+                lastError = null
+                try { if (remoteConfigFile.exists()) remoteConfigFile.delete() } catch (_: Exception) {}
+            }
+            return true to "Cloud engine disconnected (using on-device inference)"
+        }
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+            return false to "Remote Engine URL must start with http:// or https://"
+        }
+        return try {
+            val hConn = (URL("$cleanUrl/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                if (cleanToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $cleanToken")
+            }
+            val hCode = hConn.responseCode
+            val hBody = if (hCode in 200..299) {
+                hConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                hConn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            }
+            hConn.disconnect()
+            if (hCode !in 200..299) {
+                return false to "Health check failed (HTTP $hCode): ${hBody.take(120)}"
+            }
+            val hJson = try { JSONObject(hBody) } catch (_: Exception) { JSONObject() }
+            val engineName = hJson.optString("engine", "agy-engine")
+            val modelName = hJson.optString("model", "").ifBlank { cleanUrl }
+            val threads = hJson.optInt("threads", 0)
+            if (hJson.optBoolean("auth_required", false)) {
+                val mConn = (URL("$cleanUrl/v1/models").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    if (cleanToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $cleanToken")
+                }
+                val mCode = mConn.responseCode
+                mConn.disconnect()
+                if (mCode == 401 || mCode == 403) {
+                    return false to "Authentication failed (HTTP $mCode) — check your Bearer Token."
+                }
+            }
+            synchronized(lock) {
+                stopLocked()
+                remoteEngineUrl = cleanUrl
+                remoteEngineToken = cleanToken
+                loadedModelPath = "remote"
+                loadedModelName = modelName
+                loadedBackend = if (threads > 0) "Cloud $engineName · ${threads}T" else "Cloud $engineName"
+                lastError = null
+                remoteConfigFile.parentFile?.mkdirs()
+                remoteConfigFile.writeText(
+                    JSONObject()
+                        .put("url", cleanUrl)
+                        .put("token", cleanToken)
+                        .put("model", modelName)
+                        .toString(),
+                    Charsets.UTF_8
+                )
+            }
+            NodeLog.add("[agy-cloud] Connected to $cleanUrl ($modelName, $loadedBackend)")
+            true to "Connected: $modelName ($loadedBackend)"
+        } catch (e: Exception) {
+            false to "Could not reach $cleanUrl: ${e.message}"
+        }
+    }
 
     private fun recordLastLoadedModel(path: String) {
         try {
@@ -246,6 +353,7 @@ class LocalGgufManager(
     fun isBinaryAvailable(): Boolean = binaryFile.exists() && binaryFile.canExecute()
 
     fun isRunning(): Boolean {
+        if (isRemoteEngineActive()) return true
         val p = serverProcess ?: return false
         return try {
             p.isAlive
@@ -400,9 +508,12 @@ class LocalGgufManager(
         for (d in searchDirectories()) dirs.put(d.absolutePath)
         return JSONObject().apply {
             put("ok", true)
-            put("binaryAvailable", isBinaryAvailable() || isAgyEngineAvailable())
+            put("binaryAvailable", isBinaryAvailable() || isAgyEngineAvailable() || isRemoteEngineActive())
             put("agyEngineAvailable", isAgyEngineAvailable())
             put("engineBackend", engineBackend)
+            put("remoteEngineEnabled", isRemoteEngineActive())
+            put("remoteEngineUrl", remoteEngineUrl)
+            put("remoteEngineTokenSet", remoteEngineToken.isNotBlank())
             put("running", isRunning())
             put("loadedModelPath", loadedModelPath ?: JSONObject.NULL)
             put("loadedModelName", loadedModelName ?: JSONObject.NULL)
@@ -475,6 +586,13 @@ class LocalGgufManager(
         charging: Boolean = false,
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
+        if (isRemoteEngineActive()) {
+            return if (checkHealth()) {
+                true to (loadedModelPath ?: "remote")
+            } else {
+                false to "Cloud engine unreachable at $remoteEngineUrl. Check Settings -> Cloud Inference Server."
+            }
+        }
         val file = resolveModelPath(modelSpec)
             ?: return false to "GGUF model not found on disk: $modelSpec"
         if (!isBinaryAvailable() && !isAgyEngineAvailable()) {
@@ -768,8 +886,11 @@ class LocalGgufManager(
         return try {
             val conn = (URL("$baseUrl/health").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 1000
-                readTimeout = 1000
+                connectTimeout = if (isRemoteEngineActive()) 4000 else 1000
+                readTimeout = if (isRemoteEngineActive()) 4000 else 1000
+                if (isRemoteEngineActive() && remoteEngineToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $remoteEngineToken")
+                }
             }
             val code = conn.responseCode
             conn.disconnect()

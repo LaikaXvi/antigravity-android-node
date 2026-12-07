@@ -1996,6 +1996,30 @@
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
           <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
             <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
+              <span>Cloud Inference Server (Debug Mode)</span>
+              <span id="cloudEngineBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
+            </summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+              <p style="font-size:11.5px;color:var(--muted);line-height:1.4">
+                Offload <code>agy-engine</code> token generation to a fast cloud VM while keeping your phone's harness, tools, and instructions live. Run <code>cloud/agy-cloud-server/setup-cloud-engine.sh</code> on your VM and paste the URL + Token below.
+              </p>
+              <div class="field">
+                <label for="cloudEngineUrlInput">Remote Engine URL</label>
+                <input id="cloudEngineUrlInput" type="url" placeholder="https://your-tunnel.trycloudflare.com" />
+              </div>
+              <div class="field">
+                <label for="cloudEngineTokenInput">API Key / Bearer Token</label>
+                <input id="cloudEngineTokenInput" type="password" placeholder="AGY_API_KEY printed by setup script" />
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="cloudEngineConnectBtn">Connect Cloud Engine</button>
+                <button type="button" class="btn" id="cloudEngineDisconnectBtn">Disconnect</button>
+              </div>
+              <div id="cloudEngineStatusMsg" style="font-size:11.5px;color:var(--muted)"></div>
+            </div>
+          </details>
+          <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
               <span>Adreno GPU Cluster (Multi-Phone RPC)</span>
               <span id="rpcClusterBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
             </summary>
@@ -5532,6 +5556,15 @@
             promptSt.textContent = d.isCustomSystemPrompt ? "Custom" : "Default (Antigravity)";
           }
           const rpcBadge = document.getElementById("rpcClusterBadge");
+          const cloudBadge = document.getElementById("cloudEngineBadge");
+          const cloudUrlInp = document.getElementById("cloudEngineUrlInput");
+          if (cloudBadge) {
+            cloudBadge.textContent = d.remoteEngineEnabled ? "Connected" : "Off";
+            cloudBadge.style.color = d.remoteEngineEnabled ? "var(--ok)" : "var(--muted)";
+          }
+          if (cloudUrlInp && typeof d.remoteEngineUrl === "string" && document.activeElement !== cloudUrlInp) {
+            cloudUrlInp.value = d.remoteEngineUrl;
+          }
           const rpcBtn = document.getElementById("toggleRpcWorkerBtn");
           const rpcLine = document.getElementById("rpcWorkerLine");
           const rpcPeersInp = document.getElementById("rpcPeersInput");
@@ -5627,6 +5660,46 @@
         } catch {}
       }
 
+      async function saveCloudEngine(urlVal, tokenVal) {
+        const msgEl = document.getElementById("cloudEngineStatusMsg");
+        if (msgEl) msgEl.textContent = urlVal ? "Testing cloud engine /health…" : "Disconnecting…";
+        try {
+          const res = await fetch(`${activeBaseUrl()}/gguf/remote`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ url: urlVal, token: tokenVal }),
+          });
+          const d = await res.json().catch(() => ({}));
+          if (msgEl) msgEl.textContent = d.message || (res.ok ? "Updated" : "Connection failed");
+          if (res.ok && urlVal && modelSelect) {
+            const rid = "gguf:remote";
+            if (!Array.from(modelSelect.options).some((o) => o.value === rid)) {
+              const opt = document.createElement("option");
+              opt.value = rid;
+              opt.textContent = `Cloud Engine · ${d.loadedModelName || urlVal}`;
+              modelSelect.appendChild(opt);
+            }
+            modelSelect.value = rid;
+            localStorage.setItem("ag_model", rid);
+          }
+        } catch (err) {
+          if (msgEl) msgEl.textContent = `Node offline: ${err?.message || "Failed"}`;
+        }
+        loadLocalGgufModels();
+        loadModels();
+      }
+      document.getElementById("cloudEngineConnectBtn").onclick = () => {
+        const u = document.getElementById("cloudEngineUrlInput")?.value?.trim() || "";
+        const t = document.getElementById("cloudEngineTokenInput")?.value?.trim() || "";
+        saveCloudEngine(u, t);
+      };
+      document.getElementById("cloudEngineDisconnectBtn").onclick = () => {
+        const uInp = document.getElementById("cloudEngineUrlInput");
+        const tInp = document.getElementById("cloudEngineTokenInput");
+        if (uInp) uInp.value = "";
+        if (tInp) tInp.value = "";
+        saveCloudEngine("", "");
+      };
       document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
       document.getElementById("ggufEngineRow").addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-gguf-engine]");
