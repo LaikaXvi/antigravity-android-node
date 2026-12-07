@@ -4,6 +4,21 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.50] — Package Install-and-Run Flows, Module API Introspection & `$PYTHON_SITE/bin` Shims
+
+### Fixed & Improved
+- **Pip Install-and-Use Intent Decomposition (`ConversationalHarness.kt`):**
+  - Natural requests combining a `pip` install with console output (*"can you use pip to install cowsay to print a cow in the console?"*) now decompose into a real multi-step workflow (`Explore & Strategy` -> `pip install cowsay` -> `run_python` -> grounded summary) instead of falling into a bare shell turn.
+  - Pure package install requests (*"can you use pip to install cowsay?"*) execute deterministically via `directActionFor` (`pip install --prefer-binary --no-input cowsay`), while generic capability questions (*"Can you use pip to install a package?"*) still return fast plain answers.
+- **Bare `pip` Guard, POSIX CLI Shims & Skill Hint Fix (`LocalGgufAgent.kt`):**
+  - `run_command` now rejects bare `pip`/`pip3` invocations instead of returning exit code `0` with usage text, removes unescaped quotes from `[Skill hint: self-extend]`, parses YAML folded/block-scalar `SKILL.md` descriptions cleanly (fixing `self-extend (>-)`), and exposes `$PYTHON_SITE/bin` console scripts as POSIX shell functions so `pip`-installed CLIs work under Android's `noexec` `/data` policy.
+- **Module API Introspection & Multi-Line Output Preservation (`LocalGgufAgent.kt`, `ConversationalHarness.kt`):**
+  - Explore now discovers already-installed site-packages mentioned by name and inspects callable signatures (`Module API — <pkg>: ...`) so small 4B models use exact APIs instead of guessing.
+  - Added dedicated `run_python` recovery for `ModuleNotFoundError` and wrong-API errors, and preserved full multi-line ASCII/script output in `buildGroundedSummary` after `pip install` + execution turns.
+- Added JVM unit tests covering `pip` install-and-run decomposition, pure `pip install` direct actions, bare `pip` rejection, Explore API briefs, and multi-line `cowsay` output formatting.
+
+---
+
 ## [v2.0.0-agy-engine.49] — Tokenizer Indentation Preservation, Atomic Syntax Auto-Repair & True Explore Phase
 
 ### Fixed & Improved

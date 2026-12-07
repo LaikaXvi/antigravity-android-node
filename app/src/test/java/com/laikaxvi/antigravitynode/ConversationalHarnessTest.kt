@@ -444,6 +444,60 @@ print("hi")
     }
 
     @Test
+    fun pipInstallAndUseDecomposesIntoExploreAndPythonRun() {
+        val ws = tmpDir.root
+
+        // Install + use in console -> Explore installs cowsay, model emits run_python with ASCII cow
+        val installAndRun = ConversationalHarness.analyze(
+            "can you use pip to install cowsay to print a cow in the console?",
+            null,
+            ws
+        )
+        assertEquals(ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET, installAndRun.kind)
+        assertEquals(listOf("cowsay"), ConversationalHarness.requestedPythonModules("can you use pip to install cowsay to print a cow in the console?"))
+        assertTrue(installAndRun.initialPlanSteps.first().first.contains("Install cowsay with pip"))
+        assertTrue(installAndRun.initialPrefill.startsWith("<tool_call>{\"name\":\"run_python\""))
+
+        // Pure pip install -> direct deterministic pip install command (never bare `pip`)
+        val pureInstallPrompt = "can you use pip to install cowsay?"
+        val purePlan = ConversationalHarness.analyze(pureInstallPrompt, null, ws)
+        assertEquals(ConversationalHarness.IntentKind.RUN_SHELL_COMMAND, purePlan.kind)
+        val directInstall = ConversationalHarness.directActionFor(purePlan, pureInstallPrompt, ws)
+        assertNotNull(directInstall)
+        assertEquals("run_command", directInstall!!.tool)
+        assertEquals("pip install --prefer-binary --no-input cowsay", directInstall.args.getString("command"))
+
+        // Generic capability questions still stay fast plain-text meta answers
+        val genericPip = ConversationalHarness.analyze("Can you use pip to install a package?", null, ws)
+        assertEquals(ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION, genericPip.kind)
+        val genericNpm = ConversationalHarness.analyze("Can you use npm to install a package?", null, ws)
+        assertEquals(ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION, genericNpm.kind)
+
+        // Bare `pip` is rejected as an incomplete command, while explicit subcommands stay valid
+        assertNull(ConversationalHarness.extractShellCommand("pip"))
+        assertEquals("pip list", ConversationalHarness.extractShellCommand("Can you execute `pip list` for me?"))
+
+        // Explore brief includes introspected callable APIs
+        val apiBrief = ConversationalHarness.buildExploreBrief(
+            ConversationalHarness.ExploreReport(
+                installedModules = listOf("cowsay"),
+                moduleApis = listOf("cowsay: cow(text), get_output_string(char, text)")
+            )
+        )
+        assertTrue(apiBrief.contains("Module API — cowsay: cow(text), get_output_string(char, text)"))
+
+        // Multi-step pip install + run_python preserves full multi-line ASCII output
+        val asciiCow = "  _____\n| Moo! |\n  =====\n       \\\n        \\\n          ^__^\n          (oo)\\_______"
+        val toolsLog = JSONArray()
+            .put(JSONObject().put("name", "run_command").put("status", "done").put("args", JSONObject().put("command", "pip install --prefer-binary --no-input cowsay")).put("output", "Exit code 0\nSuccessfully installed cowsay-6.1"))
+            .put(JSONObject().put("name", "run_python").put("status", "done").put("args", JSONObject().put("code", "import cowsay; cowsay.cow('Moo!')")).put("output", "Exit code 0\n$asciiCow"))
+        val summary = ConversationalHarness.buildGroundedSummary(toolsLog, ws, isModify = false)
+        assertTrue(summary.contains("Installed `cowsay` via `pip` and ran Python"))
+        assertTrue(summary.contains("^__^"))
+        assertTrue(summary.contains("(oo)\\_______"))
+    }
+
+    @Test
     fun formatsPriorToolMemoryAndWorkspaceContext() {
         val ws = tmpDir.root
         File(ws, "test.py").writeText("def hello():\n    print('hi')\n\nhello()\n")

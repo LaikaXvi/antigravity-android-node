@@ -99,8 +99,28 @@ class LocalGgufAgent(
             val md = File(d, "SKILL.md")
             if (!md.exists()) continue
             val desc = try {
-                val head = md.readText(Charsets.UTF_8).take(400)
-                Regex("(?m)^description:\\s*(.+)$").find(head)?.groupValues?.get(1)?.trim()?.take(140) ?: ""
+                val head = md.readText(Charsets.UTF_8).replace("\r\n", "\n").take(1200)
+                val fmMatch = Regex("^---\\s*\\n([\\s\\S]*?)\\n---").find(head)
+                val fmLines = fmMatch?.groupValues?.get(1)?.lines().orEmpty()
+                val idx = fmLines.indexOfFirst { Regex("^description\\s*:").containsMatchIn(it) }
+                if (idx >= 0) {
+                    val inlineVal = fmLines[idx].substringAfter(':').trim()
+                    val rawDesc = if (inlineVal.isEmpty() || Regex("^[>|][-+]?$").matches(inlineVal)) {
+                        val parts = mutableListOf<String>()
+                        for (j in (idx + 1) until fmLines.size) {
+                            val ln = fmLines[j]
+                            if (ln.isNotBlank() && ln.first().isWhitespace()) {
+                                parts.add(ln.trim())
+                            } else if (ln.isNotBlank()) {
+                                break
+                            }
+                        }
+                        parts.joinToString(" ")
+                    } else {
+                        inlineVal.removeSurrounding("\"").removeSurrounding("'")
+                    }
+                    rawDesc.replace(Regex("\\s+"), " ").trim().take(140)
+                } else ""
             } catch (_: Exception) { "" }
             if (sb.isNotEmpty()) sb.append("; ")
             sb.append(d.name)
@@ -141,7 +161,7 @@ class LocalGgufAgent(
             val selfExtendHit = nameLow == "self-extend" && wantsPythonSelfExtend
             if (directHit || selfExtendHit) {
                 val hint = if (nameLow == "self-extend") {
-                    "Use run_command with \"\$PYTHON_BIN\" -m pip install --target \"\$PYTHON_SITE\" <pkg> for Python packages, or write_skill to save a reusable skill. Call read_skill({\"name\":\"self-extend\"}) for full steps."
+                    "Use run_command with 'pip install <pkg>' for Python packages (PIP_TARGET is preconfigured), or write_skill to save a reusable skill."
                 } else {
                     try {
                         val raw = md.readText(Charsets.UTF_8).trim()
@@ -934,6 +954,64 @@ class LocalGgufAgent(
         }
     }
 
+    /** Discovers already-installed third-party packages in site-packages mentioned by whole word in [text]. */
+    private fun discoverMentionedSiteModules(text: String): List<String> {
+        val sp = agy.pythonRuntime.sitePackages
+        if (!sp.exists() || !sp.isDirectory) return emptyList()
+        val low = text.lowercase()
+        val ignored = setOf("pip", "certifi", "_distutils_hack", "pkg_resources", "setuptools", "wheel", "bin", "__pycache__")
+        val out = mutableListOf<String>()
+        sp.listFiles()?.forEach { f ->
+            if (f.name.startsWith(".") || f.name.endsWith(".dist-info") || f.name.endsWith(".egg-info") || f.name.endsWith(".pth")) return@forEach
+            val base = when {
+                f.isFile && f.name.endsWith(".py") -> f.name.removeSuffix(".py")
+                f.isDirectory -> f.name
+                else -> return@forEach
+            }
+            if (base in ignored || !Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(base)) return@forEach
+            if (Regex("\\b" + Regex.escape(base.lowercase()) + "\\b").containsMatchIn(low)) {
+                out.add(base)
+            }
+        }
+        return out.distinct()
+    }
+
+    /** Introspects top-level callable signatures of installed non-stdlib Python modules so 4B models call exact APIs. */
+    private fun inspectPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
+        val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct().take(4)
+        if (mods.isEmpty()) return emptyList()
+        val pyBin = agy.pythonRuntime.pythonBin
+        if (!pyBin.exists()) return emptyList()
+        val code = "import importlib, inspect, sys\n" +
+            "for name in sys.argv[1:]:\n" +
+            "    if name in sys.stdlib_module_names:\n" +
+            "        continue\n" +
+            "    try:\n" +
+            "        m = importlib.import_module(name)\n" +
+            "        items = []\n" +
+            "        for a in [x for x in dir(m) if not x.startswith('_')]:\n" +
+            "            obj = getattr(m, a, None)\n" +
+            "            if callable(obj):\n" +
+            "                try:\n" +
+            "                    sig = str(inspect.signature(obj))\n" +
+            "                except Exception:\n" +
+            "                    sig = '(...)'\n" +
+            "                items.append(f'{a}{sig}')\n" +
+            "            if len(items) >= 10:\n" +
+            "                break\n" +
+            "        if items:\n" +
+            "            print(f'{name}: ' + ', '.join(items))\n" +
+            "    except Exception:\n" +
+            "        pass\n"
+        return try {
+            val (ok, out) = runSubprocess(listOf(pyBin.absolutePath, "-B", "-c", code) + mods, 8L, isCancelled)
+            if (!ok) return emptyList()
+            ConversationalHarness.commandOutputBody(out).lines().map { it.trim() }.filter { it.isNotBlank() }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     private fun isCliOnDevicePath(bin: String): Boolean {
         if (bin.isBlank()) return false
         val candidates = listOf(
@@ -1126,8 +1204,21 @@ class LocalGgufAgent(
                     if (Regex("^(?:python3?|bash|sh|ash|ksh)$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
                         return false to "Cannot start an interactive '$cmdStr' REPL in run_command. Pass a flag/command (e.g. 'python3 --version' or 'python3 -c \"print(2+2)\"') or call run_python({\"code\":\"...\"}) instead."
                     }
-                    // Expose `pip` and `pip3` as POSIX shell functions (avoids Android W^X/noexec on filesDir scripts)
-                    val wrappedCmd = "pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; $cmdStr"
+                    if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
+                        return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
+                    }
+                    // Expose `pip`/`pip3` and pip-installed console scripts in `$PYTHON_SITE/bin` as POSIX shims (avoids Android W^X/noexec)
+                    val pyBinDir = File(agy.pythonRuntime.sitePackages, "bin")
+                    val scriptShims = pyBinDir.listFiles()
+                        ?.filter { it.isFile && Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it.name) && it.name != "pip" && it.name != "pip3" }
+                        ?.take(30)
+                        ?.joinToString(" ") { s -> "${s.name}() { \"\$PYTHON_BIN\" \"${s.absolutePath}\" \"\$@\"; };" }
+                        .orEmpty()
+                    val wrappedCmd = buildString {
+                        append("pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
+                        if (scriptShims.isNotBlank()) append(scriptShims).append(' ')
+                        append(cmdStr)
+                    }
                     val timeoutSec = if (Regex("\\bpip3?\\s+install\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 90L else 25L
                     runSubprocess(listOf("/system/bin/sh", "-c", wrappedCmd), timeoutSec = timeoutSec, isCancelled = isCancelled)
                 }
@@ -2194,12 +2285,12 @@ class LocalGgufAgent(
 
         val attemptedInstalls = HashSet<String>()
 
-        /** Installs pure-Python packages via pip (binary wheels only, so it fails fast instead of compiling). */
+        /** Installs Python packages via pip (preferring binary wheels, falling back to pure-Python source wheels/sdists). */
         fun installModules(modules: List<String>): Boolean {
             val fresh = modules.filter { attemptedInstalls.add(it) }
             if (fresh.isEmpty()) return false
             val pipNames = fresh.map { ConversationalHarness.pipNameFor(it) }.distinct()
-            val args = JSONObject().put("command", "pip install --only-binary=:all: --no-input ${pipNames.joinToString(" ")}")
+            val args = JSONObject().put("command", "pip install --prefer-binary --no-input ${pipNames.joinToString(" ")}")
             val id = "pip_${attemptedInstalls.size}"
             appendAssistantToolCalls(listOf(Triple(id, "run_command", args)))
             seenToolCalls.add("run_command:$args")
@@ -2327,10 +2418,14 @@ class LocalGgufAgent(
             ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET,
             ConversationalHarness.IntentKind.GENERAL_AGENTIC
         )
-        if (direct == null && !isPureCapabilitiesQuestion && intentPlan.kind in exploreKinds && !isCancelled()) {
+        val runExploreForShell = intentPlan.kind == ConversationalHarness.IntentKind.RUN_SHELL_COMMAND &&
+            (ConversationalHarness.requestedPythonModules(cleanUserText).isNotEmpty() ||
+                ConversationalHarness.requestedCliTools(cleanUserText).isNotEmpty())
+        if (direct == null && !isPureCapabilitiesQuestion && (intentPlan.kind in exploreKinds || runExploreForShell) && !isCancelled()) {
             val exploreT0 = System.currentTimeMillis()
             onEvent(JSONObject().put("status", "Exploring options…"))
             val requestedMods = LinkedHashSet<String>(ConversationalHarness.requestedPythonModules(cleanUserText))
+            requestedMods.addAll(discoverMentionedSiteModules(cleanUserText))
             if (isModifyIntent && recentFile != null && recentFile.endsWith(".py", ignoreCase = true)) {
                 val activeBody = try { resolveWorkspaceFile(recentFile).readText(Charsets.UTF_8) } catch (_: Exception) { "" }
                 requestedMods.addAll(ConversationalHarness.pythonImports(activeBody))
@@ -2390,6 +2485,11 @@ class LocalGgufAgent(
                 if (sok) fetchedCtx = sout.take(1200)
             }
 
+            val availableRequestedMods = requestedMods.filter { it !in unavailableMods }
+            val moduleApis = if (!isCancelled() && availableRequestedMods.isNotEmpty()) {
+                inspectPythonModules(availableRequestedMods, isCancelled)
+            } else emptyList()
+
             val exploreMs = maxOf(0L, System.currentTimeMillis() - exploreT0)
             val assessParts = buildList {
                 add("Assessed tools")
@@ -2419,7 +2519,8 @@ class LocalGgufAgent(
                     foreignRuntime = foreign,
                     matchedFiles = matchedFiles,
                     matchedSkill = matchedSkillName,
-                    fetchedContext = fetchedCtx
+                    fetchedContext = fetchedCtx,
+                    moduleApis = moduleApis
                 )
             )
             userMsgObj.put("content", brief + "\n" + userMsgObj.optString("content"))
@@ -2750,6 +2851,53 @@ class LocalGgufAgent(
                         } else {
                             appendToolResult(callId, fnName, argsObj, false, output, "")
                             turnComplete = true
+                        }
+                    }
+                    "run_python" -> {
+                        val pyCode = argsObj.optString("code")
+                        if (ok) {
+                            appendToolResult(callId, fnName, argsObj, true, output, "")
+                            if (intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                                turnComplete = true
+                            }
+                        } else {
+                            val missingMod = ConversationalHarness.missingModuleFromError(output)
+                            if (missingMod != null && missingMod !in attemptedInstalls) {
+                                appendToolResult(callId, fnName, argsObj, false, output, "")
+                                if (installModules(listOf(missingMod))) {
+                                    val rerunId = "rerun_py_${step}"
+                                    appendAssistantToolCalls(listOf(Triple(rerunId, "run_python", argsObj)))
+                                    val (rok, rout) = runTool("run_python", argsObj)
+                                    appendToolResult(rerunId, "run_python", argsObj, rok, rout, "")
+                                    if (rok && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                                        turnComplete = true
+                                    }
+                                } else if (useCompat && autoFixCount < 2) {
+                                    autoFixCount++
+                                    forceToolCallPrefill = true
+                                    activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+                                    val alt = ConversationalHarness.stdlibAlternativeFor(missingMod)
+                                    val hint = if (alt != null) "Use $alt instead of $missingMod." else "Use only Python standard library modules."
+                                    rawHistory.add(
+                                        JSONObject().put("role", "user").put(
+                                            "content",
+                                            "Package `$missingMod` could not be installed on this Android device. $hint Re-run via run_python."
+                                        )
+                                    )
+                                }
+                            } else if (useCompat && autoFixCount < 2) {
+                                val apis = inspectPythonModules(ConversationalHarness.pythonImports(pyCode), isCancelled)
+                                val apiNote = if (apis.isNotEmpty()) " Available module API: ${apis.joinToString("; ")}." else ""
+                                autoFixCount++
+                                forceToolCallPrefill = true
+                                activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+                                appendToolResult(
+                                    callId, fnName, argsObj, false, output,
+                                    "Fix the Python error above and re-run with run_python.$apiNote"
+                                )
+                            } else {
+                                appendToolResult(callId, fnName, argsObj, false, output, "")
+                            }
                         }
                     }
                     "run_command" -> {

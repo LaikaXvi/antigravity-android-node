@@ -234,11 +234,13 @@ object ConversationalHarness {
             )
         }
 
+        val hasUnsupportedRuntimeWord = Regex("\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo|rustc)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
         val isRuntimeCapabilityQuestion = Regex(
             "^\\s*(?:can|could|do|are|is|will|would)\\s+(?:you|we|this\\s+(?:device|app|node))\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(t) &&
             !Regex("\\b(check\\s+if|verify|test\\s+if|run\\s+[a-z0-9_./-]+\\s+[-\\w]|execute\\s+[a-z0-9_./-]+\\s+[-\\w])\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            (hasUnsupportedRuntimeWord || requestedPythonModules(t).isEmpty()) &&
             (
                 Regex("^\\s*(?:can|could|do|are|will|would)\\s+(?:you|we)\\s+(?:use|run|execute|access|work\\s+with)\\s+(?:a\\s+|the\\s+)?(?:python3?|bash|sh|shell|pip|npm|node|nodejs|git|docker|code|scripts?|commands?|tools?|skills?|terminal)(?:\\s+(?:here|locally|on\\s+this\\s+device|now))?\\s*[?!.]*$", RegexOption.IGNORE_CASE).matches(t) ||
                 Regex("\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo|rustc)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) ||
@@ -629,7 +631,29 @@ object ConversationalHarness {
             )
         }
 
-        // 11. Inline Python execution
+        // 11. Install-and-run Python package OR inline Python execution
+        val reqPyMods = if (!hasUnsupportedRuntimeWord) requestedPythonModules(t) else emptyList()
+        val mentionsInstall = Regex("\\b(?:pip3?\\s+install|install\\s+(?:the\\s+)?[a-z][a-z0-9_-]*)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
+        if (!hasUnsupportedRuntimeWord && mentionsInstall && reqPyMods.isNotEmpty() && hasSecondaryTaskAfterInstall(t)) {
+            val pkgLabel = reqPyMods.joinToString(", ")
+            return IntentPlan(
+                kind = IntentKind.RUN_PYTHON_SNIPPET,
+                activeFile = activeFile,
+                needsTools = true,
+                forceInitialPrefill = true,
+                initialPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"",
+                initialPlanSteps = listOf(
+                    "Install $pkgLabel with pip" to "in_progress",
+                    "Run Python to produce output" to "pending",
+                    "Summarize result" to "pending"
+                ),
+                taskGuidance = "The Explore phase installs $pkgLabel first. Execute real Python code via run_python that imports ${reqPyMods.first()} (use the exact callable names shown under Module API in [Explore & Strategy]) and prints the requested output to stdout.",
+                preferAutoVerifyWrite = false,
+                includeActiveFileContent = false,
+                includeWorkspaceListing = false
+            )
+        }
+
         val wantsPythonExec = Regex(
             "\\brun_python\\b|\\b(?:use|with|in|using|run|execute)\\s+python3?\\b|\\bpython3?\\s+(?:code|script|snippet)\\b|\\b(calculate|compute)\\b[^?!\\n]{0,50}\\d",
             RegexOption.IGNORE_CASE
@@ -656,12 +680,17 @@ object ConversationalHarness {
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(t)
         ) {
+            val cmdPrefill = if (mentionsInstall && !hasUnsupportedRuntimeWord) {
+                "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"pip install "
+            } else {
+                "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
+            }
             return IntentPlan(
                 kind = IntentKind.RUN_SHELL_COMMAND,
                 activeFile = activeFile,
                 needsTools = true,
                 forceInitialPrefill = true,
-                initialPrefill = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"",
+                initialPrefill = cmdPrefill,
                 initialPlanSteps = emptyList(),
                 taskGuidance = "",
                 preferAutoVerifyWrite = false,
@@ -1012,7 +1041,7 @@ object ConversationalHarness {
     )
 
     private val LIBRARY_MENTION_REGEX = Regex(
-        "\\b(requests|httpx|beautifulsoup4?|bs4|numpy|pandas|scipy|matplotlib|pyyaml|yaml|rich|colorama|click|typer|tqdm|flask|fastapi|pillow|PIL|sympy|dateutil|pytz|psutil|lxml|tabulate|faker|emoji|pyfiglet|termcolor|art)\\b",
+        "\\b(requests|httpx|beautifulsoup4?|bs4|numpy|pandas|scipy|matplotlib|pyyaml|yaml|rich|colorama|click|typer|tqdm|flask|fastapi|pillow|PIL|sympy|dateutil|pytz|psutil|lxml|tabulate|faker|emoji|pyfiglet|termcolor|art|cowsay|qrcode|markdown|jinja2|pydantic|attrs|toml|chardet|urllib3|dnspython|humanize|pendulum|arrow|more_itertools|networkx|prettytable|ascii_magic|pyjokes)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -1028,7 +1057,12 @@ object ConversationalHarness {
 
     private val NON_PKG_STOPWORDS = setOf(
         "a", "an", "the", "my", "your", "our", "this", "that", "some", "any", "new",
-        "code", "file", "script", "standard", "built", "builtin", "local", "external", "third", "party"
+        "code", "file", "script", "standard", "built", "builtin", "local", "external", "third", "party",
+        "package", "packages", "library", "libraries", "module", "modules", "lib", "libs",
+        "sdk", "sdks", "tool", "tools", "cli", "app", "apps", "program", "programs",
+        "dependencies", "requirements", "something", "anything", "everything", "it", "them",
+        "pip", "pip3", "npm", "node", "nodejs", "npx", "yarn", "pnpm", "apt", "brew",
+        "cargo", "rust", "rustc", "go", "golang", "java", "docker", "bash", "sh", "zsh"
     )
 
     private val CLI_FALLBACK_MAP = mapOf(
@@ -1065,16 +1099,39 @@ object ConversationalHarness {
             out.add(norm)
         }
         val pkgPhraseRx = Regex(
-            "\\b(?:using|with|via|import|use)\\s+([a-z][a-z0-9_]{1,24})\\s+(?:package|library|module|lib)\\b|\\binstall\\s+([a-z][a-z0-9_-]{1,24})\\b",
+            "\\b(?:using|with|via|import|use|uses)\\s+([a-z][a-z0-9_]{1,28})\\s+(?:package|library|module|lib)\\b|\\bpip3?\\s+install\\s+(?:(?:--[a-z0-9-]+|-[A-Za-z]+)\\s+)*([a-z][a-z0-9_-]{1,28})\\b|\\binstall\\s+(?:the\\s+)?([a-z][a-z0-9_-]{1,28})\\b",
             RegexOption.IGNORE_CASE
         )
         for (m in pkgPhraseRx.findAll(text)) {
-            val cand = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim().lowercase().replace('-', '_')
+            val cand = listOf(1, 2, 3).firstNotNullOfOrNull { idx ->
+                m.groupValues.getOrNull(idx)?.takeIf { it.isNotBlank() }
+            }?.trim()?.lowercase()?.replace('-', '_').orEmpty()
             if (cand.isNotBlank() && cand !in PY_STDLIB_NAMES && cand !in NON_PKG_STOPWORDS) {
                 out.add(cand)
             }
         }
         return out.toList()
+    }
+
+    /** True when the prompt asks to install something AND also use it to print/draw/compute/write/etc. */
+    fun hasSecondaryTaskAfterInstall(text: String): Boolean = Regex(
+        "\\b(?:(?:to|and|then)\\s+(?:use\\s+(?:it|[a-z0-9_-]+)\\s+to\\s+|also\\s+)?(?:print|show|display|draw|render|say|output|write|make|build|create|generate|format|fetch|parse|scrape|compute|calculate|plot|run|execute|test|demo|demonstrate)|in\\s+the\\s+(?:console|terminal)|on\\s+the\\s+screen)\\b",
+        RegexOption.IGNORE_CASE
+    ).containsMatchIn(text)
+
+    /** Direct `pip install ...` command when the user only wants to install a Python package via pip. */
+    fun extractPurePipInstallCommand(text: String): String? {
+        if (Regex("\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return null
+        if (hasSecondaryTaskAfterInstall(text) || extractExplicitFilename(text) != null) return null
+        val asksPipInstall = Regex(
+            "\\b(?:pip3?\\s+install|use\\s+pip3?\\s+to\\s+install)\\b|\\binstall\\b[^?!\\n]{0,40}\\b(?:with|via|using)\\s+pip3?\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(text)
+        if (!asksPipInstall) return null
+        val mods = requestedPythonModules(text)
+        if (mods.isEmpty()) return null
+        val pipNames = mods.map { pipNameFor(it) }.distinct()
+        return "pip install --prefer-binary --no-input ${pipNames.joinToString(" ")}"
     }
 
     /** CLI binaries mentioned in the user's request. */
@@ -1181,7 +1238,8 @@ object ConversationalHarness {
         val foreignRuntime: String? = null,
         val matchedFiles: List<Pair<String, String>> = emptyList(),
         val matchedSkill: String = "",
-        val fetchedContext: String = ""
+        val fetchedContext: String = "",
+        val moduleApis: List<String> = emptyList()
     )
 
     /** Compact [Explore & Strategy] brief injected before the model acts, so it knows its real options & resources. */
@@ -1194,6 +1252,9 @@ object ConversationalHarness {
         sb.append(".\n")
         if (report.installedModules.isNotEmpty()) {
             sb.append("Installed Python packages: ").append(report.installedModules.joinToString(", ")).append(".\n")
+        }
+        for (api in report.moduleApis) {
+            sb.append("Module API — ").append(api).append("\n")
         }
         for (m in report.unavailableModules) {
             val alt = stdlibAlternativeFor(m)
@@ -1510,7 +1571,7 @@ object ConversationalHarness {
                 c = c.substring(1, c.length - 1).trim()
             }
             if (c.isBlank() || c.length > 300) return null
-            if (Regex("^(?:python3?|bash|sh)$").matches(c)) return null // interactive REPLs
+            if (Regex("^(?:python3?|bash|sh|pip3?)$", RegexOption.IGNORE_CASE).matches(c)) return null // interactive REPLs or bare pip
             return if (SHELL_BIN_REGEX.containsMatchIn(c)) c else null
         }
         Regex("`([^`\\n]{1,300})`").find(t)?.let { m -> accept(m.groupValues[1])?.let { return it } }
@@ -1570,7 +1631,7 @@ object ConversationalHarness {
                 DirectAction("list_dir", JSONObject().put("path", extractListPath(cleanUserText, workspaceDir)), deterministicReply = true)
             }
             IntentKind.RUN_SHELL_COMMAND -> {
-                val cmd = extractShellCommand(cleanUserText) ?: return null
+                val cmd = extractShellCommand(cleanUserText) ?: extractPurePipInstallCommand(cleanUserText) ?: return null
                 DirectAction("run_command", JSONObject().put("command", cmd), deterministicReply = true)
             }
             else -> null
@@ -1739,8 +1800,36 @@ object ConversationalHarness {
 
         val lastRun = runs.lastOrNull()
         if (lastRun != null && tools.size == 1) {
-            val cmdArgs = JSONObject().put("command", lastRun.args.optString("command").ifBlank { "python" })
+            val cmdArgs = JSONObject().put("command", lastRun.args.optString("command").ifBlank { if (lastRun.name == "run_python") "python" else lastRun.name })
             return formatDirectReply("run_command", cmdArgs, lastRun.ok, lastRun.output, IntentKind.RUN_SHELL_COMMAND)
+        }
+
+        val pipInstalled = if (lastRun != null) {
+            runs.filter { it.ok && it.idx < lastRun.idx && it.name == "run_command" }
+                .flatMap { r ->
+                    val cmd = r.args.optString("command").trim()
+                    val m = Regex("(?:^|\\s)pip3?\\s+install\\s+(.+)$", RegexOption.IGNORE_CASE).find(cmd)
+                    if (m != null) {
+                        m.groupValues[1].trim().split(Regex("\\s+")).filter { tok -> tok.isNotBlank() && !tok.startsWith("-") }
+                    } else {
+                        emptyList()
+                    }
+                }
+                .distinct()
+        } else {
+            emptyList()
+        }
+        if (lastRun != null && tools.last() == lastRun && pipInstalled.isNotEmpty() && tools.all { it.name == "run_command" || it.name == "run_python" }) {
+            val outBody = commandOutputBody(lastRun.output)
+            val runnerLabel = if (lastRun.name == "run_python") "Python" else "`${lastRun.args.optString("command").trim()}`"
+            val pkgStr = pipInstalled.joinToString(", ") { "`$it`" }
+            return if (lastRun.ok) {
+                val lead = "Installed $pkgStr via `pip` and ran $runnerLabel."
+                if (outBody.isBlank()) "$lead It ran without printing output." else "$lead Output:\n\n${fenced(outBody)}"
+            } else {
+                val lead = "Installed $pkgStr via `pip`, but running $runnerLabel failed."
+                if (outBody.isBlank()) lead else "$lead\n\n${fenced(outBody)}"
+            }
         }
 
         val sb = StringBuilder("Here's what I did:\n")
@@ -1760,6 +1849,10 @@ object ConversationalHarness {
             sb.append("- ").append(label).append(if (t.ok) "" else " (failed)")
             if (first.isNotBlank()) sb.append(": ").append(first)
             sb.append("\n")
+        }
+        val multiOut = if (lastRun != null) commandOutputBody(lastRun.output) else ""
+        if (multiOut.contains('\n')) {
+            sb.append("\nOutput:\n\n").append(fenced(multiOut))
         }
         return sb.toString().trimEnd()
     }
