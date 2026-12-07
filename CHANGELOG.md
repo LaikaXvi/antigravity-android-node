@@ -4,6 +4,22 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.39] — Non-Blocking Subprocess Execution, First-Class `run_python` & `device_info` Tools, and Smarter Tool Context
+
+### Fixed & Added
+- **Fixed Infinite `run_command` Subprocess Deadlock (`LocalGgufAgent.kt`):**
+  - Previously, `executeTool("run_command")` kept child stdin open and called `inputStream.readText()` synchronously *before* `waitFor(45s)`, causing bare interactive commands (like `python3`) to hang indefinitely and ignore both the timeout and the Stop button.
+  - Replaced with a non-blocking, cancelable `runSubprocess()` runner that closes child stdin immediately, drains combined stdout/stderr on a capped background thread, polls every 250 ms for user cancellation (`■`), enforces strict timeouts (25s normal / 90s `pip install`), and guards bare interactive REPL commands (`python3`/`bash`/`sh`) with an immediate actionable error hint.
+  - Exposed POSIX `pip()` / `pip3()` shell functions inside `run_command` (`"$PYTHON_BIN" -m pip "$@"`) so `pip install <pkg>` works directly without Android `noexec` script issues.
+- **First-Class `run_python` & `device_info` Tools (`LocalGgufAgent.kt`, `NativeChatController.kt`, `app.html`):**
+  - Added `run_python({"code":"..."})`: writes multi-line Python scripts to a temp file and runs bundled Python 3.14 directly (no nested shell-quoting bugs), plus fallback extraction for ```` ```python ```` code blocks.
+  - Added `device_info({})`: reads live Android battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills directly in-process (<5 ms, no root/`dumpsys` permission failures).
+- **Contextual Tool Understanding & Capability Question Routing (`LocalGgufAgent.kt`):**
+  - Organized `<tools>` cleanly by category (**Files**, **Code/Shell/Device**, **Skills**) with explicit non-interactive usage rules so 4B models understand when and how to invoke each tool.
+  - Fixed standalone capability questions like *"Can you use python?"* or *"Can you use bash?"* to answer directly in plain sentences instead of forcing a blind `run_command("python3")` call, while concrete requests (*"Use python to calculate..."*, *"Run python3 --version"*, *"Check my device battery and RAM"*) immediately execute the matching tool.
+
+---
+
 ## [v2.0.0-agy-engine.38] — Grounded Local Tool Calling, Prompt-Safe Repeat Penalty & Light Material You Parity
 
 ### Fixed & Improved

@@ -1,6 +1,7 @@
 package com.laikaxvi.antigravitynode
 
 import android.os.Build
+import android.os.StatFs
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -44,7 +45,8 @@ class LocalGgufAgent(
 
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
-            "list_dir", "search_files", "run_command", "read_skill", "write_skill", "propose_learning"
+            "list_dir", "search_files", "run_python", "run_command", "device_info",
+            "read_skill", "write_skill", "propose_learning"
         )
     }
 
@@ -183,21 +185,26 @@ class LocalGgufAgent(
                 val skillsSummary = loadSkillsBrief().ifBlank { "none" }
                 append("\n\n<tools>\n")
                 append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
-                append("Bundled shell binaries: bash, sh, python3, pip (\"\$PYTHON_BIN\" -m pip install --target \"\$PYTHON_SITE\" <pkg>), agy.\n")
-                append("NOT installed on this device: node, npm, npx, yarn, pnpm, apt, brew, docker.\n")
+                append("Pre-bundled locally: Python 3.14, pip, bash, sh, agy. NOT installed: node, npm, npx, yarn, apt, brew, docker.\n")
                 append("Installed skills: ").append(skillsSummary).append("\n")
-                append("To invoke a tool, output ONLY: <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>\n")
-                append("Pick the exact tool matching the user's latest request:\n")
-                append("- Create/write/make/save a file -> write_file: {\"path\":\"test.txt\",\"content\":\"Hello!\"}\n")
-                append("- Edit an existing file -> edit_file: {\"path\":\"...\",\"target\":\"...\",\"replacement\":\"...\"}\n")
-                append("- Read/view/open a file -> read_file: {\"path\":\"...\"}\n")
-                append("- List files in a folder -> list_dir: {\"path\":\"\"}\n")
-                append("- Search text across files -> search_files: {\"query\":\"...\"}\n")
-                append("- Run bash/sh/python3/pip command -> run_command: {\"command\":\"...\"}\n")
-                append("- Read an installed skill -> read_skill: {\"name\":\"self-extend\"}\n")
-                append("- Create/update a skill -> write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
-                append("- Propose a learning rule/skill -> propose_learning: {\"title\":\"...\",\"kind\":\"rule\",\"rationale\":\"...\",\"content\":\"...\"}\n")
-                append("For normal chat or questions about your tools/capabilities, answer in plain sentences without <tool_call>.\n")
+                append("Tool call format — output ONLY: <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>\n")
+                append("Files:\n")
+                append("- write_file: {\"path\":\"hello.txt\",\"content\":\"Hello!\"}\n")
+                append("- edit_file: {\"path\":\"hello.txt\",\"target\":\"old\",\"replacement\":\"new\"}\n")
+                append("- read_file: {\"path\":\"hello.txt\"}\n")
+                append("- list_dir: {\"path\":\"\"}\n")
+                append("- search_files: {\"query\":\"text\"}\n")
+                append("Code, Shell & Device:\n")
+                append("- run_python: {\"code\":\"print(2 + 2)\"} (preferred for Python code, math, scripts, JSON/data)\n")
+                append("- run_command: {\"command\":\"ls -la\"} (non-interactive bash/sh, `pip install <pkg>`, `python3 --version`, `agy`; NEVER run bare `python3`/`bash`/`sh` without args)\n")
+                append("- device_info: {} (Android battery, temp, RAM, storage & runtime status)\n")
+                append("Skills:\n")
+                append("- read_skill: {\"name\":\"self-extend\"}\n")
+                append("- write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
+                append("- propose_learning: {\"title\":\"...\",\"kind\":\"rule\",\"rationale\":\"...\",\"content\":\"...\"}\n")
+                append("Rules:\n")
+                append("1. For capability questions (\"What are your tools?\", \"Can you use Python?\", \"Do you have npm?\"), answer directly in plain sentences WITHOUT <tool_call>.\n")
+                append("2. For concrete actions (create/read/edit/list files, run Python/shell code, install a pip package, check battery/RAM, create a skill), output ONLY one <tool_call> and wait for its result.\n")
                 append("</tools>")
             }
         }
@@ -215,6 +222,10 @@ class LocalGgufAgent(
         if (Regex("\\bpropose_learning\\b|\\bpropose\\b[^?!\\n]{0,30}\\b(rule|skill|learning)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"propose_learning\",\"arguments\":{\"title\":\""
         }
+        if (Regex("\\bdevice_info\\b|\\b(battery|ram|memory|thermal|temperature|storage|disk\\s+space|device\\s+status|telemetry|phone\\s+status)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            !Regex("\\b(run|execute|df|free|ps|bash|shell|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"device_info\",\"arguments\":{"
+        }
         if (Regex("\\bedit_file\\b|\\b(edit|modify|update|replace|change|patch)\\b[^?!\\n]{0,40}\\b(file|script|code|note|[\\w-]+\\.[a-z0-9]{1,5})\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\""
         }
@@ -231,7 +242,12 @@ class LocalGgufAgent(
             !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\""
         }
-        if (Regex("\\brun_command\\b|\\b(run|execute|exec|bash|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|install|python3?|battery|ram|memory|storage|disk|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+        val wantsPythonExec = Regex("\\brun_python\\b|\\b(?:use|with|in|using|run|execute)\\s+python3?\\b|\\bpython3?\\s+(?:code|script|snippet)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            !Regex("\\b(pip|install|--version|-V|\\b[\\w-]+\\.py\\b)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
+        if (wantsPythonExec) {
+            return "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+        }
+        if (Regex("\\brun_command\\b|\\b(run|execute|exec|bash|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|install|python3?|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
         }
         return "<tool_call>{\"name\":\""
@@ -604,7 +620,9 @@ class LocalGgufAgent(
             put(fn("edit_file", "Replace an exact target block in an existing file.", mapOf("path" to ("string" to "File path"), "target" to ("string" to "Exact text to replace"), "replacement" to ("string" to "Replacement text")), listOf("path", "target", "replacement")))
             put(fn("list_dir", "List files and directories inside a folder.", mapOf("path" to ("string" to "Directory path (blank for workspace root)"))))
             put(fn("search_files", "Search for a text pattern across workspace files.", mapOf("query" to ("string" to "Substring or regex to search for")), listOf("query")))
-            put(fn("run_command", "Execute a bundled bash/sh or Python 3.14/pip command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
+            put(fn("run_python", "Execute Python 3.14 code directly using the pre-bundled on-device Python runtime.", mapOf("code" to ("string" to "Python code to execute")), listOf("code")))
+            put(fn("run_command", "Execute a non-interactive bundled bash/sh, pip, or agy command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
+            put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
@@ -627,7 +645,9 @@ class LocalGgufAgent(
             "edit_file" -> if (base.isNotBlank()) "Editing $base…" else "Editing file…"
             "list_dir" -> if (base.isNotBlank()) "Listing $base…" else "Listing workspace…"
             "search_files" -> "Searching ${args.optString("query").take(28)}…"
+            "run_python" -> "Running Python…"
             "run_command" -> "Running ${args.optString("command").trim().take(34)}…"
+            "device_info" -> "Checking device info…"
             "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
             "propose_learning" -> "Creating learning proposal…"
@@ -635,7 +655,81 @@ class LocalGgufAgent(
         }
     }
 
-    private fun executeTool(name: String, args: JSONObject): Pair<Boolean, String> {
+    private fun buildSubprocessEnv(env: MutableMap<String, String>) {
+        env["HOME"] = agy.homeDir.absolutePath
+        env["TMPDIR"] = agy.tmpDir.absolutePath
+        env["PATH"] = "${agy.binDir.absolutePath}:${env["PATH"] ?: "/system/bin:/system/xbin"}"
+        env["AGY_BIN"] = agy.binaryFile.absolutePath
+        env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
+        env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
+        env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
+        agy.pythonRuntime.applyEnv(env)
+    }
+
+    private fun runSubprocess(
+        cmdArgs: List<String>,
+        timeoutSec: Long,
+        isCancelled: () -> Boolean
+    ): Pair<Boolean, String> {
+        val pb = ProcessBuilder(cmdArgs)
+        pb.directory(agy.workspaceDir)
+        pb.redirectErrorStream(true)
+        buildSubprocessEnv(pb.environment())
+        val proc = pb.start()
+        // Close stdin immediately so interactive commands (python3, bash, cat, read) NEVER deadlock waiting for input
+        try { proc.outputStream.close() } catch (_: Exception) {}
+
+        val outBuf = StringBuilder()
+        val readerThread = Thread {
+            try {
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n <= 0) break
+                        synchronized(outBuf) {
+                            if (outBuf.length < 24_000) {
+                                val take = minOf(n, 24_000 - outBuf.length)
+                                outBuf.append(buf, 0, take)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
+        var finished = false
+        while (!finished) {
+            if (isCancelled()) {
+                proc.destroyForcibly()
+                readerThread.join(400)
+                return false to "Command cancelled by user."
+            }
+            if (System.currentTimeMillis() >= deadlineMs) {
+                proc.destroyForcibly()
+                readerThread.join(600)
+                val partial = synchronized(outBuf) { outBuf.toString().take(4000) }
+                return false to "Command timed out after ${timeoutSec}s.\n${partial.ifBlank { "(no output)" }}"
+            }
+            finished = proc.waitFor(250, TimeUnit.MILLISECONDS)
+        }
+        readerThread.join(1000)
+        val output = synchronized(outBuf) { outBuf.toString() }
+        val code = proc.exitValue()
+        val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
+        val body = trimmed.ifBlank { "(no output)" }
+        return if (code == 0) {
+            true to "Exit code 0\n$body"
+        } else {
+            false to "Command failed (exit code $code):\n$body"
+        }
+    }
+
+    private fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> {
         return try {
             when (name) {
                 "read_file", "view_file" -> {
@@ -700,36 +794,54 @@ class LocalGgufAgent(
                         }
                     true to (if (hits.isEmpty()) "No matches for \"$q\"." else hits.joinToString("\n"))
                 }
+                "run_python" -> {
+                    val code = args.optString("code").trim()
+                    if (code.isBlank()) return false to "Empty Python code"
+                    val pyBin = agy.pythonRuntime.pythonBin
+                    if (!pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
+                    val scriptFile = File(agy.tmpDir, "run_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.py")
+                    try {
+                        scriptFile.writeText(code + "\n", Charsets.UTF_8)
+                        runSubprocess(listOf(pyBin.absolutePath, scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
+                    } finally {
+                        try { scriptFile.delete() } catch (_: Exception) {}
+                    }
+                }
                 "run_command" -> {
                     val cmdStr = args.optString("command").trim()
                     if (cmdStr.isBlank()) return false to "Empty command"
-                    val pb = ProcessBuilder("/system/bin/sh", "-c", cmdStr)
-                    pb.directory(agy.workspaceDir)
-                    pb.redirectErrorStream(true)
-                    val env = pb.environment()
-                    env["HOME"] = agy.homeDir.absolutePath
-                    env["TMPDIR"] = agy.tmpDir.absolutePath
-                    env["PATH"] = "${agy.binDir.absolutePath}:${env["PATH"] ?: "/system/bin:/system/xbin"}"
-                    env["AGY_BIN"] = agy.binaryFile.absolutePath
-                    env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
-                    env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
-                    env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
-                    agy.pythonRuntime.applyEnv(env)
-                    val proc = pb.start()
-                    val output = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-                    val finished = proc.waitFor(45, TimeUnit.SECONDS)
-                    if (!finished) {
-                        proc.destroyForcibly()
-                        return false to "Command timed out after 45s.\n${output.take(4000)}"
+                    if (Regex("^(?:python3?|bash|sh|ash|ksh)$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
+                        return false to "Cannot start an interactive '$cmdStr' REPL in run_command. Pass a flag/command (e.g. 'python3 --version' or 'python3 -c \"print(2+2)\"') or call run_python({\"code\":\"...\"}) instead."
                     }
-                    val code = proc.exitValue()
-                    val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
-                    val body = trimmed.ifBlank { "(no output)" }
-                    if (code == 0) {
-                        true to "Exit code 0\n$body"
-                    } else {
-                        false to "Command failed (exit code $code):\n$body"
+                    // Expose `pip` and `pip3` as POSIX shell functions (avoids Android W^X/noexec on filesDir scripts)
+                    val wrappedCmd = "pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; $cmdStr"
+                    val timeoutSec = if (Regex("\\bpip3?\\s+install\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 90L else 25L
+                    runSubprocess(listOf("/system/bin/sh", "-c", wrappedCmd), timeoutSec = timeoutSec, isCancelled = isCancelled)
+                }
+                "device_info" -> {
+                    val hw = NodeForegroundService.liveRuntime?.hardware ?: DeviceHardwareManager(agy.appContext)
+                    val tel = hw.getTelemetry()
+                    val storageLine = try {
+                        val st = StatFs(agy.workspaceDir.absolutePath)
+                        val availGb = (st.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
+                        val totalGb = (st.totalBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
+                        String.format(java.util.Locale.US, "%.1f GB free / %.1f GB total", availGb, totalGb)
+                    } catch (_: Exception) { "unavailable" }
+                    val skillsList = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                    val pyReady = agy.pythonRuntime.pythonBin.exists()
+                    val summary = buildString {
+                        append("Device: ").append(tel.optString("model", Build.MODEL))
+                        append(" (Android ").append(tel.optString("androidVersion", Build.VERSION.RELEASE)).append(")\n")
+                        append("Battery: ").append(tel.optInt("batteryPct", -1)).append("%")
+                        if (tel.optBoolean("charging", false)) append(" (charging)")
+                        append(" · Temp: ").append(String.format(java.util.Locale.US, "%.1f°C", tel.optDouble("tempC", 0.0))).append("\n")
+                        append("RAM: ").append(tel.optLong("ramUsedMb", 0)).append(" MB used / ").append(tel.optLong("ramTotalMb", 0)).append(" MB total\n")
+                        append("Storage: ").append(storageLine).append("\n")
+                        append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
+                        append("Bundled runtimes: bash, sh, ").append(if (pyReady) "python3 (3.14), pip" else "python3 (unavailable)").append(", agy\n")
+                        append("Installed skills: ").append(skillsList)
                     }
+                    true to summary
                 }
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
@@ -871,7 +983,9 @@ class LocalGgufAgent(
             "edit_file", "replace_in_file" -> "edit_file"
             "list_dir", "list_directory", "list_files", "ls" -> "list_dir"
             "search_files", "grep", "find_files" -> "search_files"
+            "run_python", "python", "python3", "eval_python", "exec_python" -> "run_python"
             "run_command", "exec", "shell", "sh", "bash" -> "run_command"
+            "device_info", "device_status", "get_device_status" -> "device_info"
             "read_skill", "load_skill", "use_skill" -> "read_skill"
             "write_skill", "create_skill", "save_skill" -> "write_skill"
             "propose_learning" -> "propose_learning"
@@ -918,10 +1032,15 @@ class LocalGgufAgent(
                 val q = firstStr("query", "pattern", "term", "search", "text")
                 if (q.isNotEmpty()) norm.put("query", q)
             }
+            "run_python" -> {
+                val code = firstStr("code", "script", "python", "source", "command")
+                if (code.isNotEmpty()) norm.put("code", code)
+            }
             "run_command" -> {
                 val c = firstStr("command", "cmd", "shell", "script", "code")
                 if (c.isNotEmpty()) norm.put("command", c)
             }
+            "device_info" -> {}
             "read_skill" -> {
                 val n = firstStr("name", "skill", "skill_name")
                 if (n.isNotEmpty()) norm.put("name", n)
@@ -950,6 +1069,10 @@ class LocalGgufAgent(
             "read_file", "write_file", "edit_file" -> {
                 val p = normArgs.optString("path", "").trim().lowercase()
                 p.isBlank() || p in badPathLiterals
+            }
+            "run_python" -> {
+                val c = normArgs.optString("code", "").trim().lowercase()
+                c.isBlank() || c == "code" || c == "<code>" || c == "<python>" || c == "python" || c == "python3"
             }
             "run_command" -> {
                 val c = normArgs.optString("command", "").trim().lowercase()
@@ -1028,6 +1151,7 @@ class LocalGgufAgent(
                     .trim()
                 val canonical = canonicalToolName(rawName) ?: if (inferFromArgs && rawName.isBlank()) {
                     when {
+                        obj.has("code") && !obj.has("path") -> "run_python"
                         obj.has("command") -> "run_command"
                         obj.has("query") && !obj.has("path") -> "search_files"
                         obj.has("target") && obj.has("replacement") -> "edit_file"
@@ -1042,9 +1166,10 @@ class LocalGgufAgent(
                     is String -> {
                         val s = argVal.trim()
                         if (s.startsWith("{")) {
-                            try { JSONObject(s) } catch (_: Exception) { JSONObject() }
+                            try { JSONObject(sanitizeJsonControlChars(s)) } catch (_: Exception) { JSONObject() }
                         } else if (s.isNotEmpty()) {
                             when (canonical) {
+                                "run_python" -> JSONObject().put("code", s)
                                 "run_command" -> JSONObject().put("command", s)
                                 "search_files" -> JSONObject().put("query", s)
                                 else -> JSONObject().put("path", s)
@@ -1071,7 +1196,7 @@ class LocalGgufAgent(
         }
 
         val prefixedRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
         )
         fun extractPrefixedToolCalls(segment: String) {
             for (pm in prefixedRegex.findAll(segment)) {
@@ -1079,7 +1204,7 @@ class LocalGgufAgent(
                 val rest = segment.substring(pm.range.last + 1)
                 val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
                 try {
-                    val argsObj = JSONObject(jsonStr)
+                    val argsObj = JSONObject(sanitizeJsonControlChars(jsonStr))
                     val normArgs = normalizeToolArgs(canonical, argsObj)
                     if (!isPlaceholderToolCall(canonical, normArgs)) {
                         out.add(canonical to normArgs)
@@ -1089,7 +1214,7 @@ class LocalGgufAgent(
         }
 
         val pyCallRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*\\("
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*\\("
         )
         fun extractPythonicToolCalls(segment: String) {
             for (pm in pyCallRegex.findAll(segment)) {
@@ -1188,7 +1313,9 @@ class LocalGgufAgent(
                         if (positional.size >= 3 && !argsObj.has("replacement")) argsObj.put("replacement", positional[2])
                     }
                     "search_files" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
+                    "run_python" -> if (positional.isNotEmpty() && !argsObj.has("code")) argsObj.put("code", positional[0])
                     "run_command" -> if (positional.isNotEmpty() && !argsObj.has("command")) argsObj.put("command", positional[0])
+                    "device_info" -> {}
                     "read_skill" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
                     "write_skill" -> {
                         if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
@@ -1243,6 +1370,18 @@ class LocalGgufAgent(
             if (out.isNotEmpty()) return out
             for (jsonStr in extractBalancedJsonObjects(text)) {
                 tryAddJson(jsonStr, inferFromArgs = false)
+            }
+            if (out.isEmpty()) {
+                val pyMatch = Regex("```(?:python3?|py)\\s*\\n([\\s\\S]{1,800}?)```", RegexOption.IGNORE_CASE).find(text)
+                if (pyMatch != null) {
+                    val code = pyMatch.groupValues[1].trim()
+                    if (code.isNotBlank() && !code.contains("<tool_call>")) {
+                        val normArgs = normalizeToolArgs("run_python", JSONObject().put("code", code))
+                        if (!isPlaceholderToolCall("run_python", normArgs)) {
+                            out.add("run_python" to normArgs)
+                        }
+                    }
+                }
             }
             if (out.isEmpty()) {
                 val bashMatch = Regex("```(?:bash|sh|shell)\\s*\\n([\\s\\S]{1,160}?)```", RegexOption.IGNORE_CASE).find(text)
@@ -1368,8 +1507,9 @@ class LocalGgufAgent(
             "^\\s*(?:can|could|do|are|is|will|would)\\s+(?:you|we|this\\s+(?:device|app|node))\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText) &&
-            !Regex("\\b(check\\s+if|verify|test\\s+if|run\\s+[a-z0-9_./-]+\\s+[-\\w]|execute)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) &&
+            !Regex("\\b(check\\s+if|verify|test\\s+if|run\\s+[a-z0-9_./-]+\\s+[-\\w]|execute\\s+[a-z0-9_./-]+\\s+[-\\w])\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) &&
             (
+                Regex("^\\s*(?:can|could|do|are|will|would)\\s+(?:you|we)\\s+(?:use|run|execute|access|work\\s+with)\\s+(?:a\\s+|the\\s+)?(?:python3?|bash|sh|shell|pip|npm|node|nodejs|git|docker|code|scripts?|commands?|tools?|skills?|terminal)(?:\\s+(?:here|locally|on\\s+this\\s+device|now))?\\s*[?!.]*$", RegexOption.IGNORE_CASE).matches(cleanUserText) ||
                 Regex("\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo|rustc)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) ||
                 Regex("\\b(have|support|able\\s+to\\s+(?:use|run|install))\\b[^?!\\n]{0,40}\\b(bash|sh|python3?|pip|git|npm|node|packages?|commands?|scripts?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) ||
                 Regex("\\buse\\s+(?:npm|node|pip|bash|python3?)\\s+to\\s+(?:install|run)\\s+(?:a\\s+)?(?:package|packages|script|scripts|command|commands)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
@@ -1380,15 +1520,15 @@ class LocalGgufAgent(
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasDirectToolOrShellCue = Regex(
-            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_command|read_skill|write_skill|propose_learning)\\b",
+            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_python|run_command|device_info|read_skill|write_skill|propose_learning)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasActionVerb = Regex(
-            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test|install|build|add|use)\\b",
+            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test|install|build|add|use|calculate|compute)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasWorkspaceTarget = Regex(
-            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
+            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network|telemetry)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val isImperativeToolRequest = !isPureCapabilitiesQuestion && !isConceptualOnly && needsTools &&
@@ -1396,11 +1536,11 @@ class LocalGgufAgent(
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
         val effectiveUserPrompt = when {
             isRuntimeCapabilityQuestion -> {
-                "${prompt.take(2200)}\n\nEnvironment facts: Bundled binaries in PATH are bash, sh, python3, pip, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
+                "${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
             }
             isToolListQuestion -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
-                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command (with pre-bundled bash, sh, python3, pip, agy), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
+                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             matchedSkillCtx.isNotBlank() ->
                 "$matchedSkillCtx${prompt.take(2000)}"
@@ -1613,7 +1753,7 @@ class LocalGgufAgent(
                     )
                 )
 
-                val (ok, output) = executeTool(fnName, argsObj)
+                val (ok, output) = executeTool(fnName, argsObj, isCancelled)
                 val doneTool = JSONObject()
                     .put("status", if (ok) "done" else "error")
                     .put("name", fnName)

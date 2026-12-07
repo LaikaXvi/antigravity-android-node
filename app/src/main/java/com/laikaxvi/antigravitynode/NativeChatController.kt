@@ -2046,6 +2046,7 @@ class NativeChatController(
             .replace(Regex("^Running\\b", RegexOption.IGNORE_CASE), "Ran")
             .replace(Regex("^Searching\\b", RegexOption.IGNORE_CASE), "Searched")
             .replace(Regex("^Listing\\b", RegexOption.IGNORE_CASE), "Listed")
+            .replace(Regex("^Checking\\b", RegexOption.IGNORE_CASE), "Checked")
     }
 
     private fun formatMarkdownLite(raw: String): CharSequence {
