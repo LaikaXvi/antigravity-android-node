@@ -3114,11 +3114,11 @@
 
       function applyServerConversation(conv, cidFallback, preserveScroll = false) {
         const resolvedCid = conv.conversationId || conv.id || cidFallback;
-        const prevOpenStates = messages.map((m) => Boolean(m._workOpen));
+        const prevOpenStates = messages.map((m) => m._workOpen);
         const loadedMsgs = Array.isArray(conv.messages)
           ? conv.messages.map((m, idx) => {
               const copy = { ...m };
-              if (prevOpenStates[idx]) copy._workOpen = true;
+              if (prevOpenStates[idx] !== undefined) copy._workOpen = prevOpenStates[idx];
               return copy;
             })
           : [];
@@ -4030,7 +4030,8 @@
         }).join("");
         const stepsHtml = phasesHtml + toolsHtml;
 
-        const openAttr = m._workOpen ? " open" : "";
+        const isWorkOpen = m._workOpen !== undefined ? m._workOpen : hasTools;
+        const openAttr = isWorkOpen ? " open" : "";
         const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
         const headStyle = isWorking ? shimmerStyle : "";
         const doneCls = isWorking ? "" : " work-done";
@@ -4317,6 +4318,13 @@
           messages: messages.slice(0, -1).map((m, idx, arr) => ({
             role: m.role,
             content: idx === arr.length - 1 ? effectiveText : (m.content || ""),
+            tools: Array.isArray(m.tools) && m.tools.length
+              ? m.tools.filter((t) => t && t.name && t.status !== "running").map((t) => ({
+                  name: t.name,
+                  args: t.args || {},
+                  output: typeof t.output === "string" ? t.output.slice(0, 500) : "",
+                }))
+              : undefined,
             senderId: m.senderId,
             senderName: m.senderName,
             senderColor: m.senderColor,

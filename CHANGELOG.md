@@ -4,6 +4,21 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.33] — Forced `<tool_call>` Assistant Prefill + Universal Tool Parser + Multi-Turn Tool History
+
+### Fixed & Improved
+- **Deterministic Step-0 `<tool_call>` Execution via Engine `assistant_prefill` (`src/model.hpp`, `src/tokenizer.hpp`, `src/tokenizer.cpp`, `src/model.cpp`, `src/main.cpp`):**
+  - Added `assistant_prefill` to `/v1/chat/completions`, `SamplerConfig`, and `Tokenizer::format_chat()` so imperative workspace/shell/file turns start the model turn directly with `<start_of_turn>model\n<tool_call>{"name":"` (preventing prose-only answers, fake tool narration, and wasted Step-0 filler tokens).
+  - Pre-seeded `gen_tail` and emitted the prefill prefix into `on_token()` so closing `</tool_call>` stop matching and UI stream suppression work seamlessly while `cached_tokens_` stays 1:1 aligned.
+- **Universal Tool Call Extraction & Multi-Turn Tool History (`LocalGgufAgent.kt`):**
+  - Tightened `isImperativeToolRequest` (conceptual-question guard + direct tool/shell keywords + verb+target matching), lowered sampling temperature to `0.2` on forced tool-call steps, and stripped unclosed `<tool_call>` leaks in `stripPromptLeakArtifacts()`.
+  - Extended `parseFallbackToolCalls()` with balanced Pythonic call parsing (`list_dir("...")`, `read_file(path="...")`, `run_command("...")`, etc.) and short single bash/sh block extraction, and ran fallback parsing across all `needsTools` turns regardless of `{` presence.
+  - Reconstructed `<tool_call>` + `[Tool result]` pairs in `rawHistory` from prior assistant `tools` arrays so follow-up turns imitate real tool calls instead of fabricated text answers.
+- **Multi-Turn Tool Payload & Auto-Expanded Tool Pills (`app.html`):**
+  - Included executed `tools` metadata (`name`, `args`, `output`) in outbound `messages` payloads and auto-expanded `renderWorkBlock` whenever `hasTools` is true (preserving user toggle state across polls) so real tool execution steps are immediately visible.
+
+---
+
 ## [v2.0.0-agy-engine.32] — 8-Row Coalesced OpenCL Kernels + GPU/CPU Concurrent Co-Execution + Fast Step-0 Tool Priming
 
 ### Performance & Latency

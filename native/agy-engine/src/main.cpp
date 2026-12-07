@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
     ::setpriority(PRIO_PROCESS, 0, 0);
     pin_cpu_mask(cpu_mask);
 
-    std::cerr << "[agy-engine] v0.2.32 (Adreno 8-Row Coalesced OpenCL + Concurrent GPU/CPU Co-Exec + Fast Tool Priming) loading " << model_path << "...\n";
+    std::cerr << "[agy-engine] v0.2.33 (Forced <tool_call> Assistant Prefill + Adreno/NEON Co-Exec + Multi-Turn Tool History) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
@@ -393,6 +393,7 @@ int main(int argc, char** argv) {
             sc.repeat_penalty = static_cast<float>(extract_json_number(body, "repeat_penalty", 1.08));
             sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
             sc.stop           = extract_json_stop(body);
+            sc.assistant_prefill = extract_json_string(body, "assistant_prefill");
 
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"

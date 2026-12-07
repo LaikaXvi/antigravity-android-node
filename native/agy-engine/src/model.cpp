@@ -1181,7 +1181,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                const std::function<bool()>& should_abort,
                                const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress) {
     if (on_progress) on_progress("Tokenizing prompt…", "");
-    std::vector<int32_t> prompt = tokenizer_.format_chat(messages, cfg_.arch);
+    std::vector<int32_t> prompt = tokenizer_.format_chat(messages, cfg_.arch, sampler.assistant_prefill);
     if (prompt.empty()) return 0;
 
     struct GenBusyGuard {
@@ -1276,6 +1276,13 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     int generated = 0;
     std::string gen_tail;
     gen_tail.reserve(256);
+    if (!sampler.assistant_prefill.empty()) {
+        if (!on_token(sampler.assistant_prefill)) return 0;
+        gen_tail = sampler.assistant_prefill;
+        if (gen_tail.size() > 256) {
+            gen_tail.erase(0, gen_tail.size() - 256);
+        }
+    }
     auto t0 = std::chrono::steady_clock::now();
 
     const size_t V = static_cast<size_t>(cfg_.vocab_size);

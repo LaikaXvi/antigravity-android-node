@@ -21,7 +21,9 @@ public:
 
     std::vector<int32_t> encode(const std::string& text, bool add_bos = false) const;
     std::string decode_token(int32_t id) const;
-    std::vector<int32_t> format_chat(const std::vector<ChatMessage>& msgs, const std::string& arch) const;
+    std::vector<int32_t> format_chat(const std::vector<ChatMessage>& msgs,
+                                     const std::string& arch,
+                                     const std::string& assistant_prefill = "") const;
 
     bool is_eos(int32_t id) const { return eos_ids_.count(id) > 0; }
     int32_t bos_id() const { return bos_id_; }

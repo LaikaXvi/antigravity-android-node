@@ -21,6 +21,7 @@ struct SamplerConfig {
     float repeat_penalty = 1.08f;
     int max_tokens = 512;
     std::vector<std::string> stop;
+    std::string assistant_prefill;
 };
 
 struct ModelConfig {

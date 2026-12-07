@@ -372,7 +372,9 @@ std::string Tokenizer::decode_token(int32_t id) const {
     return out;
 }
 
-std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs, const std::string& arch) const {
+std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs,
+                                            const std::string& arch,
+                                            const std::string& assistant_prefill) const {
     std::ostringstream ss;
     const bool is_gemma = arch.find("gemma") != std::string::npos;
     if (is_gemma) {
@@ -392,6 +394,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
             ss << m.content << "<end_of_turn>\n";
         }
         ss << "<start_of_turn>model\n";
+        if (!assistant_prefill.empty()) ss << assistant_prefill;
         return encode(ss.str(), true);
     }
 
@@ -409,6 +412,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
     if (arch.find("qwen3") != std::string::npos && !want_think) {
         ss << "<think>\n\n</think>\n";
     }
+    if (!assistant_prefill.empty()) ss << assistant_prefill;
     return encode(ss.str(), add_bos_default_);
 }
 
