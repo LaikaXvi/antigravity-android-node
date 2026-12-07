@@ -28,10 +28,13 @@ object AgyConsoleHandler {
     private fun isNoisyLine(plain: String): Boolean {
         if (plain.contains("logging before google.Init")) return true
         if (plain.contains("https://")) return false
+        val m = logPrefixRegex.matchEntire(plain)
+        val tagLow = m?.groupValues?.get(2)?.lowercase().orEmpty()
+        if (tagLow == "[tool]" || tagLow == "[python]" || tagLow == "[sh]") return false
         if (boxBorderOnly.matches(plain)) return true
         if (blockOrBoxChars.findAll(plain).count() >= 3) return true
         // Strip leading [HH:MM:SS] [tag] before checking ASCII-art ratio
-        val body = logPrefixRegex.matchEntire(plain)?.groupValues?.get(3)?.trim() ?: plain
+        val body = m?.groupValues?.get(3)?.trim() ?: plain
         if (body.isEmpty()) return true
         val nonWs = body.filterNot { it.isWhitespace() }
         if (nonWs.length >= 4 && artSymbolChars.findAll(nonWs).count() * 100 / nonWs.length >= 55) return true
@@ -79,9 +82,9 @@ object AgyConsoleHandler {
             val tagCls = when (tag.lowercase()) {
                 "[auth]" -> "sol-blue"
                 "[tunnel]" -> "sol-cyan"
-                "[node]" -> "sol-green"
+                "[node]", "[tool]" -> "sol-green"
                 "[mcp]", "[python]" -> "sol-violet"
-                "[bin]", "[warn]" -> "sol-yellow"
+                "[bin]", "[warn]", "[sh]" -> "sol-yellow"
                 "[err]", "[error]" -> "sol-red"
                 else -> "sol-orange"
             }

@@ -1686,16 +1686,19 @@ class NativeChatController(
                     if (tArr != null) {
                         for (ti in 0 until tArr.length()) {
                             val to = tArr.optJSONObject(ti) ?: continue
+                            val tNameLoaded = to.optString("name", "tool")
                             val tSt = to.optString("status", "done")
+                            val autoOpen = tSt == "error" || tSt == "denied" ||
+                                tNameLoaded == "run_python" || tNameLoaded == "run_command" || tNameLoaded == "device_info"
                             msg.tools.add(
                                 ToolItem(
-                                    name = to.optString("name", "tool"),
+                                    name = tNameLoaded,
                                     status = tSt,
-                                    label = to.optString("label", to.optString("name", "Tool")),
+                                    label = to.optString("label", tNameLoaded),
                                     args = to.optJSONObject("args") ?: JSONObject(),
                                     output = to.optString("output", ""),
                                     durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null,
-                                    detailOpen = (tSt == "error" || tSt == "denied")
+                                    detailOpen = autoOpen
                                 )
                             )
                         }
@@ -1925,6 +1928,8 @@ class NativeChatController(
                 val tStatus = toolObj.optString("status", "running")
                 val runningIdx = msg.tools.indexOfFirst { it.name == tName && it.status == "running" }
                 val now = System.currentTimeMillis()
+                val shouldAutoOpen = tStatus == "error" || tStatus == "denied" ||
+                    (tStatus != "running" && (tName == "run_python" || tName == "run_command" || tName == "device_info"))
                 if (runningIdx >= 0 && tStatus != "running") {
                     val cur = msg.tools[runningIdx]
                     cur.status = tStatus
@@ -1932,7 +1937,7 @@ class NativeChatController(
                     toolObj.optJSONObject("args")?.let { cur.args = it }
                     cur.output = toolObj.optString("output", cur.output)
                     cur.durationMs = maxOf(0L, now - cur.startedAt)
-                    if (tStatus == "error" || tStatus == "denied") cur.detailOpen = true
+                    if (shouldAutoOpen) cur.detailOpen = true
                 } else {
                     msg.tools.add(
                         ToolItem(
@@ -1943,7 +1948,7 @@ class NativeChatController(
                             output = toolObj.optString("output", ""),
                             startedAt = now,
                             durationMs = if (tStatus == "running") null else 0L,
-                            detailOpen = (tStatus == "error" || tStatus == "denied")
+                            detailOpen = shouldAutoOpen
                         )
                     )
                 }

@@ -4030,7 +4030,8 @@
             const outVal = t.output || t.result;
             detailParts.push(typeof outVal === "string" ? outVal : JSON.stringify(outVal, null, 2));
           }
-          return `<details class="work-step"${isErr ? " open" : ""}><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
+          const autoOpenDetail = isErr || (!isRunning && (t.name === "run_python" || t.name === "run_command" || t.name === "device_info"));
+          return `<details class="work-step"${autoOpenDetail ? " open" : ""}><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
         }).join("");
         const stepsHtml = phasesHtml + toolsHtml;
 

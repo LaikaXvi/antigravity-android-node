@@ -227,7 +227,7 @@ class LocalGgufAgent(
             return "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\""
         }
         val wantsPythonExec = Regex("\\brun_python\\b|\\b(?:use|with|in|using|run|execute)\\s+python3?\\b|\\bpython3?\\s+(?:code|script|snippet)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(pip|install|--version|-V|\\b[\\w-]+\\.py\\b)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
+            !Regex("\\b(pip|install|--version|-V|npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|[\\w-]+\\.py)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
         if (wantsPythonExec) {
             return "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
         }
@@ -654,7 +654,18 @@ class LocalGgufAgent(
         env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
+        env["PYTHONUNBUFFERED"] = "1"
         agy.pythonRuntime.applyEnv(env)
+    }
+
+    private fun logToolOutputToConsole(tag: String, raw: String) {
+        val lines = raw.replace("\r\n", "\n").split("\n").map { it.trimEnd() }.filter { it.isNotBlank() }
+        for (line in lines.take(14)) {
+            NodeLog.add("[$tag] ${line.take(260)}")
+        }
+        if (lines.size > 14) {
+            NodeLog.add("[$tag] … (${lines.size - 14} more lines)")
+        }
     }
 
     private fun runSubprocess(
@@ -788,12 +799,39 @@ class LocalGgufAgent(
                 "run_python" -> {
                     val code = args.optString("code").trim()
                     if (code.isBlank()) return false to "Empty Python code"
+                    val nonCommentLines = code.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+                    if (nonCommentLines.isEmpty()) {
+                        return false to "Python snippet only contained comments and did not execute anything. Provide runnable Python statements."
+                    }
+                    if (nonCommentLines.size == 1 && Regex("^(['\"]).*\\1$|^pass$").matches(nonCommentLines[0])) {
+                        return false to "Python snippet '${nonCommentLines[0]}' is a no-op literal. Provide real Python code (e.g. print(...))."
+                    }
                     val pyBin = agy.pythonRuntime.pythonBin
                     if (!pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
                     val scriptFile = File(agy.tmpDir, "run_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.py")
                     try {
                         scriptFile.writeText(code + "\n", Charsets.UTF_8)
-                        runSubprocess(listOf(pyBin.absolutePath, scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
+                        val (ok, rawOut) = runSubprocess(listOf(pyBin.absolutePath, scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
+                        val lowerOut = rawOut.lowercase()
+                        val hadSubcmdError = ok && (
+                            lowerOut.contains("not found") ||
+                                lowerOut.contains("no such file or directory") ||
+                                lowerOut.contains("traceback (most recent call last)") ||
+                                lowerOut.contains("modulenotfounderror") ||
+                                lowerOut.contains("permission denied")
+                            )
+                        if (hadSubcmdError) {
+                            false to "Python subprocess reported an error:\n$rawOut"
+                        } else if (ok && rawOut.endsWith("(no output)")) {
+                            val writesFile = Regex("\\b(open|write_text|write_bytes|mkdir|makedirs|dump|save)\\b").containsMatchIn(code)
+                            if (writesFile) {
+                                true to rawOut
+                            } else {
+                                true to "Exit code 0 — script produced no printed output (use print(...) to display values)."
+                            }
+                        } else {
+                            ok to rawOut
+                        }
                     } finally {
                         try { scriptFile.delete() } catch (_: Exception) {}
                     }
@@ -1744,13 +1782,31 @@ class LocalGgufAgent(
                     )
                 )
 
+                val t0 = System.currentTimeMillis()
+                val logSummary = when (fnName) {
+                    "run_python" -> "python3 << ${argsObj.optString("code").replace("\n", "; ").take(180)}"
+                    "run_command" -> "$ ${argsObj.optString("command").take(180)}"
+                    else -> "$fnName ${argsObj.toString().take(180)}"
+                }
+                NodeLog.add("[tool] $logSummary")
+
                 val (ok, output) = executeTool(fnName, argsObj, isCancelled)
+                val toolMs = maxOf(0L, System.currentTimeMillis() - t0)
+                val outTag = when (fnName) {
+                    "run_python" -> "python"
+                    "run_command" -> "sh"
+                    else -> "tool"
+                }
+                logToolOutputToConsole(outTag, output)
+                NodeLog.add("[tool] ${if (ok) "OK" else "FAILED"} $fnName (${toolMs}ms)")
+
                 val doneTool = JSONObject()
                     .put("status", if (ok) "done" else "error")
                     .put("name", fnName)
                     .put("label", label)
                     .put("args", argsObj)
                     .put("output", output.take(4000))
+                    .put("durationMs", toolMs)
                 toolsLog.put(doneTool)
                 onEvent(JSONObject().put("tool", doneTool))
 

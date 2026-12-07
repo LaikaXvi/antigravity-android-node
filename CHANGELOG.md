@@ -4,6 +4,21 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.41] — Live AGY Console Tool Tracing, Honest Python Subprocess Error Detection & Auto-Expanded Execution Output
+
+### Fixed & Added
+- **Live AGY Console Visibility for Local Tool Execution (`LocalGgufAgent.kt`, `AgyConsoleHandler.kt`):**
+  - Streamed every local tool invocation (`[tool]`), Python stdout/stderr (`[python]`), shell stdout/stderr (`[sh]`), and real exit status + duration directly into `NodeLog` / `AgyConsoleHandler` so the AGY Console visibly traces every on-device command and script in real time (with `isNoisyLine()` bypassed for `[tool]`/`[python]`/`[sh]` lines).
+- **Eliminated False `Exit code 0` Python Reports (`LocalGgufAgent.kt`):**
+  - Exported `PYTHONUNBUFFERED=1` in subprocess environments so Python output flushes immediately.
+  - Rejected comment-only or bare-literal no-op Python snippets (`# ...`, `"npm"`, `pass`) instead of silently returning `Exit code 0 (no output)`.
+  - Detected swallowed subprocess failures inside Python scripts (`not found`, `No such file or directory`, `Traceback`, `ModuleNotFoundError`, `Permission denied`) and flagged them as errors (`ok = false`) rather than reporting a misleading `Exit code 0`.
+  - Excluded prompts mentioning unavailable runtimes (`npm`, `node`, `npx`, `yarn`, `pnpm`, `apt`, `brew`, `docker`) from `run_python` prefill routing so they never get wrapped as a no-op Python call.
+- **Auto-Expanded Tool Output in Chat UI (`NativeChatController.kt`, `app.html`):**
+  - Automatically expanded tool detail boxes for `run_python`, `run_command`, `device_info`, and failed tools in both Native Android UI and Classic Web UI so the exact code/command and real output are immediately visible inside chat.
+
+---
+
 ## [v2.0.0-agy-engine.40] — Ultra-Compact Tool Prompt, Instant Balanced-JSON Cutoff & Clean Tool-Result Synthesis
 
 ### Fixed & Improved
