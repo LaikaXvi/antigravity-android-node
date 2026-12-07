@@ -6,6 +6,7 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -153,7 +154,9 @@ class NativeChatController(
     private val turnExec = Executors.newSingleThreadExecutor()
     private val bgExec = Executors.newCachedThreadPool()
 
-    private val palette: Palette = buildPalette()
+    private val isDarkTheme: Boolean =
+        (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    private val palette: Palette = buildPalette(isDarkTheme)
     private val firaTypeface: Typeface = loadFiraCodeFont()
 
     private val messages = mutableListOf<ChatMsg>()
@@ -246,7 +249,52 @@ class NativeChatController(
         return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
     }
 
-    private fun buildPalette(): Palette {
+    private fun buildPalette(isDark: Boolean): Palette {
+        if (!isDark) {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Palette(
+                    bg = resColor(android.R.color.system_neutral1_10, "#FAF9FC"),
+                    surface = resColor(android.R.color.system_neutral1_0, "#FFFFFF"),
+                    surface2 = resColor(android.R.color.system_neutral2_100, "#E4E2EC"),
+                    composer = resColor(android.R.color.system_neutral1_0, "#FFFFFF"),
+                    border = resColor(android.R.color.system_neutral2_200, "#D0CEDB"),
+                    borderStrong = resColor(android.R.color.system_neutral2_300, "#B8B5C4"),
+                    text = resColor(android.R.color.system_neutral1_900, "#1B1B1F"),
+                    muted = resColor(android.R.color.system_neutral2_600, "#5F6368"),
+                    accent = resColor(android.R.color.system_accent1_600, "#1A73E8"),
+                    accent2 = resColor(android.R.color.system_accent3_600, "#7B4BA8"),
+                    accentFg = resColor(android.R.color.system_neutral1_0, "#FFFFFF"),
+                    userBg = resColor(android.R.color.system_accent1_600, "#1A73E8"),
+                    userBg2 = resColor(android.R.color.system_accent3_500, "#8A56C2"),
+                    userFg = resColor(android.R.color.system_neutral1_0, "#FFFFFF"),
+                    ok = Color.parseColor("#188038"),
+                    warn = Color.parseColor("#B06000"),
+                    danger = Color.parseColor("#D93025"),
+                    codeBg = resColor(android.R.color.system_neutral1_50, "#F2F1F6")
+                )
+            } else {
+                Palette(
+                    bg = Color.parseColor("#FAF9FC"),
+                    surface = Color.parseColor("#FFFFFF"),
+                    surface2 = Color.parseColor("#F0EFF4"),
+                    composer = Color.parseColor("#FFFFFF"),
+                    border = Color.parseColor("#D8D6E2"),
+                    borderStrong = Color.parseColor("#BDBAC9"),
+                    text = Color.parseColor("#1B1B1F"),
+                    muted = Color.parseColor("#5F6368"),
+                    accent = Color.parseColor("#1A73E8"),
+                    accent2 = Color.parseColor("#7B4BA8"),
+                    accentFg = Color.parseColor("#FFFFFF"),
+                    userBg = Color.parseColor("#1A73E8"),
+                    userBg2 = Color.parseColor("#7B4BA8"),
+                    userFg = Color.parseColor("#FFFFFF"),
+                    ok = Color.parseColor("#188038"),
+                    warn = Color.parseColor("#B06000"),
+                    danger = Color.parseColor("#D93025"),
+                    codeBg = Color.parseColor("#F2F1F6")
+                )
+            }
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Palette(
                 bg = resColor(android.R.color.system_neutral1_900, "#0F1115"),
@@ -403,8 +451,8 @@ class NativeChatController(
         @Suppress("DEPRECATION")
         activity.window.navigationBarColor = palette.bg
         WindowInsetsControllerCompat(activity.window, activity.window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightStatusBars = !isDarkTheme
+            isAppearanceLightNavigationBars = !isDarkTheme
         }
 
         drawerLayout = DrawerLayout(activity).apply {
@@ -1638,14 +1686,16 @@ class NativeChatController(
                     if (tArr != null) {
                         for (ti in 0 until tArr.length()) {
                             val to = tArr.optJSONObject(ti) ?: continue
+                            val tSt = to.optString("status", "done")
                             msg.tools.add(
                                 ToolItem(
                                     name = to.optString("name", "tool"),
-                                    status = to.optString("status", "done"),
+                                    status = tSt,
                                     label = to.optString("label", to.optString("name", "Tool")),
                                     args = to.optJSONObject("args") ?: JSONObject(),
                                     output = to.optString("output", ""),
-                                    durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null
+                                    durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null,
+                                    detailOpen = (tSt == "error" || tSt == "denied")
                                 )
                             )
                         }
@@ -1882,6 +1932,7 @@ class NativeChatController(
                     toolObj.optJSONObject("args")?.let { cur.args = it }
                     cur.output = toolObj.optString("output", cur.output)
                     cur.durationMs = maxOf(0L, now - cur.startedAt)
+                    if (tStatus == "error" || tStatus == "denied") cur.detailOpen = true
                 } else {
                     msg.tools.add(
                         ToolItem(
@@ -1891,7 +1942,8 @@ class NativeChatController(
                             args = toolObj.optJSONObject("args") ?: JSONObject(),
                             output = toolObj.optString("output", ""),
                             startedAt = now,
-                            durationMs = if (tStatus == "running") null else 0L
+                            durationMs = if (tStatus == "running") null else 0L,
+                            detailOpen = (tStatus == "error" || tStatus == "denied")
                         )
                     )
                 }

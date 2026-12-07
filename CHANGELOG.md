@@ -4,6 +4,22 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.38] — Grounded Local Tool Calling, Prompt-Safe Repeat Penalty & Light Material You Parity
+
+### Fixed & Improved
+- **Fixed Sampler Suppressing Tool Outputs (`native/agy-engine/src/model.hpp`, `model.cpp`):**
+  - Scoped `sample_logits()` repetition penalty strictly to tokens generated in the **current assistant turn** (`idx >= prompt_len`) and removed the flat `-0.35f` penalty bias. Previously, penalizing the last 64 prompt tokens suppressed exact filenames, commands, and `[Tool result]` error messages (e.g., `Exit code 127: npm: not found`), causing 4B models to ignore tool output and repeat earlier turns verbatim.
+- **Eliminated 45-Second Skill Dump Bloat & Fixed Tool Routing (`LocalGgufAgent.kt`):**
+  - Replaced the 1,200-char (~450 token) raw `SKILL.md` auto-dump in `matchRelevantSkillContext()` with a compact 1–2 line skill hint (~35–55 tokens, full docs on demand via `read_skill`), slashing prefill latency and keeping context inside Gemma-3's local window.
+  - Explicitly documented bundled binaries (`bash`, `sh`, `python3`, `pip`, `agy`) vs unavailable runtimes (`node`, `npm`, `npx`, `yarn`, `pnpm`, `apt`, `brew`, `docker`) in `<tools>`, and routed runtime capability questions (e.g., *"Can you use npm to install a package?"*) directly to crisp plain-text answers instead of blind `run_command("npm")`.
+  - Added JSON control-character sanitization (fixing literal newlines inside multi-line `write_file` / `write_skill` calls) and truncated-brace recovery inside `<tool_call>` and fenced JSON blocks so 4B tool calls are never silently dropped.
+  - Rewrote Step-1 `[Tool result]` formatting to show `Tool <name>(<args>) SUCCEEDED/FAILED`, re-anchor the user's latest request without parenthesized meta-instructions, and sample post-tool synthesis at `temperature = 0.35`.
+- **Auto-Expanded Failed Tool Outputs & Light Material You (`NativeChatController.kt`, `app.html`):**
+  - Tool steps that finish with `error` or `denied` now auto-expand their output box in both Native Android UI and Classic Web UI so the exact failure reason is immediately visible.
+  - Added automatic Android Light & Dark Material You theme detection (`UI_MODE_NIGHT_MASK`) + matching light/dark system bars in `NativeChatController.kt`.
+
+---
+
 ## [v2.0.0-agy-engine.37] — Native Android UI 1:1 Visual & Layout Parity with `app.html`
 
 ### Fixed & Improved

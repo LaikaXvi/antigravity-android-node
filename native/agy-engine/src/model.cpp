@@ -1033,15 +1033,16 @@ void TransformerModel::forward_batch_logits(const int32_t* token_ids, int start_
                  out_logits, B, cfg_.vocab_size, E);
 }
 
-int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
+int32_t TransformerModel::sample_logits(const SamplerConfig& sc, size_t gen_start_pos) {
     const int V = cfg_.vocab_size;
 
-    // Zero-allocation O(64) repetition penalty over the last 64 tokens
+    // Zero-allocation O(64) repetition penalty over ONLY tokens generated in this turn
+    // (never penalize prompt or [Tool result] tokens so the model can accurately quote filenames, commands, and errors)
     std::pair<int32_t, float> saved_pen[64];
     int n_saved = 0;
-    if (sc.repeat_penalty > 1.001f && !cached_tokens_.empty()) {
+    if (sc.repeat_penalty > 1.001f && cached_tokens_.size() > gen_start_pos) {
         const size_t total = cached_tokens_.size();
-        const size_t start = (total > 64) ? (total - 64) : 0;
+        const size_t start = std::max(gen_start_pos, (total > 64) ? (total - 64) : 0);
         for (size_t idx = start; idx < total && n_saved < 64; ++idx) {
             const int32_t tid = cached_tokens_[idx];
             if (tid < 4 || tid >= V || tokenizer_.is_eos(tid)) continue;
@@ -1052,7 +1053,7 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc) {
             if (dup) continue;
             const float orig = logits_[tid];
             saved_pen[n_saved++] = {tid, orig};
-            logits_[tid] = ((orig > 0.0f) ? (orig / sc.repeat_penalty) : (orig * sc.repeat_penalty)) - 0.35f;
+            logits_[tid] = (orig > 0.0f) ? (orig / sc.repeat_penalty) : (orig * sc.repeat_penalty);
         }
     }
     auto restore_logits = [&]() {
@@ -1272,7 +1273,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         on_progress("Sampling first token…", make_phase_json("decode", "running", "Sampling first token…"));
     }
 
-    int pos = static_cast<int>(prompt.size());
+    const size_t prompt_len = prompt.size();
+    int pos = static_cast<int>(prompt_len);
     int generated = 0;
     std::string gen_tail;
     gen_tail.reserve(256);
@@ -1335,7 +1337,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
         int32_t cur_tok;
         if (have_logits) {
-            cur_tok = sample_logits(sampler);
+            cur_tok = sample_logits(sampler, prompt_len);
             if (!emit_token(cur_tok)) break;
         } else {
             cur_tok = tok_to_forward;
@@ -1378,7 +1380,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         for (int d = 0; d < 3; ++d) {
             ++spec_drafted;
             std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(d) * V, V * sizeof(float));
-            int32_t actual = sample_logits(sampler);
+            int32_t actual = sample_logits(sampler, prompt_len);
             if (actual == draft[d]) {
                 ++spec_accepted;
                 if (!emit_token(draft[d])) {

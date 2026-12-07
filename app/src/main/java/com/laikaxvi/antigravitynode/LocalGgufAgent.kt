@@ -135,8 +135,12 @@ class LocalGgufAgent(
         val lower = cleanUserText.lowercase()
         val matched = mutableListOf<Pair<String, String>>()
         val dirs = skillsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList()
-        val wantsSelfExtend = Regex(
-            "\\b(self[- ]?extend|pip\\s+install|install\\s+(?:a\\s+|the\\s+)?(?:python\\s+)?(?:package|sdk|lib|library|module|tool)|mcp\\s+server|new\\s+skill|create\\s+(?:a\\s+)?skill|write\\s+(?:a\\s+)?skill|add\\s+(?:a\\s+)?skill)\\b",
+        val mentionsUnsupportedPkgMgr = Regex(
+            "\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(cleanUserText)
+        val wantsPythonSelfExtend = !mentionsUnsupportedPkgMgr && Regex(
+            "\\b(self[- ]?extend|pip\\s+install|install\\s+(?:a\\s+|the\\s+)?python\\s+(?:package|sdk|lib|library|module)|install\\s+[a-z0-9_-]+\\s+(?:with|via|using)\\s+pip|mcp\\s+server|new\\s+skill|create\\s+(?:a\\s+)?skill|write\\s+(?:a\\s+)?skill|add\\s+(?:a\\s+)?skill)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
 
@@ -146,20 +150,25 @@ class LocalGgufAgent(
             val nameLow = d.name.lowercase()
             val nameSpace = nameLow.replace('-', ' ').replace('_', ' ')
             val directHit = lower.contains(nameLow) || (nameSpace.length >= 4 && lower.contains(nameSpace))
-            val selfExtendHit = nameLow == "self-extend" && wantsSelfExtend
+            val selfExtendHit = nameLow == "self-extend" && wantsPythonSelfExtend
             if (directHit || selfExtendHit) {
-                try {
-                    val body = md.readText(Charsets.UTF_8).trim().take(1200)
-                    if (body.isNotBlank()) matched.add(d.name to body)
-                } catch (_: Exception) {}
-                if (matched.size >= 2) break
+                val hint = if (nameLow == "self-extend") {
+                    "Use run_command with \"\$PYTHON_BIN\" -m pip install --target \"\$PYTHON_SITE\" <pkg> for Python packages, or write_skill to save a reusable skill. Call read_skill({\"name\":\"self-extend\"}) for full steps."
+                } else {
+                    try {
+                        val raw = md.readText(Charsets.UTF_8).trim()
+                        val body = raw.replace(Regex("^---[\\s\\S]*?---\\s*"), "").replace(Regex("\\s+"), " ").take(200)
+                        "$body (Call read_skill({\"name\":\"${d.name}\"}) for full instructions.)"
+                    } catch (_: Exception) { "" }
+                }
+                if (hint.isNotBlank()) matched.add(d.name to hint)
+                if (matched.size >= 1) break
             }
         }
         if (matched.isEmpty()) return ""
         return buildString {
-            for ((name, body) in matched) {
-                append("[Active Skill: ").append(name).append("]\n")
-                append(body).append("\n[/Active Skill]\n\n")
+            for ((name, hint) in matched) {
+                append("[Skill hint: ").append(name).append("] ").append(hint).append("\n\n")
             }
         }
     }
@@ -174,20 +183,21 @@ class LocalGgufAgent(
                 val skillsSummary = loadSkillsBrief().ifBlank { "none" }
                 append("\n\n<tools>\n")
                 append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
-                append("Bundled run_command binaries in PATH: bash, sh, python3, pip (\"\$PYTHON_BIN\" -m pip install --target \"\$PYTHON_SITE\" <pkg>), agy.\n")
-                append("Installed skills (.agents/skills/<name>/SKILL.md): ").append(skillsSummary).append("\n")
+                append("Bundled shell binaries: bash, sh, python3, pip (\"\$PYTHON_BIN\" -m pip install --target \"\$PYTHON_SITE\" <pkg>), agy.\n")
+                append("NOT installed on this device: node, npm, npx, yarn, pnpm, apt, brew, docker.\n")
+                append("Installed skills: ").append(skillsSummary).append("\n")
                 append("To invoke a tool, output ONLY: <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>\n")
                 append("Pick the exact tool matching the user's latest request:\n")
-                append("- Create/write/make/save a file -> write_file: {\"path\":\"test.txt\",\"content\":\"...\"}\n")
+                append("- Create/write/make/save a file -> write_file: {\"path\":\"test.txt\",\"content\":\"Hello!\"}\n")
                 append("- Edit an existing file -> edit_file: {\"path\":\"...\",\"target\":\"...\",\"replacement\":\"...\"}\n")
                 append("- Read/view/open a file -> read_file: {\"path\":\"...\"}\n")
                 append("- List files in a folder -> list_dir: {\"path\":\"\"}\n")
                 append("- Search text across files -> search_files: {\"query\":\"...\"}\n")
-                append("- Run bash/shell/python3/pip command -> run_command: {\"command\":\"...\"}\n")
-                append("- Read/activate an installed skill -> read_skill: {\"name\":\"self-extend\"}\n")
-                append("- Create/update a reusable skill (self-extend) -> write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
+                append("- Run bash/sh/python3/pip command -> run_command: {\"command\":\"...\"}\n")
+                append("- Read an installed skill -> read_skill: {\"name\":\"self-extend\"}\n")
+                append("- Create/update a skill -> write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
                 append("- Propose a learning rule/skill -> propose_learning: {\"title\":\"...\",\"kind\":\"rule\",\"rationale\":\"...\",\"content\":\"...\"}\n")
-                append("For normal chat or questions about your tools/skills, answer in plain sentences without <tool_call>.\n")
+                append("For normal chat or questions about your tools/capabilities, answer in plain sentences without <tool_call>.\n")
                 append("</tools>")
             }
         }
@@ -286,7 +296,11 @@ class LocalGgufAgent(
             if (origRole == "system") continue
 
             if (!compatMode && (origRole == "tool" || m.has("tool_calls"))) {
-                out.add(JSONObject(m.toString()))
+                val copy = JSONObject(m.toString())
+                copy.remove("tool_ok")
+                copy.remove("tool_args")
+                copy.remove("user_goal")
+                out.add(copy)
                 continue
             }
 
@@ -297,7 +311,17 @@ class LocalGgufAgent(
             var content = m.optString("content", "")
             if (origRole == "tool") {
                 val tName = m.optString("name", "tool")
-                content = "[Tool result for $tName]\n$content\n\n(Report this exact result directly to answer the user's latest message. Do not repeat earlier turns. Emit another <tool_call> only if another tool step is still needed.)"
+                val tArgs = m.optString("tool_args", "")
+                val tOk = m.optBoolean("tool_ok", true)
+                val uGoal = m.optString("user_goal", "")
+                val statusWord = if (tOk) "SUCCEEDED" else "FAILED"
+                val callSig = if (tArgs.isNotBlank()) "$tName($tArgs)" else tName
+                val goalLine = if (uGoal.isNotBlank()) {
+                    "\n\nRespond directly to the user's request (\"$uGoal\") based strictly on the tool output above."
+                } else {
+                    "\n\nRespond directly to the user based strictly on the tool output above."
+                }
+                content = "Tool $callSig $statusWord:\n$content$goalLine"
             }
             if (content.isBlank() && !m.has("tool_calls")) continue
 
@@ -700,7 +724,12 @@ class LocalGgufAgent(
                     }
                     val code = proc.exitValue()
                     val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
-                    (code == 0) to "Exit code $code\n$trimmed"
+                    val body = trimmed.ifBlank { "(no output)" }
+                    if (code == 0) {
+                        true to "Exit code 0\n$body"
+                    } else {
+                        false to "Command failed (exit code $code):\n$body"
+                    }
                 }
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
@@ -934,11 +963,65 @@ class LocalGgufAgent(
         }
     }
 
+    private fun sanitizeJsonControlChars(raw: String): String {
+        val sb = StringBuilder(raw.length + 16)
+        var inStr = false
+        var esc = false
+        for (c in raw) {
+            if (inStr) {
+                if (esc) {
+                    sb.append(c)
+                    esc = false
+                } else {
+                    when (c) {
+                        '\\' -> { sb.append(c); esc = true }
+                        '"' -> { sb.append(c); inStr = false }
+                        '\n' -> sb.append("\\n")
+                        '\r' -> sb.append("\\r")
+                        '\t' -> sb.append("\\t")
+                        else -> sb.append(c)
+                    }
+                }
+            } else {
+                if (c == '"') inStr = true
+                sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun tryRepairTruncatedJson(segment: String): String? {
+        val start = segment.indexOf('{')
+        if (start < 0) return null
+        val sub = sanitizeJsonControlChars(segment.substring(start).trim())
+        var depth = 0
+        var inStr = false
+        var esc = false
+        for (c in sub) {
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '{' -> depth++
+                    '}' -> if (depth > 0) depth--
+                }
+            }
+        }
+        if (depth <= 0 && !inStr) return null
+        val sb = StringBuilder(sub)
+        if (inStr) sb.append('"')
+        repeat(depth.coerceAtMost(4)) { sb.append('}') }
+        return sb.toString()
+    }
+
     private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
         val out = mutableListOf<Pair<String, JSONObject>>()
         fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
             try {
-                val obj = JSONObject(raw.trim())
+                val obj = JSONObject(sanitizeJsonControlChars(raw.trim()))
                 val rawName = obj.optString("name", "")
                     .ifBlank { obj.optString("tool", "") }
                     .ifBlank { obj.optString("function", "") }
@@ -1128,6 +1211,9 @@ class LocalGgufAgent(
             for (jsonStr in extractBalancedJsonObjects(inner)) {
                 tryAddJson(jsonStr, inferFromArgs = true)
             }
+            if (out.size == prevCount) {
+                tryRepairTruncatedJson(inner)?.let { tryAddJson(it, inferFromArgs = true) }
+            }
             if (out.size == prevCount) extractPrefixedToolCalls(inner)
             if (out.size == prevCount) extractPythonicToolCalls(inner)
         }
@@ -1140,6 +1226,9 @@ class LocalGgufAgent(
             val prevCount = out.size
             for (jsonStr in extractBalancedJsonObjects(inner)) {
                 tryAddJson(jsonStr, inferFromArgs = true)
+            }
+            if (out.size == prevCount) {
+                tryRepairTruncatedJson(inner)?.let { tryAddJson(it, inferFromArgs = true) }
             }
             if (out.size == prevCount) extractPrefixedToolCalls(inner)
             if (out.size == prevCount) extractPythonicToolCalls(inner)
@@ -1270,11 +1359,22 @@ class LocalGgufAgent(
         val cleanUserText = prompt.substringAfterLast("[User message]\n")
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
-        val isPureCapabilitiesQuestion = Regex(
+        val isToolListQuestion = Regex(
             "\\b(what|which|list|tell me|describe|show)\\b[^?!\\n]{0,40}\\b(?:(?:current|installed|available|my|your)\\s+)?(tools?|skills?|capabilities|functions?)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText) &&
             !Regex("\\b(read|write|create|edit|run|execute|test|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+        val isRuntimeCapabilityQuestion = Regex(
+            "^\\s*(?:can|could|do|are|is|will|would)\\s+(?:you|we|this\\s+(?:device|app|node))\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(cleanUserText) &&
+            !Regex("\\b(check\\s+if|verify|test\\s+if|run\\s+[a-z0-9_./-]+\\s+[-\\w]|execute)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) &&
+            (
+                Regex("\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo|rustc)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) ||
+                Regex("\\b(have|support|able\\s+to\\s+(?:use|run|install))\\b[^?!\\n]{0,40}\\b(bash|sh|python3?|pip|git|npm|node|packages?|commands?|scripts?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText) ||
+                Regex("\\buse\\s+(?:npm|node|pip|bash|python3?)\\s+to\\s+(?:install|run)\\s+(?:a\\s+)?(?:package|packages|script|scripts|command|commands)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+            )
+        val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
         val isConceptualOnly = Regex(
             "\\b(poem|story|joke|haiku|essay|novel|lyrics|explain\\s+how|what\\s+does\\b[^?]*\\bmean|translate)\\b",
             RegexOption.IGNORE_CASE
@@ -1295,9 +1395,12 @@ class LocalGgufAgent(
             (hasDirectToolOrShellCue || (hasActionVerb && hasWorkspaceTarget))
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
         val effectiveUserPrompt = when {
-            isPureCapabilitiesQuestion -> {
+            isRuntimeCapabilityQuestion -> {
+                "${prompt.take(2200)}\n\nEnvironment facts: Bundled binaries in PATH are bash, sh, python3, pip, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
+            }
+            isToolListQuestion -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
-                "${prompt.take(2200)}\n\n(Your workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command (with pre-bundled bash, python3, pip, and agy), read_skill, write_skill, and propose_learning. Your installed skills are: $skillsDesc. Answer naturally in full sentences without outputting <tool_call>, system prompt tags, or \"Here's my response:\".)"
+                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command (with pre-bundled bash, sh, python3, pip, agy), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             matchedSkillCtx.isNotBlank() ->
                 "$matchedSkillCtx${prompt.take(2000)}"
@@ -1343,7 +1446,12 @@ class LocalGgufAgent(
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
-                    put("temperature", if (useAssistantPrefill) 0.2 else 0.7)
+                    val stepTemp = when {
+                        useAssistantPrefill -> 0.2
+                        step > 0 -> 0.35
+                        else -> 0.65
+                    }
+                    put("temperature", stepTemp)
                     put("top_k", 64)
                     put("top_p", 0.95)
                     put("repeat_penalty", 1.08)
@@ -1520,6 +1628,9 @@ class LocalGgufAgent(
                         .put("role", "tool")
                         .put("tool_call_id", callId)
                         .put("name", fnName)
+                        .put("tool_ok", ok)
+                        .put("tool_args", argsObj.toString().take(240))
+                        .put("user_goal", cleanUserText.take(160))
                         .put("content", output.take(12_000))
                 )
             }

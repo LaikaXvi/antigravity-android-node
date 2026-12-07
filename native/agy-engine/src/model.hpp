@@ -160,7 +160,7 @@ private:
                        bool compute_last_logits,
                        const std::function<void(int done_layers, int total_layers)>& on_layer = nullptr);
     void forward_batch_logits(const int32_t* token_ids, int start_pos, int count, float* out_logits);
-    int32_t sample_logits(const SamplerConfig& sc);
+    int32_t sample_logits(const SamplerConfig& sc, size_t gen_start_pos = 0);
 };
 
 } // namespace agy
