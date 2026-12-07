@@ -4,6 +4,15 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.42] — Fixed Truncated Tool-List Replies (`abortOnToolCall` + Bullet Prefill & Inventory Safeguard)
+
+### Fixed
+- **Fixed `"Here's a list of my tools!"` Mid-Response Cutoff (`LocalGgufAgent.kt`):**
+  - Removed premature `abortOnToolCall` stream termination on capability/tool-list questions, which was aborting the stream right after `"Here's a list of my tools!"` whenever Gemma-3 started mentioning `<tool_call>` syntax.
+  - Added bulleted `assistant_prefill` (`"Here are my on-device tools:\n- "`) at `temperature = 0.25` for tool-list questions plus an automatic completeness safeguard so all 11 on-device tools and installed skills are always listed accurately.
+
+---
+
 ## [v2.0.0-agy-engine.41] — Live AGY Console Tool Tracing, Honest Python Subprocess Error Detection & Auto-Expanded Execution Output
 
 ### Fixed & Added

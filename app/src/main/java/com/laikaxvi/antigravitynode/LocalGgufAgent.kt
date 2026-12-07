@@ -1607,6 +1607,10 @@ class LocalGgufAgent(
                     !forcePlainText &&
                     !isPureCapabilitiesQuestion &&
                     ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill)
+                val useToolListPrefill = compat &&
+                    gguf.engineBackend == "agy-engine" &&
+                    step == 0 &&
+                    isToolListQuestion
                 return JSONObject().apply {
                     put("model", gguf.loadedModelName ?: "local-gguf")
                     put("conversation_id", cid)
@@ -1617,6 +1621,7 @@ class LocalGgufAgent(
                     }
                     val stepTemp = when {
                         useAssistantPrefill -> 0.2
+                        useToolListPrefill -> 0.25
                         step > 0 -> 0.35
                         else -> 0.65
                     }
@@ -1632,6 +1637,8 @@ class LocalGgufAgent(
                     }
                     if (useAssistantPrefill) {
                         put("assistant_prefill", step0ToolPrefill)
+                    } else if (useToolListPrefill) {
+                        put("assistant_prefill", "Here are my on-device tools:\n- ")
                     }
                     put("cache_prompt", true)
                     put("stream", true)
@@ -1652,7 +1659,7 @@ class LocalGgufAgent(
             }
 
             val turnRes = try {
-                val abortEarly = isPureCapabilitiesQuestion || forcePlainText
+                val abortEarly = forcePlainText
                 val holdProse = useCompat && ((isImperativeToolRequest && step == 0) || forceToolCallPrefill)
                 val stopOnJson = useCompat && gguf.engineBackend == "agy-engine" && !forcePlainText && !isPureCapabilitiesQuestion && ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill)
                 var res = callLlamaServerStream(
@@ -1734,7 +1741,26 @@ class LocalGgufAgent(
                     )
                     continue
                 }
-                val stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
+                var stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
+                if (isToolListQuestion) {
+                    val toolMentions = listOf(
+                        "read_file", "write_file", "edit_file", "list_dir", "search_files",
+                        "run_python", "run_command", "device_info", "read_skill", "write_skill", "propose_learning"
+                    ).count { stripped.contains(it, ignoreCase = true) }
+                    if (toolMentions < 3) {
+                        val skillsList = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                        val inventory = buildString {
+                            append("\n\n**Files:** `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`\n")
+                            append("**Code & Shell:** `run_python` (bundled Python 3.14), `run_command` (bundled `bash`, `sh`, `pip`, `agy`)\n")
+                            append("**Device & Skills:** `device_info` (battery/RAM/storage), `read_skill`, `write_skill`, `propose_learning`\n")
+                            append("**Installed skills:** `$skillsList`")
+                        }
+                        if (turnRes.streamedDeltas) {
+                            onEvent(JSONObject().put("delta", inventory))
+                        }
+                        stripped = if (stripped.isBlank()) inventory.trim() else "$stripped$inventory"
+                    }
+                }
                 finalReply = stripped.ifBlank { "(Empty response from local GGUF model)" }
                 if (!turnRes.streamedDeltas) {
                     onEvent(JSONObject().put("delta", finalReply))
