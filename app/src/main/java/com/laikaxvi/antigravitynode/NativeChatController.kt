@@ -1,5 +1,6 @@
 package com.laikaxvi.antigravitynode
 
+import android.animation.ValueAnimator
 import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.Dialog
@@ -10,10 +11,13 @@ import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -35,6 +39,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
@@ -122,6 +127,11 @@ class NativeChatController(
         var detailOpen: Boolean = false
     )
 
+    data class StepItem(
+        val title: String,
+        val status: String // "pending" | "in_progress" | "done" | "failed"
+    )
+
     data class ChatMsg(
         val id: String = UUID.randomUUID().toString(),
         val role: String, // "user" | "assistant"
@@ -134,7 +144,8 @@ class NativeChatController(
         var isError: Boolean = false,
         var workExpanded: Boolean? = null,
         val phases: MutableList<PhaseItem> = mutableListOf(),
-        val tools: MutableList<ToolItem> = mutableListOf()
+        val tools: MutableList<ToolItem> = mutableListOf(),
+        val steps: MutableList<StepItem> = mutableListOf()
     )
 
     data class PendingAttachment(
@@ -182,7 +193,7 @@ class NativeChatController(
     private lateinit var attachRow: LinearLayout
     private lateinit var modelSelectBtn: TextView
     private lateinit var inputEdit: EditText
-    private lateinit var sendBtn: TextView
+    private lateinit var sendBtn: SendStopButtonView
 
     // Left drawer (Conversations only)
     private lateinit var drawerConvList: LinearLayout
@@ -437,6 +448,227 @@ class NativeChatController(
             path.lineTo(w * (19f / 24f), h * (17f / 24f))
             canvas.drawPath(path, strokePaint)
             canvas.drawCircle(w * 0.5f, h * (15.5f / 24f), w * (1.4f / 24f), dotPaint)
+        }
+    }
+
+    /** Crisp circular Send (centered ↑) / Stop (centered rounded square on red circle) button. */
+    private inner class SendStopButtonView : View(activity) {
+        var isStop: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    contentDescription = if (value) "Stop" else "Send"
+                    invalidate()
+                }
+            }
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val stopPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        private val arrowPath = Path()
+        private val stopRect = RectF()
+
+        init {
+            contentDescription = "Send"
+            isClickable = true
+            isFocusable = true
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val r = minOf(w, h) * 0.5f
+            bgPaint.color = if (isStop) palette.danger else palette.text
+            canvas.drawCircle(w * 0.5f, h * 0.5f, r, bgPaint)
+
+            if (isStop) {
+                val sq = minOf(w, h) * 0.36f
+                val left = (w - sq) * 0.5f
+                val top = (h - sq) * 0.5f
+                stopRect.set(left, top, left + sq, top + sq)
+                val cr = dp(2).toFloat()
+                canvas.drawRoundRect(stopRect, cr, cr, stopPaint)
+            } else {
+                arrowPaint.color = palette.bg
+                arrowPaint.strokeWidth = dp(2).toFloat()
+                val cx = w * 0.5f
+                val topY = h * 0.30f
+                val botY = h * 0.70f
+                val wing = w * 0.19f
+                val midY = topY + wing
+                arrowPath.reset()
+                arrowPath.moveTo(cx, botY)
+                arrowPath.lineTo(cx, topY)
+                arrowPath.moveTo(cx - wing, midY)
+                arrowPath.lineTo(cx, topY)
+                arrowPath.lineTo(cx + wing, midY)
+                canvas.drawPath(arrowPath, arrowPaint)
+            }
+        }
+    }
+
+    /** Multi-step checklist status icon matching Antigravity's 4-dot active grid, hollow circle, check, and X. */
+    private inner class PlanIconView(private val stepStatus: String) : View(activity) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val path = Path()
+        private var phase: Float = 0f
+        private var anim: ValueAnimator? = null
+
+        init {
+            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(10) }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (stepStatus == "in_progress" && anim == null) {
+                anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1200L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = LinearInterpolator()
+                    addUpdateListener {
+                        phase = it.animatedValue as Float
+                        invalidate()
+                    }
+                    start()
+                }
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            anim?.cancel()
+            anim = null
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            when (stepStatus) {
+                "in_progress" -> {
+                    paint.style = Paint.Style.FILL
+                    val r = w * 0.11f
+                    val coords = arrayOf(
+                        w * 0.31f to h * 0.31f,
+                        w * 0.69f to h * 0.31f,
+                        w * 0.31f to h * 0.69f,
+                        w * 0.69f to h * 0.69f
+                    )
+                    for ((idx, pt) in coords.withIndex()) {
+                        val p = ((phase + idx * 0.25f) % 1f)
+                        val wave = 0.32f + 0.68f * (1f - kotlin.math.abs(p * 2f - 1f))
+                        paint.color = withAlpha(palette.text, wave)
+                        canvas.drawCircle(pt.first, pt.second, r, paint)
+                    }
+                }
+                "done" -> {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.5f)
+                    paint.strokeCap = Paint.Cap.ROUND
+                    paint.strokeJoin = Paint.Join.ROUND
+                    paint.color = withAlpha(palette.ok, 0.55f)
+                    canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, paint)
+                    paint.color = palette.ok
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(2f)
+                    path.reset()
+                    path.moveTo(w * 0.33f, h * 0.51f)
+                    path.lineTo(w * 0.45f, h * 0.63f)
+                    path.lineTo(w * 0.68f, h * 0.38f)
+                    canvas.drawPath(path, paint)
+                }
+                "failed" -> {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.8f)
+                    paint.strokeCap = Paint.Cap.ROUND
+                    paint.color = withAlpha(palette.danger, 0.65f)
+                    canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, paint)
+                    paint.color = palette.danger
+                    canvas.drawLine(w * 0.36f, h * 0.36f, w * 0.64f, h * 0.64f, paint)
+                    canvas.drawLine(w * 0.64f, h * 0.36f, w * 0.36f, h * 0.64f, paint)
+                }
+                else -> {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.4f)
+                    paint.color = withAlpha(palette.muted, 0.72f)
+                    canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, paint)
+                }
+            }
+        }
+    }
+
+    /** TextView with Antigravity-style sweeping shimmer highlight when active. */
+    private inner class ShimmerTextView : TextView(activity) {
+        private var shimmerOn = false
+        private var anim: ValueAnimator? = null
+        private val shaderMatrix = Matrix()
+        private var gradient: LinearGradient? = null
+        private var lastW = 0
+
+        fun setShimmerActive(active: Boolean) {
+            if (shimmerOn == active) return
+            shimmerOn = active
+            if (active) {
+                startShimmer()
+            } else {
+                stopShimmer()
+            }
+        }
+
+        private fun ensureGradient(w: Int) {
+            if (w <= 0) return
+            if (gradient == null || lastW != w) {
+                lastW = w
+                val span = w.toFloat().coerceAtLeast(dp(90).toFloat())
+                gradient = LinearGradient(
+                    -span, 0f, 0f, 0f,
+                    intArrayOf(palette.muted, palette.muted, palette.text, palette.muted, palette.muted),
+                    floatArrayOf(0f, 0.34f, 0.50f, 0.66f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+        }
+
+        private fun startShimmer() {
+            if (anim != null) return
+            anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1800L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = LinearInterpolator()
+                addUpdateListener {
+                    if (!shimmerOn) return@addUpdateListener
+                    val w = width.coerceAtLeast(dp(90))
+                    ensureGradient(w)
+                    val frac = it.animatedValue as Float
+                    shaderMatrix.setTranslate(frac * (w * 2.2f), 0f)
+                    gradient?.setLocalMatrix(shaderMatrix)
+                    paint.shader = gradient
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        private fun stopShimmer() {
+            anim?.cancel()
+            anim = null
+            paint.shader = null
+            invalidate()
+        }
+
+        override fun onDetachedFromWindow() {
+            anim?.cancel()
+            anim = null
+            super.onDetachedFromWindow()
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (shimmerOn && anim == null) startShimmer()
         }
     }
 
@@ -736,14 +968,7 @@ class NativeChatController(
         }
         bar.addView(modelSelectBtn)
 
-        sendBtn = TextView(activity).apply {
-            text = "↑"
-            typeface = firaTypeface
-            setTextColor(palette.bg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTypeface(firaTypeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            background = roundedBg(palette.text, 999)
+        sendBtn = SendStopButtonView().apply {
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginStart = dp(6) }
             setOnClickListener {
                 if (turnInFlight) {
@@ -1688,8 +1913,6 @@ class NativeChatController(
                             val to = tArr.optJSONObject(ti) ?: continue
                             val tNameLoaded = to.optString("name", "tool")
                             val tSt = to.optString("status", "done")
-                            val autoOpen = tSt == "error" || tSt == "denied" ||
-                                tNameLoaded == "run_python" || tNameLoaded == "run_command" || tNameLoaded == "device_info"
                             msg.tools.add(
                                 ToolItem(
                                     name = tNameLoaded,
@@ -1698,9 +1921,19 @@ class NativeChatController(
                                     args = to.optJSONObject("args") ?: JSONObject(),
                                     output = to.optString("output", ""),
                                     durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null,
-                                    detailOpen = autoOpen
+                                    detailOpen = false
                                 )
                             )
+                        }
+                    }
+                    val sArr = m.optJSONArray("steps")
+                    if (sArr != null) {
+                        for (si in 0 until sArr.length()) {
+                            val so = sArr.optJSONObject(si) ?: continue
+                            val sTitle = so.optString("title", "").trim()
+                            if (sTitle.isNotBlank()) {
+                                msg.steps.add(StepItem(sTitle, so.optString("status", "done")))
+                            }
                         }
                     }
                     loaded.add(msg)
@@ -1725,15 +1958,7 @@ class NativeChatController(
     }
 
     private fun updateSendButtonUi() {
-        if (turnInFlight) {
-            sendBtn.text = "■"
-            sendBtn.setTextColor(Color.WHITE)
-            sendBtn.background = roundedBg(palette.danger, 999)
-        } else {
-            sendBtn.text = "↑"
-            sendBtn.setTextColor(palette.bg)
-            sendBtn.background = roundedBg(palette.text, 999)
-        }
+        sendBtn.isStop = turnInFlight
     }
 
     private fun saveAttachmentsToWorkspace(rt: NodeForegroundService.LiveRuntime, atts: List<PendingAttachment>): String {
@@ -1876,7 +2101,8 @@ class NativeChatController(
                     reply = finalReply,
                     tools = result.optJSONArray("tools"),
                     priorMessages = priorJson,
-                    phases = result.optJSONArray("phases")
+                    phases = result.optJSONArray("phases"),
+                    steps = result.optJSONArray("steps")
                 )
                 mainHandler.post {
                     if (!finalCid.isNullOrBlank()) activeConversationId = finalCid
@@ -1893,6 +2119,7 @@ class NativeChatController(
         val statusStr = ev.optString("status")
         val phaseObj = ev.optJSONObject("phase")
         val toolObj = ev.optJSONObject("tool")
+        val stepsArr = ev.optJSONArray("steps")
         val delta = ev.optString("delta")
         val cid = ev.optString("conversationId")
 
@@ -1902,6 +2129,17 @@ class NativeChatController(
 
             if (statusStr.isNotBlank()) {
                 msg.status = statusStr
+                needsStructUpdate = true
+            }
+            if (stepsArr != null) {
+                msg.steps.clear()
+                for (si in 0 until stepsArr.length()) {
+                    val so = stepsArr.optJSONObject(si) ?: continue
+                    val title = so.optString("title", "").trim()
+                    if (title.isNotBlank()) {
+                        msg.steps.add(StepItem(title, so.optString("status", "pending")))
+                    }
+                }
                 needsStructUpdate = true
             }
             if (phaseObj != null) {
@@ -1928,8 +2166,6 @@ class NativeChatController(
                 val tStatus = toolObj.optString("status", "running")
                 val runningIdx = msg.tools.indexOfFirst { it.name == tName && it.status == "running" }
                 val now = System.currentTimeMillis()
-                val shouldAutoOpen = tStatus == "error" || tStatus == "denied" ||
-                    (tStatus != "running" && (tName == "run_python" || tName == "run_command" || tName == "device_info"))
                 if (runningIdx >= 0 && tStatus != "running") {
                     val cur = msg.tools[runningIdx]
                     cur.status = tStatus
@@ -1937,7 +2173,6 @@ class NativeChatController(
                     toolObj.optJSONObject("args")?.let { cur.args = it }
                     cur.output = toolObj.optString("output", cur.output)
                     cur.durationMs = maxOf(0L, now - cur.startedAt)
-                    if (shouldAutoOpen) cur.detailOpen = true
                 } else {
                     msg.tools.add(
                         ToolItem(
@@ -1948,7 +2183,7 @@ class NativeChatController(
                             output = toolObj.optString("output", ""),
                             startedAt = now,
                             durationMs = if (tStatus == "running") null else 0L,
-                            detailOpen = shouldAutoOpen
+                            detailOpen = false
                         )
                     )
                 }
@@ -2156,6 +2391,19 @@ class NativeChatController(
                 background = bubbleBg(palette.surface, null, 18, "bl", palette.border, 1)
             }
 
+            // Multi-step checklist card (exact match to Antigravity live checklist above shimmering status)
+            val planCard = LinearLayout(activity).apply {
+                tag = "planCard"
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBg(withAlpha(palette.surface2, 0.42f), 12, palette.border, 1)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            card.addView(planCard)
+
             // Work header (exact app.html `.work-group > summary`)
             val workHeader = LinearLayout(activity).apply {
                 tag = "workHeader"
@@ -2164,7 +2412,7 @@ class NativeChatController(
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setPadding(0, dp(2), 0, dp(2))
             }
-            val workTitle = TextView(activity).apply {
+            val workTitle = ShimmerTextView().apply {
                 tag = "workTitle"
                 typeface = firaTypeface
                 setTextColor(palette.muted)
@@ -2269,12 +2517,43 @@ class NativeChatController(
         }
 
         private fun bindAssistantWork(vh: AssistantVH, msg: ChatMsg, pos: Int) {
+            // Render multi-step checklist card directly above the shimmering status line
+            if (msg.steps.isNotEmpty()) {
+                vh.planCard.visibility = View.VISIBLE
+                vh.planCard.removeAllViews()
+                for ((idx, st) in msg.steps.withIndex()) {
+                    val sRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, if (idx == 0) 0 else dp(6), 0, 0)
+                    }
+                    sRow.addView(PlanIconView(st.status))
+                    sRow.addView(TextView(activity).apply {
+                        text = st.title
+                        typeface = firaTypeface
+                        setTextColor(
+                            when (st.status) {
+                                "done" -> palette.muted
+                                "failed" -> palette.danger
+                                else -> palette.text
+                            }
+                        )
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    vh.planCard.addView(sRow)
+                }
+            } else {
+                vh.planCard.visibility = View.GONE
+            }
+
             val isWorking = msg.status.isNotEmpty() || msg.tools.any { it.status == "running" }
             val hasTools = msg.tools.isNotEmpty()
             val hasPhases = msg.phases.isNotEmpty()
             val durMs = if (msg.durationMs > 0) msg.durationMs else maxOf(0L, System.currentTimeMillis() - msg.startedAt)
 
             if (!isWorking && !hasTools && !hasPhases && durMs < 1000L) {
+                vh.workTitle.setShimmerActive(false)
                 vh.workHeader.visibility = View.GONE
                 vh.stepsWrap.visibility = View.GONE
                 return
@@ -2282,17 +2561,18 @@ class NativeChatController(
 
             vh.workHeader.visibility = View.VISIBLE
             val heading = when {
-                isWorking -> msg.tools.firstOrNull { it.status == "running" }?.label ?: msg.status.ifBlank { "Working…" }
+                isWorking -> msg.tools.firstOrNull { it.status == "running" }?.label ?: msg.status.ifBlank { "Thinking…" }
                 hasTools && msg.tools.size == 1 -> toPastAction(msg.tools[0].label)
                 hasTools -> "Completed ${msg.tools.size} steps"
                 else -> "Thought for ${formatElapsed(durMs)}"
             }
             vh.workTitle.text = heading
-            vh.workTitle.setTextColor(if (isWorking) palette.text else palette.muted)
+            vh.workTitle.setTextColor(palette.muted)
+            vh.workTitle.setShimmerActive(isWorking)
             vh.workDur.text = if (isWorking || hasTools) formatElapsed(durMs) else ""
 
             val hasDetails = hasTools || hasPhases
-            val expanded = msg.workExpanded ?: (isWorking || hasTools)
+            val expanded = msg.workExpanded ?: false
             vh.workChev.text = if (!hasDetails) "" else if (expanded) "⌄" else "›"
             vh.workHeader.setOnClickListener {
                 if (!hasDetails) return@setOnClickListener
@@ -2416,9 +2696,10 @@ class NativeChatController(
         val ts: TextView = root.findViewWithTag("ts")
     }
 
-    private class AssistantVH(root: LinearLayout) : RecyclerView.ViewHolder(root) {
+    private inner class AssistantVH(root: LinearLayout) : RecyclerView.ViewHolder(root) {
+        val planCard: LinearLayout = root.findViewWithTag("planCard")
         val workHeader: LinearLayout = root.findViewWithTag("workHeader")
-        val workTitle: TextView = root.findViewWithTag("workTitle")
+        val workTitle: ShimmerTextView = root.findViewWithTag("workTitle")
         val workDur: TextView = root.findViewWithTag("workDur")
         val workChev: TextView = root.findViewWithTag("workChev")
         val stepsWrap: LinearLayout = root.findViewWithTag("stepsWrap")

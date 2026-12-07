@@ -569,6 +569,45 @@
         transition: transform 0.16s ease;
       }
       .work-group[open] > summary .work-chev { transform: rotate(90deg); }
+      .plan-card {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+        padding: 11px 14px;
+        margin-bottom: 10px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: color-mix(in srgb, var(--surface-2) 38%, transparent);
+      }
+      .plan-row {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        font-size: 13px;
+        line-height: 1.38;
+        color: var(--text);
+      }
+      .plan-row.is-done { color: var(--muted); }
+      .plan-row.is-failed { color: var(--danger); }
+      .plan-icon {
+        flex: 0 0 auto;
+        width: 15px;
+        height: 15px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--muted);
+      }
+      .plan-row.is-done .plan-icon { color: var(--ok); }
+      .plan-row.is-failed .plan-icon { color: var(--danger); }
+      @keyframes planDotPulse {
+        0%, 100% { opacity: 0.3; }
+        50% { opacity: 1; }
+      }
+      .plan-dots circle:nth-child(1) { animation: planDotPulse 1.2s ease-in-out 0s infinite; }
+      .plan-dots circle:nth-child(2) { animation: planDotPulse 1.2s ease-in-out 0.25s infinite; }
+      .plan-dots circle:nth-child(3) { animation: planDotPulse 1.2s ease-in-out 0.5s infinite; }
+      .plan-dots circle:nth-child(4) { animation: planDotPulse 1.2s ease-in-out 0.75s infinite; }
       .work-steps {
         display: flex;
         flex-direction: column;
@@ -816,6 +855,9 @@
         justify-content: center;
       }
       .send-btn.stop { background: var(--danger); color: #fff; }
+      .send-btn .icon-stop { display: none; }
+      .send-btn.stop .icon-send { display: none; }
+      .send-btn.stop .icon-stop { display: block; }
 
       /* Slide-up Setup & Control Sheet */
       #setupSheet {
@@ -1635,8 +1677,11 @@
             </select>
           </div>
           <button class="send-btn" id="chatSendBtn" aria-label="Send">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <svg class="icon-send" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
               <line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline>
+            </svg>
+            <svg class="icon-stop" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <rect x="6" y="6" width="12" height="12" rx="2.4"></rect>
             </svg>
           </button>
         </div>
@@ -3950,6 +3995,28 @@
         }
       }, 1000);
 
+      function renderPlanCard(steps) {
+        if (!Array.isArray(steps) || !steps.length) return "";
+        const rows = steps.map((st) => {
+          const status = String(st.status || "pending").toLowerCase();
+          const title = String(st.title || st.label || "").trim();
+          if (!title) return "";
+          let iconHtml;
+          if (status === "in_progress") {
+            iconHtml = `<svg class="plan-dots" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="1.6"></circle><circle cx="11" cy="5" r="1.6"></circle><circle cx="5" cy="11" r="1.6"></circle><circle cx="11" cy="11" r="1.6"></circle></svg>`;
+          } else if (status === "done") {
+            iconHtml = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.55"></circle><polyline points="5.3 8.2 7.2 10.1 10.9 6.2"></polyline></svg>`;
+          } else if (status === "failed") {
+            iconHtml = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.65"></circle><line x1="5.8" y1="5.8" x2="10.2" y2="10.2"></line><line x1="10.2" y1="5.8" x2="5.8" y2="10.2"></line></svg>`;
+          } else {
+            iconHtml = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><circle cx="8" cy="8" r="6"></circle></svg>`;
+          }
+          const cls = status === "done" ? " is-done" : (status === "failed" ? " is-failed" : "");
+          return `<div class="plan-row${cls}"><span class="plan-icon">${iconHtml}</span><span>${esc(title)}</span></div>`;
+        }).join("");
+        return rows ? `<div class="plan-card">${rows}</div>` : "";
+      }
+
       function renderWorkBlock(m, msgIdx) {
         const tools = Array.isArray(m.tools) ? m.tools : [];
         const phases = Array.isArray(m.phases) ? m.phases : [];
@@ -4030,12 +4097,11 @@
             const outVal = t.output || t.result;
             detailParts.push(typeof outVal === "string" ? outVal : JSON.stringify(outVal, null, 2));
           }
-          const autoOpenDetail = isErr || (!isRunning && (t.name === "run_python" || t.name === "run_command" || t.name === "device_info"));
-          return `<details class="work-step"${autoOpenDetail ? " open" : ""}><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
+          return `<details class="work-step"><summary><span class="work-step-mark${isErr ? " is-err" : ""}">${mark}</span><span class="${labelCls}"${stepStyle}>${labelContent}</span>${diffSpan}${stepDur}</summary><div class="work-step-detail">${esc(detailParts.join("\n\n"))}</div></details>`;
         }).join("");
         const stepsHtml = phasesHtml + toolsHtml;
 
-        const isWorkOpen = m._workOpen !== undefined ? m._workOpen : hasTools;
+        const isWorkOpen = m._workOpen === true;
         const openAttr = isWorkOpen ? " open" : "";
         const textCls = isWorking ? "work-summary-text work-shimmer" : "work-summary-text";
         const headStyle = isWorking ? shimmerStyle : "";
@@ -4162,6 +4228,7 @@
             const textHtml = m.content ? `<div>${transcodeEmojis(esc(m.content))}</div>` : "";
             b.innerHTML = attHtml + textHtml;
           } else {
+            const planHtml = renderPlanCard(m.steps);
             const workHtml = renderWorkBlock(m, msgIdx);
             const hasContent = Boolean(m.content && m.content !== "…");
             const isWorking = Boolean(m.status);
@@ -4205,7 +4272,7 @@
                 <div class="edits-list">${rows}</div>
               </div>`;
             }
-            b.innerHTML = workHtml + body + editsHtml;
+            b.innerHTML = planHtml + workHtml + body + editsHtml;
           }
           row.appendChild(b);
           const msgTs = m.completedAt || m.createdAt || 0;
@@ -4313,6 +4380,7 @@
 
         abortCtrl = new AbortController();
         chatSendBtn.classList.add("stop");
+        chatSendBtn.setAttribute("aria-label", "Stop");
 
         const payload = JSON.stringify({
           model: modelSelect.value === "default" ? undefined : modelSelect.value,
@@ -4433,11 +4501,15 @@
                     let patchedStatusOnly = false;
                     if (ev.status) {
                       aMsg.status = ev.status;
-                      if (!ev.phase && !ev.tool && !ev.delta && !ev.reply && patchWorkStatusInPlace()) {
+                      if (!ev.phase && !ev.tool && !ev.steps && !ev.delta && !ev.reply && patchWorkStatusInPlace()) {
                         patchedStatusOnly = true;
                       } else {
                         urgent = true;
                       }
+                    }
+                    if (Array.isArray(ev.steps)) {
+                      urgent = true;
+                      aMsg.steps = ev.steps;
                     }
                     if (ev.phase) {
                       urgent = true;
@@ -4525,6 +4597,7 @@
           }
           abortCtrl = null;
           chatSendBtn.classList.remove("stop");
+          chatSendBtn.setAttribute("aria-label", "Send");
           renderChat();
           savePersistedChats();
         }

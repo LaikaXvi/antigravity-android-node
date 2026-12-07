@@ -4,6 +4,23 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.43] — Antigravity Multi-Step Checklist Card, Plain Shimmering Status, Collapsed Tool Steps & Centered Square Stop Button
+
+### Added & Improved
+- **Antigravity-Style Live Multi-Step Checklist Card (`LocalGgufAgent.kt`, `NodeConversationStore.kt`, `BridgeHttpServer.kt`, `app.html`, `NativeChatController.kt`):**
+  - Added a rounded bordered multi-step checklist card rendered directly above the shimmering status line (with pulsing 2×2 4-dot `in_progress` indicator, hollow circle `pending`, checkmark `done`, and `✕` `failed` icons) in both Classic Web UI and Native Android UI.
+  - Added `update_plan` tool + automatic multi-step plan synthesis & live step tracking whenever the agent chains multiple problem-solving steps, plus conversation persistence (`steps`).
+- **Plain-Wording Shimmering Status & Collapsed-by-Default Steps (`LocalGgufAgent.kt`, `app.html`, `NativeChatController.kt`):**
+  - Replaced verbose engine phase telemetry (`Prefilled N tokens...`, `Model warm...`) in chat bubbles with calm, plain-worded Antigravity status updates (`Starting up…`, `Thinking…`, `Analyzing…`, `Working…`) while keeping full engine/tool logs in AGY Console.
+  - Added a real `LinearGradient` sweeping shimmer animation (`ShimmerTextView`) in Native Android UI matching `app.html`'s `.work-shimmer`.
+  - Kept both the work summary group and individual tool call steps **collapsed by default** (tap to expand on demand).
+- **Multi-Step Problem Solving & Self-Correction (`LocalGgufAgent.kt`):**
+  - Updated system prompt and post-tool feedback prompts so the agent evaluates each tool output, diagnoses failures, chains corrective steps (`list_dir`, fix & re-run code, `pip install`, etc.), and suppresses raw `<tool_call>` JSON flashes across chained steps (`stopOnCompleteToolCall` + `holdAllProseDeltas`).
+- **Proper Centered Square Stop Button (`app.html`, `NativeChatController.kt`):**
+  - Swapped the red up-arrow during generation for a crisp centered rounded square (`■` SVG in Classic Web UI; custom vector `SendStopButtonView` in Native Android UI) on the red circular stop button.
+
+---
+
 ## [v2.0.0-agy-engine.42] — Fixed Truncated Tool-List Replies (`abortOnToolCall` + Bullet Prefill & Inventory Safeguard)
 
 ### Fixed

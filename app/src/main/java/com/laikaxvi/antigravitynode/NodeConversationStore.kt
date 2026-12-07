@@ -28,7 +28,8 @@ class NodeConversationStore(baseDir: File) {
         var status: String = "Thinking…",
         val textBuf: StringBuilder = StringBuilder(),
         val tools: MutableList<JSONObject> = mutableListOf(),
-        val phases: MutableList<JSONObject> = mutableListOf()
+        val phases: MutableList<JSONObject> = mutableListOf(),
+        var steps: JSONArray? = null
     )
 
     private val file = File(baseDir, "agy_conversations.json")
@@ -374,6 +375,10 @@ class NodeConversationStore(baseDir: File) {
             if (delta.isNotEmpty() && lt.textBuf.length < 32_000) {
                 lt.textBuf.append(delta)
             }
+            val stepsArr = ev.optJSONArray("steps")
+            if (stepsArr != null) {
+                lt.steps = JSONArray(stepsArr.toString())
+            }
             val tool = ev.optJSONObject("tool")
             if (tool != null) {
                 val tName = tool.optString("name")
@@ -397,7 +402,8 @@ class NodeConversationStore(baseDir: File) {
         priorMessages: JSONArray?,
         sender: SenderInfo? = null,
         isGroup: Boolean = false,
-        phases: JSONArray? = null
+        phases: JSONArray? = null,
+        steps: JSONArray? = null
     ) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
@@ -437,6 +443,10 @@ class NodeConversationStore(baseDir: File) {
                     }
                     if (phases != null && phases.length() > 0) {
                         put("phases", phases)
+                    }
+                    val finalSteps = steps ?: lt?.steps
+                    if (finalSteps != null && finalSteps.length() > 0) {
+                        put("steps", finalSteps)
                     }
                 })
             }

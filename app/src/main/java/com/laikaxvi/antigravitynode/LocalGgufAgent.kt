@@ -46,7 +46,7 @@ class LocalGgufAgent(
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
             "list_dir", "search_files", "run_python", "run_command", "device_info",
-            "read_skill", "write_skill", "propose_learning"
+            "read_skill", "write_skill", "propose_learning", "update_plan"
         )
     }
 
@@ -187,9 +187,9 @@ class LocalGgufAgent(
                 append("; bundled: Python 3.14, pip, bash, sh, agy; not installed: node, npm, docker):\n")
                 append("- list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query)\n")
                 append("- run_python(code), run_command(command), device_info()\n")
-                append("- read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)\n")
+                append("- read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
                 append("Installed skills: ").append(skillNames).append("\n")
-                append("When asked to perform an action, reply ONLY with <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. For greetings or questions about your tools, reply naturally in plain sentences.")
+                append("Work step-by-step to solve tasks completely: for multi-step problems you can track progress with update_plan({\"steps\":[{\"title\":\"...\",\"status\":\"in_progress|pending|done\"}]}), call one tool at a time with <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>, and inspect each result. If a step fails, diagnose the error and try a corrective step before answering. Only reply in plain text once the task is verified complete or for normal conversation/questions about your tools.")
             }
         }
     }
@@ -313,14 +313,14 @@ class LocalGgufAgent(
                 val tName = m.optString("name", "tool")
                 val tArgs = m.optString("tool_args", "")
                 val tOk = m.optBoolean("tool_ok", true)
-                val statusWord = if (tOk) "succeeded" else "failed"
                 val callSig = if (tArgs.isNotBlank()) "$tName($tArgs)" else tName
                 val followUp = if (tOk) {
-                    "Summarize this result clearly for the user in 1-2 helpful sentences."
+                    "Evaluate this output against the user's goal. If another tool step is needed to complete or verify the task, output ONLY the next <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>. Otherwise, give a clear, helpful final answer."
                 } else {
-                    "Explain clearly to the user why this failed and suggest a helpful next step."
+                    "Diagnose why this failed. If you can fix the issue or try a different tool/approach, output ONLY a corrective <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>. Otherwise, explain the limitation clearly and suggest an alternative."
                 }
-                content = "Tool output from $callSig ($statusWord):\n$content\n\n$followUp"
+                val header = if (tOk) "Tool output from $callSig:" else "Tool error from $callSig:"
+                content = "$header\n$content\n\n$followUp"
             }
             if (content.isBlank() && !m.has("tool_calls")) continue
 
@@ -370,7 +370,6 @@ class LocalGgufAgent(
         holdAllProseDeltas: Boolean = false,
         stopOnCompleteToolCall: Boolean = false,
         onEngineStatus: ((String) -> Unit)? = null,
-        onEnginePhase: ((JSONObject) -> Unit)? = null,
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
         val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
@@ -435,7 +434,7 @@ class LocalGgufAgent(
                 }
                 streamPending.clear()
                 suppressLiveStream = true
-                onEngineStatus?.invoke("Formatting tool call…")
+                onEngineStatus?.invoke("Working…")
                 return
             }
             if (force) {
@@ -462,7 +461,7 @@ class LocalGgufAgent(
 
         try {
             if (!sawEngineTelemetry) {
-                onEngineStatus?.invoke("Prefilling prompt…")
+                onEngineStatus?.invoke("Thinking…")
             }
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 while (!isCancelled()) {
@@ -480,23 +479,20 @@ class LocalGgufAgent(
                     val agyStatus = chunk.optString("agy_status", "").trim()
                     if (agyStatus.isNotEmpty()) {
                         sawEngineTelemetry = true
-                        val displayStatus = if (suppressLiveStream && agyStatus.startsWith("Generating")) {
-                            "Formatting tool call…"
-                        } else {
-                            agyStatus
+                        val plainStatus = when {
+                            suppressLiveStream -> "Working…"
+                            agyStatus.startsWith("Generating", ignoreCase = true) ||
+                                agyStatus.startsWith("Sampling", ignoreCase = true) -> "Thinking…"
+                            agyStatus.startsWith("Saving", ignoreCase = true) ||
+                                agyStatus.startsWith("Checking", ignoreCase = true) -> "Thinking…"
+                            else -> "Thinking…"
                         }
-                        onEngineStatus?.invoke(displayStatus)
+                        onEngineStatus?.invoke(plainStatus)
                     }
                     val agyPhase = chunk.optJSONObject("agy_phase")
                     if (agyPhase != null) {
                         sawEngineTelemetry = true
-                        if (suppressLiveStream &&
-                            agyPhase.optString("id") == "decode" &&
-                            agyPhase.optString("status") == "running"
-                        ) {
-                            agyPhase.put("label", "Formatting tool call…")
-                        }
-                        onEnginePhase?.invoke(agyPhase)
+                        // Keep verbose engine phase metrics in AGY Console; chat UI stays clean & plain-worded
                     }
 
                     val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
@@ -506,16 +502,14 @@ class LocalGgufAgent(
                         if (!sawEngineTelemetry) {
                             fallbackChunks++
                             if (fallbackChunks == 1) {
-                                onEngineStatus?.invoke("Generating response…")
-                            } else if (fallbackChunks % 4 == 0 && !suppressLiveStream) {
-                                onEngineStatus?.invoke("Generating response · $fallbackChunks tokens…")
+                                onEngineStatus?.invoke("Thinking…")
                             }
                         }
                         contentBuf.append(textDelta)
                         if (holdProseMutable) {
                             if (!suppressLiveStream && contentBuf.contains(toolCallTag)) {
                                 suppressLiveStream = true
-                                onEngineStatus?.invoke("Formatting tool call…")
+                                onEngineStatus?.invoke("Working…")
                             } else if (!suppressLiveStream && contentBuf.length >= 32 &&
                                 !contentBuf.contains("<") && !contentBuf.contains("{")) {
                                 val pendingText = contentBuf.toString()
@@ -542,7 +536,7 @@ class LocalGgufAgent(
                     val tcArr = delta.optJSONArray("tool_calls")
                     if (tcArr != null) {
                         suppressLiveStream = true
-                        onEngineStatus?.invoke("Formatting tool call…")
+                        onEngineStatus?.invoke("Working…")
                         for (i in 0 until tcArr.length()) {
                             val tc = tcArr.optJSONObject(i) ?: continue
                             val idx = tc.optInt("index", i)
@@ -1018,6 +1012,7 @@ class LocalGgufAgent(
             "read_skill", "load_skill", "use_skill" -> "read_skill"
             "write_skill", "create_skill", "save_skill" -> "write_skill"
             "propose_learning" -> "propose_learning"
+            "update_plan", "update_steps", "plan_steps" -> "update_plan"
             else -> null
         }
     }
@@ -1442,16 +1437,87 @@ class LocalGgufAgent(
     ): JSONObject {
         val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: ("gguf_" + UUID.randomUUID().toString().take(12))
         val toolsLog = JSONArray()
-        val phasesMap = LinkedHashMap<String, JSONObject>()
+        var activePlanSteps = JSONArray()
+        var hasExplicitPlan = false
 
-        fun emitPhase(id: String, status: String, label: String, durationMs: Long? = null) {
-            val ph = JSONObject()
-                .put("id", id)
-                .put("status", status)
-                .put("label", label)
-            if (durationMs != null && durationMs >= 0L) ph.put("durationMs", durationMs)
-            phasesMap[id] = ph
-            onEvent(JSONObject().put("phase", JSONObject(ph.toString())))
+        fun stepTitleFromTool(fnName: String, argsObj: JSONObject): String {
+            val raw = actionLabel(fnName, argsObj).replace(Regex("(?:\\.\\.\\.|…)+$"), "").trim()
+            return raw.replace(Regex("^Reading\\b", RegexOption.IGNORE_CASE), "Read")
+                .replace(Regex("^Writing\\b", RegexOption.IGNORE_CASE), "Write")
+                .replace(Regex("^Editing\\b", RegexOption.IGNORE_CASE), "Edit")
+                .replace(Regex("^Listing\\b", RegexOption.IGNORE_CASE), "List")
+                .replace(Regex("^Searching\\b", RegexOption.IGNORE_CASE), "Search")
+                .replace(Regex("^Running\\b", RegexOption.IGNORE_CASE), "Run")
+                .replace(Regex("^Checking\\b", RegexOption.IGNORE_CASE), "Check")
+                .replace(Regex("^Creating\\b", RegexOption.IGNORE_CASE), "Create")
+        }
+
+        fun normalizePlanSteps(argsObj: JSONObject): JSONArray {
+            val out = JSONArray()
+            val arr = argsObj.optJSONArray("steps") ?: return out
+            val curIdx = argsObj.optInt("current", -1)
+            for (i in 0 until minOf(arr.length(), 10)) {
+                val item = arr.opt(i)
+                when (item) {
+                    is JSONObject -> {
+                        val title = item.optString("title", item.optString("label", "")).trim()
+                        val st = item.optString("status", if (i == 0) "in_progress" else "pending").trim().lowercase()
+                        if (title.isNotBlank()) {
+                            val normSt = if (st in setOf("pending", "in_progress", "done", "failed")) st else "pending"
+                            out.put(JSONObject().put("title", title).put("status", normSt))
+                        }
+                    }
+                    is String -> {
+                        val title = item.trim()
+                        if (title.isNotBlank()) {
+                            val st = when {
+                                curIdx >= 0 && i < curIdx -> "done"
+                                curIdx >= 0 && i == curIdx -> "in_progress"
+                                curIdx < 0 && i == 0 -> "in_progress"
+                                else -> "pending"
+                            }
+                            out.put(JSONObject().put("title", title).put("status", st))
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        fun syncAutoMultiStepPlan(runningTitle: String? = null, markFinalDone: Boolean = false) {
+            if (hasExplicitPlan) {
+                if (markFinalDone && activePlanSteps.length() > 0) {
+                    val updated = JSONArray()
+                    for (i in 0 until activePlanSteps.length()) {
+                        val o = activePlanSteps.optJSONObject(i) ?: continue
+                        val st = o.optString("status", "pending")
+                        updated.put(JSONObject().put("title", o.optString("title")).put("status", if (st == "failed") "failed" else "done"))
+                    }
+                    activePlanSteps = updated
+                    onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+                }
+                return
+            }
+            val totalSteps = toolsLog.length() + (if (runningTitle != null) 1 else 0)
+            if (totalSteps < 2 && activePlanSteps.length() == 0) return
+            val arr = JSONArray()
+            for (i in 0 until toolsLog.length()) {
+                val t = toolsLog.optJSONObject(i) ?: continue
+                val tName = t.optString("name", "tool")
+                val tArgs = t.optJSONObject("args") ?: JSONObject()
+                val tSt = if (t.optString("status") == "error") "failed" else "done"
+                arr.put(JSONObject().put("title", stepTitleFromTool(tName, tArgs)).put("status", tSt))
+            }
+            if (runningTitle != null) {
+                arr.put(JSONObject().put("title", runningTitle).put("status", "in_progress"))
+                arr.put(JSONObject().put("title", "Verify and summarize result").put("status", "pending"))
+            } else if (markFinalDone) {
+                arr.put(JSONObject().put("title", "Verify and summarize result").put("status", "done"))
+            } else {
+                arr.put(JSONObject().put("title", "Verify and summarize result").put("status", "in_progress"))
+            }
+            activePlanSteps = arr
+            onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
         }
 
         // Keep Cloudflare / remote SSE streams alive during model load and long prompt prefill
@@ -1466,31 +1532,19 @@ class LocalGgufAgent(
 
         try {
         val wasRunning = gguf.isRunning()
-        val loadT0 = System.currentTimeMillis()
-        onEvent(JSONObject().put("status", if (wasRunning) "Preparing local GGUF model…" else "Loading local GGUF engine…"))
-        if (!wasRunning) {
-            emitPhase("load", "running", "Loading local GGUF engine…")
-        }
+        onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
         val (loaded, loadMsg) = gguf.ensureModelLoaded(
             modelSpec = modelSpec,
             tempC = tempC,
             batteryPct = batteryPct,
             charging = charging
-        ) { st ->
-            onEvent(JSONObject().put("status", st))
-            if (!wasRunning) emitPhase("load", "running", st)
+        ) { _ ->
+            onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
         }
         if (!loaded) {
-            if (!wasRunning) emitPhase("load", "error", "Failed to load model", System.currentTimeMillis() - loadT0)
             val errReply = "Local GGUF error: $loadMsg"
             onEvent(JSONObject().put("delta", errReply))
             return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
-        }
-        val mLabel = gguf.loadedModelName ?: "local GGUF"
-        if (!wasRunning) {
-            emitPhase("load", "done", "Loaded $mLabel", System.currentTimeMillis() - loadT0)
-        } else {
-            emitPhase("load", "done", "Model warm ($mLabel)", 0L)
         }
 
         val modelKey = gguf.loadedModelPath ?: modelSpec
@@ -1591,7 +1645,7 @@ class LocalGgufAgent(
             onEvent(
                 JSONObject().put(
                     "status",
-                    if (step == 0) "Preparing prompt…" else "Analyzing tool output (step ${step + 1})…"
+                    if (step == 0) "Thinking…" else "Analyzing…"
                 )
             )
             onHeartbeat?.invoke()
@@ -1645,23 +1699,13 @@ class LocalGgufAgent(
                 }
             }
 
-            val phasePrefix = "s${step}_"
             val handleEngineStatus: (String) -> Unit = { st -> onEvent(JSONObject().put("status", st)) }
-            val handleEnginePhase: (JSONObject) -> Unit = { ph ->
-                val rawId = ph.optString("id", "step")
-                val phId = if (step == 0 && rawId == "kv_restore") "kv_restore" else "$phasePrefix$rawId"
-                emitPhase(
-                    phId,
-                    ph.optString("status", "running"),
-                    ph.optString("label", "Working…"),
-                    if (ph.has("durationMs")) ph.optLong("durationMs") else null
-                )
-            }
 
             val turnRes = try {
                 val abortEarly = forcePlainText
-                val holdProse = useCompat && ((isImperativeToolRequest && step == 0) || forceToolCallPrefill)
-                val stopOnJson = useCompat && gguf.engineBackend == "agy-engine" && !forcePlainText && !isPureCapabilitiesQuestion && ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill)
+                val canChainTools = !forcePlainText && !isPureCapabilitiesQuestion
+                val holdProse = useCompat && ((isImperativeToolRequest && step == 0) || forceToolCallPrefill || (step > 0 && canChainTools))
+                val stopOnJson = useCompat && canChainTools
                 var res = callLlamaServerStream(
                     buildReq(useCompat),
                     isCancelled,
@@ -1669,8 +1713,7 @@ class LocalGgufAgent(
                     abortOnToolCall = abortEarly,
                     holdAllProseDeltas = holdProse,
                     stopOnCompleteToolCall = stopOnJson,
-                    onEngineStatus = handleEngineStatus,
-                    onEnginePhase = handleEnginePhase
+                    onEngineStatus = handleEngineStatus
                 ) { tok ->
                     onEvent(JSONObject().put("delta", tok))
                 }
@@ -1683,10 +1726,9 @@ class LocalGgufAgent(
                         isCancelled,
                         onHeartbeat,
                         abortOnToolCall = abortEarly,
-                        holdAllProseDeltas = (isImperativeToolRequest && step == 0) || forceToolCallPrefill,
-                        stopOnCompleteToolCall = gguf.engineBackend == "agy-engine" && !forcePlainText && !isPureCapabilitiesQuestion && ((step == 0 && isImperativeToolRequest) || forceToolCallPrefill),
-                        onEngineStatus = handleEngineStatus,
-                        onEnginePhase = handleEnginePhase
+                        holdAllProseDeltas = (isImperativeToolRequest && step == 0) || forceToolCallPrefill || (step > 0 && canChainTools),
+                        stopOnCompleteToolCall = canChainTools,
+                        onEngineStatus = handleEngineStatus
                     ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
                     }
@@ -1795,7 +1837,27 @@ class LocalGgufAgent(
 
             for ((callId, fnName, argsObj) in freshCalls) {
                 if (isCancelled()) break
+                if (fnName == "update_plan") {
+                    val parsed = normalizePlanSteps(argsObj)
+                    if (parsed.length() > 0) {
+                        hasExplicitPlan = true
+                        activePlanSteps = parsed
+                        onEvent(JSONObject().put("steps", JSONArray(activePlanSteps.toString())))
+                    }
+                    rawHistory.add(
+                        JSONObject()
+                            .put("role", "tool")
+                            .put("tool_call_id", callId)
+                            .put("name", fnName)
+                            .put("tool_ok", true)
+                            .put("tool_args", "")
+                            .put("user_goal", cleanUserText.take(160))
+                            .put("content", "Plan updated (${activePlanSteps.length()} steps). Execute the next in_progress step now.")
+                    )
+                    continue
+                }
                 val label = actionLabel(fnName, argsObj)
+                syncAutoMultiStepPlan(runningTitle = stepTitleFromTool(fnName, argsObj), markFinalDone = false)
                 onEvent(JSONObject().put("status", label))
                 onEvent(
                     JSONObject().put(
@@ -1835,6 +1897,7 @@ class LocalGgufAgent(
                     .put("durationMs", toolMs)
                 toolsLog.put(doneTool)
                 onEvent(JSONObject().put("tool", doneTool))
+                syncAutoMultiStepPlan(runningTitle = null, markFinalDone = false)
 
                 rawHistory.add(
                     JSONObject()
@@ -1849,13 +1912,12 @@ class LocalGgufAgent(
             }
         }
 
-        val phasesArr = JSONArray()
-        for (p in phasesMap.values) phasesArr.put(p)
+        syncAutoMultiStepPlan(runningTitle = null, markFinalDone = true)
         return JSONObject().apply {
             put("reply", finalReply)
             put("conversationId", cid)
             put("tools", toolsLog)
-            if (phasesArr.length() > 0) put("phases", phasesArr)
+            if (activePlanSteps.length() > 0) put("steps", activePlanSteps)
         }
         } finally {
             hbTask?.cancel(true)
