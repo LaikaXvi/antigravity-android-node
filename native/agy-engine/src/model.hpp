@@ -128,7 +128,7 @@ private:
     std::vector<float> rope_sin_;
 
     // Pre-allocated batch scratchpads (zero per-chunk heap churn)
-    static constexpr int kBatchChunk = 64;
+    static constexpr int kBatchChunk = 128;
     std::vector<float> b_x_;
     std::vector<float> b_xb_;
     std::vector<float> b_xb2_;
@@ -153,7 +153,11 @@ private:
     void maybe_trim_layer_cache(int layer_idx);
     void linear(const TensorView& W, const float* x, const BlockQ8_0_F32* x_q8, const BlockQ8_K* x_q8k, float* y, int rows, int cols);
     void forward_token(int32_t token_id, int pos, bool compute_logits);
-    void forward_batch(const int32_t* token_ids, int start_pos, int count, bool compute_last_logits);
+    void forward_batch(const int32_t* token_ids,
+                       int start_pos,
+                       int count,
+                       bool compute_last_logits,
+                       const std::function<void(int done_layers, int total_layers)>& on_layer = nullptr);
     void forward_batch_logits(const int32_t* token_ids, int start_pos, int count, float* out_logits);
     int32_t sample_logits(const SamplerConfig& sc);
 };

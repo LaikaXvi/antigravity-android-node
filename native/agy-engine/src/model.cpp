@@ -28,33 +28,24 @@ inline bool uses_q8k(const TensorView* tv) {
 
 bool find_ngram_draft(const std::vector<int32_t>& hist,
                       int32_t cur_tok,
-                      bool allow_2gram,
                       int32_t draft[3]) {
-    if (hist.size() < 6) return false;
-    const size_t min_scan = (hist.size() > 1024) ? (hist.size() - 1024) : 2;
+    constexpr size_t kSkipHeader = 48;
+    if (hist.size() < kSkipHeader + 8) return false;
+    const size_t min_scan = std::max(kSkipHeader + 3, (hist.size() > 1024) ? (hist.size() - 1024) : (kSkipHeader + 3));
     const size_t start_m = hist.size() - 4;
+    if (start_m < min_scan) return false;
     const int32_t p1 = hist[hist.size() - 1];
     const int32_t p2 = hist[hist.size() - 2];
+    const int32_t p3 = hist[hist.size() - 3];
 
     for (size_t m = start_m; m >= min_scan; --m) {
-        if (hist[m] == cur_tok && hist[m - 1] == p1 && hist[m - 2] == p2) {
+        if (hist[m] == cur_tok && hist[m - 1] == p1 && hist[m - 2] == p2 && hist[m - 3] == p3) {
             draft[0] = hist[m + 1];
             draft[1] = hist[m + 2];
             draft[2] = hist[m + 3];
             return true;
         }
         if (m == min_scan) break;
-    }
-    if (allow_2gram) {
-        for (size_t m = start_m; m >= min_scan; --m) {
-            if (hist[m] == cur_tok && hist[m - 1] == p1) {
-                draft[0] = hist[m + 1];
-                draft[1] = hist[m + 2];
-                draft[2] = hist[m + 3];
-                return true;
-            }
-            if (m == min_scan) break;
-        }
     }
     return false;
 }
@@ -297,7 +288,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
     pool_ = std::make_unique<ThreadPool>(n_threads);
     if (!pool_->pinned_cores().empty()) {
-        std::cerr << "[agy-engine] ThreadPool 1:1 pinned cores:";
+        std::cerr << "[agy-engine] ThreadPool 1:1 pinned cores (threads=" << pool_->num_threads() << "):";
         for (int cid : pool_->pinned_cores()) std::cerr << " cpu" << cid;
         std::cerr << "\n";
     }
@@ -593,15 +584,24 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const int t_len = pos - t_start + 1;
 
         pool_->parallel_for(cfg_.n_kv_heads, [&](int kv0, int kv1) {
+            const bool use_q8_attn = (gqa_ratio <= 8 && head_blocks <= 16);
+            BlockQ8_0_F32 qg_q8[8 * 16];
             for (int kvh = kv0; kvh < kv1; ++kvh) {
                 const int h_base = kvh * gqa_ratio;
+                if (use_q8_attn) {
+                    for (int g = 0; g < gqa_ratio; ++g) {
+                        quantize_row_q8_0(q_.data() + (h_base + g) * cfg_.head_dim, qg_q8 + g * head_blocks, cfg_.head_dim);
+                    }
+                }
                 for (int t = t_start; t <= pos; ++t) {
                     const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
                     for (int g = 0; g < gqa_ratio; ++g) {
                         const int h = h_base + g;
-                        const float* qh = q_.data() + h * cfg_.head_dim;
                         float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
-                        att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
+                        const float dot = use_q8_attn
+                            ? dot_q8_0_q8_0_blocks(qg_q8 + g * head_blocks, kt, head_blocks)
+                            : dot_f32_q8_0_blocks(q_.data() + h * cfg_.head_dim, kt, head_blocks);
+                        att_h[t - t_start] = dot * attn_scale;
                     }
                 }
                 for (int g = 0; g < gqa_ratio; ++g) {
@@ -692,7 +692,11 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     }
 }
 
-void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, int B, bool compute_last_logits) {
+void TransformerModel::forward_batch(const int32_t* token_ids,
+                                     int start_pos,
+                                     int B,
+                                     bool compute_last_logits,
+                                     const std::function<void(int done_layers, int total_layers)>& on_layer) {
     if (B <= 1) {
         if (B == 1) forward_token(token_ids[0], start_pos, compute_last_logits);
         return;
@@ -828,15 +832,24 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
             float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
 
             pool_->parallel_for(cfg_.n_kv_heads, [&](int kv0, int kv1) {
+                const bool use_q8_attn = (gqa_ratio <= 8 && head_blocks <= 16);
+                BlockQ8_0_F32 qg_q8[8 * 16];
                 for (int kvh = kv0; kvh < kv1; ++kvh) {
                     const int h_base = kvh * gqa_ratio;
+                    if (use_q8_attn) {
+                        for (int g = 0; g < gqa_ratio; ++g) {
+                            quantize_row_q8_0(qb + (h_base + g) * cfg_.head_dim, qg_q8 + g * head_blocks, cfg_.head_dim);
+                        }
+                    }
                     for (int t = t_start; t <= pos; ++t) {
                         const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
                         for (int g = 0; g < gqa_ratio; ++g) {
                             const int h = h_base + g;
-                            const float* qh = qb + h * cfg_.head_dim;
                             float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
-                            att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
+                            const float dot = use_q8_attn
+                                ? dot_q8_0_q8_0_blocks(qg_q8 + g * head_blocks, kt, head_blocks)
+                                : dot_f32_q8_0_blocks(qb + h * cfg_.head_dim, kt, head_blocks);
+                            att_h[t - t_start] = dot * attn_scale;
                         }
                     }
                     for (int g = 0; g < gqa_ratio; ++g) {
@@ -911,6 +924,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids, int start_pos, in
             }
         });
         maybe_trim_layer_cache(l);
+        if (on_layer) on_layer(l + 1, cfg_.n_layers);
     }
 
     if (compute_last_logits) {
@@ -1143,15 +1157,28 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     }
 
     auto tp0 = std::chrono::steady_clock::now();
-    // Keep chunks <= 32 tokens (and first chunk 16 tokens) so progress telemetry updates rapidly
+    // Single-pass prefill up to kBatchChunk=128 tokens with per-6-layer progress updates (avoids redundant weight reads)
     constexpr size_t kChunk = static_cast<size_t>(kBatchChunk);
     size_t idx = common;
     while (idx < prompt.size()) {
         if (should_abort && should_abort()) return 0;
         const size_t rem = prompt.size() - idx;
-        const size_t chunk = (idx == common && rem > 16) ? 16 : std::min(kChunk, rem);
+        const size_t chunk = std::min(kChunk, rem);
         const bool is_last = (idx + chunk == prompt.size());
-        forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last);
+        auto on_layer_cb = [&](int done_l, int tot_l) {
+            if (!on_progress || n_prefill == 0) return;
+            if ((done_l % 6) != 0 && done_l < tot_l) return;
+            const double done_eff = static_cast<double>(idx - common) +
+                                    static_cast<double>(chunk) * (static_cast<double>(done_l) / std::max(1, tot_l));
+            const int pct = std::min(99, static_cast<int>((done_eff * 100.0) / static_cast<double>(n_prefill)));
+            std::string st = (common == 0)
+                ? ("Prefilling prompt: layer " + std::to_string(done_l) + "/" + std::to_string(tot_l) +
+                   " (" + std::to_string(pct) + "% · " + std::to_string(chunk) + "/" + std::to_string(n_prefill) + " tok)…")
+                : ("KV cache hit (" + std::to_string(common) + " cached) · layer " + std::to_string(done_l) +
+                   "/" + std::to_string(tot_l) + " (" + std::to_string(pct) + "%)…");
+            on_progress(st, make_phase_json("prefill", "running", st));
+        };
+        forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last, on_layer_cb);
         for (size_t k = 0; k < chunk; ++k) cached_tokens_.push_back(prompt[idx + k]);
         idx += chunk;
         if (on_progress && !is_last && n_prefill > 0) {
@@ -1227,7 +1254,6 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
     bool have_logits = true;
     int32_t tok_to_forward = -1;
-    int spec_streak = 0;
     int spec_drafted = 0;
     int spec_accepted = 0;
 
@@ -1253,7 +1279,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         const bool have_draft =
             (pos + 4 <= cfg_.max_ctx) &&
             (generated + 3 < sampler.max_tokens) &&
-            find_ngram_draft(cached_tokens_, cur_tok, spec_streak > 0, draft) &&
+            find_ngram_draft(cached_tokens_, cur_tok, draft) &&
             draft[0] >= 0 && draft[0] < cfg_.vocab_size && !tokenizer_.is_eos(draft[0]) &&
             draft[1] >= 0 && draft[1] < cfg_.vocab_size && !tokenizer_.is_eos(draft[1]) &&
             draft[2] >= 0 && draft[2] < cfg_.vocab_size && !tokenizer_.is_eos(draft[2]);
@@ -1263,7 +1289,6 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             cached_tokens_.push_back(cur_tok);
             ++pos;
             have_logits = true;
-            spec_streak = 0;
             continue;
         }
 
@@ -1277,13 +1302,11 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
         bool stop_loop = false;
         bool mismatched = false;
-        int accepted = 0;
         for (int d = 0; d < 3; ++d) {
             ++spec_drafted;
             std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(d) * V, V * sizeof(float));
             int32_t actual = sample_logits(sampler);
             if (actual == draft[d]) {
-                ++accepted;
                 ++spec_accepted;
                 if (!emit_token(draft[d])) {
                     stop_loop = true;
@@ -1302,7 +1325,6 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                 }
                 tok_to_forward = actual;
                 have_logits = false;
-                spec_streak = 0;
                 mismatched = true;
                 break;
             }
@@ -1310,7 +1332,6 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         if (stop_loop) break;
         if (mismatched) continue;
 
-        spec_streak = accepted;
         std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(3) * V, V * sizeof(float));
         have_logits = true;
     }

@@ -166,8 +166,9 @@ void silu_mul(float* gate, const float* up, int n);
 void geglu_mul(float* gate, const float* up, int n);
 void softmax_inplace(float* x, int n);
 
-// Fast NEON FP32 <-> Q8_0 KV-cache attention helpers (n_blocks * 32 elements)
+// Fast NEON FP32 / Q8_0 <-> Q8_0 KV-cache attention helpers (n_blocks * 32 elements)
 float dot_f32_q8_0_blocks(const float* q, const BlockQ8_0_F32* k, int n_blocks);
+float dot_q8_0_q8_0_blocks(const BlockQ8_0_F32* q, const BlockQ8_0_F32* k, int n_blocks);
 void mad_f32_q8_0_blocks(float* out, float weight, const BlockQ8_0_F32* v, int n_blocks);
 
 } // namespace agy

@@ -4,6 +4,20 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.30] — Fix 1-Core Pinning Bug (`X1+A78` 4-Core Restore) + `dot8` `Q8_K` + 1-Pass Prefill + `<system>` Delimiters & Bulletproof Tool Calling
+
+### Fixed & Improved
+- **Restored All 4 Performance Cores (`1x X1 + 3x A78`) (`src/kernels.cpp`):**
+  - Fixed `detect_pinned_perf_cores()` comparing `cpuinfo_max_freq` only across the already-masked `0xf0` cores (where Cortex-A78 @ 2.42 GHz equaled local `min_khz` below Cortex-X1 @ 2.84 GHz, accidentally dropping `cpu4..6` and clamping `ThreadPool` to 1 thread on `cpu7`). Now scans all system CPUs (`cpu0..63`) to exclude only true LITTLE cores (`1.80 GHz`), pinning all 4 fast cores (`cpu7 cpu6 cpu5 cpu4`) as intended.
+- **`dot8` `Q8_K` Kernels, LPDDR5 Prefetch, `sdot` GQA Attention & 1-Pass Prefill (`src/kernels.hpp`, `src/kernels.cpp`, `src/model.hpp`, `src/model.cpp`):**
+  - Added 8-row batched `dot8_q4_k_q8_k` / `dot8_q6_k_q8_k` kernels + 2-block `__builtin_prefetch`, and `dot_q8_0_q8_0_blocks()` integer `sdot` attention (`Q * K^T`) in `forward_token()` and `forward_batch()`.
+  - Raised `kBatchChunk = 128` and removed the 16-token Turn-1 split (replacing it with `on_layer` progress every 6 layers) so prompts up to 128 tokens prefill in 1 single weight read pass instead of 2–5 passes.
+- **No More `"Skills (...): self-extend / Hello?"` Echoes & Reliable 4B Tool Calling (`src/tokenizer.cpp`, `src/model.cpp`, `LocalGgufAgent.kt`):**
+  - Added `"<start_of_turn>"` and `"<|im_start|>"` stop tokens in `Tokenizer::init()`, tightened `find_ngram_draft()` to exact 4-gram matching skipping the first 48 system-header tokens, and wrapped compat system prompts in explicit `<system>...</system>` blocks with automated history/reply leak stripping.
+  - Upgraded `isPureCapabilitiesQuestion` + `loadSkillsBrief()` to answer `"What are your current skills?"` directly with installed skill descriptions, switched compat tool instructions to pure `<tool_call>{"name":...,"arguments":{...}}</tool_call>` examples, and expanded `parseFallbackToolCalls()` to handle ```` ``` ```` fences, `tool_name: {...}` / `tool_name({...})` prefixes, and argument-shape inference.
+
+---
+
 ## [v2.0.0-agy-engine.29] — Full-Harness 20 tok/s Optimization Pass (`Q8_K` Integer `sdot` + 1:1 Perf-Core Pinning + Adreno `__local X` GPU Kernels + 4-Token Speculative Decode)
 
 ### Improved

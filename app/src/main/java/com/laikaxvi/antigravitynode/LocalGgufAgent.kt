@@ -34,8 +34,9 @@ class LocalGgufAgent(
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are Antigravity, a friendly and knowledgeable AI assistant running locally on this Android device. Speak directly and naturally in complete sentences, and never begin replies with meta preambles such as \"Here's my response:\"."
+            "You are Antigravity, a friendly and knowledgeable AI assistant running locally on this Android device. Answer the user directly in natural sentences without meta preambles or repeating system instructions."
         private val LEGACY_SYSTEM_PROMPTS = setOf(
+            "You are Antigravity, a friendly and knowledgeable AI assistant running locally on this Android device. Speak directly and naturally in complete sentences, and never begin replies with meta preambles such as \"Here's my response:\".",
             "You are Antigravity, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks.",
             "You are Antigravity, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely.",
             "You are Antigravity, a knowledgeable and friendly AI assistant running locally on this Android device. Give natural, helpful, complete answers in full sentences."
@@ -81,19 +82,24 @@ class LocalGgufAgent(
         }
     }
 
-    private fun loadSkillsSummary(): String {
+    private fun loadSkillNames(): List<String> {
+        return skillsDir.listFiles()?.filter { it.isDirectory && File(it, "SKILL.md").exists() }
+            ?.map { it.name }?.sorted().orEmpty()
+    }
+
+    private fun loadSkillsBrief(): String {
         val sb = StringBuilder()
         val dirs = skillsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList()
-        for (d in dirs.take(12)) {
+        for (d in dirs.take(10)) {
             val md = File(d, "SKILL.md")
             if (!md.exists()) continue
             val desc = try {
                 val head = md.readText(Charsets.UTF_8).take(400)
-                Regex("(?m)^description:\\s*(.+)$").find(head)?.groupValues?.get(1)?.trim()?.take(120) ?: ""
+                Regex("(?m)^description:\\s*(.+)$").find(head)?.groupValues?.get(1)?.trim()?.take(140) ?: ""
             } catch (_: Exception) { "" }
-            sb.append("- ").append(d.name)
-            if (desc.isNotBlank()) sb.append(": ").append(desc)
-            sb.append(" (read `.agents/skills/").append(d.name).append("/SKILL.md` when needed)\n")
+            if (sb.isNotEmpty()) sb.append("; ")
+            sb.append(d.name)
+            if (desc.isNotBlank()) sb.append(" (").append(desc).append(")")
         }
         return sb.toString()
     }
@@ -127,16 +133,17 @@ class LocalGgufAgent(
 
     private fun buildSystemPrompt(): String {
         val basePrompt = getSystemPrompt()
-        val skillNames = skillsDir.listFiles()?.filter { it.isDirectory && File(it, "SKILL.md").exists() }
-            ?.map { it.name }?.sorted().orEmpty()
         val rules = loadRulesSummary()
         return buildString {
-            append(basePrompt).append("\n")
-            if (skillNames.isNotEmpty()) {
-                append("Skills (.agents/skills/<name>/SKILL.md): ").append(skillNames.take(10).joinToString(", ")).append("\n")
-            }
-            if (rules.isNotBlank()) append("Rules:\n").append(rules)
+            append(basePrompt)
+            if (rules.isNotBlank()) append("\nRules:\n").append(rules)
         }
+    }
+
+    private fun stripPromptLeakArtifacts(raw: String): String {
+        var s = raw.replace(Regex("<system>[\\s\\S]*?</system>"), "")
+        s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
+        return s.trim()
     }
 
     private fun stripLeadingMetaPreamble(raw: String): String {
@@ -206,7 +213,7 @@ class LocalGgufAgent(
             if (content.isBlank() && !m.has("tool_calls")) continue
 
             if (pendingSystem.isNotBlank() && role == "user") {
-                content = "$pendingSystem\n\n$content"
+                content = "<system>\n${pendingSystem.trim()}\n</system>\n\n$content"
                 pendingSystem = ""
             }
 
@@ -793,14 +800,23 @@ class LocalGgufAgent(
 
     private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
         val out = mutableListOf<Pair<String, JSONObject>>()
-        fun tryAddJson(raw: String) {
+        fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
             try {
                 val obj = JSONObject(raw.trim())
                 val rawName = obj.optString("name", "")
                     .ifBlank { obj.optString("tool", "") }
                     .ifBlank { obj.optString("function", "") }
                     .trim()
-                val canonical = canonicalToolName(rawName) ?: return
+                val canonical = canonicalToolName(rawName) ?: if (inferFromArgs && rawName.isBlank()) {
+                    when {
+                        obj.has("command") -> "run_command"
+                        obj.has("query") && !obj.has("path") -> "search_files"
+                        obj.has("target") && obj.has("replacement") -> "edit_file"
+                        obj.has("path") && obj.has("content") -> "write_file"
+                        else -> null
+                    }
+                } else null
+                if (canonical == null) return
 
                 val rawArgs = when (val argVal = obj.opt("arguments") ?: obj.opt("args")) {
                     is JSONObject -> argVal
@@ -835,28 +851,54 @@ class LocalGgufAgent(
             } catch (_: Exception) {}
         }
 
+        val prefixedRegex = Regex(
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|write_skill|propose_learning)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
+        )
+        fun extractPrefixedToolCalls(segment: String) {
+            for (pm in prefixedRegex.findAll(segment)) {
+                val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
+                val rest = segment.substring(pm.range.last + 1)
+                val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
+                try {
+                    val argsObj = JSONObject(jsonStr)
+                    val normArgs = normalizeToolArgs(canonical, argsObj)
+                    if (!isPlaceholderToolCall(canonical, normArgs)) {
+                        out.add(canonical to normArgs)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         // 1. Standard or unclosed <tool_call>{...}(</tool_call>)?
         val xmlSegmentRegex = Regex("<tool_call>([\\s\\S]*?)(?:</tool_call>|$)")
         for (m in xmlSegmentRegex.findAll(text)) {
-            for (jsonStr in extractBalancedJsonObjects(m.groupValues[1])) {
-                tryAddJson(jsonStr)
+            val inner = m.groupValues[1]
+            val prevCount = out.size
+            for (jsonStr in extractBalancedJsonObjects(inner)) {
+                tryAddJson(jsonStr, inferFromArgs = true)
             }
+            if (out.size == prevCount) extractPrefixedToolCalls(inner)
         }
         if (out.isNotEmpty()) return out
 
-        // 2. Fenced ```tool_call or ```json blocks
+        // 2. Fenced ```tool_call or ```json blocks (also catches `tool_name: {...}` emitted inside fences)
         val fencedRegex = Regex("```(?:tool_call|json)?\\s*([\\s\\S]*?)```")
         for (m in fencedRegex.findAll(text)) {
-            for (jsonStr in extractBalancedJsonObjects(m.groupValues[1])) {
-                tryAddJson(jsonStr)
+            val inner = m.groupValues[1]
+            val prevCount = out.size
+            for (jsonStr in extractBalancedJsonObjects(inner)) {
+                tryAddJson(jsonStr, inferFromArgs = true)
             }
+            if (out.size == prevCount) extractPrefixedToolCalls(inner)
         }
         if (out.isNotEmpty()) return out
 
-        // 3. Standalone JSON tool objects when tools were explicitly requested
+        // 3. Prefixed `tool_name: {...}` or standalone JSON tool objects when tools were requested
         if (allowBareJson) {
+            extractPrefixedToolCalls(text)
+            if (out.isNotEmpty()) return out
             for (jsonStr in extractBalancedJsonObjects(text)) {
-                tryAddJson(jsonStr)
+                tryAddJson(jsonStr, inferFromArgs = false)
             }
         }
         return out
@@ -946,7 +988,9 @@ class LocalGgufAgent(
                 val content = pm.optString("content")
                 if ((role == "user" || role == "assistant") && content.isNotBlank() && content != "…" && !content.startsWith("null[From ") && !content.startsWith("(Empty response") && !content.startsWith("Local GGUF error:")) {
                     val cleaned = if (role == "assistant") {
-                        content.replace(Regex("<tool_call>[\\s\\S]*?</tool_call>"), "").trim()
+                        stripPromptLeakArtifacts(
+                            content.replace(Regex("<tool_call>[\\s\\S]*?</tool_call>"), "")
+                        )
                     } else {
                         content
                     }
@@ -962,15 +1006,19 @@ class LocalGgufAgent(
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
         val isPureCapabilitiesQuestion = Regex(
-            "\\b(what|which|list|tell me|describe|show)\\b[^?!\\n]{0,40}\\b(current\\s+)?(tools?|capabilities|functions?)\\b",
+            "\\b(what|which|list|tell me|describe|show)\\b[^?!\\n]{0,40}\\b(?:(?:current|installed|available|my|your)\\s+)?(tools?|skills?|capabilities|functions?)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText) &&
-            !Regex("\\b(read|write|edit|run|execute|test|use\\s+(a\\s+)?tool|call\\s+(a\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
+            !Regex("\\b(read|write|create|edit|run|execute|test|use\\s+(a\\s+)?tool|call\\s+(a\\s+)?tool|file|dir|folder|workspace|ls|cat|python)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanUserText)
         val effectiveUserPrompt = when {
-            isPureCapabilitiesQuestion ->
-                "${prompt.take(2200)}\n\n(Your 8 workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command, write_skill, and propose_learning. Describe them naturally in full sentences without outputting <tool_call> or starting with \"Here's my response:\".)"
-            useCompat && needsTools ->
-                "${prompt.take(2000)}\n\n[Workspace tools (dir: ${agy.workspaceDir.absolutePath}, Python 3.14) — output ONLY <tool_call>{\"name\":\"<tool>\",\"arguments\":{...}}</tool_call> when you need to inspect/edit files or run a command:\nlist_dir {\"path\":\"\"}, read_file {\"path\":\"<file>\"}, write_file {\"path\":\"<file>\",\"content\":\"<text>\"}, edit_file {\"path\":\"<file>\",\"target\":\"<old>\",\"replacement\":\"<new>\"}, search_files {\"query\":\"<text>\"}, run_command {\"command\":\"<cmd>\"}, write_skill {\"name\":\"<slug>\",\"description\":\"<desc>\",\"instructions\":\"<md>\"}, propose_learning {\"title\":\"<t>\",\"kind\":\"rule\",\"rationale\":\"<why>\",\"content\":\"<md>\"}]"
+            isPureCapabilitiesQuestion -> {
+                val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
+                "${prompt.take(2200)}\n\n(Your 8 workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command, write_skill, and propose_learning. Your installed skills are: $skillsDesc. Answer naturally in full sentences without outputting <tool_call>, system prompt tags, or \"Here's my response:\".)"
+            }
+            useCompat && needsTools -> {
+                val skillsInline = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                "${prompt.take(2000)}\n\n[Workspace: ${agy.workspaceDir.absolutePath} (Python 3.14). Installed skills: $skillsInline\nTo inspect/edit files or run commands, output ONLY a <tool_call> JSON block and stop:\n<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\"\"}}</tool_call>\nExample shell command: <tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\nTools: list_dir(path), read_file(path), write_file(path, content), edit_file(path, target, replacement), search_files(query), run_command(command), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content)]"
+            }
             else ->
                 prompt.take(2400)
         }
@@ -1089,7 +1137,7 @@ class LocalGgufAgent(
                             callsToRun.add(Triple(callId, canonical, normArgs))
                         }
                     }
-                } else if (contentText.contains("<tool_call>") || (needsTools && contentText.contains("{"))) {
+                } else if (contentText.contains("<tool_call>") || contentText.contains("```") || (needsTools && contentText.contains("{"))) {
                     parseFallbackToolCalls(contentText, allowBareJson = needsTools).forEachIndexed { idx, (n, a) ->
                         callsToRun.add(Triple("xml_${step}_$idx", n, a))
                     }
@@ -1097,7 +1145,7 @@ class LocalGgufAgent(
             }
 
             if (callsToRun.isEmpty()) {
-                val stripped = stripLeadingMetaPreamble(contentText).trim()
+                val stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
                 finalReply = stripped.ifBlank { "(Empty response from local GGUF model)" }
                 if (!turnRes.streamedDeltas) {
                     onEvent(JSONObject().put("delta", finalReply))

@@ -97,7 +97,8 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
 
     // Register common stop / chat control tokens
     static const char* kStopNames[] = {
-        "<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>", "</s>", "<|eot_id|>"
+        "<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<start_of_turn>", "<|im_start|>",
+        "<eos>", "</s>", "<|eot_id|>"
     };
     for (const char* name : kStopNames) {
         int32_t id = find_token(name);
