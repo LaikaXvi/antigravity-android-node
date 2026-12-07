@@ -218,7 +218,10 @@ class AgyProcessManager(val appContext: Context) {
                    "${'$'}AGY_BIN" mcp add <name> -- "${'$'}PYTHON_BIN" "${'$'}AGY_WORKSPACE/tools/mcp/<name>/server.py"
                    "${'$'}AGY_BIN" mcp list
                    ```
-                4. **Auto-Reload:** Whenever you modify MCP configs, plugins, or skills,
+                4. **Create Reusable Skills (Local & Cloud Models):**
+                   Save reusable workflows in `"${'$'}AGY_WORKSPACE/.agents/skills/<name>/SKILL.md"` (or via `write_skill(name, description, instructions)`).
+                   Both bundled `bash` and `python3` are pre-installed in `PATH` for `run_command`, and newly created skills are automatically discovered on the next turn.
+                5. **Auto-Reload:** Whenever you modify MCP configs, plugins, or skills,
                    the Android Node automatically reloads the warm `agy` process after your turn
                    so the new tool is active on the very next message!
                 """.trimIndent() + "\n"

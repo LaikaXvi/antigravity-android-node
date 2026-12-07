@@ -4,6 +4,16 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.36] — Local Model Self-Extension Parity (`bash`/`python3`/`pip`, `read_skill`, Auto Skill Activation & `write_skill`)
+
+### Added & Improved
+- **Full `self-extend` & Bundled Binary Parity for Local GGUF Models (`LocalGgufAgent.kt`, `AgyProcessManager.kt`):**
+  - Exported `AGY_BIN`, `AGY_WORKSPACE`, `AGY_BRIDGE_URL`, and `AGY_BRIDGE_TOKEN` alongside bundled `PATH` (`bash`, `sh`, `python3`, `agy`) and `PYTHON_BIN`/`PYTHON_SITE`/`PIP_TARGET` inside `LocalGgufAgent`'s `run_command` tool so local models can run bundled `bash`, `python3`, `pip`, and local MCP scripts identically to cloud `agy`.
+  - Added `read_skill(name)` tool + dynamic on-demand skill activation (`matchRelevantSkillContext`) that automatically injects matching `.agents/skills/<name>/SKILL.md` instructions when the user references `self-extend` or any custom skill created via `write_skill`.
+  - Upgraded `write_skill` (with default fallback descriptions/instructions + immediate next-turn discovery), `normalizeToolArgs`, `extractPythonicToolCalls`, and `inferToolPrefill` so local models reliably create, inspect, and execute skills when self-extending.
+
+---
+
 ## [v2.0.0-agy-engine.35] — Native Android UI (Zero-WebView RAM Savings + Direct In-Process Monitoring)
 
 ### Added & Improved

@@ -44,7 +44,7 @@ class LocalGgufAgent(
 
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
-            "list_dir", "search_files", "run_command", "write_skill", "propose_learning"
+            "list_dir", "search_files", "run_command", "read_skill", "write_skill", "propose_learning"
         )
     }
 
@@ -131,6 +131,39 @@ class LocalGgufAgent(
         return false
     }
 
+    private fun matchRelevantSkillContext(cleanUserText: String): String {
+        val lower = cleanUserText.lowercase()
+        val matched = mutableListOf<Pair<String, String>>()
+        val dirs = skillsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList()
+        val wantsSelfExtend = Regex(
+            "\\b(self[- ]?extend|pip\\s+install|install\\s+(?:a\\s+|the\\s+)?(?:python\\s+)?(?:package|sdk|lib|library|module|tool)|mcp\\s+server|new\\s+skill|create\\s+(?:a\\s+)?skill|write\\s+(?:a\\s+)?skill|add\\s+(?:a\\s+)?skill)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(cleanUserText)
+
+        for (d in dirs) {
+            val md = File(d, "SKILL.md")
+            if (!md.exists()) continue
+            val nameLow = d.name.lowercase()
+            val nameSpace = nameLow.replace('-', ' ').replace('_', ' ')
+            val directHit = lower.contains(nameLow) || (nameSpace.length >= 4 && lower.contains(nameSpace))
+            val selfExtendHit = nameLow == "self-extend" && wantsSelfExtend
+            if (directHit || selfExtendHit) {
+                try {
+                    val body = md.readText(Charsets.UTF_8).trim().take(1200)
+                    if (body.isNotBlank()) matched.add(d.name to body)
+                } catch (_: Exception) {}
+                if (matched.size >= 2) break
+            }
+        }
+        if (matched.isEmpty()) return ""
+        return buildString {
+            for ((name, body) in matched) {
+                append("[Active Skill: ").append(name).append("]\n")
+                append(body).append("\n[/Active Skill]\n\n")
+            }
+        }
+    }
+
     private fun buildSystemPrompt(includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt()
         val rules = loadRulesSummary()
@@ -138,9 +171,11 @@ class LocalGgufAgent(
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
             if (includeCompatTools) {
-                val skillsInline = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                val skillsSummary = loadSkillsBrief().ifBlank { "none" }
                 append("\n\n<tools>\n")
-                append("Workspace: ").append(agy.workspaceDir.absolutePath).append(" (Python 3.14). Skills: ").append(skillsInline).append(".\n")
+                append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
+                append("Bundled run_command binaries in PATH: bash, sh, python3, pip (\"\$PYTHON_BIN\" -m pip install --target \"\$PYTHON_SITE\" <pkg>), agy.\n")
+                append("Installed skills (.agents/skills/<name>/SKILL.md): ").append(skillsSummary).append("\n")
                 append("To invoke a tool, output ONLY: <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>\n")
                 append("Pick the exact tool matching the user's latest request:\n")
                 append("- Create/write/make/save a file -> write_file: {\"path\":\"test.txt\",\"content\":\"...\"}\n")
@@ -148,10 +183,11 @@ class LocalGgufAgent(
                 append("- Read/view/open a file -> read_file: {\"path\":\"...\"}\n")
                 append("- List files in a folder -> list_dir: {\"path\":\"\"}\n")
                 append("- Search text across files -> search_files: {\"query\":\"...\"}\n")
-                append("- Run a shell/Python command -> run_command: {\"command\":\"...\"}\n")
-                append("- Create/update a skill -> write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
+                append("- Run bash/shell/python3/pip command -> run_command: {\"command\":\"...\"}\n")
+                append("- Read/activate an installed skill -> read_skill: {\"name\":\"self-extend\"}\n")
+                append("- Create/update a reusable skill (self-extend) -> write_skill: {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}\n")
                 append("- Propose a learning rule/skill -> propose_learning: {\"title\":\"...\",\"kind\":\"rule\",\"rationale\":\"...\",\"content\":\"...\"}\n")
-                append("For normal chat or questions about your tools, answer in plain sentences without <tool_call>.\n")
+                append("For normal chat or questions about your tools/skills, answer in plain sentences without <tool_call>.\n")
                 append("</tools>")
             }
         }
@@ -159,8 +195,12 @@ class LocalGgufAgent(
 
     private fun inferToolPrefill(cleanUserText: String): String {
         val t = cleanUserText.trim()
-        if (Regex("\\bwrite_skill\\b|\\b(create|write|make|add|save)\\b[^?!\\n]{0,30}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+        if (Regex("\\bwrite_skill\\b|\\b(create|write|make|add|save|build|new)\\b[^?!\\n]{0,35}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"write_skill\",\"arguments\":{\"name\":\""
+        }
+        if (Regex("\\bread_skill\\b|\\b(read|load|open|inspect|view|show)\\b[^?!\\n]{0,30}\\bskill\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            !Regex("\\b(what|which|list|current|installed)\\b[^?!\\n]{0,25}\\bskills\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            return "<tool_call>{\"name\":\"read_skill\",\"arguments\":{\"name\":\""
         }
         if (Regex("\\bpropose_learning\\b|\\bpropose\\b[^?!\\n]{0,30}\\b(rule|skill|learning)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"propose_learning\",\"arguments\":{\"title\":\""
@@ -178,10 +218,10 @@ class LocalGgufAgent(
             return "<tool_call>{\"name\":\"search_files\",\"arguments\":{\"query\":\""
         }
         if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
-            !Regex("\\b(run|execute|pwd|uname|whoami|python3?|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+            !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\""
         }
-        if (Regex("\\brun_command\\b|\\b(run|execute|exec|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|python3?|battery|ram|memory|storage|disk|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+        if (Regex("\\brun_command\\b|\\b(run|execute|exec|bash|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|install|python3?|battery|ram|memory|storage|disk|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
             return "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\""
         }
         return "<tool_call>{\"name\":\""
@@ -540,7 +580,8 @@ class LocalGgufAgent(
             put(fn("edit_file", "Replace an exact target block in an existing file.", mapOf("path" to ("string" to "File path"), "target" to ("string" to "Exact text to replace"), "replacement" to ("string" to "Replacement text")), listOf("path", "target", "replacement")))
             put(fn("list_dir", "List files and directories inside a folder.", mapOf("path" to ("string" to "Directory path (blank for workspace root)"))))
             put(fn("search_files", "Search for a text pattern across workspace files.", mapOf("query" to ("string" to "Substring or regex to search for")), listOf("query")))
-            put(fn("run_command", "Execute a shell or Python 3.14 command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
+            put(fn("run_command", "Execute a bundled bash/sh or Python 3.14/pip command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
+            put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
         }
@@ -563,6 +604,7 @@ class LocalGgufAgent(
             "list_dir" -> if (base.isNotBlank()) "Listing $base…" else "Listing workspace…"
             "search_files" -> "Searching ${args.optString("query").take(28)}…"
             "run_command" -> "Running ${args.optString("command").trim().take(34)}…"
+            "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
             "propose_learning" -> "Creating learning proposal…"
             else -> "Running $name…"
@@ -644,6 +686,10 @@ class LocalGgufAgent(
                     env["HOME"] = agy.homeDir.absolutePath
                     env["TMPDIR"] = agy.tmpDir.absolutePath
                     env["PATH"] = "${agy.binDir.absolutePath}:${env["PATH"] ?: "/system/bin:/system/xbin"}"
+                    env["AGY_BIN"] = agy.binaryFile.absolutePath
+                    env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
+                    env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
+                    env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
                     agy.pythonRuntime.applyEnv(env)
                     val proc = pb.start()
                     val output = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
@@ -656,18 +702,31 @@ class LocalGgufAgent(
                     val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
                     (code == 0) to "Exit code $code\n$trimmed"
                 }
+                "read_skill" -> {
+                    val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
+                    if (rawName.isBlank()) {
+                        val brief = loadSkillsBrief().ifBlank { "(no skills installed yet)" }
+                        return true to "Installed skills: $brief"
+                    }
+                    val mdFile = File(File(skillsDir, rawName), "SKILL.md")
+                    if (!mdFile.exists()) {
+                        val avail = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                        return false to "Skill \"$rawName\" not found. Installed skills: $avail"
+                    }
+                    true to mdFile.readText(Charsets.UTF_8).take(8_000)
+                }
                 "write_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
                     if (rawName.isBlank()) return false to "Missing skill name"
-                    val desc = args.optString("description").trim()
-                    val body = args.optString("instructions").trim()
+                    val desc = args.optString("description").trim().ifBlank { "Reusable local skill: $rawName" }
+                    val body = args.optString("instructions").trim().ifBlank { "Use bash or python3 via run_command to execute $rawName." }
                     val dir = File(skillsDir, rawName).apply { mkdirs() }
                     val mdFile = File(dir, "SKILL.md")
                     val content = "---\nname: $rawName\ndescription: $desc\n---\n\n$body\n"
                     val isNew = !mdFile.exists()
                     mdFile.writeText(content, Charsets.UTF_8)
                     val lines = content.lines().size
-                    true to "${if (isNew) "Created" else "Updated"} skill at ${mdFile.path} (+$lines/-0 lines)"
+                    true to "${if (isNew) "Created" else "Updated"} skill \"$rawName\" at ${mdFile.path} (+$lines/-0 lines). Skill is now active for future turns."
                 }
                 "propose_learning" -> {
                     val title = args.optString("title").trim().ifBlank { "Learning Proposal" }
@@ -784,7 +843,8 @@ class LocalGgufAgent(
             "list_dir", "list_directory", "list_files", "ls" -> "list_dir"
             "search_files", "grep", "find_files" -> "search_files"
             "run_command", "exec", "shell", "sh", "bash" -> "run_command"
-            "write_skill" -> "write_skill"
+            "read_skill", "load_skill", "use_skill" -> "read_skill"
+            "write_skill", "create_skill", "save_skill" -> "write_skill"
             "propose_learning" -> "propose_learning"
             else -> null
         }
@@ -832,6 +892,18 @@ class LocalGgufAgent(
             "run_command" -> {
                 val c = firstStr("command", "cmd", "shell", "script", "code")
                 if (c.isNotEmpty()) norm.put("command", c)
+            }
+            "read_skill" -> {
+                val n = firstStr("name", "skill", "skill_name")
+                if (n.isNotEmpty()) norm.put("name", n)
+            }
+            "write_skill" -> {
+                val n = firstStr("name", "skill", "skill_name", "title")
+                val d = firstStr("description", "desc", "summary")
+                val ins = firstStr("instructions", "content", "body", "markdown", "steps")
+                if (n.isNotEmpty()) norm.put("name", n)
+                if (d.isNotEmpty()) norm.put("description", d)
+                if (ins.isNotEmpty()) norm.put("instructions", ins)
             }
         }
         return norm
@@ -916,7 +988,7 @@ class LocalGgufAgent(
         }
 
         val prefixedRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|write_skill|propose_learning)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
         )
         fun extractPrefixedToolCalls(segment: String) {
             for (pm in prefixedRegex.findAll(segment)) {
@@ -934,7 +1006,7 @@ class LocalGgufAgent(
         }
 
         val pyCallRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|write_skill|propose_learning)\\b\\s*\\("
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_command|exec|shell|sh|bash|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning)\\b\\s*\\("
         )
         fun extractPythonicToolCalls(segment: String) {
             for (pm in pyCallRegex.findAll(segment)) {
@@ -1034,6 +1106,12 @@ class LocalGgufAgent(
                     }
                     "search_files" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
                     "run_command" -> if (positional.isNotEmpty() && !argsObj.has("command")) argsObj.put("command", positional[0])
+                    "read_skill" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                    "write_skill" -> {
+                        if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                        if (positional.size >= 2 && !argsObj.has("description")) argsObj.put("description", positional[1])
+                        if (positional.size >= 3 && !argsObj.has("instructions")) argsObj.put("instructions", positional[2])
+                    }
                 }
                 val normArgs = normalizeToolArgs(canonical, argsObj)
                 if (!isPlaceholderToolCall(canonical, normArgs)) {
@@ -1202,24 +1280,27 @@ class LocalGgufAgent(
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasDirectToolOrShellCue = Regex(
-            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_command|write_skill|propose_learning)\\b",
+            "\\b(pwd|ls|uname|whoami|df|free|ps|cat|grep|mkdir|bash|pip|self[- ]?extend|use\\s+(?:a\\s+|your\\s+)?tool|call\\s+(?:a\\s+|your\\s+)?tool|list_dir|read_file|write_file|edit_file|search_files|run_command|read_skill|write_skill|propose_learning)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasActionVerb = Regex(
-            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test)\\b",
+            "\\b(list|read|view|open|show|print|check|get|inspect|see|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|my|your|the)|write|create|make|save|edit|modify|update|delete|remove|search|find|run|execute|test|install|build|add|use)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val hasWorkspaceTarget = Regex(
-            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|terminal|script|python3?|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
+            "(?:\\b(?:workspace|dir|directory|folder|cwd|path|file|files|command|cmd|shell|bash|terminal|script|python3?|pip|package|sdk|skill|proposal|battery|ram|memory|storage|disk|cpu|device|system|env|process|ip|network)\\b|[\\w-]+\\.[a-z0-9]{1,5}|/)",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(cleanUserText)
         val isImperativeToolRequest = !isPureCapabilitiesQuestion && !isConceptualOnly && needsTools &&
             (hasDirectToolOrShellCue || (hasActionVerb && hasWorkspaceTarget))
+        val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
         val effectiveUserPrompt = when {
             isPureCapabilitiesQuestion -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
-                "${prompt.take(2200)}\n\n(Your 8 workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command, write_skill, and propose_learning. Your installed skills are: $skillsDesc. Answer naturally in full sentences without outputting <tool_call>, system prompt tags, or \"Here's my response:\".)"
+                "${prompt.take(2200)}\n\n(Your workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_command (with pre-bundled bash, python3, pip, and agy), read_skill, write_skill, and propose_learning. Your installed skills are: $skillsDesc. Answer naturally in full sentences without outputting <tool_call>, system prompt tags, or \"Here's my response:\".)"
             }
+            matchedSkillCtx.isNotBlank() ->
+                "$matchedSkillCtx${prompt.take(2000)}"
             else ->
                 prompt.take(2400)
         }
