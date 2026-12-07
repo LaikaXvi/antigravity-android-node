@@ -8,7 +8,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 object AgyConsoleHandler {
 
-    data class Line(val html: String, val cssClass: String = "")
+    data class Line(val html: String, val cssClass: String = "", val plain: String = "")
 
     private const val MAX_LINES = 300
     private val buffer = ArrayDeque<Line>(MAX_LINES)
@@ -64,7 +64,7 @@ object AgyConsoleHandler {
                 else -> ""
             }
             val html = formatStructuredLine(piece.trimEnd())
-            push(Line(html, cls))
+            push(Line(html, cls, plain))
         }
     }
 
@@ -95,7 +95,7 @@ object AgyConsoleHandler {
     @Synchronized
     fun emitLink(label: String, url: String) {
         val html = "<a href=\"${escapeHtml(url)}\">${escapeHtml(label)}</a>"
-        push(Line(html, "line-in"))
+        push(Line(html, "line-in", "$label ($url)"))
     }
 
     @Synchronized
@@ -105,7 +105,7 @@ object AgyConsoleHandler {
             (text.startsWith("4/0A") || text.startsWith("4%2F0A")) && text.length > 20 -> "(OAuth code submitted)"
             else -> text
         }
-        push(Line("<span class=\"sol-prompt\">agy@node:~$</span> ${escapeHtml(shown)}", "line-in"))
+        push(Line("<span class=\"sol-prompt\">agy@node:~$</span> ${escapeHtml(shown)}", "line-in", "agy@node:~$ $shown"))
     }
 
     @Synchronized

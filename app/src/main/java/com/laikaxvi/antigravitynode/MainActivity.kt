@@ -46,8 +46,9 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var webView: WebView
-    private lateinit var agyManager: AgyProcessManager
+    private var webView: WebView? = null
+    private var nativeChat: NativeChatController? = null
+    private var agyManager: AgyProcessManager? = null
     private lateinit var hardwareManager: DeviceHardwareManager
     private val consoleExec = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -128,6 +129,12 @@ class MainActivity : AppCompatActivity() {
                         baos.toByteArray()
                     } ?: throw IllegalStateException("Cannot read $name")
 
+                    val activeNative = nativeChat
+                    if (activeNative != null) {
+                        activeNative.addPickedAttachment(name, mime, bytes)
+                        continue
+                    }
+
                     val id = UUID.randomUUID().toString()
                     val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                     val previewUrl = if (mime.startsWith("image/")) buildImageThumbDataUrl(bytes) else ""
@@ -142,7 +149,7 @@ class MainActivity : AppCompatActivity() {
                     pendingAttachments[id] = obj.toString()
                     runOnUiThread {
                         if (webReady) {
-                            webView.evaluateJavascript("window.onNativeAttachmentReady(${JSONObject.quote(id)});", null)
+                            webView?.evaluateJavascript("window.onNativeAttachmentReady(${JSONObject.quote(id)});", null)
                         }
                     }
                 } catch (e: Exception) {
@@ -248,10 +255,11 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DynamicColors.applyToActivityIfAvailable(this)
+        @Suppress("DEPRECATION")
         window.statusBarColor = Color.parseColor("#0F1115")
+        @Suppress("DEPRECATION")
         window.navigationBarColor = Color.parseColor("#0F1115")
 
-        agyManager = AgyProcessManager(this)
         hardwareManager = DeviceHardwareManager(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -269,7 +277,31 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        webView = WebView(this).apply {
+        if (NodeForegroundService.getUseNativeUi(this)) {
+            val ctrl = NativeChatController(
+                activity = this,
+                hardware = hardwareManager,
+                onPickAttachments = {
+                    try {
+                        chatFilePicker.launch(arrayOf("*/*"))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onRequestStorageAccess = { openStoragePermissionSettings() },
+                onToggleNodeService = { toggleNodeService() },
+                onSwitchToWebUi = {
+                    NodeForegroundService.setUseNativeUi(this, false)
+                    recreate()
+                }
+            )
+            nativeChat = ctrl
+            setContentView(ctrl.buildRootView())
+            return
+        }
+
+        agyManager = NodeForegroundService.liveRuntime?.agy ?: AgyProcessManager(this)
+        val wv = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0F1115"))
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -288,21 +320,78 @@ class MainActivity : AppCompatActivity() {
             }
             loadUrl("file:///android_asset/app.html")
         }
-        setContentView(webView)
+        webView = wv
+        setContentView(wv)
+    }
+
+    private fun toggleNodeService() {
+        if (NodeForegroundService.isRunning) {
+            startService(Intent(this, NodeForegroundService::class.java).apply {
+                action = NodeForegroundService.ACTION_STOP
+            })
+        } else {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, NodeForegroundService::class.java)
+            )
+        }
+    }
+
+    private fun openStoragePermissionSettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                try {
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            } else {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    ),
+                    101
+                )
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Storage settings error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onStart() {
         super.onStart()
+        val nc = nativeChat
+        if (nc != null) {
+            nc.onStart()
+            return
+        }
         AgyConsoleHandler.subscribe(consoleListener)
         mainHandler.post(periodicRefresh)
     }
 
     override fun onResume() {
         super.onResume()
+        val nc = nativeChat
+        if (nc != null) {
+            nc.onResume()
+            return
+        }
         pushNativeState()
     }
 
     override fun onStop() {
+        val nc = nativeChat
+        if (nc != null) {
+            nc.onStop()
+            super.onStop()
+            return
+        }
         mainHandler.removeCallbacks(periodicRefresh)
         AgyConsoleHandler.unsubscribe(consoleListener)
         super.onStop()
@@ -368,7 +457,7 @@ class MainActivity : AppCompatActivity() {
         if (!webReady) return
         val jsHtml = JSONObject.quote(line.html)
         val jsCls = JSONObject.quote(line.cssClass)
-        webView.evaluateJavascript("window.appendConsoleLine($jsHtml, $jsCls);", null)
+        webView?.evaluateJavascript("window.appendConsoleLine($jsHtml, $jsCls);", null)
     }
 
     private val qrCache = LinkedHashMap<String, String>(6, 0.75f, true)
@@ -456,7 +545,7 @@ class MainActivity : AppCompatActivity() {
         tel.put("remoteToken", remoteTok)
         tel.put("storageGranted", hasAllFilesAccess())
         tel.put("materialYou", readMaterialYouPalette())
-        webView.evaluateJavascript("window.applyNativeState(${tel});", null)
+        webView?.evaluateJavascript("window.applyNativeState(${tel});", null)
     }
 
     private fun hasAllFilesAccess(): Boolean {
@@ -472,13 +561,23 @@ class MainActivity : AppCompatActivity() {
 
     inner class AndroidNodeBridge {
         @JavascriptInterface
+        fun switchToNativeUi() {
+            runOnUiThread {
+                NodeForegroundService.setUseNativeUi(this@MainActivity, true)
+                recreate()
+            }
+        }
+
+        @JavascriptInterface
         fun setSystemBars(bgHex: String, isLight: Boolean) {
             runOnUiThread {
                 try {
                     val color = Color.parseColor(bgHex)
+                    @Suppress("DEPRECATION")
                     window.statusBarColor = color
+                    @Suppress("DEPRECATION")
                     window.navigationBarColor = color
-                    webView.setBackgroundColor(color)
+                    webView?.setBackgroundColor(color)
                     val ctrl = WindowInsetsControllerCompat(window, window.decorView)
                     ctrl.isAppearanceLightStatusBars = isLight
                     ctrl.isAppearanceLightNavigationBars = isLight
@@ -488,32 +587,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun requestStorageAccess() {
-            runOnUiThread {
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        val intent = Intent(
-                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                            Uri.parse("package:$packageName")
-                        )
-                        try {
-                            startActivity(intent)
-                        } catch (_: Exception) {
-                            startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                        }
-                    } else {
-                        ActivityCompat.requestPermissions(
-                            this@MainActivity,
-                            arrayOf(
-                                Manifest.permission.READ_EXTERNAL_STORAGE,
-                                Manifest.permission.WRITE_EXTERNAL_STORAGE
-                            ),
-                            101
-                        )
-                    }
-                } catch (e: Exception) {
-                    Toast.makeText(this@MainActivity, "Storage settings error: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-            }
+            runOnUiThread { openStoragePermissionSettings() }
         }
 
         @JavascriptInterface
@@ -524,16 +598,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun toggleNode() {
             runOnUiThread {
-                if (NodeForegroundService.isRunning) {
-                    startService(Intent(this@MainActivity, NodeForegroundService::class.java).apply {
-                        action = NodeForegroundService.ACTION_STOP
-                    })
-                } else {
-                    ContextCompat.startForegroundService(
-                        this@MainActivity,
-                        Intent(this@MainActivity, NodeForegroundService::class.java)
-                    )
-                }
+                toggleNodeService()
                 mainHandler.postDelayed({ pushNativeState() }, 400)
             }
         }
@@ -541,7 +606,8 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun startSignIn() {
             NodeLog.add("Starting Google AI Ultra auth flow…")
-            agyManager.triggerAuthFlow(
+            val agy = agyManager ?: return
+            agy.triggerAuthFlow(
                 onUrl = { url ->
                     runOnUiThread {
                         try {
@@ -559,7 +625,7 @@ class MainActivity : AppCompatActivity() {
         fun setSkipPermissions(enabled: Boolean) {
             NodeForegroundService.setSkipPermissions(this@MainActivity, enabled)
             NodeLog.add("Auto-approve tools: $enabled")
-            agyManager.closeProcess()
+            agyManager?.closeProcess()
             runOnUiThread { pushNativeState() }
         }
 
@@ -626,7 +692,7 @@ class MainActivity : AppCompatActivity() {
                     put("error", "Tap Start Node above to generate a 6-char code")
                 }
                 runOnUiThread {
-                    if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                    if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
                 }
                 return
             }
@@ -644,7 +710,7 @@ class MainActivity : AppCompatActivity() {
                     put("provider", cached.result.provider)
                 }
                 runOnUiThread {
-                    if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                    if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
                 }
                 return
             }
@@ -662,7 +728,7 @@ class MainActivity : AppCompatActivity() {
                         put("provider", res.provider)
                     }
                     runOnUiThread {
-                        if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                        if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
                     }
                 } catch (e: Exception) {
                     val payload = JSONObject().apply {
@@ -672,7 +738,7 @@ class MainActivity : AppCompatActivity() {
                         put("error", e.message ?: "Could not create short code")
                     }
                     runOnUiThread {
-                        if (webReady) webView.evaluateJavascript("window.onShortPairState($payload);", null)
+                        if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
                     }
                 }
             }
@@ -849,10 +915,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onConsoleInput(rawText: String) {
+            val agy = agyManager ?: NodeForegroundService.liveRuntime?.agy ?: return
             val text = rawText.trim()
             AgyConsoleHandler.emitUserEcho(text)
-            if (agyManager.hasActiveAuthPty()) {
-                agyManager.sendAuthInput(text)
+            if (agy.hasActiveAuthPty()) {
+                agy.sendAuthInput(text)
                 return
             }
             if (text.isEmpty()) return
@@ -860,21 +927,21 @@ class MainActivity : AppCompatActivity() {
                 try {
                     when {
                         text.equals("/models", ignoreCase = true) -> {
-                            val models = agyManager.listModels(force = true)
+                            val models = agy.listModels(force = true)
                             if (models.isEmpty()) AgyConsoleHandler.emitRaw("No models returned.", "line-err")
                             else models.forEach { (id, label) -> AgyConsoleHandler.emitRaw("  • $label ($id)") }
                         }
                         text.equals("/reload", ignoreCase = true) || text.equals("/reset", ignoreCase = true) -> {
-                            agyManager.closeProcess()
+                            agy.closeProcess()
                             AgyConsoleHandler.emitRaw("Reloaded warm agy session.", "line-ok")
                         }
                         text.startsWith("/agy") -> {
                             val rawArgs = text.removePrefix("/agy").trim()
                             val argsList = if (rawArgs.isEmpty()) listOf("--help") else rawArgs.split(Regex("\\s+"))
-                            AgyConsoleHandler.emitRaw(agyManager.runDirectCli(argsList))
+                            AgyConsoleHandler.emitRaw(agy.runDirectCli(argsList))
                         }
                         else -> {
-                            val res = agyManager.runTurn(text, null) { ev ->
+                            val res = agy.runTurn(text, null) { ev ->
                                 val st = ev.optString("status")
                                 if (st.isNotBlank()) AgyConsoleHandler.emitRaw("… $st", "line-sys")
                             }
@@ -889,10 +956,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onConsoleCtrlC() {
+            val agy = agyManager ?: NodeForegroundService.liveRuntime?.agy ?: return
             AgyConsoleHandler.emitUserEcho("^C")
-            if (agyManager.hasActiveAuthPty()) agyManager.sendAuthCtrlC()
+            if (agy.hasActiveAuthPty()) agy.sendAuthCtrlC()
             else {
-                agyManager.closeProcess()
+                agy.closeProcess()
                 AgyConsoleHandler.emitRaw("Stopped active agy process.", "line-sys")
             }
         }

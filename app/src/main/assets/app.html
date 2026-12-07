@@ -1908,6 +1908,9 @@
             <button class="btn btn-toggle is-disabled" id="toggleNodeBtn"><span class="btn-toggle-dot"></span><span>Host Node</span><span class="btn-toggle-state">Disabled</span></button>
             <button class="btn" id="signInBtn">Google Sign-In</button>
           </div>
+          <div class="btn-row" id="nativeUiRow" style="display:none;margin-top:6px">
+            <button class="btn" id="switchNativeUiBtn">Switch to Native Android UI (Low RAM)</button>
+          </div>
           <label class="check-row">
             <input type="checkbox" id="skipPermsCheck" />
             <span>Auto-approve tools (unattended self-extension)</span>
@@ -5139,6 +5142,13 @@
         updateModeButtonsUi(isRemote, Boolean(remoteEndpoint), nextRunning);
         window.AndroidNode?.toggleNode();
       };
+      if (window.AndroidNode?.switchToNativeUi) {
+        const row = document.getElementById("nativeUiRow");
+        if (row) row.style.display = "flex";
+        document.getElementById("switchNativeUiBtn")?.addEventListener("click", () => {
+          window.AndroidNode.switchToNativeUi();
+        });
+      }
       document.getElementById("signInBtn").onclick = () => {
         openSettingsCategory("console", "AGY Console");
         window.AndroidNode?.startSignIn();

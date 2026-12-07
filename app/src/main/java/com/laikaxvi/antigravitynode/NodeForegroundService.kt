@@ -38,12 +38,31 @@ class NodeForegroundService : Service() {
         private const val KEY_TARGET_MODE = "target_mode"
         private const val KEY_REMOTE_URL = "remote_endpoint_url"
         private const val KEY_REMOTE_TOKEN = "remote_bearer_token"
+        private const val KEY_USE_NATIVE_UI = "use_native_ui"
+
+        data class LiveRuntime(
+            val agy: AgyProcessManager,
+            val hardware: DeviceHardwareManager,
+            val server: BridgeHttpServer
+        )
+
+        @Volatile var liveRuntime: LiveRuntime? = null
+            private set
 
         @Volatile var isRunning = false
             private set
 
         @Volatile var currentTunnelUrl: String? = null
             private set
+
+        fun getUseNativeUi(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_USE_NATIVE_UI, true)
+
+        fun setUseNativeUi(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_USE_NATIVE_UI, enabled).apply()
+        }
 
         fun lanEndpoint(): String = "http://${getLanIp()}:$PORT/chat"
 
@@ -188,7 +207,9 @@ class NodeForegroundService : Service() {
 
         if (server == null) {
             val token = getOrCreateToken(this)
-            server = BridgeHttpServer(PORT, token, agyManager, hardwareManager).also { it.start() }
+            val bridge = BridgeHttpServer(PORT, token, agyManager, hardwareManager).also { it.start() }
+            server = bridge
+            liveRuntime = LiveRuntime(agyManager, hardwareManager, bridge)
             isRunning = true
             NodeLog.add("Local bridge listening on 127.0.0.1:$PORT")
             startTunnel()
@@ -260,6 +281,7 @@ class NodeForegroundService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        liveRuntime = null
         currentTunnelUrl = null
         unregisterNetworkMonitor()
         tunnelManager.stop()

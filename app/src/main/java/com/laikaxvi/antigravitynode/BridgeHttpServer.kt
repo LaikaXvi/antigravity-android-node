@@ -41,10 +41,10 @@ class BridgeHttpServer(
     private val bindLock = Any()
     private val pairTickets = ConcurrentHashMap<String, PairTicket>()
     private val ticketRandom = SecureRandom()
-    private val convStore = NodeConversationStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
+    internal val convStore = NodeConversationStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
     private val accountStore = NodeAccountStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
-    private val localGguf = LocalGgufManager(agy.appContext, agy.workspaceDir)
-    private val ggufAgent = LocalGgufAgent(agy, localGguf)
+    internal val localGguf = LocalGgufManager(agy.appContext, agy.workspaceDir)
+    internal val ggufAgent = LocalGgufAgent(agy, localGguf)
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 

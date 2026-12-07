@@ -4,6 +4,17 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
+## [v2.0.0-agy-engine.35] — Native Android UI (Zero-WebView RAM Savings + Direct In-Process Monitoring)
+
+### Added & Improved
+- **Zero-WebView Native Android UI (`NativeChatController.kt`, `MainActivity.kt`):**
+  - Replaced the on-device Chromium `WebView` with a pure native Kotlin `RecyclerView` + `DrawerLayout` + Material You dynamic-color interface by default, reclaiming ~150–220 MB of renderer/V8 RAM for GGUF page-cache headroom while keeping `app.html` live for remote tunnel/LAN browsers and available via a 1-tap `Switch to Classic Web UI` toggle in the drawer.
+- **Direct In-Process Monitoring & Zero-Loopback Streaming (`NodeForegroundService.kt`, `BridgeHttpServer.kt`, `AgyConsoleHandler.kt`):**
+  - Exposed live `NodeForegroundService.liveRuntime` handles (`agy`, `hardware`, `convStore`, `localGguf`, `ggufAgent`) directly to the native UI so token streaming, prefill/decode phase telemetry, tool execution cards (tap to inspect JSON args & stdout), hardware stats (battery %, temp °C, free RAM), and engine controls (Profile, GPU Co-Exec switch, Engine backend, Unload, Model picker) run in-process without HTTP/SSE loopback overhead.
+  - Added a native full-screen **AGY Console (`>_`)** subscribing directly to `AgyConsoleHandler` with 1-tap **Copy Logs** (plain text clipboard export) so full console diagnostics can be copied cleanly without scrolling screenshots.
+
+---
+
 ## [v2.0.0-agy-engine.34] — Intent-Aware Tool Prefill + KV-Stable Balanced `<tools>` System Block (Fixes Repeated `list_dir` Loop)
 
 ### Fixed & Improved
