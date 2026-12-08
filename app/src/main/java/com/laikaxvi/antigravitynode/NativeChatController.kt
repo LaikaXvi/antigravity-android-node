@@ -29,7 +29,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.text.Spannable
-import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.style.BackgroundColorSpan
@@ -1860,7 +1859,7 @@ class NativeChatController(
         // 7. Share Active Node (6-char typable code + QR Bitmap)
         val shareCard = settingsCard("Share Active Node")
         val mainAct = activity as? MainActivity
-        val (ep, tok, _) = mainAct?.resolveNodeForScopeNative("active")
+        val (shareEp, shareTok, _) = mainAct?.resolveNodeForScopeNative("active")
             ?: Triple(NodeForegroundService.currentEndpoint(), NodeForegroundService.getOrCreateToken(activity), "Android Node")
 
         val shortCodeTv = TextView(activity).apply {
@@ -1934,7 +1933,7 @@ class NativeChatController(
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         shareCard.addView(qrIv)
-        val pairUrl = PairingHelper.buildPairUrl(ep, tok, "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" })
+        val pairUrl = PairingHelper.buildPairUrl(shareEp, shareTok, "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" })
         bgExec.submit {
             val png = try { PairingHelper.generateQrPngBytes(pairUrl, sizePx = 420, margin = 2) } catch (_: Exception) { null }
             val bmp = if (png != null) BitmapFactory.decodeByteArray(png, 0, png.size) else null
@@ -1942,7 +1941,7 @@ class NativeChatController(
         }
 
         shareCard.addView(TextView(activity).apply {
-            text = "Endpoint: $ep\nToken: ${if (tok.length > 8) tok.take(4) + "••••" + tok.takeLast(4) else "••••"}"
+            text = "Endpoint: $shareEp\nToken: ${if (shareTok.length > 8) shareTok.take(4) + "••••" + shareTok.takeLast(4) else "••••"}"
             typeface = firaTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)

@@ -690,7 +690,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun downloadQrNative(scope: String) {
-        AndroidNodeBridge().downloadQrScoped(scope)
+        AndroidNodeBridge().downloadQr(scope)
     }
 
     internal fun copyPairingScopedNative(asJson: Boolean, scope: String) {
