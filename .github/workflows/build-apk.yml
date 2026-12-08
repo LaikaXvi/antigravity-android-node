@@ -259,6 +259,8 @@ jobs:
               -Wp,-MD,*)
                 set -- "$@" -MD -MF "${a#-Wp,-MD,}"
                 ;;
+              -Wl,--warn-common|-Wl,--sort-common|-Wl,--sort-section,alignment|-Wl,-Map,*|-Wl,--verbose)
+                ;;
               *)
                 set -- "$@" "$a"
                 ;;
