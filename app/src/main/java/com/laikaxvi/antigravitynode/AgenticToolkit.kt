@@ -1622,7 +1622,14 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     }
 
     fun canonicalToolName(rawName: String): String? {
-        return when (rawName.trim().lowercase()) {
+        val cleaned = rawName.trim()
+            .substringAfterLast(':')
+            .substringAfterLast('.')
+            .substringAfterLast('/')
+            .substringBefore('(')
+            .trim()
+            .lowercase()
+        return when (cleaned) {
             "read_file", "view_file", "cat" -> "read_file"
             "write_file", "create_file", "save_file" -> "write_file"
             "edit_file", "replace_in_file" -> "edit_file"

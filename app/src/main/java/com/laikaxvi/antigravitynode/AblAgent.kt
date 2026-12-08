@@ -268,8 +268,14 @@ class AblAgent(
                     ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
                     }
-                    if (res.httpCode == 400 && !useCompat) {
-                        NodeLog.add("[abl] Endpoint rejected native tools (HTTP 400); switching $ablModelId to compat mode.")
+                    val toolRejection = !useCompat && (
+                        res.httpCode == 400 ||
+                        res.httpCode == 422 ||
+                        res.errorText.contains("function", ignoreCase = true) ||
+                        res.errorText.contains("tool", ignoreCase = true)
+                    )
+                    if (toolRejection) {
+                        NodeLog.add("[abl] Endpoint rejected native tools (HTTP ${res.httpCode}: ${res.errorText.take(120)}); switching $ablModelId to compat mode.")
                         useCompat = true
                         compatModeModels[modelSpec] = true
                         res = toolkit.callChatCompletionsStream(
