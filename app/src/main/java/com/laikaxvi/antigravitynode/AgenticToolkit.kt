@@ -44,7 +44,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
 
     init {
         try {
-            extTools.ensureBuiltinManPages()
+            extTools.ensureDefaultEnvAndPkgManager(agy.homeDir, agy.pythonRuntime.caCertFile)
         } catch (_: Exception) {}
     }
 
@@ -239,7 +239,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
-            append("- PTY Shell (`run_command`): runs inside a real PTY Arch-style Unix environment with `busybox` (`ash`, `awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `jq`, `sqlite3`, `pip`, `man`, `agy`, `.agents/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
+            append("- PTY Shell (`run_command`): runs inside a real PTY Arch-style Unix environment with `busybox` (`ash`, `awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `jq`, `sqlite3`, `pkg`/`pacman` (online Alpine `aarch64` + PyPI repo package manager), `pip`, `man`, `agy`, `.agents/bin/`, `.agents/pkg/root/usr/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
+            append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Registered tools: ").append(extBrief).append("\n")
@@ -788,7 +789,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
-            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
+            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
             put(
@@ -889,6 +890,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             agy.binDir.absolutePath,
             pySiteBin.absolutePath,
             agentBin.absolutePath,
+            extTools.pkgBinDir.absolutePath,
             env["PATH"] ?: "/system/bin:/system/xbin"
         ).joinToString(":")
         env["AGY_BIN"] = agy.binaryFile.absolutePath
@@ -905,8 +907,15 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
         env["PS1"] = "[arch@android \\W]\\$ "
-        env["MANPATH"] = extTools.manDir.absolutePath
+        env["MANPATH"] = "${extTools.manDir.absolutePath}:${extTools.pkgRootDir.absolutePath}/usr/share/man"
+        if (agy.pythonRuntime.caCertFile.exists()) {
+            val ca = agy.pythonRuntime.caCertFile.absolutePath
+            env["SSL_CERT_FILE"] = ca
+            env["REQUESTS_CA_BUNDLE"] = ca
+            env["CURL_CA_BUNDLE"] = ca
+        }
         agy.pythonRuntime.applyEnv(env)
+        extTools.applyEnvFile(env)
     }
 
     private fun cleanPtyOutput(raw: String): String {

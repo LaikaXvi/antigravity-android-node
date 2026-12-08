@@ -35,7 +35,7 @@ class AgyProcessManager(val appContext: Context) {
         ensureBinSymlinks()
         ensureAndroidDeviceMcp()
         ensureWorkspaceSkills()
-        try { toolkit.extTools.ensureBuiltinManPages() } catch (_: Exception) {}
+        try { toolkit.extTools.ensureDefaultEnvAndPkgManager(homeDir, pythonRuntime.caCertFile) } catch (_: Exception) {}
     }
 
     /**
@@ -346,9 +346,10 @@ class AgyProcessManager(val appContext: Context) {
         env["SHELL"] = File(binDir, "bash").absolutePath
         val agentBinDir = File(workspaceDir, ".agents/bin").apply { mkdirs() }
         val agentManDir = File(workspaceDir, ".agents/man").apply { mkdirs() }
+        val pkgBinDir = toolkit.extTools.pkgBinDir
         val existingPath = env["PATH"] ?: "/system/bin:/system/xbin"
-        env["PATH"] = "${binDir.absolutePath}:${agentBinDir.absolutePath}:$existingPath"
-        env["MANPATH"] = agentManDir.absolutePath
+        env["PATH"] = "${binDir.absolutePath}:${agentBinDir.absolutePath}:${pkgBinDir.absolutePath}:$existingPath"
+        env["MANPATH"] = "${agentManDir.absolutePath}:${toolkit.extTools.pkgRootDir.absolutePath}/usr/share/man"
         env["PAGER"] = "cat"
         env["MANPAGER"] = "cat"
         env["EDITOR"] = "vi"
@@ -359,7 +360,14 @@ class AgyProcessManager(val appContext: Context) {
         env["AGY_WORKSPACE"] = workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(context)
+        if (pythonRuntime.caCertFile.exists()) {
+            val ca = pythonRuntime.caCertFile.absolutePath
+            env["SSL_CERT_FILE"] = ca
+            env["REQUESTS_CA_BUNDLE"] = ca
+            env["CURL_CA_BUNDLE"] = ca
+        }
         pythonRuntime.applyEnv(env)
+        toolkit.extTools.applyEnvFile(env)
     }
 
     /**

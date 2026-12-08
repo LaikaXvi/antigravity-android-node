@@ -683,4 +683,36 @@ print("hi")
         assertTrue(runOut.contains("hello world"))
         assertTrue(capturedCmd.contains("greet_cli"))
     }
+
+    @Test
+    fun envFileAndPkgManagerInitializePathAndOnlineRepos() {
+        val ws = tmpDir.root
+        val homeDir = File(ws, "home").apply { mkdirs() }
+        val binDir = File(ws, "bin").apply { mkdirs() }
+        val siteDir = File(ws, "site").apply { mkdirs() }
+        val pyBin = File(binDir, "python3").apply { writeText("#!/system/bin/sh\necho py\n") }
+        val agyBin = File(binDir, "agy").apply { writeText("#!/system/bin/sh\necho agy\n") }
+        val caCert = File(ws, "cacert.pem").apply { writeText("-----BEGIN CERTIFICATE-----\n") }
+
+        val mgr = ExtensibleToolManager(ws, pyBin, siteDir, binDir, agyBin)
+        mgr.ensureDefaultEnvAndPkgManager(homeDir, caCert)
+
+        assertTrue(mgr.envFile.exists())
+        assertTrue(File(homeDir, ".profile").exists())
+        assertTrue(File(homeDir, ".bashrc").exists())
+        assertTrue(File(mgr.agentBinDir, "pkg").exists())
+        assertTrue(File(mgr.agentBinDir, "pacman").exists())
+        assertTrue(File(mgr.manDir, "pkg.md").exists())
+        assertTrue(mgr.buildPtyShellPrefix().contains(mgr.envFile.absolutePath))
+
+        mgr.envFile.appendText("export CUSTOM_TOOL_DIR=\"${ws.absolutePath}/custom\"\nexport PATH=\"\$CUSTOM_TOOL_DIR:\$PATH\"\n")
+        val env = linkedMapOf("PATH" to "/system/bin")
+        mgr.applyEnvFile(env)
+        assertEquals("${ws.absolutePath}/custom", env["CUSTOM_TOOL_DIR"])
+        assertTrue(env["PATH"]!!.contains("${ws.absolutePath}/custom"))
+        assertTrue(env["PATH"]!!.contains(mgr.pkgBinDir.absolutePath))
+        assertTrue(env["PATH"]!!.contains("/system/bin"))
+        assertEquals("https://dl-cdn.alpinelinux.org/alpine/latest-stable", env["PKG_REPO"])
+        assertEquals(caCert.absolutePath, env["SSL_CERT_FILE"])
+    }
 }

@@ -831,6 +831,7 @@ class LocalGgufAgent(
             agy.binDir.absolutePath,
             pySiteBin.absolutePath,
             agentBin.absolutePath,
+            extTools.pkgBinDir.absolutePath,
             env["PATH"] ?: "/system/bin:/system/xbin"
         ).joinToString(":")
         env["AGY_BIN"] = agy.binaryFile.absolutePath
@@ -847,8 +848,15 @@ class LocalGgufAgent(
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
         env["PS1"] = "[arch@android \\W]\\$ "
-        env["MANPATH"] = extTools.manDir.absolutePath
+        env["MANPATH"] = "${extTools.manDir.absolutePath}:${extTools.pkgRootDir.absolutePath}/usr/share/man"
+        if (agy.pythonRuntime.caCertFile.exists()) {
+            val ca = agy.pythonRuntime.caCertFile.absolutePath
+            env["SSL_CERT_FILE"] = ca
+            env["REQUESTS_CA_BUNDLE"] = ca
+            env["CURL_CA_BUNDLE"] = ca
+        }
         agy.pythonRuntime.applyEnv(env)
+        extTools.applyEnvFile(env)
     }
 
     private fun decodeHtmlEntities(raw: String): String {
