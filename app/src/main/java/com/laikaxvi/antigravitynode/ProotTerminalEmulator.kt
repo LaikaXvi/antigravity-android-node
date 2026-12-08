@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Instead of running host `/system/bin/sh` outside the rootfs, all shell commands,
  * package manager operations (`pacman`/`pkg`), Python scripts, and tools execute INSIDE
  * `proot` (`libproot.so` + `libproot_loader.so`) rooted at `.agents/pkg/root/`, with:
- *   - `/bin/sh`, `/bin/bash`, `/usr/bin/*` (busybox applets, zstd, sqlite3, jq, python3, pip, agy, pkg, pacman)
+ *   - `/bin/sh`, `/bin/bash`, `/usr/bin/` (busybox applets, zstd, sqlite3, jq, python3, pip, agy, pkg, pacman)
  *   - `/etc/` (`pacman.conf`, `pacman.d/`, `ssl/certs/ca-certificates.crt`, `os-release`)
  *   - `/workspace` (and host `workspaceDir` path) bound to the persistent workspace
  *   - `AGY_BRIDGE_URL` + `AGY_BRIDGE_TOKEN` exposed inside the proot environment
@@ -29,7 +29,7 @@ class ProotTerminalEmulator(
     fun isProotAvailable(): Boolean = prootBin.exists() && prootLoader.exists()
 
     /**
-     * Populates the `proot` rootfs (`/bin/sh`, `/bin/bash`, `/usr/bin/*`, `/etc/ssl/certs`,
+     * Populates the `proot` rootfs (`/bin/sh`, `/bin/bash`, `/usr/bin/`, `/etc/ssl/certs`,
      * `/usr/share/man`, `/var/lib/pacman`, `/tmp`, `/home`, `/workspace`) so the container
      * holds every shell binary, tool, and bridge config internally.
      */
