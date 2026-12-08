@@ -250,6 +250,9 @@ jobs:
               ./configure --target=aarch64 --prefix=/tmp/musl-aarch64 --disable-shared >/dev/null
             make -j"$(nproc)" >/dev/null
             make install >/dev/null
+            for kd in linux asm asm-generic; do
+              [ -d "/usr/aarch64-linux-gnu/include/$kd" ] && ln -sfn "/usr/aarch64-linux-gnu/include/$kd" "/tmp/musl-aarch64/include/$kd"
+            done
           )
           curl -fsSL "https://busybox.net/downloads/busybox-1.36.1.tar.bz2" -o /tmp/arch-bins/busybox.tar.bz2
           tar -xjf /tmp/arch-bins/busybox.tar.bz2 -C /tmp/arch-bins
