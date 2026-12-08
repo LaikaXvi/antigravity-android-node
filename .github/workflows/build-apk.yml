@@ -242,7 +242,8 @@ jobs:
           STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 
           # 1. Build musl + upstream BusyBox static from GitHub mirrors (zero glibc rseq SIGSYS)
-          git clone --depth 1 https://github.com/bminor/musl.git /tmp/arch-bins/musl
+          echo ">>> [1/4] Cloning & building musl aarch64..."
+          GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/bminor/musl.git /tmp/arch-bins/musl
           (
             cd /tmp/arch-bins/musl
             CC=aarch64-linux-gnu-gcc CROSS_COMPILE=aarch64-linux-gnu- \
@@ -253,7 +254,8 @@ jobs:
               [ -d "/usr/aarch64-linux-gnu/include/$kd" ] && ln -sfn "/usr/aarch64-linux-gnu/include/$kd" "/tmp/musl-aarch64/include/$kd"
             done
           )
-          git clone --depth 1 --branch 1_36_stable https://github.com/mirror/busybox.git /tmp/arch-bins/busybox
+          echo ">>> [2/4] Cloning & building busybox 1_36_stable..."
+          GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch 1_36_stable https://github.com/mirror/busybox.git /tmp/arch-bins/busybox
           (
             cd /tmp/arch-bins/busybox
             make defconfig >/dev/null
@@ -261,14 +263,15 @@ jobs:
             sed -i 's/CONFIG_TC=y/# CONFIG_TC is not set/' .config
             sed -i 's/CONFIG_FEATURE_UTMP=y/# CONFIG_FEATURE_UTMP is not set/' .config
             sed -i 's/CONFIG_FEATURE_WTMP=y/# CONFIG_FEATURE_WTMP is not set/' .config
-            yes "" | make oldconfig >/dev/null 2>&1 || true
+            make oldconfig </dev/null >/dev/null 2>&1 || true
             make -j"$(nproc)" CROSS_COMPILE=aarch64-linux-gnu- CC="/tmp/musl-aarch64/bin/musl-gcc" busybox
             aarch64-linux-gnu-strip busybox
             cp busybox "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libbusybox.so"
           )
 
           # 2. Native Android Bionic ARM64 zstd CLI (for Arch .pkg.tar.zst packages)
-          curl -fsSL "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz" -o /tmp/arch-bins/zstd.tar.gz
+          echo ">>> [3/4] Building Bionic zstd..."
+          curl --connect-timeout 15 --max-time 90 -fsSL "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz" -o /tmp/arch-bins/zstd.tar.gz
           tar -xzf /tmp/arch-bins/zstd.tar.gz -C /tmp/arch-bins
           (
             cd /tmp/arch-bins/zstd-1.5.6
@@ -278,7 +281,8 @@ jobs:
           )
 
           # 3. Native Android Bionic ARM64 sqlite3 CLI
-          curl -fsSL "https://www.sqlite.org/2024/sqlite-amalgamation-3470200.zip" -o /tmp/arch-bins/sqlite.zip
+          echo ">>> [4/4] Building Bionic sqlite3 + jq..."
+          curl --connect-timeout 15 --max-time 90 -fsSL "https://www.sqlite.org/2024/sqlite-amalgamation-3470200.zip" -o /tmp/arch-bins/sqlite.zip
           unzip -q /tmp/arch-bins/sqlite.zip -d /tmp/arch-bins
           (
             cd /tmp/arch-bins/sqlite-amalgamation-3470200
@@ -288,7 +292,7 @@ jobs:
           )
 
           # 4. Native Android Bionic ARM64 jq
-          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz" -o /tmp/arch-bins/jq.tar.gz
+          curl --connect-timeout 15 --max-time 90 -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz" -o /tmp/arch-bins/jq.tar.gz
           tar -xzf /tmp/arch-bins/jq.tar.gz -C /tmp/arch-bins
           (
             cd /tmp/arch-bins/jq-1.7.1
