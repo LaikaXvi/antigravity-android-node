@@ -197,6 +197,27 @@ class ExtensibleToolManager(
                 `man` | `man <name>` | `man -k <keyword>`
                 ## DESCRIPTION
                 Displays `.agents/man/<name>.md` or falls back to `<name> --help` inside the PTY shell.
+            """.trimIndent(),
+            "busybox" to """
+                # busybox(1) — Arch-Style Core Unix C Utilities
+                ## NAME
+                busybox — Multi-call static ARM64 C binary providing standard Unix/POSIX tools
+                ## INCLUDED APPLETS
+                `ash`, `awk`, `sed`, `grep`, `egrep`, `fgrep`, `find`, `xargs`, `tar`, `gzip`, `gunzip`, `bzip2`, `xz`, `unzip`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `diff`, `patch`, `less`, `more`, `vi`, `watch`, `which`, `realpath`, `stat`, `du`, `df`, `ps`, `tee`, `seq`, `base64`, `sha256sum`, `md5sum`, `wget`, `nc`, `hexdump`, `strings`, `clear`.
+            """.trimIndent(),
+            "jq" to """
+                # jq(1) — Command-line JSON processor
+                ## NAME
+                jq — Lightweight C JSON processor
+                ## SYNOPSIS
+                `jq '<filter>' [file]` | `echo '{"a":1}' | jq '.a'`
+            """.trimIndent(),
+            "sqlite3" to """
+                # sqlite3(1) — SQLite 3 CLI
+                ## NAME
+                sqlite3 — Native ARM64 SQLite3 database CLI (with FTS5 & JSON1)
+                ## SYNOPSIS
+                `sqlite3 <db_path> "<SQL>"` | `sqlite3 -json <db_path> "SELECT ..."`
             """.trimIndent()
         )
         for ((name, body) in builtins) {

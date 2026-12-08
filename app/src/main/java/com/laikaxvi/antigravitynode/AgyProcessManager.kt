@@ -158,14 +158,34 @@ class AgyProcessManager(val appContext: Context) {
      */
     private fun ensureBinSymlinks() {
         val nativeDir = context.applicationInfo.nativeLibraryDir
-        val links = mapOf(
-            "bash" to "/system/bin/sh",
-            "sh" to "/system/bin/sh",
+        val busybox = File("$nativeDir/libbusybox.so")
+        val shTarget = if (busybox.exists()) busybox.absolutePath else "/system/bin/sh"
+        val links = linkedMapOf(
+            "bash" to shTarget,
+            "sh" to shTarget,
             "agy" to "$nativeDir/libagy.so",
             "python3" to "$nativeDir/libpy3.so",
             "python" to "$nativeDir/libpy3.so",
-            "cloudflared" to "$nativeDir/libcloudflared.so"
+            "cloudflared" to "$nativeDir/libcloudflared.so",
+            "sqlite3" to "$nativeDir/libsqlite3_cli.so",
+            "jq" to "$nativeDir/libjq_cli.so"
         )
+        if (busybox.exists()) {
+            links["busybox"] = busybox.absolutePath
+            val archApplets = listOf(
+                "ash", "awk", "sed", "grep", "egrep", "fgrep", "find", "xargs",
+                "tar", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "unzip",
+                "head", "tail", "wc", "sort", "uniq", "cut", "tr", "diff", "patch",
+                "less", "more", "vi", "watch", "which", "realpath", "readlink",
+                "dirname", "basename", "stat", "du", "df", "ps", "kill", "pkill",
+                "tee", "env", "seq", "printf", "base64", "sha256sum", "md5sum",
+                "wget", "nc", "hexdump", "strings", "clear", "reset",
+                "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "ln", "echo"
+            )
+            for (app in archApplets) {
+                links.putIfAbsent(app, busybox.absolutePath)
+            }
+        }
         for ((name, target) in links) {
             try {
                 if (!File(target).exists()) continue
@@ -331,6 +351,10 @@ class AgyProcessManager(val appContext: Context) {
         env["MANPATH"] = agentManDir.absolutePath
         env["PAGER"] = "cat"
         env["MANPAGER"] = "cat"
+        env["EDITOR"] = "vi"
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+        env["PS1"] = "[arch@android \\W]\\$ "
         env["AGY_BIN"] = binaryFile.absolutePath
         env["AGY_WORKSPACE"] = workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"

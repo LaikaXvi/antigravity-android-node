@@ -239,7 +239,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
-            append("- PTY Shell (`run_command`): runs inside a real PTY with `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
+            append("- PTY Shell (`run_command`): runs inside a real PTY Arch-style Unix environment with `busybox` (`ash`, `awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `jq`, `sqlite3`, `pip`, `man`, `agy`, `.agents/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Registered tools: ").append(extBrief).append("\n")
@@ -901,6 +901,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         env["MANPAGER"] = "cat"
         env["NO_COLOR"] = "1"
         env["CLICOLOR"] = "0"
+        env["EDITOR"] = "vi"
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+        env["PS1"] = "[arch@android \\W]\\$ "
         env["MANPATH"] = extTools.manDir.absolutePath
         agy.pythonRuntime.applyEnv(env)
     }

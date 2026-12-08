@@ -843,6 +843,10 @@ class LocalGgufAgent(
         env["MANPAGER"] = "cat"
         env["NO_COLOR"] = "1"
         env["CLICOLOR"] = "0"
+        env["EDITOR"] = "vi"
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+        env["PS1"] = "[arch@android \\W]\\$ "
         env["MANPATH"] = extTools.manDir.absolutePath
         agy.pythonRuntime.applyEnv(env)
     }
