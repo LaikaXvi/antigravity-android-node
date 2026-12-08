@@ -42,14 +42,16 @@ class LocalGgufManager(
     @Volatile var lastRpcError: String? = null
         private set
 
-    @Volatile var remoteEngineUrl: String = ""
+    @Volatile var ablApiKey: String = ""
         private set
-    @Volatile var remoteEngineToken: String = ""
+    @Volatile var ablBaseUrl: String = "https://api.abliteration.ai/v1"
+        private set
+    @Volatile var ablModels: List<String> = emptyList()
         private set
 
     val port: Int = 8767
     val rpcPort: Int = 50052
-    val baseUrl: String get() = if (remoteEngineUrl.isNotBlank()) remoteEngineUrl else "http://127.0.0.1:$port"
+    val baseUrl: String get() = "http://127.0.0.1:$port"
 
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libllama_server.so")
@@ -61,107 +63,99 @@ class LocalGgufManager(
         get() = File(workspaceDir, ".agents/rpc_peers.txt")
     private val lastGgufFile: File
         get() = File(workspaceDir, ".agents/last_gguf.txt")
-    private val remoteConfigFile: File
-        get() = File(workspaceDir, ".agents/remote_engine.json")
+    private val ablConfigFile: File
+        get() = File(workspaceDir, ".agents/abl_config.json")
     private val prewarmAttempted = AtomicBoolean(false)
 
     init {
-        loadRemoteConfig()
+        loadAblConfig()
     }
 
-    fun isRemoteEngineActive(): Boolean = remoteEngineUrl.isNotBlank()
+    fun isAblConfigured(): Boolean = ablApiKey.isNotBlank()
 
-    private fun loadRemoteConfig() {
+    private fun loadAblConfig() {
         try {
-            if (!remoteConfigFile.exists()) return
-            val obj = JSONObject(remoteConfigFile.readText(Charsets.UTF_8))
-            val u = obj.optString("url", "").trim().trimEnd('/')
-            val t = obj.optString("token", "").trim()
-            val m = obj.optString("model", "").trim()
-            if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
-                remoteEngineUrl = u
-                remoteEngineToken = t
-                loadedModelPath = "remote"
-                loadedModelName = m.ifBlank { u }
-                loadedBackend = "Cloud Engine"
+            if (!ablConfigFile.exists()) return
+            val obj = JSONObject(ablConfigFile.readText(Charsets.UTF_8))
+            val k = obj.optString("apiKey", "").trim()
+            val b = obj.optString("baseUrl", "https://api.abliteration.ai/v1").trim().trimEnd('/')
+            val arr = obj.optJSONArray("models")
+            val list = mutableListOf<String>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).trim().takeIf { it.isNotBlank() }?.let { list.add(it) }
+                }
+            }
+            if (k.isNotBlank()) {
+                ablApiKey = k
+                ablBaseUrl = if (b.startsWith("http://", true) || b.startsWith("https://", true)) b else "https://api.abliteration.ai/v1"
+                ablModels = if (list.isNotEmpty()) list else listOf("abliterated-model")
             }
         } catch (_: Exception) {}
     }
 
-    fun configureRemoteEngine(rawUrl: String, rawToken: String): Pair<Boolean, String> {
-        val cleanUrl = rawUrl.trim().trimEnd('/')
-        val cleanToken = rawToken.trim()
-        if (cleanUrl.isBlank()) {
-            synchronized(lock) {
-                remoteEngineUrl = ""
-                remoteEngineToken = ""
-                loadedModelPath = null
-                loadedModelName = null
-                loadedBackend = "CPU (KleidiAI)"
-                lastError = null
-                try { if (remoteConfigFile.exists()) remoteConfigFile.delete() } catch (_: Exception) {}
-            }
-            return true to "Cloud engine disconnected (using on-device inference)"
+    fun configureAbl(rawKey: String, rawBaseUrl: String = ""): Pair<Boolean, String> {
+        val cleanKey = rawKey.trim()
+        val cleanBase = rawBaseUrl.trim().trimEnd('/').ifBlank { "https://api.abliteration.ai/v1" }
+        if (cleanKey.isBlank()) {
+            ablApiKey = ""
+            ablBaseUrl = "https://api.abliteration.ai/v1"
+            ablModels = emptyList()
+            try { if (ablConfigFile.exists()) ablConfigFile.delete() } catch (_: Exception) {}
+            return true to "Abliteration.ai API disconnected"
         }
-        if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
-            return false to "Remote Engine URL must start with http:// or https://"
+        if (!cleanBase.startsWith("http://", true) && !cleanBase.startsWith("https://", true)) {
+            return false to "Base URL must start with https:// or http://"
         }
         return try {
-            val hConn = (URL("$cleanUrl/health").openConnection() as HttpURLConnection).apply {
+            val conn = (URL("$cleanBase/models").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                if (cleanToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $cleanToken")
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Authorization", "Bearer $cleanKey")
+                setRequestProperty("Accept", "application/json")
             }
-            val hCode = hConn.responseCode
-            val hBody = if (hCode in 200..299) {
-                hConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val code = conn.responseCode
+            val body = if (code in 200..299) {
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             } else {
-                hConn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             }
-            hConn.disconnect()
-            if (hCode !in 200..299) {
-                return false to "Health check failed (HTTP $hCode): ${hBody.take(120)}"
+            conn.disconnect()
+            if (code == 401 || code == 403) {
+                return false to "Invalid Abliteration.ai API key (HTTP $code)"
             }
-            val hJson = try { JSONObject(hBody) } catch (_: Exception) { JSONObject() }
-            val engineName = hJson.optString("engine", "agy-engine")
-            val modelName = hJson.optString("model", "").ifBlank { cleanUrl }
-            val threads = hJson.optInt("threads", 0)
-            if (hJson.optBoolean("auth_required", false)) {
-                val mConn = (URL("$cleanUrl/v1/models").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    if (cleanToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $cleanToken")
-                }
-                val mCode = mConn.responseCode
-                mConn.disconnect()
-                if (mCode == 401 || mCode == 403) {
-                    return false to "Authentication failed (HTTP $mCode) — check your Bearer Token."
+            if (code !in 200..299) {
+                return false to "Abliteration.ai /models failed (HTTP $code): ${body.take(120)}"
+            }
+            val parsed = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+            val dataArr = parsed.optJSONArray("data")
+            val models = mutableListOf<String>()
+            if (dataArr != null) {
+                for (i in 0 until dataArr.length()) {
+                    val id = dataArr.optJSONObject(i)?.optString("id", "")?.trim().orEmpty()
+                    if (id.isNotBlank()) models.add(id)
                 }
             }
-            synchronized(lock) {
-                stopLocked()
-                remoteEngineUrl = cleanUrl
-                remoteEngineToken = cleanToken
-                loadedModelPath = "remote"
-                loadedModelName = modelName
-                loadedBackend = if (threads > 0) "Cloud $engineName · ${threads}T" else "Cloud $engineName"
-                lastError = null
-                remoteConfigFile.parentFile?.mkdirs()
-                remoteConfigFile.writeText(
-                    JSONObject()
-                        .put("url", cleanUrl)
-                        .put("token", cleanToken)
-                        .put("model", modelName)
-                        .toString(),
-                    Charsets.UTF_8
-                )
-            }
-            NodeLog.add("[agy-cloud] Connected to $cleanUrl ($modelName, $loadedBackend)")
-            true to "Connected: $modelName ($loadedBackend)"
+            if (models.isEmpty()) models.add("abliterated-model")
+            ablApiKey = cleanKey
+            ablBaseUrl = cleanBase
+            ablModels = models
+            ablConfigFile.parentFile?.mkdirs()
+            val mArr = JSONArray()
+            for (m in models) mArr.put(m)
+            ablConfigFile.writeText(
+                JSONObject()
+                    .put("apiKey", cleanKey)
+                    .put("baseUrl", cleanBase)
+                    .put("models", mArr)
+                    .toString(),
+                Charsets.UTF_8
+            )
+            NodeLog.add("[abl] Connected to $cleanBase (${models.size} model(s): ${models.joinToString(", ")})")
+            true to "Connected (${models.size} model(s): ${models.first()})"
         } catch (e: Exception) {
-            false to "Could not reach $cleanUrl: ${e.message}"
+            false to "Could not reach $cleanBase: ${e.message}"
         }
     }
 
@@ -353,7 +347,6 @@ class LocalGgufManager(
     fun isBinaryAvailable(): Boolean = binaryFile.exists() && binaryFile.canExecute()
 
     fun isRunning(): Boolean {
-        if (isRemoteEngineActive()) return true
         val p = serverProcess ?: return false
         return try {
             p.isAlive
@@ -506,14 +499,17 @@ class LocalGgufManager(
         }
         val dirs = JSONArray()
         for (d in searchDirectories()) dirs.put(d.absolutePath)
+        val ablArr = JSONArray()
+        for (m in ablModels) ablArr.put(m)
         return JSONObject().apply {
             put("ok", true)
-            put("binaryAvailable", isBinaryAvailable() || isAgyEngineAvailable() || isRemoteEngineActive())
+            put("binaryAvailable", isBinaryAvailable() || isAgyEngineAvailable())
             put("agyEngineAvailable", isAgyEngineAvailable())
             put("engineBackend", engineBackend)
-            put("remoteEngineEnabled", isRemoteEngineActive())
-            put("remoteEngineUrl", remoteEngineUrl)
-            put("remoteEngineTokenSet", remoteEngineToken.isNotBlank())
+            put("ablConfigured", isAblConfigured())
+            put("ablBaseUrl", ablBaseUrl)
+            put("ablModels", ablArr)
+            put("ablKeyHint", if (ablApiKey.length >= 4) "••••${ablApiKey.takeLast(4)}" else "")
             put("running", isRunning())
             put("loadedModelPath", loadedModelPath ?: JSONObject.NULL)
             put("loadedModelName", loadedModelName ?: JSONObject.NULL)
@@ -586,13 +582,6 @@ class LocalGgufManager(
         charging: Boolean = false,
         onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> {
-        if (isRemoteEngineActive()) {
-            return if (checkHealth()) {
-                true to (loadedModelPath ?: "remote")
-            } else {
-                false to "Cloud engine unreachable at $remoteEngineUrl. Check Settings -> Cloud Inference Server."
-            }
-        }
         val file = resolveModelPath(modelSpec)
             ?: return false to "GGUF model not found on disk: $modelSpec"
         if (!isBinaryAvailable() && !isAgyEngineAvailable()) {
@@ -886,11 +875,8 @@ class LocalGgufManager(
         return try {
             val conn = (URL("$baseUrl/health").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = if (isRemoteEngineActive()) 4000 else 1000
-                readTimeout = if (isRemoteEngineActive()) 4000 else 1000
-                if (isRemoteEngineActive() && remoteEngineToken.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer $remoteEngineToken")
-                }
+                connectTimeout = 1000
+                readTimeout = 1000
             }
             val code = conn.responseCode
             conn.disconnect()

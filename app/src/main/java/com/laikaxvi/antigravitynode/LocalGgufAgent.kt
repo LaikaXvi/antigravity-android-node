@@ -391,17 +391,19 @@ class LocalGgufAgent(
         stopOnCompleteToolCall: Boolean = false,
         bufferAllProse: Boolean = false,
         onEngineStatus: ((String) -> Unit)? = null,
+        endpointUrl: String = "${gguf.baseUrl}/v1/chat/completions",
+        bearerToken: String = "",
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
-        val conn = (URL("${gguf.baseUrl}/v1/chat/completions").openConnection() as HttpURLConnection).apply {
+        val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = if (gguf.isRemoteEngineActive()) 25_000 else 15_000
+            connectTimeout = if (bearerToken.isNotBlank()) 25_000 else 15_000
             readTimeout = 0 // stream indefinitely while tokens arrive; cancelled via isCancelled()
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
-            if (gguf.isRemoteEngineActive() && gguf.remoteEngineToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer ${gguf.remoteEngineToken}")
+            if (bearerToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
             }
         }
         conn.outputStream.use { it.write(reqBody.toString().toByteArray(Charsets.UTF_8)) }
@@ -664,6 +666,40 @@ class LocalGgufAgent(
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
+            put(
+                JSONObject().put("type", "function").put(
+                    "function",
+                    JSONObject()
+                        .put("name", "update_plan")
+                        .put("description", "Create or update the live multi-step checklist for tasks with 2+ steps.")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("type", "object")
+                                .put(
+                                    "properties",
+                                    JSONObject().put(
+                                        "steps",
+                                        JSONObject()
+                                            .put("type", "array")
+                                            .put("description", "List of {title, status} steps where status is pending, in_progress, done, or failed.")
+                                            .put(
+                                                "items",
+                                                JSONObject()
+                                                    .put("type", "object")
+                                                    .put(
+                                                        "properties",
+                                                        JSONObject()
+                                                            .put("title", JSONObject().put("type", "string"))
+                                                            .put("status", JSONObject().put("type", "string"))
+                                                    )
+                                            )
+                                    )
+                                )
+                                .put("required", JSONArray().put("steps"))
+                        )
+                )
+            )
         }
     }
 
@@ -2105,25 +2141,36 @@ class LocalGgufAgent(
         } else null
 
         try {
-        val wasRunning = gguf.isRunning()
-        onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
-        val (loaded, loadMsg) = gguf.ensureModelLoaded(
-            modelSpec = modelSpec,
-            tempC = tempC,
-            batteryPct = batteryPct,
-            charging = charging
-        ) { _ ->
+        val isAblMode = modelSpec.startsWith("abl:")
+        val ablModelId = if (isAblMode) modelSpec.removePrefix("abl:").trim().ifBlank { "abliterated-model" } else ""
+        if (isAblMode) {
+            if (!gguf.isAblConfigured()) {
+                val errReply = "Abliteration.ai API key is not configured. Open Settings -> Abliteration.ai API to connect."
+                onEvent(JSONObject().put("delta", errReply))
+                return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
+            }
+            onEvent(JSONObject().put("status", "Thinking…"))
+        } else {
+            val wasRunning = gguf.isRunning()
             onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
-        }
-        if (!loaded) {
-            val errReply = "Local GGUF error: $loadMsg"
-            onEvent(JSONObject().put("delta", errReply))
-            return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
+            val (loaded, loadMsg) = gguf.ensureModelLoaded(
+                modelSpec = modelSpec,
+                tempC = tempC,
+                batteryPct = batteryPct,
+                charging = charging
+            ) { _ ->
+                onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
+            }
+            if (!loaded) {
+                val errReply = "Local GGUF error: $loadMsg"
+                onEvent(JSONObject().put("delta", errReply))
+                return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
+            }
         }
 
-        val modelKey = gguf.loadedModelPath ?: modelSpec
-        // Default to compact <tool_call> / <write_file> mode (saves ~650 OpenAI JSON schema tokens per turn -> 3-5x faster prefill)
-        var useCompat = compatModeModels[modelKey] ?: true
+        val modelKey = if (isAblMode) modelSpec else (gguf.loadedModelPath ?: modelSpec)
+        // Default to compact <tool_call> / <write_file> mode for local GGUF; native OpenAI tools for Abliteration.ai
+        var useCompat = if (isAblMode) false else (compatModeModels[modelKey] ?: true)
 
         val rawHistory = mutableListOf<JSONObject>()
         var lastPriorAssistantText: String? = null
@@ -2511,7 +2558,7 @@ class LocalGgufAgent(
                 appendToolResult(runId, "run_command", runArgs, false, rout, "")
                 autoFixCount++
                 escalateToReplan(diag, path)
-            } else if (useCompat && autoFixCount < 2) {
+            } else if (autoFixCount < 2) {
                 var researchNote = ""
                 if (autoFixCount >= 1 && diag.kind != ConversationalHarness.FailureKind.SYNTAX_ERROR) {
                     // The first fix didn't work: research the error with the web before trying again
@@ -2526,11 +2573,19 @@ class LocalGgufAgent(
                         if (sok) researchNote = " Use the web search results above to choose the right fix."
                     }
                 }
-                scheduleFix(path)
-                appendToolResult(
-                    runId, "run_command", runArgs, false, rout,
-                    "Running `$runCmd` failed (${diag.summary}). ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$path\">...</write_file>.$researchNote"
-                )
+                if (useCompat) {
+                    scheduleFix(path)
+                    appendToolResult(
+                        runId, "run_command", runArgs, false, rout,
+                        "Running `$runCmd` failed (${diag.summary}). ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$path\">...</write_file>.$researchNote"
+                    )
+                } else {
+                    autoFixCount++
+                    appendToolResult(
+                        runId, "run_command", runArgs, false, rout,
+                        "Running `$runCmd` failed (${diag.summary}). ${diag.repairGuidance} Call write_file on \"$path\" with the corrected code.$researchNote"
+                    )
+                }
             } else {
                 appendToolResult(runId, "run_command", runArgs, false, rout, "")
                 turnComplete = true
@@ -2683,7 +2738,8 @@ class LocalGgufAgent(
         }
 
         // ---------------- Stage 2: Explicit Plan -> Execute Split (DEEP_SYSTEMATIC) ----------------
-        if (solveDepth == ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC &&
+        if (!isAblMode &&
+            solveDepth == ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC &&
             direct == null &&
             gguf.engineBackend == "agy-engine" &&
             useCompat &&
@@ -2827,8 +2883,8 @@ class LocalGgufAgent(
                         activeToolPrefill.contains("\"run_python\"")
                     )
                 return JSONObject().apply {
-                    put("model", gguf.loadedModelName ?: "local-gguf")
-                    put("conversation_id", cid)
+                    put("model", if (isAblMode) ablModelId else (gguf.loadedModelName ?: "local-gguf"))
+                    if (!isAblMode) put("conversation_id", cid)
                     put("messages", msgs)
                     if (!compat && needsTools && !forcePlainText && !isPureCapabilitiesQuestion) {
                         put("tools", toolsDef)
@@ -2843,20 +2899,23 @@ class LocalGgufAgent(
                         else -> 0.65
                     }
                     put("temperature", stepTemp)
-                    put("top_k", 64)
+                    if (!isAblMode) {
+                        put("top_k", 64)
+                        put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
+                    }
                     put("top_p", 0.95)
-                    put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
                     val maxTok = when {
                         isCodeWritePrefill -> 960
                         useAssistantPrefill -> 384
                         bufferFinalProse -> 360
+                        isAblMode -> 1536
                         else -> 768
                     }
                     put("max_tokens", maxTok)
                     if (compat) {
                         put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                     }
-                    if (useAssistantPrefill) {
+                    if (!isAblMode && useAssistantPrefill) {
                         put("assistant_prefill", activeToolPrefill)
                         if (compat && gguf.engineBackend == "agy-engine") {
                             if (activeToolPrefill.startsWith("<write_file", ignoreCase = true) ||
@@ -2867,15 +2926,17 @@ class LocalGgufAgent(
                                 put("agy_mode", "tool_json")
                             }
                         }
-                    } else if (useToolListPrefill) {
+                    } else if (!isAblMode && useToolListPrefill) {
                         put("assistant_prefill", "Here are my on-device tools:\n- ")
                     }
-                    put("cache_prompt", true)
+                    if (!isAblMode) put("cache_prompt", true)
                     put("stream", true)
                 }
             }
 
             val handleEngineStatus: (String) -> Unit = { st -> onEvent(JSONObject().put("status", st)) }
+            val activeEndpoint = if (isAblMode) "${gguf.ablBaseUrl}/chat/completions" else "${gguf.baseUrl}/v1/chat/completions"
+            val activeBearer = if (isAblMode) gguf.ablApiKey else ""
 
             val turnRes = try {
                 val abortEarly = forcePlainText
@@ -2892,11 +2953,13 @@ class LocalGgufAgent(
                     holdAllProseDeltas = holdProse || bufferFinalProse,
                     stopOnCompleteToolCall = stopOnJson,
                     bufferAllProse = bufferFinalProse,
-                    onEngineStatus = handleEngineStatus
+                    onEngineStatus = handleEngineStatus,
+                    endpointUrl = activeEndpoint,
+                    bearerToken = activeBearer
                 ) { tok ->
                     onEvent(JSONObject().put("delta", tok))
                 }
-                if (res.httpCode == 400 && !useCompat) {
+                if (!isAblMode && res.httpCode == 400 && !useCompat) {
                     NodeLog.add("[gguf] Template rejected native tools/roles (HTTP 400); switching ${gguf.loadedModelName} to universal compat mode.")
                     useCompat = true
                     compatModeModels[modelKey] = true
@@ -2908,17 +2971,21 @@ class LocalGgufAgent(
                         holdAllProseDeltas = true,
                         stopOnCompleteToolCall = canChainTools,
                         bufferAllProse = bufferFinalProse,
-                        onEngineStatus = handleEngineStatus
+                        onEngineStatus = handleEngineStatus,
+                        endpointUrl = activeEndpoint,
+                        bearerToken = activeBearer
                     ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
                     }
                 }
                 if (res.httpCode !in 200..299) {
-                    throw RuntimeException("llama-server HTTP ${res.httpCode}: ${res.errorText.take(300)}")
+                    val srvName = if (isAblMode) "Abliteration.ai" else "llama-server"
+                    throw RuntimeException("$srvName HTTP ${res.httpCode}: ${res.errorText.take(300)}")
                 }
                 res
             } catch (e: Exception) {
-                finalReply = "Local GGUF inference error: ${e.message}"
+                val prefix = if (isAblMode) "Abliteration.ai API error" else "Local GGUF inference error"
+                finalReply = "$prefix: ${e.message}"
                 onEvent(JSONObject().put("delta", finalReply))
                 replyEmitted = true
                 break
@@ -3088,18 +3155,26 @@ class LocalGgufAgent(
                             } else if (isCodeFlow || runnable) {
                                 turnComplete = true
                             }
-                        } else if (useCompat && writtenPath.isNotBlank()) {
+                        } else if (writtenPath.isNotBlank()) {
                             val diag = ConversationalHarness.diagnoseFailure(fnName, argsObj, output, autoFixCount + 1)
-                            if (diag.shouldEscalateReplan && replanCount == 0) {
+                            if (useCompat && diag.shouldEscalateReplan && replanCount == 0) {
                                 appendToolResult(callId, fnName, argsObj, false, output, "")
                                 autoFixCount++
                                 escalateToReplan(diag, writtenPath)
                             } else if (autoFixCount < 2) {
-                                scheduleFix(writtenPath)
-                                appendToolResult(
-                                    callId, fnName, argsObj, false, output,
-                                    "${diag.summary}. ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
-                                )
+                                if (useCompat) {
+                                    scheduleFix(writtenPath)
+                                    appendToolResult(
+                                        callId, fnName, argsObj, false, output,
+                                        "${diag.summary}. ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$writtenPath\">...</write_file>."
+                                    )
+                                } else {
+                                    autoFixCount++
+                                    appendToolResult(
+                                        callId, fnName, argsObj, false, output,
+                                        "${diag.summary}. ${diag.repairGuidance} Call write_file on \"$writtenPath\" with the corrected code."
+                                    )
+                                }
                             } else {
                                 appendToolResult(callId, fnName, argsObj, false, output, "")
                                 turnComplete = true
@@ -3151,10 +3226,12 @@ class LocalGgufAgent(
                                     appendToolResult(callId, fnName, argsObj, false, output, "")
                                     autoFixCount++
                                     escalateToReplan(diag, null)
-                                } else if (useCompat && autoFixCount < 2) {
+                                } else if (autoFixCount < 2) {
                                     autoFixCount++
-                                    forceToolCallPrefill = true
-                                    activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+                                    if (useCompat) {
+                                        forceToolCallPrefill = true
+                                        activeToolPrefill = "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\""
+                                    }
                                     appendToolResult(
                                         callId, fnName, argsObj, false, output,
                                         "${diag.summary}. ${diag.repairGuidance} Re-run with run_python."
@@ -3197,12 +3274,20 @@ class LocalGgufAgent(
                                     callId, fnName, argsObj, false, output,
                                     "The script raised EOFError because stdin is closed. Re-run it with piped sample input (e.g. printf 'Alice\\n' | $cmd), or update it with <write_file path=\"$targetScript\"> to handle EOFError."
                                 )
-                            } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
-                                scheduleFix(targetScript)
-                                appendToolResult(
-                                    callId, fnName, argsObj, false, output,
-                                    "Running `$targetScript` failed (${diag.summary}). ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
-                                )
+                            } else if (autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
+                                if (useCompat) {
+                                    scheduleFix(targetScript)
+                                    appendToolResult(
+                                        callId, fnName, argsObj, false, output,
+                                        "Running `$targetScript` failed (${diag.summary}). ${diag.repairGuidance} Output the complete corrected file inside <write_file path=\"$targetScript\">...</write_file>."
+                                    )
+                                } else {
+                                    autoFixCount++
+                                    appendToolResult(
+                                        callId, fnName, argsObj, false, output,
+                                        "Running `$targetScript` failed (${diag.summary}). ${diag.repairGuidance} Call write_file on \"$targetScript\" with the corrected code."
+                                    )
+                                }
                             } else {
                                 appendToolResult(callId, fnName, argsObj, ok, output, "")
                             }

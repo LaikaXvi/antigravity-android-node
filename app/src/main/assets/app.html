@@ -1996,26 +1996,26 @@
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
           <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
             <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
-              <span>Cloud Inference Server (Debug Mode)</span>
-              <span id="cloudEngineBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
+              <span>Abliteration.ai API (Harness Mode)</span>
+              <span id="ablApiBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
             </summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
               <p style="font-size:11.5px;color:var(--muted);line-height:1.4">
-                Offload <code>agy-engine</code> token generation to a fast cloud VM while keeping your phone's harness, tools, and instructions live. Run <code>cloud/agy-cloud-server/setup-cloud-engine.sh</code> on your VM and paste the URL + Token below.
+                Run the full Antigravity 5-stage harness, live checklists, and on-device tools using your <code>abliteration.ai</code> API key at full cloud speed.
               </p>
               <div class="field">
-                <label for="cloudEngineUrlInput">Remote Engine URL</label>
-                <input id="cloudEngineUrlInput" type="url" placeholder="https://your-tunnel.trycloudflare.com" />
+                <label for="ablApiKeyInput">Abliteration.ai API Key</label>
+                <input id="ablApiKeyInput" type="password" placeholder="ak_…" />
               </div>
               <div class="field">
-                <label for="cloudEngineTokenInput">API Key / Bearer Token</label>
-                <input id="cloudEngineTokenInput" type="password" placeholder="AGY_API_KEY printed by setup script" />
+                <label for="ablBaseUrlInput">Base URL</label>
+                <input id="ablBaseUrlInput" type="url" value="https://api.abliteration.ai/v1" placeholder="https://api.abliteration.ai/v1" />
               </div>
               <div class="btn-row">
-                <button type="button" class="btn btn-primary" id="cloudEngineConnectBtn">Connect Cloud Engine</button>
-                <button type="button" class="btn" id="cloudEngineDisconnectBtn">Disconnect</button>
+                <button type="button" class="btn btn-primary" id="ablConnectBtn">Connect &amp; Sync Models</button>
+                <button type="button" class="btn" id="ablDisconnectBtn">Disconnect</button>
               </div>
-              <div id="cloudEngineStatusMsg" style="font-size:11.5px;color:var(--muted)"></div>
+              <div id="ablStatusMsg" style="font-size:11.5px;color:var(--muted)"></div>
             </div>
           </details>
           <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
@@ -5556,14 +5556,19 @@
             promptSt.textContent = d.isCustomSystemPrompt ? "Custom" : "Default (Antigravity)";
           }
           const rpcBadge = document.getElementById("rpcClusterBadge");
-          const cloudBadge = document.getElementById("cloudEngineBadge");
-          const cloudUrlInp = document.getElementById("cloudEngineUrlInput");
-          if (cloudBadge) {
-            cloudBadge.textContent = d.remoteEngineEnabled ? "Connected" : "Off";
-            cloudBadge.style.color = d.remoteEngineEnabled ? "var(--ok)" : "var(--muted)";
+          const ablBadge = document.getElementById("ablApiBadge");
+          const ablBaseInp = document.getElementById("ablBaseUrlInput");
+          const ablKeyInp = document.getElementById("ablApiKeyInput");
+          if (ablBadge) {
+            const cnt = Array.isArray(d.ablModels) ? d.ablModels.length : 0;
+            ablBadge.textContent = d.ablConfigured ? `Connected (${cnt})` : "Off";
+            ablBadge.style.color = d.ablConfigured ? "var(--ok)" : "var(--muted)";
           }
-          if (cloudUrlInp && typeof d.remoteEngineUrl === "string" && document.activeElement !== cloudUrlInp) {
-            cloudUrlInp.value = d.remoteEngineUrl;
+          if (ablBaseInp && typeof d.ablBaseUrl === "string" && d.ablBaseUrl && document.activeElement !== ablBaseInp) {
+            ablBaseInp.value = d.ablBaseUrl;
+          }
+          if (ablKeyInp && d.ablKeyHint && !ablKeyInp.value) {
+            ablKeyInp.placeholder = `Saved (${d.ablKeyHint}) — enter new key to replace`;
           }
           const rpcBtn = document.getElementById("toggleRpcWorkerBtn");
           const rpcLine = document.getElementById("rpcWorkerLine");
@@ -5660,27 +5665,27 @@
         } catch {}
       }
 
-      async function saveCloudEngine(urlVal, tokenVal) {
-        const msgEl = document.getElementById("cloudEngineStatusMsg");
-        if (msgEl) msgEl.textContent = urlVal ? "Testing cloud engine /health…" : "Disconnecting…";
+      async function saveAblConfig(apiKeyVal, baseUrlVal) {
+        const msgEl = document.getElementById("ablStatusMsg");
+        if (msgEl) msgEl.textContent = apiKeyVal ? "Validating key & syncing Abliteration.ai models…" : "Disconnecting…";
         try {
-          const res = await fetch(`${activeBaseUrl()}/gguf/remote`, {
+          const res = await fetch(`${activeBaseUrl()}/abl/config`, {
             method: "POST",
             headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ url: urlVal, token: tokenVal }),
+            body: JSON.stringify({ apiKey: apiKeyVal, baseUrl: baseUrlVal }),
           });
           const d = await res.json().catch(() => ({}));
           if (msgEl) msgEl.textContent = d.message || (res.ok ? "Updated" : "Connection failed");
-          if (res.ok && urlVal && modelSelect) {
-            const rid = "gguf:remote";
-            if (!Array.from(modelSelect.options).some((o) => o.value === rid)) {
+          if (res.ok && apiKeyVal && Array.isArray(d.ablModels) && d.ablModels.length && modelSelect) {
+            const firstId = `abl:${d.ablModels[0]}`;
+            if (!Array.from(modelSelect.options).some((o) => o.value === firstId)) {
               const opt = document.createElement("option");
-              opt.value = rid;
-              opt.textContent = `Cloud Engine · ${d.loadedModelName || urlVal}`;
+              opt.value = firstId;
+              opt.textContent = `Abliteration · ${d.ablModels[0]}`;
               modelSelect.appendChild(opt);
             }
-            modelSelect.value = rid;
-            localStorage.setItem("ag_model", rid);
+            modelSelect.value = firstId;
+            localStorage.setItem("ag_model", firstId);
           }
         } catch (err) {
           if (msgEl) msgEl.textContent = `Node offline: ${err?.message || "Failed"}`;
@@ -5688,17 +5693,15 @@
         loadLocalGgufModels();
         loadModels();
       }
-      document.getElementById("cloudEngineConnectBtn").onclick = () => {
-        const u = document.getElementById("cloudEngineUrlInput")?.value?.trim() || "";
-        const t = document.getElementById("cloudEngineTokenInput")?.value?.trim() || "";
-        saveCloudEngine(u, t);
+      document.getElementById("ablConnectBtn").onclick = () => {
+        const k = document.getElementById("ablApiKeyInput")?.value?.trim() || "";
+        const b = document.getElementById("ablBaseUrlInput")?.value?.trim() || "";
+        saveAblConfig(k, b);
       };
-      document.getElementById("cloudEngineDisconnectBtn").onclick = () => {
-        const uInp = document.getElementById("cloudEngineUrlInput");
-        const tInp = document.getElementById("cloudEngineTokenInput");
-        if (uInp) uInp.value = "";
-        if (tInp) tInp.value = "";
-        saveCloudEngine("", "");
+      document.getElementById("ablDisconnectBtn").onclick = () => {
+        const kInp = document.getElementById("ablApiKeyInput");
+        if (kInp) { kInp.value = ""; kInp.placeholder = "ak_…"; }
+        saveAblConfig("", "");
       };
       document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
       document.getElementById("ggufEngineRow").addEventListener("click", async (e) => {

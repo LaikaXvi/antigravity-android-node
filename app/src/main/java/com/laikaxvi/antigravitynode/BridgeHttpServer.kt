@@ -378,14 +378,16 @@ class BridgeHttpServer(
                         for ((id, label) in list) {
                             arr.put(JSONObject().put("id", id).put("label", label))
                         }
-                        if (localGguf.isRemoteEngineActive()) {
-                            arr.put(
-                                JSONObject()
-                                    .put("id", "gguf:remote")
-                                    .put("label", "Cloud Engine · ${localGguf.loadedModelName ?: localGguf.remoteEngineUrl}")
-                                    .put("localGguf", true)
-                                    .put("remote", true)
-                            )
+                        if (localGguf.isAblConfigured()) {
+                            val ablList = localGguf.ablModels.ifEmpty { listOf("abliterated-model") }
+                            for (mId in ablList) {
+                                arr.put(
+                                    JSONObject()
+                                        .put("id", "abl:$mId")
+                                        .put("label", "Abliteration · $mId")
+                                        .put("abl", true)
+                                )
+                            }
                         }
                         for (g in localGguf.discoverModels()) {
                             arr.put(
@@ -486,11 +488,11 @@ class BridgeHttpServer(
                         localGguf.unload()
                         writeJson(out, 200, localGguf.statusJson())
                     }
-                    path == "/gguf/remote" && method == "POST" -> {
+                    path == "/abl/config" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
-                        val (ok, msg) = localGguf.configureRemoteEngine(
-                            rawUrl = body.optString("url", ""),
-                            rawToken = body.optString("token", "")
+                        val (ok, msg) = localGguf.configureAbl(
+                            rawKey = body.optString("apiKey", ""),
+                            rawBaseUrl = body.optString("baseUrl", "")
                         )
                         writeJson(
                             out,
@@ -1081,7 +1083,7 @@ class BridgeHttpServer(
             // Send initial keepalive comment immediately so Cloudflare/proxies mark the stream active
             writeSseRaw(": connected\n\n")
 
-            val useLocalGguf = model != null && model.startsWith("gguf:")
+            val useLocalGguf = model != null && (model.startsWith("gguf:") || model.startsWith("abl:"))
             val result = if (useLocalGguf) {
                 val tel = hardware.getTelemetry()
                 ggufAgent.runTurn(
@@ -1134,7 +1136,7 @@ class BridgeHttpServer(
                 writeSseRaw("data: $doneObj\n\ndata: [DONE]\n\n")
             }
         } else {
-            val useLocalGguf = model != null && model.startsWith("gguf:")
+            val useLocalGguf = model != null && (model.startsWith("gguf:") || model.startsWith("abl:"))
             val result = if (useLocalGguf) {
                 ggufAgent.runTurn(
                     prompt = promptWithSender,
