@@ -248,7 +248,25 @@ jobs:
           STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 
           # 1. Upstream BusyBox 1_36_stable static via zig cc -target aarch64-linux-musl (zero glibc rseq SIGSYS)
-          printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' > /tmp/arch-bins/musl-cc
+          cat <<'EOF' > /tmp/arch-bins/musl-cc
+          #!/bin/sh
+          n=$#
+          i=0
+          while [ "$i" -lt "$n" ]; do
+            a=$1
+            shift
+            case "$a" in
+              -Wp,-MD,*)
+                set -- "$@" -MD -MF "${a#-Wp,-MD,}"
+                ;;
+              *)
+                set -- "$@" "$a"
+                ;;
+            esac
+            i=$((i + 1))
+          done
+          exec zig cc -target aarch64-linux-musl "$@"
+          EOF
           printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/arch-bins/musl-ar
           chmod +x /tmp/arch-bins/musl-cc /tmp/arch-bins/musl-ar
           echo ">>> [1/4] Cloning & building busybox 1_36_stable..."
