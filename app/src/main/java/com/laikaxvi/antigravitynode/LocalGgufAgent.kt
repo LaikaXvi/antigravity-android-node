@@ -1041,29 +1041,7 @@ class LocalGgufAgent(
         timeoutSec: Long,
         isCancelled: () -> Boolean
     ): Pair<Boolean, String> {
-        val envMap = LinkedHashMap<String, String>(System.getenv())
-        buildSubprocessEnv(envMap)
-        val envArray = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
-
-        val pty = try {
-            if (cmdArgs.isNotEmpty()) {
-                PtyProcess.spawn(
-                    cmdArgs[0],
-                    cmdArgs.toTypedArray(),
-                    envArray,
-                    agy.workspaceDir.absolutePath
-                )
-            } else null
-        } catch (_: UnsatisfiedLinkError) {
-            null
-        } catch (_: Throwable) {
-            null
-        }
-
-        if (pty != null) {
-            return runViaPtyProcess(pty, timeoutSec, isCancelled)
-        }
-        return runViaProcessBuilder(cmdArgs, envMap, timeoutSec, isCancelled)
+        return agy.toolkit.runSubprocess(cmdArgs, timeoutSec, isCancelled)
     }
 
     private fun runViaPtyProcess(
@@ -1536,9 +1514,8 @@ class LocalGgufAgent(
                     if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
                         return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
                     }
-                    val wrappedCmd = extTools.buildPtyShellPrefix() + cmdStr
-                    val timeoutSec = if (Regex("\\bpip3?\\s+install\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 90L else 25L
-                    runSubprocess(listOf("/system/bin/sh", "-c", wrappedCmd), timeoutSec = timeoutSec, isCancelled = isCancelled)
+                    val timeoutSec = if (Regex("\\b(?:pip3?\\s+install|pacman|pkg)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 120L else 25L
+                    agy.toolkit.terminal.execShellCommand(cmdStr, timeoutSec = timeoutSec, isCancelled = isCancelled)
                 }
                 "read_man" -> {
                     val name = args.optString("name").trim()

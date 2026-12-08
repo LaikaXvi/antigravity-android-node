@@ -35,7 +35,10 @@ class AgyProcessManager(val appContext: Context) {
         ensureBinSymlinks()
         ensureAndroidDeviceMcp()
         ensureWorkspaceSkills()
-        try { toolkit.extTools.ensureDefaultEnvAndPkgManager(homeDir, pythonRuntime.caCertFile) } catch (_: Exception) {}
+        try {
+            toolkit.extTools.ensureDefaultEnvAndPkgManager(homeDir, pythonRuntime.caCertFile)
+            toolkit.terminal.bootstrapRootfs()
+        } catch (_: Exception) {}
     }
 
     /**

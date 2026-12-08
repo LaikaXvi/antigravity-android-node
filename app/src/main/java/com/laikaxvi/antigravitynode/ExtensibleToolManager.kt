@@ -1119,12 +1119,9 @@ class ExtensibleToolManager(
                     shim = os.path.join(AGENT_BIN, bname)
                     with open(shim, "w", encoding="utf-8") as sf:
                         sf.write(
-                            "#!/system/bin/sh\n"
-                            "PROOT_BIN=\"$(command -v proot 2>/dev/null)\"\n"
-                            "if [ -n \"${'$'}PROOT_BIN\" ] && [ -x \"${'$'}PROOT_BIN\" ]; then\n"
-                            f"  exec \"${'$'}PROOT_BIN\" --link2symlink -0 -r \"{ROOT_DIR}\" -b /dev -b /proc -b /sys -b \"{WS}:{WS}\" -w \"${'$'}PWD\" \"{inside_path}\" \"${'$'}@\"\n"
-                            f"elif [ -x \"{ld_linux}\" ]; then\n"
-                            f"  exec \"{ld_linux}\" --library-path \"{pkg_lib}\" \"{target}\" \"${'$'}@\"\n"
+                            "#!/bin/sh\n"
+                            f"if [ -x \"{inside_path}\" ]; then\n"
+                            f"  exec \"{inside_path}\" \"${'$'}@\"\n"
                             "else\n"
                             f"  exec \"{target}\" \"${'$'}@\"\n"
                             "fi\n"

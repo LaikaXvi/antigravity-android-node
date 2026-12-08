@@ -41,10 +41,12 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         binDir = agy.binDir,
         agyBinary = agy.binaryFile
     )
+    val terminal = ProotTerminalEmulator(agy, extTools)
 
     init {
         try {
             extTools.ensureDefaultEnvAndPkgManager(agy.homeDir, agy.pythonRuntime.caCertFile)
+            terminal.bootstrapRootfs()
         } catch (_: Exception) {}
     }
 
@@ -239,7 +241,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
-            append("- PTY Shell (`run_command`): runs inside a real PTY Arch Linux ARM environment with `proot` (`arch` rootfs shell at `.agents/pkg/root`), `busybox` (`ash`, `awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (online Arch Linux ARM `aarch64` `core`/`extra` + PyPI repo package manager), `pip`, `man`, `agy`, `.agents/bin/`, `.agents/pkg/root/usr/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
+            append("- PTY Shell (`run_command`): runs inside the `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (Arch Linux ARM `core`/`extra` + PyPI), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`).\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
@@ -932,22 +934,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         timeoutSec: Long,
         isCancelled: () -> Boolean
     ): Pair<Boolean, String> {
-        val envMap = LinkedHashMap<String, String>(System.getenv())
-        buildSubprocessEnv(envMap)
-        val envArray = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
-
-        val pty = try {
-            if (cmdArgs.isNotEmpty()) {
-                PtyProcess.spawn(cmdArgs[0], cmdArgs.toTypedArray(), envArray, agy.workspaceDir.absolutePath)
-            } else null
-        } catch (_: UnsatisfiedLinkError) {
-            null
-        } catch (_: Throwable) {
-            null
-        }
-
-        if (pty != null) return runViaPtyProcess(pty, timeoutSec, isCancelled)
-        return runViaProcessBuilder(cmdArgs, envMap, timeoutSec, isCancelled)
+        return terminal.execCommand(cmdArgs, timeoutSec, isCancelled)
     }
 
     private fun runViaPtyProcess(
@@ -1432,9 +1419,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
                         return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
                     }
-                    val wrappedCmd = extTools.buildPtyShellPrefix() + cmdStr
-                    val timeoutSec = if (Regex("\\bpip3?\\s+install\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 90L else 25L
-                    runSubprocess(listOf("/system/bin/sh", "-c", wrappedCmd), timeoutSec = timeoutSec, isCancelled = isCancelled)
+                    val timeoutSec = if (Regex("\\b(?:pip3?\\s+install|pacman|pkg)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 120L else 25L
+                    terminal.execShellCommand(cmdStr, timeoutSec = timeoutSec, isCancelled = isCancelled)
                 }
                 "read_man" -> {
                     extTools.readOrGenerateManPage(args.optString("name").trim()) { cmdArgs, timeoutSec ->

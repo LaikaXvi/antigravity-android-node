@@ -734,5 +734,10 @@ print("hi")
         assertEquals(caCert.absolutePath, env["SSL_CERT_FILE"])
         assertEquals(File(mgr.pacmanEtcDir, "pacman.conf").absolutePath, env["PACMAN_CONF"])
         assertEquals(mgr.pacmanGnupgDir.absolutePath, env["GNUPGHOME"])
+
+        val screen = ProotTerminalEmulator.TerminalScreenBuffer()
+        val vtInput = "\u001B]0;arch@android\u0007\u001B[32mdownloading 50%\rdownloading 100%\u001B[0m\nhello\b!\n"
+        screen.feed(vtInput.toCharArray(), vtInput.length)
+        assertEquals("downloading 100%\nhell!\n", screen.render())
     }
 }
