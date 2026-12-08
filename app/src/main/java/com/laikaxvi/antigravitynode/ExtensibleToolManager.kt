@@ -346,6 +346,8 @@ class ExtensibleToolManager(
                     """
                     # Antigravity Arch-style PTY Environment (auto-loaded on every shell & subprocess)
                     export AGY_WORKSPACE="${workspaceDir.absolutePath}"
+                    export SYSROOT="${pkgRootDir.absolutePath}"
+                    export ETC_DIR="${workspaceDir.absolutePath}/etc"
                     export PREFIX="${pkgRootDir.absolutePath}/usr"
                     export PKG_ROOT="${pkgRootDir.absolutePath}"
                     export PKG_BIN="${pkgBinDir.absolutePath}"
@@ -496,6 +498,33 @@ class ExtensibleToolManager(
                 """.trimIndent() + "\n",
                 Charsets.UTF_8
             )
+        }
+
+        // Expose standard `etc/` inside both workspaceDir and pkgRootDir (since Android forbids writing `/etc`)
+        val wsEtc = File(workspaceDir, "etc").apply { mkdirs() }
+        val rootEtc = File(pkgRootDir, "etc").apply { mkdirs() }
+        for (etcDir in listOf(wsEtc, rootEtc)) {
+            val wsConf = File(etcDir, "pacman.conf")
+            if (!wsConf.exists()) wsConf.writeText(confFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            val wsMirror = File(etcDir, "pacman.d/mirrorlist")
+            if (!wsMirror.exists()) {
+                wsMirror.parentFile?.mkdirs()
+                wsMirror.writeText(mirrorFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            }
+            val wsGnupg = File(etcDir, "pacman.d/gnupg").apply { mkdirs() }
+            val wsKeyring = File(wsGnupg, "keyring.json")
+            if (!wsKeyring.exists() && keyringFile.exists()) wsKeyring.writeText(keyringFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            val wsApkKeys = File(etcDir, "apk/keys").apply { mkdirs() }
+            val wsPub = File(wsApkKeys, pub616ae350.name)
+            if (!wsPub.exists()) wsPub.writeText(pub616ae350.readText(Charsets.UTF_8), Charsets.UTF_8)
+            val osRel = File(etcDir, "os-release")
+            if (!osRel.exists()) {
+                osRel.writeText("NAME=\"Antigravity Arch Node\"\nID=arch\nARCHITECTURE=aarch64\n", Charsets.UTF_8)
+            }
+            val etcProfile = File(etcDir, "profile")
+            if (!etcProfile.exists()) {
+                etcProfile.writeText("[ -f \"${envFile.absolutePath}\" ] && . \"${envFile.absolutePath}\"\n", Charsets.UTF_8)
+            }
         }
     }
 
