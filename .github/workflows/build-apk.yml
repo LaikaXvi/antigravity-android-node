@@ -229,32 +229,29 @@ jobs:
             app/src/main/jniLibs/arm64-v8a/libjq_cli.so
           key: arch-c-binaries-arm64-v3
 
+      - name: Set up Zig (for musl-static aarch64 BusyBox)
+        if: steps.arch-bins-cache.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
       - name: Build native ARM64 Arch C binaries (busybox, zstd, sqlite3, jq)
         if: steps.arch-bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu bzip2 xz-utils
+          sudo apt-get install -y -qq bzip2 xz-utils
           mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/arch-bins
 
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           CC_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 
-          # 1. Build musl + upstream BusyBox static from GitHub mirrors (zero glibc rseq SIGSYS)
-          echo ">>> [1/4] Cloning & building musl aarch64..."
-          GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/bminor/musl.git /tmp/arch-bins/musl
-          (
-            cd /tmp/arch-bins/musl
-            CC=aarch64-linux-gnu-gcc CROSS_COMPILE=aarch64-linux-gnu- \
-              ./configure --target=aarch64 --prefix=/tmp/musl-aarch64 --disable-shared >/dev/null
-            make -j"$(nproc)" >/dev/null
-            make install >/dev/null
-            for kd in linux asm asm-generic; do
-              [ -d "/usr/aarch64-linux-gnu/include/$kd" ] && ln -sfn "/usr/aarch64-linux-gnu/include/$kd" "/tmp/musl-aarch64/include/$kd"
-            done
-          )
-          echo ">>> [2/4] Cloning & building busybox 1_36_stable..."
+          # 1. Upstream BusyBox 1_36_stable static via zig cc -target aarch64-linux-musl (zero glibc rseq SIGSYS)
+          printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' > /tmp/arch-bins/musl-cc
+          printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/arch-bins/musl-ar
+          chmod +x /tmp/arch-bins/musl-cc /tmp/arch-bins/musl-ar
+          echo ">>> [1/4] Cloning & building busybox 1_36_stable..."
           GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch 1_36_stable https://github.com/mirror/busybox.git /tmp/arch-bins/busybox
           (
             cd /tmp/arch-bins/busybox
@@ -264,8 +261,8 @@ jobs:
             sed -i 's/CONFIG_FEATURE_UTMP=y/# CONFIG_FEATURE_UTMP is not set/' .config
             sed -i 's/CONFIG_FEATURE_WTMP=y/# CONFIG_FEATURE_WTMP is not set/' .config
             make oldconfig </dev/null >/dev/null 2>&1 || true
-            make -j"$(nproc)" CROSS_COMPILE=aarch64-linux-gnu- CC="/tmp/musl-aarch64/bin/musl-gcc" busybox
-            aarch64-linux-gnu-strip busybox
+            make -j"$(nproc)" HOSTCC=gcc CC="/tmp/arch-bins/musl-cc" AR="/tmp/arch-bins/musl-ar" STRIP="$STRIP_BIN" busybox
+            "$STRIP_BIN" busybox
             cp busybox "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libbusybox.so"
           )
 
