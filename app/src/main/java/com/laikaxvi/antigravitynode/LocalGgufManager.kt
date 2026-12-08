@@ -52,6 +52,9 @@ class LocalGgufManager(
     val port: Int = 8767
     val rpcPort: Int = 50052
     val baseUrl: String get() = "http://127.0.0.1:$port"
+    val udsSocketPath: String get() = File(context.filesDir, "agy_engine.sock").absolutePath
+    @Volatile var udsActive: Boolean = false
+        private set
 
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libllama_server.so")
@@ -634,6 +637,7 @@ class LocalGgufManager(
                         "--model", targetPath,
                         "--host", "127.0.0.1",
                         "--port", port.toString(),
+                        "--uds", udsSocketPath,
                         "--ctx-size", effCtx.toString(),
                         "--threads", agyThreads.toString(),
                         "--gpu-layers", agyNgl.toString(),
@@ -695,7 +699,8 @@ class LocalGgufManager(
                                 break
                             }
                             if (checkHealth()) {
-                                NodeLog.add("[agy-engine] Model ready (zero-copy mmap): ${file.name}")
+                                udsActive = File(udsSocketPath).exists()
+                                NodeLog.add("[agy-engine] Model ready (zero-copy mmap, uds=$udsActive): ${file.name}")
                                 recordLastLoadedModel(targetPath)
                                 return true to targetPath
                             }
@@ -897,6 +902,8 @@ class LocalGgufManager(
         serverProcess = null
         loadedModelPath = null
         loadedModelName = null
+        udsActive = false
+        try { File(udsSocketPath).delete() } catch (_: Exception) {}
         if (p != null) {
             try {
                 p.destroy()

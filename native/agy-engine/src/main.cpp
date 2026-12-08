@@ -9,11 +9,13 @@
 #include <iostream>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sched.h>
 #include <sstream>
 #include <string>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -242,6 +244,26 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
+bool recv_all(int fd, char* dst, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = ::recv(fd, dst + got, len - got, 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_bin_frame(int fd, uint8_t frame_type, const std::string& payload) {
+    uint32_t net_len = htonl(static_cast<uint32_t>(payload.size()));
+    char hdr[5];
+    hdr[0] = static_cast<char>(frame_type);
+    std::memcpy(hdr + 1, &net_len, 4);
+    if (!send_all(fd, hdr, 5)) return false;
+    if (!payload.empty() && !send_all(fd, payload.data(), payload.size())) return false;
+    return true;
+}
+
 void pin_cpu_mask(const std::string& hex_mask) {
     if (hex_mask.empty()) return;
     unsigned long mask = std::strtoul(hex_mask.c_str(), nullptr, 0);
@@ -271,6 +293,7 @@ int main(int argc, char** argv) {
     int gpu_layers = 0;
     std::string cpu_mask;
     std::string kv_dir;
+    std::string uds_path;
     std::string api_key = std::getenv("AGY_API_KEY") ? std::getenv("AGY_API_KEY") : "";
 
     for (int i = 1; i < argc; ++i) {
@@ -284,6 +307,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-layers" || a == "-ngl") gpu_layers = std::atoi(next().c_str());
         else if (a == "--cpu-mask") cpu_mask = next();
         else if (a == "--kv-dir") kv_dir = next();
+        else if (a == "--uds") uds_path = next();
         else if (a == "--api-key") api_key = next();
     }
 
@@ -338,8 +362,123 @@ int main(int argc, char** argv) {
     }
     std::cerr << "[agy-engine] Listening on http://" << host << ":" << port << "\n";
 
+    int srv_uds = -1;
+    if (!uds_path.empty()) {
+        ::unlink(uds_path.c_str());
+        srv_uds = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (srv_uds >= 0) {
+            sockaddr_un uaddr{};
+            uaddr.sun_family = AF_UNIX;
+            if (uds_path.size() < sizeof(uaddr.sun_path)) {
+                std::strncpy(uaddr.sun_path, uds_path.c_str(), sizeof(uaddr.sun_path) - 1);
+                if (::bind(srv_uds, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) == 0 && ::listen(srv_uds, 8) == 0) {
+                    std::cerr << "[agy-engine] Binary AF_UNIX IPC listening on " << uds_path << "\n";
+                } else {
+                    std::cerr << "[agy-engine] AF_UNIX bind/listen failed on " << uds_path << "\n";
+                    ::close(srv_uds);
+                    srv_uds = -1;
+                }
+            } else {
+                ::close(srv_uds);
+                srv_uds = -1;
+            }
+        }
+    }
+
     std::string active_conv_id;
+
+    auto handle_chat_generation = [&](
+        int cli,
+        const std::string& body,
+        const std::function<bool(const std::string&)>& emit_piece,
+        const std::function<void(const std::string&, const std::string&)>& emit_status
+    ) -> std::string {
+        auto msgs = extract_messages(body);
+        std::string req_cid = sanitize_id(extract_json_string(body, "conversation_id"));
+        agy::SamplerConfig sc;
+        sc.temperature    = static_cast<float>(extract_json_number(body, "temperature", 0.7));
+        sc.top_k          = static_cast<int>(extract_json_number(body, "top_k", 64));
+        sc.top_p          = static_cast<float>(extract_json_number(body, "top_p", 0.95));
+        sc.repeat_penalty = static_cast<float>(extract_json_number(body, "repeat_penalty", 1.08));
+        sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
+        sc.stop           = extract_json_stop(body);
+        sc.assistant_prefill = extract_json_string(body, "assistant_prefill");
+        sc.grammar_mode   = agy::parse_agy_grammar_mode(extract_json_string(body, "agy_mode"));
+
+        if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
+            if (!active_conv_id.empty()) {
+                emit_status("Saving previous conversation KV cache…", "");
+                model.save_kv_snapshot(kv_dir + "/" + active_conv_id + ".kv");
+            }
+            emit_status("Checking flash KV cache…", "");
+            auto tkv0 = std::chrono::steady_clock::now();
+            int restored = model.load_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
+            auto kv_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - tkv0).count();
+            if (restored > 0) {
+                emit_status("",
+                    "{\"id\":\"kv_restore\",\"status\":\"done\",\"label\":\"Restored " +
+                    std::to_string(restored) + " cached tokens from flash\",\"durationMs\":" +
+                    std::to_string(kv_ms) + "}");
+            }
+            active_conv_id = req_cid;
+        }
+
+        auto client_gone = [&]() -> bool {
+            char c = 0;
+            ssize_t r = ::recv(cli, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            return r == 0;
+        };
+        int n_gen = model.generate(msgs, sc, emit_piece, client_gone, emit_status);
+        std::cerr << "[agy-engine] Generated " << n_gen << " tokens (" << model.last_tok_per_sec() << " tok/s)\n";
+        return req_cid;
+    };
+
     for (;;) {
+        pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0] = {srv, POLLIN, 0};
+        if (srv_uds >= 0) {
+            pfds[1] = {srv_uds, POLLIN, 0};
+            nfds = 2;
+        }
+        if (::poll(pfds, nfds, -1) <= 0) continue;
+
+        if (srv_uds >= 0 && (pfds[1].revents & POLLIN)) {
+            int ucli = ::accept(srv_uds, nullptr, nullptr);
+            if (ucli >= 0) {
+                uint32_t net_len = 0;
+                if (recv_all(ucli, reinterpret_cast<char*>(&net_len), 4)) {
+                    uint32_t blen = ntohl(net_len);
+                    if (blen > 0 && blen <= 8 * 1024 * 1024) {
+                        std::string ubody(blen, '\0');
+                        if (recv_all(ucli, &ubody[0], blen)) {
+                            std::string ucid = handle_chat_generation(
+                                ucli,
+                                ubody,
+                                [&](const std::string& piece) {
+                                    return send_bin_frame(ucli, 0x01, piece);
+                                },
+                                [&](const std::string& status, const std::string& phase_json) {
+                                    if (!status.empty()) send_bin_frame(ucli, 0x02, status);
+                                    if (!phase_json.empty()) send_bin_frame(ucli, 0x03, phase_json);
+                                }
+                            );
+                            send_bin_frame(ucli, 0x04, "");
+                            ::close(ucli);
+                            if (!kv_dir.empty() && !ucid.empty()) {
+                                model.save_kv_snapshot(kv_dir + "/" + ucid + ".kv");
+                            }
+                            continue;
+                        }
+                    }
+                }
+                send_bin_frame(ucli, 0x05, "Invalid binary IPC request");
+                ::close(ucli);
+            }
+        }
+
+        if (!(pfds[0].revents & POLLIN)) continue;
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
         int nodelay = 1;
@@ -456,18 +595,6 @@ int main(int argc, char** argv) {
         }
 
         if (method == "POST" && path == "/v1/chat/completions") {
-            auto msgs = extract_messages(body);
-            std::string req_cid = sanitize_id(extract_json_string(body, "conversation_id"));
-            agy::SamplerConfig sc;
-            sc.temperature    = static_cast<float>(extract_json_number(body, "temperature", 0.7));
-            sc.top_k          = static_cast<int>(extract_json_number(body, "top_k", 64));
-            sc.top_p          = static_cast<float>(extract_json_number(body, "top_p", 0.95));
-            sc.repeat_penalty = static_cast<float>(extract_json_number(body, "repeat_penalty", 1.08));
-            sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
-            sc.stop           = extract_json_stop(body);
-            sc.assistant_prefill = extract_json_string(body, "assistant_prefill");
-            sc.grammar_mode   = agy::parse_agy_grammar_mode(extract_json_string(body, "agy_mode"));
-
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
@@ -477,39 +604,13 @@ int main(int argc, char** argv) {
                 ::close(cli);
                 continue;
             }
-
-            if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
-                if (!active_conv_id.empty()) {
-                    send_str(cli, "data: {\"agy_status\":\"Saving previous conversation KV cache…\"}\n\n");
-                    model.save_kv_snapshot(kv_dir + "/" + active_conv_id + ".kv");
-                }
-                send_str(cli, "data: {\"agy_status\":\"Checking flash KV cache…\"}\n\n");
-                auto tkv0 = std::chrono::steady_clock::now();
-                int restored = model.load_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
-                auto kv_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - tkv0).count();
-                if (restored > 0) {
-                    send_str(cli,
-                             "data: {\"agy_phase\":{\"id\":\"kv_restore\",\"status\":\"done\",\"label\":\"Restored " +
-                             std::to_string(restored) + " cached tokens from flash\",\"durationMs\":" +
-                             std::to_string(kv_ms) + "}}\n\n");
-                }
-                active_conv_id = req_cid;
-            }
-
-            auto client_gone = [&]() -> bool {
-                char c = 0;
-                ssize_t r = ::recv(cli, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-                return r == 0;
-            };
-            int n_gen = model.generate(
-                msgs,
-                sc,
+            std::string req_cid = handle_chat_generation(
+                cli,
+                body,
                 [&](const std::string& piece) {
                     std::string ev = "data: {\"choices\":[{\"delta\":{\"content\":\"" + json_escape(piece) + "\"}}]}\n\n";
                     return send_str(cli, ev);
                 },
-                client_gone,
                 [&](const std::string& status, const std::string& phase_json) {
                     if (!status.empty()) {
                         send_str(cli, "data: {\"agy_status\":\"" + json_escape(status) + "\"}\n\n");
@@ -525,7 +626,6 @@ int main(int argc, char** argv) {
             if (!kv_dir.empty() && !req_cid.empty()) {
                 model.save_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
             }
-            std::cerr << "[agy-engine] Generated " << n_gen << " tokens (" << model.last_tok_per_sec() << " tok/s)\n";
             continue;
         }
 

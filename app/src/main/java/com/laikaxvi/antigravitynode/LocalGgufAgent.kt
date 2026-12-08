@@ -439,6 +439,35 @@ class LocalGgufAgent(
         bearerToken: String = "",
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
+        if (endpointUrl == "${gguf.baseUrl}/v1/chat/completions" &&
+            gguf.engineBackend == "agy-engine" &&
+            gguf.udsActive &&
+            File(gguf.udsSocketPath).exists()
+        ) {
+            try {
+                val udsRes = agy.toolkit.callAgyEngineUdsBinaryStream(
+                    udsPath = gguf.udsSocketPath,
+                    reqBody = reqBody,
+                    isCancelled = isCancelled,
+                    onHeartbeat = onHeartbeat,
+                    abortOnToolCall = abortOnToolCall,
+                    holdAllProseDeltas = holdAllProseDeltas,
+                    stopOnCompleteToolCall = stopOnCompleteToolCall,
+                    bufferAllProse = bufferAllProse,
+                    onEngineStatus = onEngineStatus,
+                    onTokenDelta = onTokenDelta
+                )
+                return StreamedTurnResult(
+                    httpCode = udsRes.httpCode,
+                    errorText = udsRes.errorText,
+                    content = udsRes.content,
+                    toolCalls = udsRes.toolCalls,
+                    streamedDeltas = udsRes.streamedDeltas
+                )
+            } catch (e: Exception) {
+                NodeLog.add("[agy-engine] UDS binary IPC fallback to HTTP: ${e.message}")
+            }
+        }
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = if (bearerToken.isNotBlank()) 25_000 else 15_000

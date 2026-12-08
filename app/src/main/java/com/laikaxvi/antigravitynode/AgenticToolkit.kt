@@ -1,9 +1,13 @@
 package com.laikaxvi.antigravitynode
 
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.os.Build
 import android.os.StatFs
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -594,6 +598,164 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             }
         }
         return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny)
+    }
+
+    /**
+     * Binary AF_UNIX (`LocalSocket`) streaming client for `agy-engine` (`--uds`).
+     * Eliminates loopback TCP, HTTP headers, SSE text framing, and per-token JSON parsing.
+     */
+    fun callAgyEngineUdsBinaryStream(
+        udsPath: String,
+        reqBody: JSONObject,
+        isCancelled: () -> Boolean,
+        onHeartbeat: (() -> Unit)?,
+        abortOnToolCall: Boolean = false,
+        holdAllProseDeltas: Boolean = false,
+        stopOnCompleteToolCall: Boolean = false,
+        bufferAllProse: Boolean = false,
+        onEngineStatus: ((String) -> Unit)? = null,
+        onTokenDelta: (String) -> Unit
+    ): StreamedTurnResult {
+        val sock = LocalSocket(LocalSocket.SOCKET_STREAM)
+        sock.connect(LocalSocketAddress(udsPath, LocalSocketAddress.Namespace.FILESYSTEM))
+        sock.soTimeout = 0
+
+        val contentBuf = StringBuilder()
+        val streamPending = StringBuilder()
+        val actionOpenTags = listOf("<tool_call>", "<write_file", "<edit_file")
+        var streamedAny = false
+        var suppressLiveStream = false
+        var holdProseMutable = holdAllProseDeltas
+        var preambleChecked = false
+        var lastHb = System.currentTimeMillis()
+        val suspectPrefixes = listOf(
+            "here", "right", "okay", "ok", "sure", "alright", "well", "certainly", "hello", "hi", "hey"
+        )
+
+        fun firstActionTagIndex(s: String): Int {
+            var best = -1
+            for (tag in actionOpenTags) {
+                val idx = s.indexOf(tag, ignoreCase = true)
+                if (idx >= 0 && (best < 0 || idx < best)) best = idx
+            }
+            return best
+        }
+
+        fun flushPending(force: Boolean) {
+            if (suppressLiveStream || streamPending.isEmpty()) return
+            if (!preambleChecked) {
+                val curRaw = streamPending.toString()
+                val trimLower = curRaw.trimStart().lowercase()
+                val looksSuspect = suspectPrefixes.any { trimLower.startsWith(it) || it.startsWith(trimLower) }
+                if (!force && looksSuspect) {
+                    val isGreetingLead = trimLower.startsWith("hello") || trimLower.startsWith("hi") || trimLower.startsWith("hey")
+                    val readyAfterGreeting = isGreetingLead && curRaw.length >= 24 && !trimLower.contains("here")
+                    val readyOther = curRaw.length >= 52 || (curRaw.contains("\n") && curRaw.length >= 16)
+                    if (!readyAfterGreeting && !readyOther) return
+                }
+                val cleanedStart = stripLeadingMetaPreamble(curRaw)
+                streamPending.clear()
+                streamPending.append(cleanedStart)
+                preambleChecked = true
+                if (streamPending.isEmpty()) return
+            }
+            val cur = streamPending.toString()
+            val tagIdx = firstActionTagIndex(cur)
+            if (tagIdx >= 0) {
+                if (tagIdx > 0) {
+                    streamedAny = true
+                    onTokenDelta(cur.substring(0, tagIdx))
+                }
+                streamPending.clear()
+                suppressLiveStream = true
+                onEngineStatus?.invoke("Working…")
+                return
+            }
+            if (force) {
+                streamedAny = true
+                onTokenDelta(cur)
+                streamPending.clear()
+                return
+            }
+            var hold = 0
+            val curLower = cur.lowercase()
+            for (tag in actionOpenTags) {
+                val maxCheck = minOf(curLower.length, tag.length - 1)
+                for (len in maxCheck downTo 1) {
+                    if (tag.startsWith(curLower.substring(curLower.length - len))) {
+                        if (len > hold) hold = len
+                        break
+                    }
+                }
+            }
+            val emitLen = cur.length - hold
+            if (emitLen > 0) {
+                streamedAny = true
+                onTokenDelta(cur.substring(0, emitLen))
+                streamPending.delete(0, emitLen)
+            }
+        }
+
+        try {
+            val payloadBytes = reqBody.toString().toByteArray(Charsets.UTF_8)
+            val dos = DataOutputStream(sock.outputStream)
+            dos.writeInt(payloadBytes.size)
+            dos.write(payloadBytes)
+            dos.flush()
+
+            onEngineStatus?.invoke("Thinking…")
+            val dis = DataInputStream(sock.inputStream)
+            while (!isCancelled()) {
+                val now = System.currentTimeMillis()
+                if (now - lastHb > 12_000L) {
+                    onHeartbeat?.invoke()
+                    lastHb = now
+                }
+                val frameType = try { dis.readByte().toInt() and 0xFF } catch (_: Exception) { break }
+                val frameLen = try { dis.readInt() } catch (_: Exception) { break }
+                if (frameLen < 0 || frameLen > 8 * 1024 * 1024) break
+                val data = ByteArray(frameLen)
+                if (frameLen > 0) dis.readFully(data)
+                val text = if (frameLen > 0) String(data, Charsets.UTF_8) else ""
+
+                when (frameType) {
+                    0x01 -> {
+                        if (text.isNotEmpty()) {
+                            contentBuf.append(text)
+                            if (holdProseMutable) {
+                                val bufStr = contentBuf.toString()
+                                if (abortOnToolCall && (firstActionTagIndex(bufStr) >= 0 || parseFallbackToolCalls(bufStr, allowBareJson = false).isNotEmpty())) {
+                                    suppressLiveStream = true
+                                    onEngineStatus?.invoke("Working…")
+                                    break
+                                }
+                                if (stopOnCompleteToolCall && parseFallbackToolCalls(bufStr, allowBareJson = false).isNotEmpty()) {
+                                    suppressLiveStream = true
+                                    onEngineStatus?.invoke("Working…")
+                                    break
+                                }
+                                if (!bufferAllProse && bufStr.length >= 64 && firstActionTagIndex(bufStr) < 0 && !bufStr.contains("{")) {
+                                    holdProseMutable = false
+                                    streamPending.append(bufStr)
+                                    flushPending(force = false)
+                                }
+                            } else if (!suppressLiveStream) {
+                                streamPending.append(text)
+                                flushPending(force = false)
+                            }
+                        }
+                    }
+                    0x02 -> if (text.isNotEmpty()) onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else "Thinking…")
+                    0x03 -> {} // phase telemetry
+                    0x04 -> break // done
+                    0x05 -> return StreamedTurnResult(500, text, "", JSONArray(), false)
+                }
+            }
+            if (!isCancelled()) flushPending(force = true)
+        } finally {
+            try { sock.close() } catch (_: Exception) {}
+        }
+        return StreamedTurnResult(200, "", contentBuf.toString(), JSONArray(), streamedAny)
     }
 
     fun toolDefinitions(): JSONArray {
