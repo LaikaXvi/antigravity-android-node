@@ -1457,7 +1457,7 @@ class NativeChatController(
                 setHintTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 background = GradientDrawable().apply {
-                    setColor(palette.panelAlt)
+                    setColor(palette.bg)
                     setStroke(dp(1), palette.border)
                     cornerRadius = dp(8).toFloat()
                 }
@@ -1478,7 +1478,7 @@ class NativeChatController(
                 setHintTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 background = GradientDrawable().apply {
-                    setColor(palette.panelAlt)
+                    setColor(palette.bg)
                     setStroke(dp(1), palette.border)
                     cornerRadius = dp(8).toFloat()
                 }
