@@ -169,7 +169,7 @@ class ExtensibleToolManager(
                 ## SYNOPSIS
                 `pip install <package>` | `pip list` | `pip show <package>`
                 ## DESCRIPTION
-                Runs `\$PYTHON_BIN -m pip` inside the PTY shell and automatically exposes installed console scripts as POSIX shims.
+                Runs `${'$'}PYTHON_BIN -m pip` inside the PTY shell and automatically exposes installed console scripts as POSIX shims.
             """.trimIndent(),
             "python3" to """
                 # python3(1) — Bundled Python 3.14 Runtime
