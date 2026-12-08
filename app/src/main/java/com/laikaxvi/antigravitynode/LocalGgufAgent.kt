@@ -2902,8 +2902,8 @@ class LocalGgufAgent(
                 .toSet()
             val extManifests = extTools.listToolManifests()
             val matchedExtTools = extManifests.filter { obj ->
-                val tName = obj.optString("name", "").lowercase()
-                val tDesc = obj.optString("description", "").lowercase()
+                val tName = obj.name.lowercase()
+                val tDesc = obj.description.lowercase()
                 tName.isNotBlank() && (tName in promptTokens || promptTokens.any { it in tName || it in tDesc })
             }
             val matchedManPages = extTools.listManPageNames().filter { it.lowercase() in promptTokens }
@@ -2911,11 +2911,11 @@ class LocalGgufAgent(
                 if (matchedExtTools.isNotEmpty()) {
                     add(
                         "Registered tools matching request: " + matchedExtTools.joinToString("; ") { obj ->
-                            "${obj.optString("name")} (${obj.optString("kind")}) — ${obj.optString("description").take(80)}"
+                            "${obj.name} (${obj.kind}) — ${obj.description.take(80)}"
                         }
                     )
                 } else if (extManifests.isNotEmpty()) {
-                    add("Registered extensible tools: " + extManifests.take(12).joinToString(", ") { it.optString("name") })
+                    add("Registered extensible tools: " + extManifests.take(12).joinToString(", ") { it.name })
                 }
                 if (matchedManPages.isNotEmpty()) {
                     add("Man pages available via read_man/man: ${matchedManPages.joinToString(", ")}")

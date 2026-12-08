@@ -232,7 +232,7 @@ class ExtensibleToolManager(
 
     /**
      * Builds POSIX shell shim functions for `run_command` PTY execution so `man`, `pip`, `pip3`,
-     * pip-installed scripts, `.agents/bin/*`, and `.agents/tools/*` all run cleanly despite Android W^X.
+     * pip-installed scripts, `.agents/bin/`, and `.agents/tools/` all run cleanly despite Android W^X.
      */
     fun buildPtyShellPrefix(): String {
         val sb = StringBuilder()
