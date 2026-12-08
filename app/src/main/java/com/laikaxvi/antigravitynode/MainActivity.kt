@@ -203,7 +203,7 @@ class MainActivity : AppCompatActivity() {
 
     private val shortPairCache = ConcurrentHashMap<String, CachedShortPair>()
 
-    private fun applyPairedCode(raw: String) {
+    private fun applyPairedCode(raw: String, onDone: ((Boolean, String) -> Unit)? = null) {
         val quick = PairingHelper.parsePairingString(raw)
         if (quick != null) {
             runOnUiThread {
@@ -211,6 +211,8 @@ class MainActivity : AppCompatActivity() {
                 NodeLog.add("Paired to remote node: ${quick.first}")
                 Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
                 pushNativeState()
+                nativeChat?.onPairingUpdated()
+                onDone?.invoke(true, quick.first)
             }
             return
         }
@@ -227,12 +229,15 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (resolved == null) {
                     Toast.makeText(this@MainActivity, "Invalid or expired pairing code", Toast.LENGTH_LONG).show()
+                    onDone?.invoke(false, "Invalid or expired pairing code")
                     return@runOnUiThread
                 }
                 NodeForegroundService.saveRemoteNode(this@MainActivity, resolved.first, resolved.second)
                 NodeLog.add("Paired to remote node: ${resolved.first}")
                 Toast.makeText(this@MainActivity, "Paired to remote node!", Toast.LENGTH_SHORT).show()
                 pushNativeState()
+                nativeChat?.onPairingUpdated()
+                onDone?.invoke(true, resolved.first)
             }
         }
     }
@@ -277,28 +282,22 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        if (NodeForegroundService.getUseNativeUi(this)) {
-            val ctrl = NativeChatController(
-                activity = this,
-                hardware = hardwareManager,
-                onPickAttachments = {
-                    try {
-                        chatFilePicker.launch(arrayOf("*/*"))
-                    } catch (e: Exception) {
-                        Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                onRequestStorageAccess = { openStoragePermissionSettings() },
-                onToggleNodeService = { toggleNodeService() },
-                onSwitchToWebUi = {
-                    NodeForegroundService.setUseNativeUi(this, false)
-                    recreate()
+        val ctrl = NativeChatController(
+            activity = this,
+            hardware = hardwareManager,
+            onPickAttachments = {
+                try {
+                    chatFilePicker.launch(arrayOf("*/*"))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
-            )
-            nativeChat = ctrl
-            setContentView(ctrl.buildRootView())
-            return
-        }
+            },
+            onRequestStorageAccess = { openStoragePermissionSettings() },
+            onToggleNodeService = { toggleNodeService() }
+        )
+        nativeChat = ctrl
+        setContentView(ctrl.buildRootView())
+        return
 
         agyManager = NodeForegroundService.liveRuntime?.agy ?: AgyProcessManager(this)
         val wv = WebView(this).apply {
@@ -546,6 +545,164 @@ class MainActivity : AppCompatActivity() {
         tel.put("storageGranted", hasAllFilesAccess())
         tel.put("materialYou", readMaterialYouPalette())
         webView?.evaluateJavascript("window.applyNativeState(${tel});", null)
+    }
+
+    internal fun hasAllFilesAccessPublic(): Boolean = hasAllFilesAccess()
+
+    internal fun readMaterialYouColorsNative(): JSONObject = readMaterialYouPalette()
+
+    internal fun applySystemBarsNative(bgColor: Int, isLight: Boolean) {
+        runOnUiThread {
+            try {
+                @Suppress("DEPRECATION")
+                window.statusBarColor = bgColor
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = bgColor
+                val ctrl = WindowInsetsControllerCompat(window, window.decorView)
+                ctrl.isAppearanceLightStatusBars = isLight
+                ctrl.isAppearanceLightNavigationBars = isLight
+            } catch (_: Exception) {}
+        }
+    }
+
+    internal fun copyTextNative(text: String, toastMsg: String) {
+        runOnUiThread {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Antigravity Node", text))
+            Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    internal fun saveCloudflareTunnelNative(token: String, hostname: String) {
+        NodeForegroundService.saveCloudflareConfig(this, token, hostname)
+        NodeLog.add(
+            if (token.isNotBlank()) "Saved persistent Cloudflare Named Tunnel — reconnecting…"
+            else "Switched back to Cloudflare Quick Tunnel — reconnecting…"
+        )
+        runOnUiThread {
+            if (NodeForegroundService.isRunning) {
+                startService(Intent(this@MainActivity, NodeForegroundService::class.java).apply {
+                    action = NodeForegroundService.ACTION_RESTART_TUNNEL
+                })
+            }
+            Toast.makeText(this@MainActivity, "Tunnel config saved", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    internal fun requestBatteryExemptNative() {
+        runOnUiThread {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this@MainActivity, "Open Android Battery settings manually", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    internal fun scanQrNative() {
+        runOnUiThread {
+            try {
+                val scanner = GmsBarcodeScanning.getClient(this@MainActivity)
+                scanner.startScan()
+                    .addOnSuccessListener { barcode ->
+                        val raw = barcode.rawValue ?: ""
+                        if (raw.isNotBlank()) applyPairedCode(raw)
+                    }
+                    .addOnFailureListener { e ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            "QR scan unavailable (${e.message}); paste agpair:// code instead.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "Scanner error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    internal fun pickQrImageNative() {
+        runOnUiThread {
+            try {
+                qrImagePicker.launch("image/*")
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    internal fun pairFromCodeNative(raw: String, onDone: (Boolean, String) -> Unit) {
+        applyPairedCode(raw, onDone)
+    }
+
+    internal fun resolveNodeForScopeNative(scope: String): Triple<String, String, String> =
+        resolveNodeForScope(scope)
+
+    internal fun requestShortPairNative(
+        scope: String,
+        forceRefresh: Boolean,
+        onResult: (String, String, String?) -> Unit
+    ) {
+        val (ep, tok, label) = resolveNodeForScope(scope)
+        val isLocalTarget = scope == "local" || (scope == "active" && (NodeForegroundService.getTargetMode(this) != "remote" || NodeForegroundService.getRemoteEndpoint(this).isBlank()))
+        if (ep.isBlank() || tok.isBlank()) {
+            runOnUiThread { onResult("", "", "Node endpoint not ready yet") }
+            return
+        }
+        val cacheKey = "$ep|$tok"
+        val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
+        if (cached != null && System.currentTimeMillis() - cached.createdAtMs < 12 * 60_000L) {
+            runOnUiThread { onResult(cached.result.code, cached.result.shortUrl, null) }
+            return
+        }
+        consoleExec.submit {
+            try {
+                val res = PairingHelper.createShortPairLink(ep, tok, label, isLocalNode = isLocalTarget)
+                shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
+                runOnUiThread { onResult(res.code, res.shortUrl, null) }
+            } catch (e: Exception) {
+                runOnUiThread { onResult("", "", e.message ?: "Short link unavailable") }
+            }
+        }
+    }
+
+    internal fun shareNodeNative(scope: String) {
+        val (ep, tok, label) = resolveNodeForScope(scope)
+        val cached = shortPairCache["$ep|$tok"]?.takeIf { System.currentTimeMillis() - it.createdAtMs < 12 * 60_000L }
+        val shareText = if (cached != null) {
+            val linkLine = if (cached.result.shortUrl.isNotBlank()) "\nShort Link: ${cached.result.shortUrl}" else ""
+            "$label — Pair Code: ${cached.result.code}$linkLine\n\n${PairingHelper.buildShareText(ep, tok, label)}"
+        } else {
+            PairingHelper.buildShareText(ep, tok, label)
+        }
+        runOnUiThread {
+            try {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Pair with $label")
+                    putExtra(Intent.EXTRA_TEXT, shareText)
+                }
+                startActivity(Intent.createChooser(sendIntent, "Share Antigravity Node"))
+            } catch (_: Exception) {
+                copyTextNative(shareText, "Copied shareable pairing info")
+            }
+        }
+    }
+
+    internal fun downloadQrNative(scope: String) {
+        AndroidNodeBridge().downloadQrScoped(scope)
+    }
+
+    internal fun copyPairingScopedNative(asJson: Boolean, scope: String) {
+        AndroidNodeBridge().copyPairingScoped(asJson, scope)
+    }
+
+    internal fun copyPairCodeScopedNative(scope: String) {
+        AndroidNodeBridge().copyPairCodeScoped(scope)
+    }
+
+    internal fun copyPairUrlScopedNative(scope: String) {
+        AndroidNodeBridge().copyPairUrlScoped(scope)
     }
 
     private fun hasAllFilesAccess(): Boolean {

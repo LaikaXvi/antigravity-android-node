@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -26,7 +27,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputType
 import android.text.Spannable
+import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.style.BackgroundColorSpan
@@ -45,6 +48,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -83,8 +87,7 @@ class NativeChatController(
     private val hardware: DeviceHardwareManager,
     private val onPickAttachments: () -> Unit,
     private val onRequestStorageAccess: () -> Unit,
-    private val onToggleNodeService: () -> Unit,
-    private val onSwitchToWebUi: () -> Unit
+    private val onToggleNodeService: () -> Unit
 ) {
 
     data class Palette(
@@ -165,10 +168,29 @@ class NativeChatController(
     private val turnExec = Executors.newSingleThreadExecutor()
     private val bgExec = Executors.newCachedThreadPool()
 
-    private val isDarkTheme: Boolean =
-        (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    private fun computeIsDark(): Boolean {
+        return when (prefs.getString("theme_mode", "auto")) {
+            "dark" -> true
+            "light" -> false
+            else -> (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
+    private val isDarkTheme: Boolean = computeIsDark()
     private val palette: Palette = buildPalette(isDarkTheme)
     private val firaTypeface: Typeface = loadFiraCodeFont()
+
+    private var activeSessionToken: String
+        get() = prefs.getString("account_session_token", "") ?: ""
+        set(v) { prefs.edit().putString("account_session_token", v).apply() }
+
+    private var groupChatMode: Boolean
+        get() = prefs.getBoolean("group_chat_mode", false)
+        set(v) { prefs.edit().putBoolean("group_chat_mode", v).apply() }
+
+    private var groupMentionOnly: Boolean
+        get() = prefs.getBoolean("group_mention_only", false)
+        set(v) { prefs.edit().putBoolean("group_mention_only", v).apply() }
 
     private val messages = mutableListOf<ChatMsg>()
     private val pendingAttachments = mutableListOf<PendingAttachment>()
@@ -260,9 +282,15 @@ class NativeChatController(
         return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
     }
 
+    private fun parseHexOrNull(hex: String?): Int? {
+        val clean = hex?.trim().orEmpty()
+        if (clean.isBlank()) return null
+        return try { Color.parseColor(if (clean.startsWith("#")) clean else "#$clean") } catch (_: Exception) { null }
+    }
+
     private fun buildPalette(isDark: Boolean): Palette {
-        if (!isDark) {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        var base = if (!isDark) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Palette(
                     bg = resColor(android.R.color.system_neutral1_10, "#FAF9FC"),
                     surface = resColor(android.R.color.system_neutral1_0, "#FFFFFF"),
@@ -305,8 +333,7 @@ class NativeChatController(
                     codeBg = Color.parseColor("#F2F1F6")
                 )
             }
-        }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Palette(
                 bg = resColor(android.R.color.system_neutral1_900, "#0F1115"),
                 surface = resColor(android.R.color.system_neutral1_800, "#161920"),
@@ -349,6 +376,59 @@ class NativeChatController(
                 codeBg = Color.parseColor("#0A0C10")
             )
         }
+
+        // Apply named Color Presets
+        when (prefs.getString("theme_preset", "material_you")) {
+            "midnight" -> {
+                val a1 = Color.parseColor("#7C8CFF"); val a2 = Color.parseColor("#B388FF")
+                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#2E3A7A"), userBg2 = Color.parseColor("#54388C"))
+            }
+            "ocean" -> {
+                val a1 = Color.parseColor("#38BDF8"); val a2 = Color.parseColor("#2DD4BF")
+                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#0369A1"), userBg2 = Color.parseColor("#0F766E"))
+            }
+            "sunset" -> {
+                val a1 = Color.parseColor("#FB7185"); val a2 = Color.parseColor("#F59E0B")
+                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#9F1239"), userBg2 = Color.parseColor("#B45309"))
+            }
+            "forest" -> {
+                val a1 = Color.parseColor("#4ADE80"); val a2 = Color.parseColor("#22D3EE")
+                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#166534"), userBg2 = Color.parseColor("#155E75"))
+            }
+            "rose" -> {
+                val a1 = Color.parseColor("#F472B6"); val a2 = Color.parseColor("#C084FC")
+                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#831843"), userBg2 = Color.parseColor("#581C87"))
+            }
+            "monochrome" -> {
+                val a1 = if (isDark) Color.parseColor("#E5E7EB") else Color.parseColor("#1F2937")
+                val a2 = Color.parseColor("#6B7280")
+                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#374151"), userBg2 = Color.parseColor("#1F2937"))
+            }
+        }
+
+        if (isDark && prefs.getString("theme_backdrop", "ambient") == "oled") {
+            base = base.copy(bg = Color.BLACK, composer = Color.parseColor("#0A0A0D"), codeBg = Color.BLACK)
+        }
+
+        val cAcc = parseHexOrNull(prefs.getString("theme_custom_accent", null))
+        val cAcc2 = parseHexOrNull(prefs.getString("theme_custom_accent2", null))
+        val cBg = parseHexOrNull(prefs.getString("theme_custom_bg", null))
+        val cSurf = parseHexOrNull(prefs.getString("theme_custom_surface", null))
+        val cUfg = parseHexOrNull(prefs.getString("theme_custom_user_fg", null))
+        val cTxt = parseHexOrNull(prefs.getString("theme_custom_text", null))
+        if (cAcc != null) base = base.copy(accent = cAcc, userBg = cAcc)
+        if (cAcc2 != null) base = base.copy(accent2 = cAcc2, userBg2 = cAcc2)
+        if (cBg != null) base = base.copy(bg = cBg)
+        if (cSurf != null) base = base.copy(surface = cSurf, composer = cSurf)
+        if (cUfg != null) base = base.copy(userFg = cUfg)
+        if (cTxt != null) base = base.copy(text = cTxt)
+        return base
+    }
+
+    private fun applyThemeAndReload(reopenPage: String = "theme") {
+        settingsDialog?.dismiss()
+        prefs.edit().putString("reopen_settings_page", reopenPage).apply()
+        activity.recreate()
     }
 
     private fun roundedBg(
@@ -711,7 +791,12 @@ class NativeChatController(
         // Main chat canvas (#chat)
         val chatFrame = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            background = AmbientChatDrawable()
+            val bd = prefs.getString("theme_backdrop", "ambient")
+            if (bd == "ambient") {
+                background = AmbientChatDrawable()
+            } else {
+                setBackgroundColor(palette.bg)
+            }
         }
 
         chatAdapter = ChatAdapter()
@@ -735,7 +820,21 @@ class NativeChatController(
         drawerLayout.addView(buildConversationsDrawer())
 
         waitForRuntimeAndInit()
+        val reopen = prefs.getString("reopen_settings_page", null)
+        if (!reopen.isNullOrBlank()) {
+            prefs.edit().remove("reopen_settings_page").apply()
+            mainHandler.post { openSettingsSheet(reopen) }
+        }
         return drawerLayout
+    }
+
+    fun onPairingUpdated() {
+        mainHandler.post {
+            refreshTopNodePill()
+            if (settingsDialog?.isShowing == true && (settingsPage == "client" || settingsPage == "node")) {
+                navigateSettingsPage(settingsPage)
+            }
+        }
     }
 
     /** Exact match to app.html `.topbar`: left `Λ <Title>` -> drawer, right `+` + `[● Local · XX%]` -> Settings sheet. */
@@ -1136,14 +1235,22 @@ class NativeChatController(
 
         settingsBackBtn?.visibility = if (page == "home") View.GONE else View.VISIBLE
         settingsTitle?.text = when (page) {
+            "profile" -> "Profile & Group Chat"
+            "client" -> "Remote & Client"
             "node" -> "Host This Node"
+            "tunnel" -> "Cloudflare Tunnel"
+            "theme" -> "Appearance & Theme"
             "files" -> "Workspace Files"
             "console" -> "AGY Console"
             else -> "Settings"
         }
 
         val view: View = when (page) {
+            "profile" -> buildProfileTab()
+            "client" -> buildRemoteClientTab()
             "node" -> buildHostNodeTab()
+            "tunnel" -> buildTunnelTab()
+            "theme" -> buildThemeTab()
             "files" -> buildWorkspaceFilesTab()
             "console" -> buildConsoleTab()
             else -> buildSettingsHomeTab()
@@ -1224,21 +1331,33 @@ class NativeChatController(
         val nodeSub = if (gg?.isRunning() == true) {
             "Warm: ${gg.loadedModelName} · ${gg.perfProfile} · ${if (gg.gpuOffloadEnabled) "OpenCL" else "NEON"}"
         } else {
-            "Server controls, Local GGUF engine, storage & telemetry"
+            "Server, GGUF, ABL key, RPC cluster, prompt & Share QR"
         }
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+        val clientSub = if (isRemote) {
+            "Active target: Remote (${NodeForegroundService.getRemoteEndpoint(activity).removePrefix("https://").take(26)})"
+        } else {
+            "Active target: This Device (Local Node) · QR & code pairing"
+        }
+        val cfHost = NodeForegroundService.getCloudflareHostname(activity)
+        val tunnelSub = if (cfHost.isNotBlank()) "Named tunnel: $cfHost" else "Quick Tunnel (ephemeral) or persistent Named Tunnel"
+        val curPreset = prefs.getString("theme_preset", "material_you") ?: "material_you"
+        val curMode = prefs.getString("theme_mode", "auto") ?: "auto"
+        val themeSub = "Mode: $curMode · Preset: $curPreset · Bubbles & custom colors"
+
+        groupLabel("Account & Remote")
+        settingsRow("👤", "Profile & Group Chat", "Account sync, username, #tag, color & group chat") { navigateSettingsPage("profile") }
+        settingsRow("⇄", "Remote & Client", clientSub) { navigateSettingsPage("client") }
 
         groupLabel("Host Node")
         settingsRow("▤", "Host This Node", nodeSub) { navigateSettingsPage("node") }
+        settingsRow("☁", "Cloudflare Tunnel", tunnelSub) { navigateSettingsPage("tunnel") }
 
-        groupLabel("Tools & Diagnostics")
-        settingsRow("▸_", "AGY Console", "Live Solarized terminal, engine benchmarks & Copy Logs") { navigateSettingsPage("console") }
+        groupLabel("Appearance & Workspace")
+        settingsRow("◐", "Appearance & Theme", themeSub) { navigateSettingsPage("theme") }
         settingsRow("◫", "Workspace Files", "Browse workspace files, skills & generated outputs") { navigateSettingsPage("files") }
-
-        groupLabel("Interface")
-        settingsRow("◈", "Switch to Classic Web UI", "Open WebView UI for QR pairing, accounts & theme editor") {
-            settingsDialog?.dismiss()
-            onSwitchToWebUi()
-        }
+        settingsRow("▸_", "AGY Console", "Live Solarized terminal, engine benchmarks & Copy Logs") { navigateSettingsPage("console") }
 
         scroll.addView(col)
         return scroll
@@ -1591,6 +1710,780 @@ class NativeChatController(
         })
         telCard.addView(g2)
         col.addView(telCard)
+
+        // 4. Adreno GPU Cluster (Multi-Phone RPC)
+        if (gg != null) {
+            val rpcCard = settingsCard("Adreno GPU Cluster (Multi-Phone RPC)")
+            val rpcRunning = gg.isRpcWorkerRunning()
+            val rpcAddr = gg.getRpcWorkerAddr()
+            rpcCard.addView(TextView(activity).apply {
+                text = if (rpcRunning) "Worker listening on $rpcAddr" else "Pool RAM & Adreno GPUs across phones on Wi-Fi."
+                typeface = firaTypeface
+                setTextColor(if (rpcRunning) palette.ok else palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            })
+            val rpcTopRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            rpcTopRow.addView(uiBtn(if (rpcRunning) "Stop GPU Worker" else "Start GPU Worker", primary = !rpcRunning, danger = rpcRunning) {
+                bgExec.submit {
+                    val (_, msg) = if (rpcRunning) { gg.stopRpcWorker(); true to "RPC Worker stopped" } else gg.startRpcWorker()
+                    mainHandler.post {
+                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                        navigateSettingsPage("node")
+                    }
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+            rpcTopRow.addView(uiBtn("Copy Address") {
+                (activity as? MainActivity)?.copyTextNative(rpcAddr, "Copied RPC address")
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            rpcCard.addView(rpcTopRow)
+
+            val peersInput = styledInput("Worker peers (e.g. 192.168.1.45:50052)", gg.getRpcPeers())
+            rpcCard.addView(peersInput)
+            val rpcSaveRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            rpcSaveRow.addView(uiBtn("Save Cluster Peers", primary = true) {
+                gg.setRpcPeers(peersInput.text?.toString().orEmpty())
+                Toast.makeText(activity, "Saved RPC cluster peers", Toast.LENGTH_SHORT).show()
+                navigateSettingsPage("node")
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+            rpcSaveRow.addView(uiBtn("Clear") {
+                gg.setRpcPeers("")
+                peersInput.setText("")
+                Toast.makeText(activity, "Cleared RPC peers", Toast.LENGTH_SHORT).show()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            rpcCard.addView(rpcSaveRow)
+            col.addView(rpcCard)
+        }
+
+        // 5. System Prompt (Local Persona)
+        val ggufAgent = rt?.server?.ggufAgent
+        if (ggufAgent != null) {
+            val spCard = settingsCard("System Prompt (Local Persona)")
+            spCard.addView(TextView(activity).apply {
+                text = if (ggufAgent.hasCustomSystemPrompt()) "Status: Custom persona active" else "Status: Default (Antigravity)"
+                typeface = firaTypeface
+                setTextColor(if (ggufAgent.hasCustomSystemPrompt()) palette.accent else palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            })
+            val spInput = styledInput("Custom instructions for local GGUF / ABL models…", ggufAgent.getSystemPrompt(), multiLine = true)
+            spCard.addView(spInput)
+            val spRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            spRow.addView(uiBtn("Save Prompt", primary = true) {
+                ggufAgent.setSystemPrompt(spInput.text?.toString().orEmpty())
+                Toast.makeText(activity, "Saved custom system prompt", Toast.LENGTH_SHORT).show()
+                navigateSettingsPage("node")
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+            spRow.addView(uiBtn("Reset Default") {
+                ggufAgent.setSystemPrompt("")
+                Toast.makeText(activity, "Reset to default prompt", Toast.LENGTH_SHORT).show()
+                navigateSettingsPage("node")
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            spCard.addView(spRow)
+            col.addView(spCard)
+        }
+
+        // 6. Learning Proposals
+        if (ggufAgent != null) {
+            val propCard = settingsCard("Learning Proposals")
+            val props = ggufAgent.listProposals()
+            if (props.length() == 0) {
+                propCard.addView(TextView(activity).apply {
+                    text = "No learning proposals yet."
+                    typeface = firaTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                })
+            } else {
+                for (i in 0 until props.length()) {
+                    val p = props.optJSONObject(i) ?: continue
+                    val pId = p.optString("id")
+                    val pStatus = p.optString("status", "pending")
+                    val pTitle = p.optString("title", pId)
+                    val pKind = p.optString("kind", "rule")
+                    val itemBox = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBg(palette.bg, 9, palette.border, 1)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(6)
+                        }
+                    }
+                    itemBox.addView(TextView(activity).apply {
+                        text = "[$pKind · $pStatus] $pTitle"
+                        typeface = firaTypeface
+                        setTextColor(palette.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setTypeface(firaTypeface, Typeface.BOLD)
+                    })
+                    val rationale = p.optString("rationale")
+                    if (rationale.isNotBlank()) {
+                        itemBox.addView(TextView(activity).apply {
+                            text = rationale
+                            typeface = firaTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        })
+                    }
+                    if (pStatus == "pending") {
+                        val pRow = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                topMargin = dp(6)
+                            }
+                        }
+                        pRow.addView(uiBtn("Approve", primary = true) {
+                            ggufAgent.decideProposal(pId, "approved")
+                            navigateSettingsPage("node")
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+                        pRow.addView(uiBtn("Reject", danger = true) {
+                            ggufAgent.decideProposal(pId, "rejected")
+                            navigateSettingsPage("node")
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+                        itemBox.addView(pRow)
+                    }
+                    propCard.addView(itemBox)
+                }
+            }
+            col.addView(propCard)
+        }
+
+        // 7. Share Active Node (6-char typable code + QR Bitmap)
+        val shareCard = settingsCard("Share Active Node")
+        val mainAct = activity as? MainActivity
+        val (ep, tok, _) = mainAct?.resolveNodeForScopeNative("active")
+            ?: Triple(NodeForegroundService.currentEndpoint(), NodeForegroundService.getOrCreateToken(activity), "Android Node")
+
+        val shortCodeTv = TextView(activity).apply {
+            text = "……"
+            typeface = firaTypeface
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTypeface(firaTypeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        val shortUrlTv = TextView(activity).apply {
+            text = "Generating 6-char pairing code…"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+        }
+        var currentShortCode = ""
+        var currentShortUrl = ""
+        fun fetchShortPair(force: Boolean) {
+            shortUrlTv.text = "Generating 6-char pairing code…"
+            mainAct?.requestShortPairNative("active", force) { code, sUrl, err ->
+                if (code.isNotBlank()) {
+                    currentShortCode = code
+                    currentShortUrl = sUrl
+                    shortCodeTv.text = code
+                    shortUrlTv.text = if (sUrl.isNotBlank()) sUrl else "Code expires in 15m"
+                } else {
+                    shortCodeTv.text = "—"
+                    shortUrlTv.text = err ?: "Short link unavailable (use QR / agpair://)"
+                }
+            }
+        }
+        fetchShortPair(false)
+
+        val shortBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedBg(palette.bg, 10, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        shortBox.addView(shortCodeTv)
+        shortBox.addView(shortUrlTv)
+        val shortBtns = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        shortBtns.addView(uiBtn("Copy Code", primary = true) {
+            if (currentShortCode.isNotBlank()) mainAct?.copyTextNative(currentShortCode, "Copied code $currentShortCode")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
+        shortBtns.addView(uiBtn("Copy Link") {
+            val v = currentShortUrl.ifBlank { currentShortCode }
+            if (v.isNotBlank()) mainAct?.copyTextNative(v, "Copied pairing link")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
+        shortBtns.addView(uiBtn("New") { fetchShortPair(true) }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f) })
+        shortBox.addView(shortBtns)
+        shareCard.addView(shortBox)
+
+        val qrIv = ImageView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(180), dp(180)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(4)
+                bottomMargin = dp(8)
+            }
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        shareCard.addView(qrIv)
+        val pairUrl = PairingHelper.buildPairUrl(ep, tok, "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" })
+        bgExec.submit {
+            val png = try { PairingHelper.generateQrPngBytes(pairUrl, sizePx = 420, margin = 2) } catch (_: Exception) { null }
+            val bmp = if (png != null) BitmapFactory.decodeByteArray(png, 0, png.size) else null
+            if (bmp != null) mainHandler.post { qrIv.setImageBitmap(bmp) }
+        }
+
+        shareCard.addView(TextView(activity).apply {
+            text = "Endpoint: $ep\nToken: ${if (tok.length > 8) tok.take(4) + "••••" + tok.takeLast(4) else "••••"}"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+        val shareRow1 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        shareRow1.addView(uiBtn("Download QR", primary = true) { mainAct?.downloadQrNative("active") }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        shareRow1.addView(uiBtn("Share…", primary = true) { mainAct?.shareNodeNative("active") }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        shareCard.addView(shareRow1)
+
+        val shareRow2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        shareRow2.addView(uiBtn("Copy agpair://") { mainAct?.copyPairCodeScopedNative("active") }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
+        shareRow2.addView(uiBtn("Copy /pair#") { mainAct?.copyPairUrlScopedNative("active") }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
+        shareRow2.addView(uiBtn("URL + Token") { mainAct?.copyPairingScopedNative(false, "active") }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        shareCard.addView(shareRow2)
+        col.addView(shareCard)
+
+        // Battery optimization shortcut
+        col.addView(uiBtn("Disable Battery Optimization (Keep Alive)") {
+            mainAct?.requestBatteryExemptNative()
+        })
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun styledInput(
+        hint: String,
+        initialText: String = "",
+        inputType: Int = InputType.TYPE_CLASS_TEXT,
+        multiLine: Boolean = false
+    ): EditText {
+        return EditText(activity).apply {
+            this.hint = hint
+            if (initialText.isNotEmpty()) setText(initialText)
+            this.inputType = if (multiLine) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            } else {
+                inputType
+            }
+            setSingleLine(!multiLine)
+            if (multiLine) {
+                minLines = 4
+                maxLines = 8
+                gravity = Gravity.TOP or Gravity.START
+            }
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setHintTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+    }
+
+    private fun buildProfileTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(24))
+        }
+        val store = NodeForegroundService.liveRuntime?.server?.accountStore
+        val acc = store?.getSessionAccount(activeSessionToken)
+
+        // 1. Account & Cross-Session Sync
+        val accCard = settingsCard("Account & Cross-Session Sync")
+        if (acc == null) {
+            val userInp = styledInput("Username (at least 2 chars)")
+            val passInp = styledInput("Password (at least 4 chars)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            val statusTv = TextView(activity).apply {
+                text = "Sign in or create a local node account for identity, #tag, and role permissions."
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            accCard.addView(userInp)
+            accCard.addView(passInp)
+            accCard.addView(statusTv)
+            val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            btnRow.addView(uiBtn("Sign In", primary = true) {
+                val u = userInp.text?.toString().orEmpty()
+                val p = passInp.text?.toString().orEmpty()
+                val res = store?.login(u, p)
+                if (res != null && res.first in 200..299) {
+                    activeSessionToken = res.second.optString("sessionToken")
+                    Toast.makeText(activity, "Signed in!", Toast.LENGTH_SHORT).show()
+                    navigateSettingsPage("profile")
+                } else {
+                    statusTv.text = res?.second?.optString("error") ?: "Node not ready"
+                    statusTv.setTextColor(palette.danger)
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+            btnRow.addView(uiBtn("Create Account") {
+                val u = userInp.text?.toString().orEmpty()
+                val p = passInp.text?.toString().orEmpty()
+                val res = store?.register(u, p)
+                if (res != null && res.first in 200..299) {
+                    activeSessionToken = res.second.optString("sessionToken")
+                    Toast.makeText(activity, "Account created!", Toast.LENGTH_SHORT).show()
+                    navigateSettingsPage("profile")
+                } else {
+                    statusTv.text = res?.second?.optString("error") ?: "Node not ready"
+                    statusTv.setTextColor(palette.danger)
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            accCard.addView(btnRow)
+        } else {
+            val role = acc.optString("role", "member")
+            val uName = acc.optString("username", "user")
+            val tag = acc.optString("tag", "0000")
+            val accId = acc.optString("id", "—")
+            accCard.addView(TextView(activity).apply {
+                text = "Signed in as $uName#$tag (${role.uppercase(Locale.US)}) · ID: $accId"
+                typeface = firaTypeface
+                setTextColor(palette.ok)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            })
+            accCard.addView(uiBtn("Sign Out", danger = true) {
+                store.logout(activeSessionToken)
+                activeSessionToken = ""
+                navigateSettingsPage("profile")
+            })
+        }
+        col.addView(accCard)
+
+        // 2. Your Identity
+        val idCard = settingsCard("Your Identity")
+        val curName = acc?.optString("username")?.ifBlank { null } ?: prefs.getString("profile_name", "You") ?: "You"
+        val curColor = acc?.optString("color")?.ifBlank { null } ?: prefs.getString("profile_color", "#8AB4F8") ?: "#8AB4F8"
+        val nameInp = styledInput("Display username", curName)
+        idCard.addView(nameInp)
+
+        val swatches = listOf("#8AB4F8", "#C58AF9", "#81C995", "#FDD663", "#F28B82", "#4DD0E1", "#FF8A65")
+        var selectedColor = curColor
+        val swRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val swViews = mutableListOf<View>()
+        fun renderSwatches() {
+            swViews.forEachIndexed { i, v ->
+                val hex = swatches[i]
+                val colInt = parseHexOrNull(hex) ?: palette.accent
+                val stroke = if (selectedColor.equals(hex, true)) palette.text else Color.TRANSPARENT
+                v.background = roundedBg(colInt, 999, stroke, if (stroke == Color.TRANSPARENT) 0 else 2)
+            }
+        }
+        for (hex in swatches) {
+            val dot = View(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
+                setOnClickListener { selectedColor = hex; renderSwatches() }
+            }
+            swViews.add(dot)
+            swRow.addView(dot)
+        }
+        renderSwatches()
+        idCard.addView(swRow)
+        idCard.addView(uiBtn("Save Profile", primary = true) {
+            val newN = nameInp.text?.toString()?.trim().orEmpty().ifBlank { "You" }
+            prefs.edit().putString("profile_name", newN).putString("profile_color", selectedColor).apply()
+            if (acc != null) {
+                store.updateSettings(activeSessionToken, null, newColor = selectedColor, newUsername = newN)
+            }
+            Toast.makeText(activity, "Profile saved", Toast.LENGTH_SHORT).show()
+            navigateSettingsPage("profile")
+        })
+        col.addView(idCard)
+
+        // 3. Group Chat Behavior
+        val grpCard = settingsCard("Group Chat Behavior")
+        grpCard.addView(CheckBox(activity).apply {
+            text = "Enable Group Chat mode (show sender labels)"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isChecked = groupChatMode
+            setOnCheckedChangeListener { _, checked -> groupChatMode = checked }
+        })
+        grpCard.addView(CheckBox(activity).apply {
+            text = "Only summon Antigravity AI when @agy or @ai is mentioned"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isChecked = groupMentionOnly
+            setOnCheckedChangeListener { _, checked -> groupMentionOnly = checked }
+        })
+        col.addView(grpCard)
+
+        // 4. Connected Users on Node
+        val usersCard = settingsCard("Connected Users on Node")
+        val accounts = store?.listAccounts() ?: JSONArray()
+        if (accounts.length() == 0) {
+            usersCard.addView(TextView(activity).apply {
+                text = "No accounts registered on this node yet."
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            })
+        } else {
+            val canManageRoles = store?.hasPermission(activeSessionToken, "manage_roles") == true
+            for (i in 0 until accounts.length()) {
+                val u = accounts.optJSONObject(i) ?: continue
+                val uId = u.optString("id")
+                val uLabel = "${u.optString("username")}#${u.optString("tag")} (${u.optString("role", "member")})"
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    background = roundedBg(palette.bg, 8, palette.border, 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(5)
+                    }
+                }
+                row.addView(TextView(activity).apply {
+                    text = uLabel
+                    typeface = firaTypeface
+                    setTextColor(palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                if (canManageRoles && u.optString("role") != "owner") {
+                    val nextRole = if (u.optString("role") == "developer") "member" else "developer"
+                    row.addView(uiBtn("Make $nextRole") {
+                        store?.setAccountRole(activeSessionToken, uId, nextRole)
+                        navigateSettingsPage("profile")
+                    })
+                }
+                usersCard.addView(row)
+            }
+        }
+        col.addView(usersCard)
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun buildRemoteClientTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(24))
+        }
+        val mainAct = activity as? MainActivity
+        val targetMode = NodeForegroundService.getTargetMode(activity)
+        val remoteEp = NodeForegroundService.getRemoteEndpoint(activity)
+        val isRemoteActive = targetMode == "remote" && remoteEp.isNotBlank()
+
+        // 1. Active Chat Target
+        val tgtCard = settingsCard("Active Chat Target")
+        val statusTv = TextView(activity).apply {
+            text = if (isRemoteActive) "Active target: Remote Node ($remoteEp)" else "Active target: This Device (Local Node)"
+            typeface = firaTypeface
+            setTextColor(if (isRemoteActive) palette.accent else palette.ok)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        tgtCard.addView(statusTv)
+        val tgtRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        tgtRow.addView(uiBtn("Use Local", primary = !isRemoteActive) {
+            NodeForegroundService.setTargetMode(activity, "local")
+            refreshTopNodePill()
+            navigateSettingsPage("client")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        tgtRow.addView(uiBtn("Use Remote", primary = isRemoteActive) {
+            if (remoteEp.isBlank()) {
+                Toast.makeText(activity, "Pair to a remote node below first", Toast.LENGTH_SHORT).show()
+            } else {
+                NodeForegroundService.setTargetMode(activity, "remote")
+                refreshTopNodePill()
+                navigateSettingsPage("client")
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        tgtCard.addView(tgtRow)
+
+        if (remoteEp.isNotBlank()) {
+            tgtCard.addView(uiBtn("Ping Remote Node") {
+                statusTv.text = "Pinging $remoteEp…"
+                bgExec.submit {
+                    val ok = try {
+                        val base = remoteEp.removeSuffix("/chat").removeSuffix("/")
+                        val conn = (java.net.URL("$base/node-info").openConnection() as java.net.HttpURLConnection).apply {
+                            connectTimeout = 5000; readTimeout = 5000
+                            val rtTok = NodeForegroundService.getRemoteToken(activity)
+                            if (rtTok.isNotBlank()) setRequestProperty("Authorization", "Bearer $rtTok")
+                        }
+                        val c = conn.responseCode
+                        conn.disconnect()
+                        c in 200..299
+                    } catch (_: Exception) { false }
+                    mainHandler.post {
+                        statusTv.text = if (ok) "Remote reachable: $remoteEp" else "Remote unreachable: $remoteEp"
+                        statusTv.setTextColor(if (ok) palette.ok else palette.danger)
+                    }
+                }
+            })
+        }
+        col.addView(tgtCard)
+
+        // 2. Pair to a Remote Node
+        val pairCard = settingsCard("Pair to a Remote Node")
+        val qrRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        qrRow.addView(uiBtn("Scan QR", primary = true) { mainAct?.scanQrNative() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        qrRow.addView(uiBtn("Upload QR", primary = true) { mainAct?.pickQrImageNative() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        pairCard.addView(qrRow)
+
+        val pasteInp = styledInput("6-char code (e.g. k7m4p9), short link, or agpair://")
+        pairCard.addView(pasteInp)
+        pairCard.addView(uiBtn("Connect to Remote Node") {
+            val raw = pasteInp.text?.toString()?.trim().orEmpty()
+            if (raw.isBlank()) {
+                Toast.makeText(activity, "Enter a pairing code or agpair:// URI", Toast.LENGTH_SHORT).show()
+                return@uiBtn
+            }
+            mainAct?.pairFromCodeNative(raw) { ok, _ ->
+                if (ok) {
+                    pasteInp.setText("")
+                    navigateSettingsPage("client")
+                }
+            }
+        })
+        col.addView(pairCard)
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun buildTunnelTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(24))
+        }
+        val mainAct = activity as? MainActivity
+        val cfCard = settingsCard("Persistent Cloudflare Named Tunnel")
+        cfCard.addView(TextView(activity).apply {
+            text = "Paste a Tunnel Token from Cloudflare Zero Trust (pointing to http://127.0.0.1:8766) for a permanent URL across restarts, or leave blank for automatic Quick Tunnels."
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+        val hostInp = styledInput("https://node.yourdomain.com", NodeForegroundService.getCloudflareHostname(activity), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val tokInp = styledInput("Cloudflare Tunnel Token (eyJhIjoi…)", NodeForegroundService.getCloudflareToken(activity), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        cfCard.addView(hostInp)
+        cfCard.addView(tokInp)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(uiBtn("Save & Reconnect", primary = true) {
+            mainAct?.saveCloudflareTunnelNative(tokInp.text?.toString()?.trim().orEmpty(), hostInp.text?.toString()?.trim().orEmpty())
+            navigateSettingsPage("tunnel")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        btnRow.addView(uiBtn("Use Quick Tunnel", danger = true) {
+            hostInp.setText("")
+            tokInp.setText("")
+            mainAct?.saveCloudflareTunnelNative("", "")
+            navigateSettingsPage("tunnel")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        cfCard.addView(btnRow)
+        col.addView(cfCard)
+
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun buildThemeTab(): View {
+        val scroll = ScrollView(activity)
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(24))
+        }
+
+        // 1. Material You & Mode
+        val myCard = settingsCard("Material You & ColorBlendr")
+        myCard.addView(TextView(activity).apply {
+            text = "Reads live Android Dynamic Color & ColorBlendr overlays automatically."
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+        val curMode = prefs.getString("theme_mode", "auto") ?: "auto"
+        val modeRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((idx, m) in listOf("auto" to "Auto", "dark" to "Dark", "light" to "Light").withIndex()) {
+            modeRow.addView(uiBtn(m.second, primary = curMode == m.first) {
+                prefs.edit().putString("theme_mode", m.first).apply()
+                applyThemeAndReload("theme")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = dp(6)
+                }
+            })
+        }
+        myCard.addView(modeRow)
+        col.addView(myCard)
+
+        // 2. Color Presets
+        val preCard = settingsCard("Color Presets")
+        val curPre = prefs.getString("theme_preset", "material_you") ?: "material_you"
+        val presets = listOf(
+            "material_you" to "Material You",
+            "midnight" to "Midnight",
+            "ocean" to "Ocean",
+            "sunset" to "Sunset",
+            "forest" to "Forest",
+            "rose" to "Rose",
+            "monochrome" to "Mono"
+        )
+        for (chunk in presets.chunked(3)) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+            chunk.forEachIndexed { idx, p ->
+                row.addView(uiBtn(p.second, primary = curPre == p.first) {
+                    prefs.edit().putString("theme_preset", p.first).apply()
+                    applyThemeAndReload("theme")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = dp(6)
+                    }
+                })
+            }
+            preCard.addView(row)
+        }
+        col.addView(preCard)
+
+        // 3. Chat Style
+        val styleCard = settingsCard("Chat Style")
+        fun segGroup(label: String, prefKey: String, defVal: String, options: List<Pair<String, String>>) {
+            styleCard.addView(TextView(activity).apply {
+                text = label
+                typeface = firaTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(4)
+                }
+            })
+            val cur = prefs.getString(prefKey, defVal) ?: defVal
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                }
+            }
+            options.forEachIndexed { idx, o ->
+                row.addView(uiBtn(o.second, primary = cur == o.first) {
+                    prefs.edit().putString(prefKey, o.first).apply()
+                    applyThemeAndReload("theme")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = dp(4)
+                    }
+                })
+            }
+            styleCard.addView(row)
+        }
+        segGroup("Bubble Style", "theme_bubble_style", "gradient", listOf("gradient" to "Gradient", "solid" to "Solid", "minimal" to "Minimal", "glass" to "Glass"))
+        segGroup("Bubble Shape", "theme_shape", "pill", listOf("pill" to "Pill", "rounded" to "Rounded", "sharp" to "Sharp"))
+        segGroup("Chat Backdrop", "theme_backdrop", "ambient", listOf("clean" to "Clean", "ambient" to "Ambient", "oled" to "OLED"))
+        segGroup("Spacing", "theme_density", "cozy", listOf("compact" to "Compact", "cozy" to "Cozy", "spacious" to "Spacious"))
+        col.addView(styleCard)
+
+        // 4. Custom Color Scheme
+        val customCard = settingsCard("Custom Color Scheme (Hex)")
+        val acc1Inp = styledInput("Accent 1 (#8AB4F8)", prefs.getString("theme_custom_accent", "") ?: "")
+        val acc2Inp = styledInput("Accent 2 (#C58AF9)", prefs.getString("theme_custom_accent2", "") ?: "")
+        val bgInp = styledInput("Background (#0F1115)", prefs.getString("theme_custom_bg", "") ?: "")
+        val surfInp = styledInput("Surface (#161920)", prefs.getString("theme_custom_surface", "") ?: "")
+        val ufgInp = styledInput("Bubble Text (#FFFFFF)", prefs.getString("theme_custom_user_fg", "") ?: "")
+        val txtInp = styledInput("Main Text (#E6E8EC)", prefs.getString("theme_custom_text", "") ?: "")
+        listOf(acc1Inp, acc2Inp, bgInp, surfInp, ufgInp, txtInp).forEach { customCard.addView(it) }
+        val customRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        customRow.addView(uiBtn("Apply Custom Colors", primary = true) {
+            prefs.edit()
+                .putString("theme_custom_accent", acc1Inp.text?.toString()?.trim().orEmpty())
+                .putString("theme_custom_accent2", acc2Inp.text?.toString()?.trim().orEmpty())
+                .putString("theme_custom_bg", bgInp.text?.toString()?.trim().orEmpty())
+                .putString("theme_custom_surface", surfInp.text?.toString()?.trim().orEmpty())
+                .putString("theme_custom_user_fg", ufgInp.text?.toString()?.trim().orEmpty())
+                .putString("theme_custom_text", txtInp.text?.toString()?.trim().orEmpty())
+                .apply()
+            applyThemeAndReload("theme")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        customRow.addView(uiBtn("Reset to Material You") {
+            prefs.edit()
+                .putString("theme_preset", "material_you")
+                .remove("theme_custom_accent")
+                .remove("theme_custom_accent2")
+                .remove("theme_custom_bg")
+                .remove("theme_custom_surface")
+                .remove("theme_custom_user_fg")
+                .remove("theme_custom_text")
+                .apply()
+            applyThemeAndReload("theme")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        customCard.addView(customRow)
+        col.addView(customCard)
 
         scroll.addView(col)
         return scroll
@@ -2481,23 +3374,44 @@ class NativeChatController(
             return if (viewType == TYPE_USER) UserVH(buildUserItemView()) else AssistantVH(buildAssistantItemView())
         }
 
+        private fun densityGapDp(): Int = when (prefs.getString("theme_density", "cozy")) {
+            "compact" -> 9
+            "spacious" -> 22
+            else -> 15
+        }
+
+        private fun bubbleCornerDp(): Int = when (prefs.getString("theme_shape", "pill")) {
+            "rounded" -> 12
+            "sharp" -> 4
+            else -> 18
+        }
+
         private fun buildUserItemView(): LinearLayout {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.END
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(15)
+                    bottomMargin = dp(densityGapDp())
                 }
             }
+            val bStyle = prefs.getString("theme_bubble_style", "gradient")
+            val rDp = bubbleCornerDp()
+            val bubbleBg: Drawable = when (bStyle) {
+                "solid" -> roundedBg(palette.userBg, rDp)
+                "minimal" -> roundedBg(Color.TRANSPARENT, rDp, palette.borderStrong, 1)
+                "glass" -> roundedBg(withAlpha(palette.userBg, 0.35f), rDp, withAlpha(palette.accent, 0.45f), 1)
+                else -> bubbleBg(palette.userBg, palette.userBg2, rDp, "br")
+            }
+            val bubbleFg = if (bStyle == "minimal") palette.text else palette.userFg
             val bubble = TextView(activity).apply {
                 tag = "body"
                 typeface = firaTypeface
-                setTextColor(palette.userFg)
+                setTextColor(bubbleFg)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setLineSpacing(dp(3).toFloat(), 1.0f)
                 setTextIsSelectable(true)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
-                background = bubbleBg(palette.userBg, palette.userBg2, 18, "br")
+                background = bubbleBg
                 maxWidth = (activity.resources.displayMetrics.widthPixels * 0.86f).toInt()
             }
             val ts = TextView(activity).apply {
