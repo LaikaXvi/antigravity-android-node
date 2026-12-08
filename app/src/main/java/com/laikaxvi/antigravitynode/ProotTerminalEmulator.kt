@@ -213,11 +213,16 @@ class ProotTerminalEmulator(
             add("-b"); add("/dev")
             add("-b"); add("/proc")
             add("-b"); add("/sys")
+            if (File("/system").exists()) { add("-b"); add("/system") }
+            if (File("/vendor").exists()) { add("-b"); add("/vendor") }
             add("-b"); add("$nativeDir:/opt/agy-native")
+            add("-b"); add("$nativeDir:$nativeDir")
             add("-b"); add("$wsAbs:/workspace")
             add("-b"); add("$wsAbs:$wsAbs")
             add("-b"); add("${agy.homeDir.absolutePath}:/home")
+            add("-b"); add("${agy.homeDir.absolutePath}:${agy.homeDir.absolutePath}")
             add("-b"); add("${agy.tmpDir.absolutePath}:/tmp")
+            add("-b"); add("${agy.tmpDir.absolutePath}:${agy.tmpDir.absolutePath}")
             add("-w"); add("/workspace")
             addAll(innerArgs)
         }

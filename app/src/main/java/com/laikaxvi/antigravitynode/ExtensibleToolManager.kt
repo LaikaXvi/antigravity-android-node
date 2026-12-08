@@ -567,7 +567,6 @@ class ExtensibleToolManager(
         if (pkgPy.exists()) {
             sb.append("pkg() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" \"\$@\"; }; ")
             sb.append("pacman() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" \"\$@\"; }; ")
-            sb.append("pacman-key() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" --key-tool \"\$@\"; }; ")
         }
         val manDirAbs = manDir.absolutePath
         sb.append("man() { ")
@@ -594,7 +593,7 @@ class ExtensibleToolManager(
                 if (head.contains("python")) {
                     sb.append("${s.name}() { \"\$PYTHON_BIN\" \"${s.absolutePath}\" \"\$@\"; }; ")
                 } else {
-                    sb.append("${s.name}() { /system/bin/sh \"${s.absolutePath}\" \"\$@\"; }; ")
+                    sb.append("${s.name}() { sh \"${s.absolutePath}\" \"\$@\"; }; ")
                 }
             }
         return sb.toString()

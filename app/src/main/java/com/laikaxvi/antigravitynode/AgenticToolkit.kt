@@ -1274,15 +1274,17 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         "    print(f'{type(e).__name__}: {e.msg} (line {e.lineno})')\n" +
                         "    print('    ' + (e.text or '').rstrip())\n" +
                         "    sys.exit(1)\n"
+                    val pyExec = if (agy.prootEmulator.isProotAvailable()) "/usr/bin/python3" else pyBin.absolutePath
                     val (ok, out) = runSubprocess(
-                        listOf(pyBin.absolutePath, "-B", "-c", checkCode, f.absolutePath),
+                        listOf(pyExec, "-B", "-c", checkCode, f.absolutePath),
                         timeoutSec = 8L,
                         isCancelled = isCancelled
                     )
                     if (ok) true to "" else false to ConversationalHarness.commandOutputBody(out).trim()
                 }
                 low.endsWith(".sh") || low.endsWith(".bash") -> {
-                    val (ok, out) = runSubprocess(listOf("/system/bin/sh", "-n", f.absolutePath), timeoutSec = 8L, isCancelled = isCancelled)
+                    val shExec = if (agy.prootEmulator.isProotAvailable()) "/bin/sh" else "/system/bin/sh"
+                    val (ok, out) = runSubprocess(listOf(shExec, "-n", f.absolutePath), timeoutSec = 8L, isCancelled = isCancelled)
                     if (ok) true to "" else false to out.trim()
                 }
                 else -> true to ""
@@ -1456,7 +1458,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     val scriptFile = File(agy.tmpDir, "agy_py_${UUID.randomUUID().toString().take(8)}.py")
                     scriptFile.writeText(code, Charsets.UTF_8)
                     try {
-                        val (ok, rawOut) = runSubprocess(listOf(pyBin.absolutePath, "-B", scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
+                        val pyExec = if (agy.prootEmulator.isProotAvailable()) "/usr/bin/python3" else pyBin.absolutePath
+                        val pyScriptArg = if (agy.prootEmulator.isProotAvailable()) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
+                        val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 25L, isCancelled = isCancelled)
                         val lowerOut = rawOut.lowercase()
                         val hadSubcmdError = ok && (
                             lowerOut.contains("not found") ||
