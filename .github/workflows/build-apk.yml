@@ -261,13 +261,25 @@ jobs:
           files: |
             antigravity-android-node.apk
 
+      - name: Generate concise release notes
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: |
+          cat <<'EOF' > release-notes.md
+          ## Antigravity Anywhere (Android Node)
+
+          **Direct APK Download:** [antigravity-android-node.apk](https://github.com/LaikaXvi/antigravity-android-node/releases/download/latest/antigravity-android-node.apk)
+
+          - **Build:** `v2.0.0-agy-engine.51+${{ github.run_number }}` (`${{ github.sha }}`)
+          - **Full History:** See [CHANGELOG.md](https://github.com/LaikaXvi/antigravity-android-node/blob/main/CHANGELOG.md)
+          EOF
+
       - name: Publish rolling 'latest' APK release on main
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: "Antigravity Android Node (Latest — v2.0.0-agy-engine.51+${{ github.run_number }})"
-          body_path: CHANGELOG.md
+          body_path: release-notes.md
           make_latest: true
           files: |
             antigravity-android-node.apk
