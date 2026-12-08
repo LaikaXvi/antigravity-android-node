@@ -1224,14 +1224,20 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     scriptFile.writeText(code, Charsets.UTF_8)
                     try {
                         val (ok, rawOut) = runSubprocess(listOf(pyBin.absolutePath, "-B", scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
-                        if (ok && rawOut.trim() == "Exit code 0\n(no output)") {
-                            val autoPrinted = ConversationalHarness.wrapLastPythonExprWithPrint(code)
-                            if (autoPrinted != null) {
-                                scriptFile.writeText(autoPrinted, Charsets.UTF_8)
-                                runSubprocess(listOf(pyBin.absolutePath, "-B", scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
-                            } else {
-                                true to "Exit code 0 — script produced no printed output (use print(...) to display values)."
-                            }
+                        val lowerOut = rawOut.lowercase()
+                        val hadSubcmdError = ok && (
+                            lowerOut.contains("not found") ||
+                                lowerOut.contains("no such file or directory") ||
+                                lowerOut.contains("traceback (most recent call last)") ||
+                                lowerOut.contains("modulenotfounderror") ||
+                                lowerOut.contains("permission denied")
+                            )
+                        if (hadSubcmdError) {
+                            false to "Python subprocess reported an error:\n$rawOut"
+                        } else if (ok && rawOut.endsWith("(no output)")) {
+                            val writesFile = Regex("\\b(open|write_text|write_bytes|mkdir|makedirs|dump|save)\\b").containsMatchIn(code)
+                            if (writesFile) ok to rawOut
+                            else true to "Exit code 0 — script produced no printed output (use print(...) to display values)."
                         } else {
                             ok to rawOut
                         }
@@ -1661,10 +1667,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             val normArgs = normalizeToolArgs(tagTool, tagArgs)
             if (!isPlaceholderToolCall(tagTool, normArgs)) out.add(tagTool to normArgs)
         }
-        val withoutXml = ConversationalHarness.stripCodeTagCalls(text)
+        if (out.isNotEmpty()) return out
 
         val tcRegex = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*(?:</tool_call>|$)")
-        for (m in tcRegex.findAll(withoutXml)) {
+        for (m in tcRegex.findAll(text)) {
             val inner = m.groupValues[1].trim()
             val objs = extractBalancedJsonObjects(inner)
             if (objs.isNotEmpty()) objs.forEach { tryAddJson(it) }
@@ -1678,9 +1684,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val prefixedRegex = Regex(
             "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|run_tool|invoke_tool|exec_tool|propose_learning|update_plan)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
         )
-        for (pm in prefixedRegex.findAll(withoutXml)) {
+        for (pm in prefixedRegex.findAll(text)) {
             val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
-            val rest = withoutXml.substring(pm.range.last + 1)
+            val rest = text.substring(pm.range.last + 1)
             val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
             try {
                 val argsObj = JSONObject(sanitizeJsonControlChars(jsonStr))
@@ -1691,7 +1697,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         if (out.isNotEmpty()) return out
 
         if (allowBareJson) {
-            for (jsonStr in extractBalancedJsonObjects(withoutXml)) tryAddJson(jsonStr, inferFromArgs = true)
+            for (jsonStr in extractBalancedJsonObjects(text)) tryAddJson(jsonStr, inferFromArgs = true)
         }
         return out
     }
