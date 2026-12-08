@@ -279,7 +279,8 @@ class LocalGgufAgent(
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
             append("1. Explore the full workspace first (`list_dir` with `recursive: true`, `search_files`, `read_file`) before assuming paths or contents.\n")
             append("2. Chain compound tools systematically across turns (`update_plan` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Never stop after a partial step.\n")
-            append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.")
+            append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
+            append("4. Whenever you run a shell, script, or tool command (`run_command`, `run_python`, `run_tool`), always send the relevant command and its neatly formatted output inline in your reply inside a fenced code block (e.g. ```sh or ```text), trimming noisy ANSI/control sequences while preserving key results and exit status.")
             if (includeCompatTools) {
                 append("\n\nCompat tool-call format:\n")
                 append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")

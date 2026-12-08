@@ -253,6 +253,19 @@ class AgyProcessManager(val appContext: Context) {
                    so the new tool is active on the very next message!
                 """.trimIndent() + "\n"
             )
+            val rulesDir = File(workspaceDir, ".agents/rules").apply { mkdirs() }
+            val shellRuleFile = File(rulesDir, "shell-output-format.md")
+            if (!shellRuleFile.exists()) {
+                shellRuleFile.writeText(
+                    """
+                    ---
+                    name: shell-output-format
+                    description: Always format shell and command outputs neatly inline using fenced code blocks.
+                    ---
+                    Whenever you execute a shell, Python, or CLI command (`run_command`, `run_python`, `run_tool`), include the command and its neatly formatted stdout/stderr inline in your reply inside a fenced code block (` ```sh ` or ` ```text `), trimming ANSI noise while preserving key values, paths, and exit status.
+                    """.trimIndent() + "\n"
+                )
+            }
         } catch (e: Exception) {
             NodeLog.add("Skill seed warning: ${e.message}")
         }
