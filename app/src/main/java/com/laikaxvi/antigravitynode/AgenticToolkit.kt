@@ -327,8 +327,11 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 copy.remove("tool_args")
                 copy.remove("tool_hint")
                 copy.remove("user_goal")
+                if (origRole == "tool") {
+                    copy.remove("name")
+                }
                 if (m.has("tool_calls") && copy.optString("content", "").isEmpty()) {
-                    copy.put("content", JSONObject.NULL)
+                    copy.put("content", "")
                 }
                 out.add(copy)
                 continue
@@ -516,7 +519,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 val fn = tc.optJSONObject("function")
                 if (fn != null) {
                     if (!fn.isNull("name")) {
-                        fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
+                        val fnName = fn.optString("name", "")
+                        if (fnName.isNotEmpty() && entry.second.toString() != fnName) {
+                            entry.second.append(fnName)
+                        }
                     }
                     if (!fn.isNull("arguments")) {
                         when (val argAny = fn.opt("arguments")) {
