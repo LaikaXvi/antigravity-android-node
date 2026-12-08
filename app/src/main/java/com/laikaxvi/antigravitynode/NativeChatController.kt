@@ -2065,31 +2065,46 @@ class NativeChatController(
                     handleDirectAgentEvent(assistantMsg, ev)
                 }
 
+                val isAblModel = chosenModel != null && chosenModel.startsWith("abl:")
                 val useLocalGguf = chosenModel != null && chosenModel.startsWith("gguf:")
-                val result = if (useLocalGguf) {
-                    val tel = hardware.getTelemetry()
-                    rt.server.ggufAgent.runTurn(
-                        prompt = fullPrompt,
-                        modelSpec = chosenModel!!,
-                        requestedConversationId = cidSnapshot,
-                        priorMessages = priorJson,
-                        tempC = tel.optDouble("tempC", 34.0),
-                        batteryPct = tel.optInt("batteryPct", 80),
-                        charging = tel.optBoolean("charging", false),
-                        isCancelled = { cancelFlag.get() },
-                        onHeartbeat = {},
-                        onEvent = onEventDirect
-                    )
-                } else {
-                    rt.agy.runTurn(
-                        prompt = fullPrompt,
-                        model = chosenModel,
-                        requestedConversationId = cidSnapshot,
-                        priorMessages = priorJson,
-                        isCancelled = { cancelFlag.get() },
-                        onHeartbeat = {},
-                        onEvent = onEventDirect
-                    )
+                val result = when {
+                    isAblModel -> {
+                        rt.server.ablAgent.runTurn(
+                            prompt = fullPrompt,
+                            modelSpec = chosenModel!!,
+                            requestedConversationId = cidSnapshot,
+                            priorMessages = priorJson,
+                            isCancelled = { cancelFlag.get() },
+                            onHeartbeat = {},
+                            onEvent = onEventDirect
+                        )
+                    }
+                    useLocalGguf -> {
+                        val tel = hardware.getTelemetry()
+                        rt.server.ggufAgent.runTurn(
+                            prompt = fullPrompt,
+                            modelSpec = chosenModel!!,
+                            requestedConversationId = cidSnapshot,
+                            priorMessages = priorJson,
+                            tempC = tel.optDouble("tempC", 34.0),
+                            batteryPct = tel.optInt("batteryPct", 80),
+                            charging = tel.optBoolean("charging", false),
+                            isCancelled = { cancelFlag.get() },
+                            onHeartbeat = {},
+                            onEvent = onEventDirect
+                        )
+                    }
+                    else -> {
+                        rt.agy.runTurn(
+                            prompt = fullPrompt,
+                            model = chosenModel,
+                            requestedConversationId = cidSnapshot,
+                            priorMessages = priorJson,
+                            isCancelled = { cancelFlag.get() },
+                            onHeartbeat = {},
+                            onEvent = onEventDirect
+                        )
+                    }
                 }
 
                 val finalCid = result.optString("conversationId").ifBlank { cidSnapshot }

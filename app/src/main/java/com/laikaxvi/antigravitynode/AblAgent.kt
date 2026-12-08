@@ -1,0 +1,441 @@
+package com.laikaxvi.antigravitynode
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+/**
+ * Dedicated, independent agent handler for Abliteration.ai (`abl:<model>`) models.
+ *
+ * Uses the shared systemwide [AgenticToolkit] (`agy.toolkit`) for PTY execution, full recursive
+ * workspace discovery, `.agents/tools/` & `.agents/man/` extensible tools, and compound
+ * multi-step tool chaining without any dependency on `LocalGgufAgent` or local `llama-server`.
+ */
+class AblAgent(
+    private val agy: AgyProcessManager,
+    private val gguf: LocalGgufManager
+) {
+    private val toolkit: AgenticToolkit get() = agy.toolkit
+    private val compatModeModels = ConcurrentHashMap<String, Boolean>()
+
+    fun runTurn(
+        prompt: String,
+        modelSpec: String,
+        requestedConversationId: String? = null,
+        priorMessages: JSONArray? = null,
+        isCancelled: () -> Boolean = { false },
+        onHeartbeat: (() -> Unit)? = null,
+        onEvent: (JSONObject) -> Unit
+    ): JSONObject {
+        val cid = requestedConversationId?.takeIf { it.isNotBlank() }
+            ?: ("abl_" + UUID.randomUUID().toString().take(12))
+        val ablModelId = modelSpec.removePrefix("abl:").trim().ifBlank { "abliterated-model" }
+        val toolsLog = JSONArray()
+        var activePlanSteps = JSONArray()
+
+        if (gguf.ablApiKey.isBlank()) {
+            val msg = "Abliteration.ai API key is not configured. Open Settings → Host This Node → Abliteration.ai API Key to set it."
+            onEvent(JSONObject().put("delta", msg))
+            return JSONObject().apply {
+                put("reply", msg)
+                put("conversationId", cid)
+                put("tools", toolsLog)
+                put("steps", activePlanSteps)
+            }
+        }
+
+        val hbExec = Executors.newSingleThreadScheduledExecutor()
+        var hbTask: ScheduledFuture<*>? = null
+        if (onHeartbeat != null) {
+            hbTask = hbExec.scheduleAtFixedRate({
+                try { if (!isCancelled()) onHeartbeat() } catch (_: Exception) {}
+            }, 10, 10, TimeUnit.SECONDS)
+        }
+
+        try {
+            val planSteps = mutableListOf<Array<String>>()
+            var planFinalized = false
+
+            fun emitPlan() {
+                val arr = JSONArray()
+                for (s in planSteps) {
+                    arr.put(JSONObject().put("title", s[0]).put("status", s[1]))
+                }
+                activePlanSteps = arr
+                onEvent(JSONObject().put("steps", arr))
+            }
+
+            fun planToolStart(fnName: String, argsObj: JSONObject) {
+                val title = toolkit.stepTitleFromTool(fnName, argsObj)
+                if (planSteps.isEmpty()) {
+                    planSteps.add(arrayOf(title, "in_progress", "1"))
+                    planSteps.add(arrayOf("Summarize result", "pending", "0"))
+                } else {
+                    for (s in planSteps) if (s[1] == "in_progress") s[1] = "done"
+                    val sumIdx = planSteps.indexOfFirst { it[0].startsWith("Summarize", ignoreCase = true) }
+                    if (sumIdx >= 0) planSteps.add(sumIdx, arrayOf(title, "in_progress", "1"))
+                    else planSteps.add(arrayOf(title, "in_progress", "1"))
+                }
+                emitPlan()
+            }
+
+            fun planToolDone(ok: Boolean) {
+                val cur = planSteps.lastOrNull { it[1] == "in_progress" } ?: return
+                cur[1] = if (ok) "done" else "failed"
+                emitPlan()
+            }
+
+            fun planSummaryStart() {
+                if (planSteps.isEmpty()) return
+                for (s in planSteps) if (s[1] == "in_progress") s[1] = "done"
+                val sum = planSteps.firstOrNull { it[0].startsWith("Summarize", ignoreCase = true) }
+                if (sum != null && sum[1] != "done") sum[1] = "in_progress"
+                emitPlan()
+            }
+
+            fun planFinalize() {
+                if (planFinalized || planSteps.isEmpty()) return
+                planFinalized = true
+                for (s in planSteps) {
+                    if (s[1] == "in_progress" || s[1] == "pending") s[1] = "done"
+                }
+                emitPlan()
+            }
+
+            // Build history from prior turns
+            val rawHistory = mutableListOf<JSONObject>()
+            if (priorMessages != null) {
+                val total = priorMessages.length()
+                val startIdx = (total - 10).coerceAtLeast(0)
+                var totalChars = 0
+                for (i in startIdx until total) {
+                    val pm = priorMessages.optJSONObject(i) ?: continue
+                    val role = pm.optString("role")
+                    val content = pm.optString("content")
+                    if ((role == "user" || role == "assistant") && content != "…" && !content.startsWith("Abliteration.ai API error")) {
+                        val cleaned = if (role == "assistant") toolkit.stripPromptLeakArtifacts(content) else content
+                        val toolMem = if (role == "assistant") {
+                            ConversationalHarness.formatPriorToolsMemory(pm.optJSONArray("tools"))
+                        } else ""
+                        val combined = when {
+                            toolMem.isNotBlank() && cleaned.isNotBlank() -> "$toolMem\n$cleaned"
+                            toolMem.isNotBlank() -> toolMem
+                            else -> cleaned
+                        }
+                        if (combined.isBlank()) continue
+                        val clipped = combined.take(1200)
+                        if (totalChars + clipped.length > 5000) continue
+                        totalChars += clipped.length
+                        rawHistory.add(JSONObject().put("role", role).put("content", clipped))
+                    }
+                }
+            }
+
+            val cleanUserText = prompt.substringAfterLast("[User message]\n")
+                .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
+                .trim()
+            val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
+            val isToolListQuestion = intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
+            val isRuntimeCapabilityQuestion = intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
+            val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
+
+            if (isToolListQuestion) {
+                val skillsBrief = toolkit.loadSkillsBrief().ifBlank { "none installed yet" }
+                val extBrief = toolkit.extTools.listInstalledToolsBrief()
+                val manNames = toolkit.extTools.listManPageNames().joinToString(", ").ifBlank { "none" }
+                val pyReady = agy.pythonRuntime.pythonBin.exists()
+                val listReply = buildString {
+                    append("Here are my on-device tools:\n\n")
+                    append("- **Files:** `list_dir` (supports `recursive: true`), `read_file`, `write_file`, `edit_file`, `search_files`\n")
+                    append("- **PTY Shell & Code:** ")
+                    append(if (pyReady) "`run_python` (Python 3.14), " else "")
+                    append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/`)\n")
+                    append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
+                    append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
+                    append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_plan`\n")
+                    append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
+                    append("- **Man pages (`.agents/man/`):** $manNames\n")
+                    append("- **Installed skills:** $skillsBrief")
+                }
+                onEvent(JSONObject().put("delta", listReply))
+                return JSONObject().apply {
+                    put("reply", listReply)
+                    put("conversationId", cid)
+                    put("tools", toolsLog)
+                    put("steps", activePlanSteps)
+                }
+            }
+
+            val matchedSkillCtx = if (!isPureCapabilitiesQuestion) toolkit.matchRelevantSkillContext(cleanUserText) else ""
+            val workspaceCtx = if (!isPureCapabilitiesQuestion) {
+                ConversationalHarness.buildWorkspaceContextBlock(
+                    workspaceDir = agy.workspaceDir,
+                    activeFile = intentPlan.activeFile,
+                    includeListing = true,
+                    includeActiveFileContent = intentPlan.includeActiveFileContent
+                )
+            } else ""
+
+            val effectiveUserPrompt = buildString {
+                if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
+                if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
+                append(prompt.take(3000))
+                if (intentPlan.taskGuidance.isNotBlank()) append("\n\n").append(intentPlan.taskGuidance)
+            }
+            rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
+
+            var useCompat = compatModeModels[modelSpec] ?: false
+            val toolsDef = toolkit.toolDefinitions()
+            val seenToolCalls = HashSet<String>()
+            var finalReply = ""
+            var replyEmitted = false
+
+            fun appendAssistantToolCalls(calls: List<Triple<String, String, JSONObject>>) {
+                if (useCompat) {
+                    val summary = calls.joinToString("\n") { (_, n, a) ->
+                        if (n == "write_file") "<write_file path=\"${a.optString("path")}\">\n${a.optString("content").take(2600)}\n</write_file>"
+                        else "<tool_call>{\"name\":\"$n\",\"arguments\":$a}</tool_call>"
+                    }
+                    rawHistory.add(JSONObject().put("role", "assistant").put("content", summary))
+                } else {
+                    val tcArr = JSONArray()
+                    for ((callId, n, a) in calls) {
+                        tcArr.put(
+                            JSONObject()
+                                .put("id", callId)
+                                .put("type", "function")
+                                .put("function", JSONObject().put("name", n).put("arguments", a.toString()))
+                        )
+                    }
+                    rawHistory.add(JSONObject().put("role", "assistant").put("content", JSONObject.NULL).put("tool_calls", tcArr))
+                }
+            }
+
+            fun appendToolResult(callId: String, name: String, argsObj: JSONObject, ok: Boolean, out: String) {
+                val clipOut = if (out.length > 4000) out.take(4000) + "\n… [truncated]" else out
+                rawHistory.add(
+                    JSONObject()
+                        .put("role", "tool")
+                        .put("tool_call_id", callId)
+                        .put("name", name)
+                        .put("tool_args", argsObj.toString().take(240))
+                        .put("tool_ok", ok)
+                        .put("content", clipOut)
+                )
+            }
+
+            for (step in 0 until 16) {
+                if (isCancelled()) break
+                onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
+                onHeartbeat?.invoke()
+
+                fun buildReq(compat: Boolean): JSONObject {
+                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = compat)
+                    val msgs = toolkit.buildNormalizedMessages(sysPrompt, rawHistory, compat)
+                    return JSONObject().apply {
+                        put("model", ablModelId)
+                        put("messages", msgs)
+                        if (!compat && !isPureCapabilitiesQuestion) {
+                            put("tools", toolsDef)
+                            put("tool_choice", "auto")
+                        }
+                        put("temperature", if (toolsLog.length() > 0) 0.35 else 0.55)
+                        put("top_p", 0.95)
+                        put("max_tokens", 2048)
+                        if (compat) {
+                            put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
+                        }
+                        put("stream", true)
+                    }
+                }
+
+                val turnRes = try {
+                    var res = toolkit.callChatCompletionsStream(
+                        reqBody = buildReq(useCompat),
+                        endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
+                        bearerToken = gguf.ablApiKey,
+                        isCancelled = isCancelled,
+                        onHeartbeat = onHeartbeat,
+                        holdAllProseDeltas = useCompat && !isPureCapabilitiesQuestion,
+                        stopOnCompleteToolCall = useCompat && !isPureCapabilitiesQuestion,
+                        bufferAllProse = false,
+                        onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
+                    ) { tok ->
+                        onEvent(JSONObject().put("delta", tok))
+                    }
+                    if (res.httpCode == 400 && !useCompat) {
+                        NodeLog.add("[abl] Endpoint rejected native tools (HTTP 400); switching $ablModelId to compat mode.")
+                        useCompat = true
+                        compatModeModels[modelSpec] = true
+                        res = toolkit.callChatCompletionsStream(
+                            reqBody = buildReq(true),
+                            endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
+                            bearerToken = gguf.ablApiKey,
+                            isCancelled = isCancelled,
+                            onHeartbeat = onHeartbeat,
+                            holdAllProseDeltas = true,
+                            stopOnCompleteToolCall = true,
+                            bufferAllProse = false,
+                            onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
+                        ) { tok ->
+                            onEvent(JSONObject().put("delta", tok))
+                        }
+                    }
+                    if (res.httpCode !in 200..299) {
+                        throw RuntimeException("Abliteration.ai HTTP ${res.httpCode}: ${res.errorText.take(300)}")
+                    }
+                    res
+                } catch (e: Exception) {
+                    finalReply = "Abliteration.ai API error: ${e.message}"
+                    onEvent(JSONObject().put("delta", finalReply))
+                    replyEmitted = true
+                    break
+                }
+
+                val contentText = turnRes.content
+                val nativeCalls = turnRes.toolCalls
+                val callsToRun = mutableListOf<Triple<String, String, JSONObject>>()
+
+                if (!isPureCapabilitiesQuestion) {
+                    if (nativeCalls.length() > 0) {
+                        for (i in 0 until nativeCalls.length()) {
+                            val tc = nativeCalls.optJSONObject(i) ?: continue
+                            val fn = tc.optJSONObject("function") ?: continue
+                            val callId = tc.optString("id").ifBlank { "call_${step}_$i" }
+                            val canonical = toolkit.canonicalToolName(fn.optString("name").trim()) ?: continue
+                            val argsObj = try { JSONObject(fn.optString("arguments", "{}")) } catch (_: Exception) { JSONObject() }
+                            val normArgs = toolkit.normalizeToolArgs(canonical, argsObj)
+                            if (!toolkit.isPlaceholderToolCall(canonical, normArgs)) {
+                                callsToRun.add(Triple(callId, canonical, normArgs))
+                            }
+                        }
+                    } else if (
+                        contentText.contains("<write_file", ignoreCase = true) ||
+                        contentText.contains("<edit_file", ignoreCase = true) ||
+                        contentText.contains("<tool_call>") ||
+                        contentText.contains("```")
+                    ) {
+                        toolkit.parseFallbackToolCalls(contentText, allowBareJson = false).forEachIndexed { idx, (n, a) ->
+                            callsToRun.add(Triple("xml_${step}_$idx", n, a))
+                        }
+                    }
+                }
+
+                if (callsToRun.isEmpty()) {
+                    val stripped = toolkit.stripPromptLeakArtifacts(toolkit.stripLeadingMetaPreamble(contentText)).trim()
+                    finalReply = stripped.ifBlank {
+                        ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
+                            .ifBlank { "(Empty response from Abliteration.ai)" }
+                    }
+                    if (!turnRes.streamedDeltas || finalReply != contentText) {
+                        onEvent(JSONObject().put("delta", finalReply))
+                    }
+                    replyEmitted = true
+                    break
+                }
+
+                val uniqueCalls = mutableListOf<Triple<String, String, JSONObject>>()
+                for (c in callsToRun) {
+                    val sig = "${c.second}:${c.third}"
+                    if (c.second in setOf("update_plan", "write_file", "edit_file", "run_command", "run_python", "run_tool", "install_tool") || sig !in seenToolCalls) {
+                        seenToolCalls.add(sig)
+                        uniqueCalls.add(c)
+                    }
+                }
+                if (uniqueCalls.isEmpty()) {
+                    finalReply = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
+                        .ifBlank { toolkit.stripPromptLeakArtifacts(contentText).ifBlank { "Completed." } }
+                    onEvent(JSONObject().put("delta", finalReply))
+                    replyEmitted = true
+                    break
+                }
+
+                appendAssistantToolCalls(uniqueCalls)
+
+                // Run read-only calls concurrently, mutating/shell calls sequentially
+                val readOnlyTools = setOf("read_file", "list_dir", "search_files", "device_info", "web_search", "fetch_url", "read_skill", "read_man")
+                val precomputedReads = HashMap<String, Pair<Boolean, String>>()
+                val readBatch = uniqueCalls.filter { it.second in readOnlyTools }
+                if (readBatch.size >= 2) {
+                    val futures = readBatch.map { (callId, fnName, argsObj) ->
+                        callId to CompletableFuture.supplyAsync {
+                            toolkit.executeTool(fnName, argsObj, isCancelled)
+                        }
+                    }
+                    for ((callId, fut) in futures) {
+                        precomputedReads[callId] = try { fut.join() } catch (e: Exception) { false to "Tool error: ${e.message}" }
+                    }
+                }
+
+                for ((callId, fnName, argsObj) in uniqueCalls) {
+                    if (isCancelled()) break
+                    if (fnName == "update_plan") {
+                        val arr = argsObj.optJSONArray("steps")
+                        if (arr != null && arr.length() > 0) {
+                            planSteps.clear()
+                            for (i in 0 until minOf(arr.length(), 10)) {
+                                val item = arr.optJSONObject(i) ?: continue
+                                val title = item.optString("title").trim()
+                                val st = item.optString("status", "pending").trim().lowercase()
+                                if (title.isNotBlank()) planSteps.add(arrayOf(title, st, "0"))
+                            }
+                            emitPlan()
+                        }
+                        appendToolResult(callId, fnName, argsObj, true, "Plan updated.")
+                        continue
+                    }
+
+                    val label = toolkit.actionLabel(fnName, argsObj)
+                    planToolStart(fnName, argsObj)
+                    onEvent(JSONObject().put("status", label))
+                    val toolEntry = JSONObject()
+                        .put("id", callId)
+                        .put("name", fnName)
+                        .put("status", "running")
+                        .put("args", argsObj)
+                    onEvent(JSONObject().put("tool", toolEntry))
+
+                    val (ok, output) = precomputedReads[callId] ?: toolkit.executeTool(fnName, argsObj, isCancelled)
+                    planToolDone(ok)
+
+                    val doneEntry = JSONObject()
+                        .put("id", callId)
+                        .put("name", fnName)
+                        .put("status", if (ok) "done" else "error")
+                        .put("args", argsObj)
+                        .put("output", output.take(1200))
+                    toolsLog.put(doneEntry)
+                    onEvent(JSONObject().put("tool", doneEntry))
+                    appendToolResult(callId, fnName, argsObj, ok, output)
+
+                    if (fnName == "write_file" || fnName == "edit_file") {
+                        seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
+                    }
+                }
+            }
+
+            if (!replyEmitted && !isCancelled()) {
+                planSummaryStart()
+                finalReply = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
+                    .ifBlank { "(Reached maximum compound tool steps without final reply)" }
+                onEvent(JSONObject().put("delta", finalReply))
+            }
+
+            planFinalize()
+            return JSONObject().apply {
+                put("reply", finalReply)
+                put("conversationId", cid)
+                put("tools", toolsLog)
+                put("steps", activePlanSteps)
+            }
+        } finally {
+            hbTask?.cancel(true)
+            hbExec.shutdownNow()
+        }
+    }
+}

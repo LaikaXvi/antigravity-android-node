@@ -45,6 +45,7 @@ class BridgeHttpServer(
     private val accountStore = NodeAccountStore(agy.workspaceDir.parentFile ?: agy.workspaceDir)
     internal val localGguf = LocalGgufManager(agy.appContext, agy.workspaceDir)
     internal val ggufAgent = LocalGgufAgent(agy, localGguf)
+    internal val ablAgent = AblAgent(agy, localGguf)
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -1083,37 +1084,55 @@ class BridgeHttpServer(
             // Send initial keepalive comment immediately so Cloudflare/proxies mark the stream active
             writeSseRaw(": connected\n\n")
 
-            val useLocalGguf = model != null && (model.startsWith("gguf:") || model.startsWith("abl:"))
-            val result = if (useLocalGguf) {
-                val tel = hardware.getTelemetry()
-                ggufAgent.runTurn(
-                    prompt = promptWithSender,
-                    modelSpec = model!!,
-                    requestedConversationId = reqCid,
-                    priorMessages = priorMessages,
-                    tempC = tel.optDouble("tempC", 34.0),
-                    batteryPct = tel.optInt("batteryPct", 80),
-                    charging = tel.optBoolean("charging", false),
-                    isCancelled = { disconnected.get() },
-                    onHeartbeat = { writeSseRaw(": keepalive\n\n") },
-                    onEvent = { ev ->
-                        convStore.updateLiveTurn(turnKey, ev)
-                        writeSseRaw("data: $ev\n\n")
-                    }
-                )
-            } else {
-                agy.runTurn(
-                    prompt = promptWithSender,
-                    model = model,
-                    requestedConversationId = reqCid,
-                    priorMessages = priorMessages,
-                    isCancelled = { disconnected.get() },
-                    onHeartbeat = { writeSseRaw(": keepalive\n\n") },
-                    onEvent = { ev ->
-                        convStore.updateLiveTurn(turnKey, ev)
-                        writeSseRaw("data: $ev\n\n")
-                    }
-                )
+            val isAblModel = model != null && model.startsWith("abl:")
+            val useLocalGguf = model != null && model.startsWith("gguf:")
+            val result = when {
+                isAblModel -> {
+                    ablAgent.runTurn(
+                        prompt = promptWithSender,
+                        modelSpec = model!!,
+                        requestedConversationId = reqCid,
+                        priorMessages = priorMessages,
+                        isCancelled = { disconnected.get() },
+                        onHeartbeat = { writeSseRaw(": keepalive\n\n") },
+                        onEvent = { ev ->
+                            convStore.updateLiveTurn(turnKey, ev)
+                            writeSseRaw("data: $ev\n\n")
+                        }
+                    )
+                }
+                useLocalGguf -> {
+                    val tel = hardware.getTelemetry()
+                    ggufAgent.runTurn(
+                        prompt = promptWithSender,
+                        modelSpec = model!!,
+                        requestedConversationId = reqCid,
+                        priorMessages = priorMessages,
+                        tempC = tel.optDouble("tempC", 34.0),
+                        batteryPct = tel.optInt("batteryPct", 80),
+                        charging = tel.optBoolean("charging", false),
+                        isCancelled = { disconnected.get() },
+                        onHeartbeat = { writeSseRaw(": keepalive\n\n") },
+                        onEvent = { ev ->
+                            convStore.updateLiveTurn(turnKey, ev)
+                            writeSseRaw("data: $ev\n\n")
+                        }
+                    )
+                }
+                else -> {
+                    agy.runTurn(
+                        prompt = promptWithSender,
+                        model = model,
+                        requestedConversationId = reqCid,
+                        priorMessages = priorMessages,
+                        isCancelled = { disconnected.get() },
+                        onHeartbeat = { writeSseRaw(": keepalive\n\n") },
+                        onEvent = { ev ->
+                            convStore.updateLiveTurn(turnKey, ev)
+                            writeSseRaw("data: $ev\n\n")
+                        }
+                    )
+                }
             }
 
             convStore.finishTurn(
@@ -1136,27 +1155,42 @@ class BridgeHttpServer(
                 writeSseRaw("data: $doneObj\n\ndata: [DONE]\n\n")
             }
         } else {
-            val useLocalGguf = model != null && (model.startsWith("gguf:") || model.startsWith("abl:"))
-            val result = if (useLocalGguf) {
-                ggufAgent.runTurn(
-                    prompt = promptWithSender,
-                    modelSpec = model!!,
-                    requestedConversationId = reqCid,
-                    priorMessages = priorMessages,
-                    isCancelled = { false },
-                    onHeartbeat = {},
-                    onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
-                )
-            } else {
-                agy.runTurn(
-                    prompt = promptWithSender,
-                    model = model,
-                    requestedConversationId = reqCid,
-                    priorMessages = priorMessages,
-                    isCancelled = { false },
-                    onHeartbeat = {},
-                    onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
-                )
+            val isAblModel = model != null && model.startsWith("abl:")
+            val useLocalGguf = model != null && model.startsWith("gguf:")
+            val result = when {
+                isAblModel -> {
+                    ablAgent.runTurn(
+                        prompt = promptWithSender,
+                        modelSpec = model!!,
+                        requestedConversationId = reqCid,
+                        priorMessages = priorMessages,
+                        isCancelled = { false },
+                        onHeartbeat = {},
+                        onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                    )
+                }
+                useLocalGguf -> {
+                    ggufAgent.runTurn(
+                        prompt = promptWithSender,
+                        modelSpec = model!!,
+                        requestedConversationId = reqCid,
+                        priorMessages = priorMessages,
+                        isCancelled = { false },
+                        onHeartbeat = {},
+                        onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                    )
+                }
+                else -> {
+                    agy.runTurn(
+                        prompt = promptWithSender,
+                        model = model,
+                        requestedConversationId = reqCid,
+                        priorMessages = priorMessages,
+                        isCancelled = { false },
+                        onHeartbeat = {},
+                        onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                    )
+                }
             }
             convStore.finishTurn(
                 turnKey = turnKey,

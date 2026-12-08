@@ -34,21 +34,9 @@ class LocalGgufAgent(
     private val proposalsDir: File get() = File(agy.workspaceDir, ".agents/proposals").apply { mkdirs() }
     private val systemPromptFile: File get() = File(agy.workspaceDir, ".agents/system_prompt.txt")
     private val learnedMemoryFile: File get() = File(agy.workspaceDir, ".agents/learned_memory.json")
-    val extTools = ExtensibleToolManager(
-        workspaceDir = agy.workspaceDir,
-        pythonBin = agy.pythonRuntime.pythonBin,
-        sitePackagesDir = agy.pythonRuntime.sitePackages,
-        binDir = agy.binDir,
-        agyBinary = agy.binaryFile
-    )
+    val extTools: ExtensibleToolManager get() = agy.toolkit.extTools
     // Cache models whose Jinja template rejects native OpenAI `tools` or `system` role
     private val compatModeModels = ConcurrentHashMap<String, Boolean>()
-
-    init {
-        try {
-            extTools.ensureBuiltinManPages()
-        } catch (_: Exception) {}
-    }
 
     @Synchronized
     private fun loadLearnedMemory(): JSONObject {
@@ -2395,36 +2383,25 @@ class LocalGgufAgent(
         } else null
 
         try {
-        val isAblMode = modelSpec.startsWith("abl:")
-        val ablModelId = if (isAblMode) modelSpec.removePrefix("abl:").trim().ifBlank { "abliterated-model" } else ""
-        if (isAblMode) {
-            if (!gguf.isAblConfigured()) {
-                val errReply = "Abliteration.ai API key is not configured. Open Settings -> Abliteration.ai API to connect."
-                onEvent(JSONObject().put("delta", errReply))
-                return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
-            }
-            onEvent(JSONObject().put("status", "Thinking…"))
-        } else {
-            val wasRunning = gguf.isRunning()
+        val wasRunning = gguf.isRunning()
+        onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
+        val (loaded, loadMsg) = gguf.ensureModelLoaded(
+            modelSpec = modelSpec,
+            tempC = tempC,
+            batteryPct = batteryPct,
+            charging = charging
+        ) { _ ->
             onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
-            val (loaded, loadMsg) = gguf.ensureModelLoaded(
-                modelSpec = modelSpec,
-                tempC = tempC,
-                batteryPct = batteryPct,
-                charging = charging
-            ) { _ ->
-                onEvent(JSONObject().put("status", if (wasRunning) "Thinking…" else "Starting up…"))
-            }
-            if (!loaded) {
-                val errReply = "Local GGUF error: $loadMsg"
-                onEvent(JSONObject().put("delta", errReply))
-                return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
-            }
+        }
+        if (!loaded) {
+            val errReply = "Local GGUF error: $loadMsg"
+            onEvent(JSONObject().put("delta", errReply))
+            return JSONObject().put("reply", errReply).put("conversationId", cid).put("tools", toolsLog)
         }
 
-        val modelKey = if (isAblMode) modelSpec else (gguf.loadedModelPath ?: modelSpec)
-        // Default to compact <tool_call> / <write_file> mode for local GGUF; native OpenAI tools for Abliteration.ai
-        var useCompat = if (isAblMode) false else (compatModeModels[modelKey] ?: true)
+        val modelKey = gguf.loadedModelPath ?: modelSpec
+        // Default to compact <tool_call> / <write_file> mode for local GGUF
+        var useCompat = compatModeModels[modelKey] ?: true
 
         val rawHistory = mutableListOf<JSONObject>()
         var lastPriorAssistantText: String? = null
@@ -2524,11 +2501,11 @@ class LocalGgufAgent(
         }
 
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
-        val workspaceCtx = if (!isPureCapabilitiesQuestion && (isAblMode || intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
+        val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
             ConversationalHarness.buildWorkspaceContextBlock(
                 workspaceDir = agy.workspaceDir,
                 activeFile = recentFile,
-                includeListing = isAblMode || intentPlan.includeWorkspaceListing,
+                includeListing = intentPlan.includeWorkspaceListing,
                 includeActiveFileContent = intentPlan.includeActiveFileContent
             )
         } else ""
@@ -2732,7 +2709,7 @@ class LocalGgufAgent(
             val body = try { writtenFile.readText(Charsets.UTF_8) } catch (_: Exception) { "" }
             val runCmd = ConversationalHarness.runCommandForFile(path)
             if (!ConversationalHarness.isSafeToAutoVerify(path, body) || autoVerifyCount >= 3) {
-                if (!isAblMode) turnComplete = true
+                turnComplete = true
                 return
             }
             if (ConversationalHarness.scriptUsesInteractiveStdin(path, body)) {
@@ -2747,7 +2724,7 @@ class LocalGgufAgent(
                         )
                     )
                 } else {
-                    if (!isAblMode) turnComplete = true
+                    turnComplete = true
                 }
                 return
             }
@@ -2760,7 +2737,7 @@ class LocalGgufAgent(
                         scheduleFix(path)
                         rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(path, missing)))
                     } else {
-                        if (!isAblMode) turnComplete = true
+                        turnComplete = true
                     }
                     return
                 }
@@ -2783,12 +2760,12 @@ class LocalGgufAgent(
                         appendAssistantToolCalls(listOf(Triple(reverifyId, "run_command", runArgs)))
                         val (rok2, rout2) = runTool("run_command", runArgs)
                         appendToolResult(reverifyId, "run_command", runArgs, rok2, rout2, "")
-                        if (!isAblMode) turnComplete = true
+                        turnComplete = true
                         return
                     }
                 }
                 appendToolResult(runId, "run_command", runArgs, true, rout, "")
-                if (!isAblMode) turnComplete = true
+                turnComplete = true
                 return
             }
             val missingMod = ConversationalHarness.missingModuleFromError(rout)
@@ -2801,7 +2778,7 @@ class LocalGgufAgent(
                     scheduleFix(path)
                     rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(path, listOf(missingMod))))
                 } else {
-                    if (!isAblMode) turnComplete = true
+                    turnComplete = true
                 }
                 return
             }
@@ -3025,8 +3002,7 @@ class LocalGgufAgent(
         }
 
         // ---------------- Stage 2: Explicit Plan -> Execute Split (DEEP_SYSTEMATIC) ----------------
-        if (!isAblMode &&
-            solveDepth == ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC &&
+        if (solveDepth == ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC &&
             direct == null &&
             gguf.engineBackend == "agy-engine" &&
             useCompat &&
@@ -3139,8 +3115,7 @@ class LocalGgufAgent(
             }
         }
 
-        val maxSteps = if (isAblMode) 16 else 10
-        for (step in 0 until maxSteps) {
+        for (step in 0 until 10) {
             if (turnComplete || isCancelled()) break
             onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
             onHeartbeat?.invoke()
@@ -3171,10 +3146,10 @@ class LocalGgufAgent(
                         activeToolPrefill.contains("\"run_python\"")
                     )
                 return JSONObject().apply {
-                    put("model", if (isAblMode) ablModelId else (gguf.loadedModelName ?: "local-gguf"))
-                    if (!isAblMode) put("conversation_id", cid)
+                    put("model", gguf.loadedModelName ?: "local-gguf")
+                    put("conversation_id", cid)
                     put("messages", msgs)
-                    if (!compat && (needsTools || isAblMode) && !forcePlainText && !isPureCapabilitiesQuestion) {
+                    if (!compat && needsTools && !forcePlainText && !isPureCapabilitiesQuestion) {
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
@@ -3187,13 +3162,10 @@ class LocalGgufAgent(
                         else -> 0.65
                     }
                     put("temperature", stepTemp)
-                    if (!isAblMode) {
-                        put("top_k", 64)
-                        put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
-                    }
+                    put("top_k", 64)
+                    put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
                     put("top_p", 0.95)
                     val maxTok = when {
-                        isAblMode -> 2048
                         isCodeWritePrefill -> 960
                         useAssistantPrefill -> 384
                         bufferFinalProse -> 360
@@ -3203,7 +3175,7 @@ class LocalGgufAgent(
                     if (compat) {
                         put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                     }
-                    if (!isAblMode && useAssistantPrefill) {
+                    if (useAssistantPrefill) {
                         put("assistant_prefill", activeToolPrefill)
                         if (compat && gguf.engineBackend == "agy-engine") {
                             if (activeToolPrefill.startsWith("<write_file", ignoreCase = true) ||
@@ -3214,17 +3186,17 @@ class LocalGgufAgent(
                                 put("agy_mode", "tool_json")
                             }
                         }
-                    } else if (!isAblMode && useToolListPrefill) {
+                    } else if (useToolListPrefill) {
                         put("assistant_prefill", "Here are my on-device tools:\n- ")
                     }
-                    if (!isAblMode) put("cache_prompt", true)
+                    put("cache_prompt", true)
                     put("stream", true)
                 }
             }
 
             val handleEngineStatus: (String) -> Unit = { st -> onEvent(JSONObject().put("status", st)) }
-            val activeEndpoint = if (isAblMode) "${gguf.ablBaseUrl}/chat/completions" else "${gguf.baseUrl}/v1/chat/completions"
-            val activeBearer = if (isAblMode) gguf.ablApiKey else ""
+            val activeEndpoint = "${gguf.baseUrl}/v1/chat/completions"
+            val activeBearer = ""
 
             val turnRes = try {
                 val abortEarly = forcePlainText
@@ -3267,13 +3239,11 @@ class LocalGgufAgent(
                     }
                 }
                 if (res.httpCode !in 200..299) {
-                    val srvName = if (isAblMode) "Abliteration.ai" else "llama-server"
-                    throw RuntimeException("$srvName HTTP ${res.httpCode}: ${res.errorText.take(300)}")
+                    throw RuntimeException("llama-server HTTP ${res.httpCode}: ${res.errorText.take(300)}")
                 }
                 res
             } catch (e: Exception) {
-                val prefix = if (isAblMode) "Abliteration.ai API error" else "Local GGUF inference error"
-                finalReply = "$prefix: ${e.message}"
+                finalReply = "Local GGUF inference error: ${e.message}"
                 onEvent(JSONObject().put("delta", finalReply))
                 replyEmitted = true
                 break
@@ -3330,7 +3300,7 @@ class LocalGgufAgent(
                 if (toolsLog.length() > 0) {
                     // Final answer after real tools: never trust an echo or a claim about work that didn't happen
                     val groundedOk = ConversationalHarness.isGroundedFinalReply(stripped, cleanUserText, lastPriorAssistantText, toolsLog)
-                    if ((isCodeFlow && !isAblMode) || !groundedOk) {
+                    if (isCodeFlow || !groundedOk) {
                         val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
                         if (grounded.isNotBlank()) {
                             if (stripped.isNotBlank()) NodeLog.add("[gguf] Replaced ungrounded final reply with tool-verified summary.")
@@ -3441,7 +3411,7 @@ class LocalGgufAgent(
                             appendToolResult(callId, fnName, argsObj, true, output, "File saved and syntax-checked.")
                             if (runnable && (intentPlan.preferAutoVerifyWrite || isCodeFlow)) {
                                 verifyWrittenScript(step, writtenPath)
-                            } else if (!isAblMode && (isCodeFlow || runnable)) {
+                            } else if (isCodeFlow || runnable) {
                                 turnComplete = true
                             }
                         } else if (writtenPath.isNotBlank()) {
@@ -3477,7 +3447,7 @@ class LocalGgufAgent(
                         val pyCode = argsObj.optString("code")
                         if (ok) {
                             appendToolResult(callId, fnName, argsObj, true, output, "")
-                            if (!isAblMode && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                            if (intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
                                 turnComplete = true
                             }
                         } else {
@@ -3489,7 +3459,7 @@ class LocalGgufAgent(
                                     appendAssistantToolCalls(listOf(Triple(rerunId, "run_python", argsObj)))
                                     val (rok, rout) = runTool("run_python", argsObj)
                                     appendToolResult(rerunId, "run_python", argsObj, rok, rout, "")
-                                    if (!isAblMode && rok && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                                    if (rok && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
                                         turnComplete = true
                                     }
                                 } else if (useCompat && autoFixCount < 2) {
@@ -3537,7 +3507,7 @@ class LocalGgufAgent(
                         val targetsScript = !targetScript.isNullOrBlank() && cmd.contains(targetScript)
                         if (ok) {
                             appendToolResult(callId, fnName, argsObj, true, output, "")
-                            if (!isAblMode && (targetsScript || isCodeFlow)) turnComplete = true
+                            if (targetsScript || isCodeFlow) turnComplete = true
                         } else if (ConversationalHarness.missingModuleFromError(output)?.let { it !in attemptedInstalls } == true) {
                             val mod = ConversationalHarness.missingModuleFromError(output)!!
                             appendToolResult(callId, fnName, argsObj, false, output, "")
@@ -3547,7 +3517,7 @@ class LocalGgufAgent(
                                 appendAssistantToolCalls(listOf(Triple(rerunId, "run_command", argsObj)))
                                 val (rok, rout) = runTool("run_command", argsObj)
                                 appendToolResult(rerunId, "run_command", argsObj, rok, rout, "")
-                                if (!isAblMode && rok && (targetsScript || isCodeFlow)) turnComplete = true
+                                if (rok && (targetsScript || isCodeFlow)) turnComplete = true
                             } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
                                 scheduleFix(targetScript)
                                 rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(targetScript, listOf(mod))))
@@ -3593,11 +3563,7 @@ class LocalGgufAgent(
             planSummaryStart()
             val cleanedFinal = stripPromptLeakArtifacts(stripLeadingMetaPreamble(finalReply)).trim()
             val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent, replanNotes)
-            finalReply = if (isAblMode && cleanedFinal.length >= 24) {
-                cleanedFinal
-            } else {
-                grounded.ifBlank { cleanedFinal.ifBlank { "(Empty response from ${if (isAblMode) "Abliteration.ai" else "local GGUF"} model)" } }
-            }
+            finalReply = grounded.ifBlank { cleanedFinal.ifBlank { "(Empty response from local GGUF model)" } }
             onEvent(JSONObject().put("delta", finalReply))
         }
 

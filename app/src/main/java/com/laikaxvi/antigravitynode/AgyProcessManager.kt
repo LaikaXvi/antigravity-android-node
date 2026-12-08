@@ -28,12 +28,14 @@ class AgyProcessManager(val appContext: Context) {
     val workspaceDir: File = File(context.filesDir, "workspace").apply { mkdirs() }
     val mcpDir: File = File(workspaceDir, "tools/mcp").apply { mkdirs() }
     val pythonRuntime = PythonRuntimeManager(context)
+    val toolkit: AgenticToolkit by lazy { AgenticToolkit(this) }
 
     init {
         pythonRuntime.ensureExtracted()
         ensureBinSymlinks()
         ensureAndroidDeviceMcp()
         ensureWorkspaceSkills()
+        try { toolkit.extTools.ensureBuiltinManPages() } catch (_: Exception) {}
     }
 
     /**
