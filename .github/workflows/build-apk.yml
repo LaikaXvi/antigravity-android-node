@@ -241,8 +241,8 @@ jobs:
           CC_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 
-          # 1. Build musl 1.2.5 for aarch64 + upstream BusyBox 1.36.1 static (zero glibc rseq SIGSYS)
-          curl -fsSL "https://musl.libc.org/releases/musl-1.2.5.tar.gz" -o /tmp/arch-bins/musl.tar.gz
+          # 1. Build musl 1.2.5 for aarch64 + upstream BusyBox 1.36.1 static from GitHub mirrors (zero glibc rseq SIGSYS)
+          curl -fsSL "https://github.com/bminor/musl/archive/refs/tags/v1.2.5.tar.gz" -o /tmp/arch-bins/musl.tar.gz
           tar -xzf /tmp/arch-bins/musl.tar.gz -C /tmp/arch-bins
           (
             cd /tmp/arch-bins/musl-1.2.5
@@ -254,10 +254,10 @@ jobs:
               [ -d "/usr/aarch64-linux-gnu/include/$kd" ] && ln -sfn "/usr/aarch64-linux-gnu/include/$kd" "/tmp/musl-aarch64/include/$kd"
             done
           )
-          curl -fsSL "https://busybox.net/downloads/busybox-1.36.1.tar.bz2" -o /tmp/arch-bins/busybox.tar.bz2
-          tar -xjf /tmp/arch-bins/busybox.tar.bz2 -C /tmp/arch-bins
+          curl -fsSL "https://github.com/mirror/busybox/archive/refs/tags/1_36_1.tar.gz" -o /tmp/arch-bins/busybox.tar.gz
+          tar -xzf /tmp/arch-bins/busybox.tar.gz -C /tmp/arch-bins
           (
-            cd /tmp/arch-bins/busybox-1.36.1
+            cd /tmp/arch-bins/busybox-1_36_1
             make defconfig >/dev/null
             sed -i 's/# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
             sed -i 's/CONFIG_TC=y/# CONFIG_TC is not set/' .config
