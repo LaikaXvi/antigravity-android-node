@@ -167,7 +167,9 @@ class AgyProcessManager(val appContext: Context) {
             "python" to "$nativeDir/libpy3.so",
             "cloudflared" to "$nativeDir/libcloudflared.so",
             "sqlite3" to "$nativeDir/libsqlite3_cli.so",
-            "jq" to "$nativeDir/libjq_cli.so"
+            "jq" to "$nativeDir/libjq_cli.so",
+            "zstd" to "$nativeDir/libzstd_cli.so",
+            "unzstd" to "$nativeDir/libzstd_cli.so"
         )
         if (busybox.exists()) {
             links["busybox"] = busybox.absolutePath

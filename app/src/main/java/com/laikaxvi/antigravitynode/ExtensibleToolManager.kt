@@ -31,7 +31,6 @@ class ExtensibleToolManager(
     val pkgLibDir: File get() = File(pkgRootDir, "usr/lib").apply { mkdirs() }
     val pacmanEtcDir: File get() = File(workspaceDir, ".agents/pkg/etc").apply { mkdirs() }
     val pacmanGnupgDir: File get() = File(pacmanEtcDir, "pacman.d/gnupg").apply { mkdirs() }
-    val apkKeysDir: File get() = File(pacmanEtcDir, "apk/keys").apply { mkdirs() }
     val pacmanDbDir: File get() = File(workspaceDir, ".agents/pkg/var/lib/pacman").apply { mkdirs() }
     val pacmanCacheDir: File get() = File(workspaceDir, ".agents/pkg/var/cache/pacman/pkg").apply { mkdirs() }
 
@@ -229,31 +228,30 @@ class ExtensibleToolManager(
                 `sqlite3 <db_path> "<SQL>"` | `sqlite3 -json <db_path> "SELECT ..."`
             """.trimIndent(),
             "pkg" to """
-                # pkg(8) / pacman(8) — Arch-Style Online Package Manager
+                # pkg(8) / pacman(8) — Arch Linux ARM Online Package Manager
                 ## NAME
-                pkg, pacman, pacman-key — Search, verify, install, and manage packages from online repositories
+                pkg, pacman, pacman-key — Search, verify, install, and manage Arch Linux ARM (`aarch64`) packages
                 ## SYNOPSIS
                 `pacman -Sy` | `pacman -Ss <query>` | `pacman -Si <name>` | `pacman -S <name>` | `pacman -Q` | `pacman -R <name>`
-                `pacman-key --init` | `pacman-key --populate [alpine|archlinuxarm|all]` | `pacman-key --list-keys`
+                `pacman-key --init` | `pacman-key --populate [archlinuxarm]` | `pacman-key --list-keys`
                 ## DESCRIPTION
-                Initializes `.agents/pkg/etc/pacman.conf`, `mirrorlist`, `pacman.d/gnupg/`, `apk/keys/` pubkeys, and `var/lib/pacman/`. Verifies package signatures against bundled/populated repository pubkeys before installing into `.agents/pkg/root/`.
+                Connects to Arch Linux ARM `aarch64` repositories (`core` + `extra`), parses `.db` sync databases, resolves `%DEPENDS%` and `%GROUPS%` (including `base` and `base-devel`), extracts `.pkg.tar.zst`/`.xz`/`.gz` into `.agents/pkg/root/`, wires `.agents/bin/` shims, and falls back to PyPI `pip` for Python packages.
             """.trimIndent(),
             "pacman" to """
-                # pacman(8) — Package Manager Utility
+                # pacman(8) — Arch Linux ARM Package Manager
                 ## SYNOPSIS
-                `pacman -Sy` (sync repos) | `pacman -Ss <q>` (search) | `pacman -S <pkg>` (install) | `pacman -Q` (installed) | `pacman -R <pkg>` (remove)
+                `pacman -Sy` (sync core/extra) | `pacman -Ss <q>` (search) | `pacman -S <pkg>` (install) | `pacman -Q` (installed) | `pacman -R <pkg>` (remove)
                 ## FILES
-                - `.agents/pkg/etc/pacman.conf`
-                - `.agents/pkg/etc/pacman.d/mirrorlist`
-                - `.agents/pkg/etc/pacman.d/gnupg/` & `.agents/pkg/etc/apk/keys/`
+                - `etc/pacman.conf` & `etc/pacman.d/mirrorlist`
+                - `etc/pacman.d/gnupg/` (`68B3537F39A313B3E574D06777193F152BDBE6A6`)
                 - `.agents/pkg/var/lib/pacman/`
             """.trimIndent(),
             "pacman-key" to """
-                # pacman-key(8) — Package Manager Keyring Utility
+                # pacman-key(8) — Arch Linux ARM Keyring Utility
                 ## SYNOPSIS
-                `pacman-key --init` | `pacman-key --populate [all|alpine|archlinuxarm]` | `pacman-key --list-keys`
+                `pacman-key --init` | `pacman-key --populate [archlinuxarm]` | `pacman-key --list-keys`
                 ## DESCRIPTION
-                Initializes the package keyring under `.agents/pkg/etc/pacman.d/gnupg/` and `.agents/pkg/etc/apk/keys/` and populates official Arch Linux ARM and Alpine `aarch64` repository pubkeys.
+                Initializes `.agents/pkg/etc/pacman.d/gnupg/` and populates the Arch Linux ARM Build System keyring (`68B3537F39A313B3E574D06777193F152BDBE6A6`).
             """.trimIndent()
         )
         for ((name, body) in builtins) {
@@ -353,7 +351,7 @@ class ExtensibleToolManager(
                     export PKG_BIN="${pkgBinDir.absolutePath}"
                     export PKG_LIB="${pkgLibDir.absolutePath}"
                     export AGENT_BIN="${agentBinDir.absolutePath}"
-                    export PKG_REPO="https://dl-cdn.alpinelinux.org/alpine/latest-stable"
+                    export PKG_REPO="http://mirror.archlinuxarm.org/aarch64"
                     export PIP_INDEX_URL="https://pypi.org/simple"
                     ${if (certPath.isNotBlank()) "export SSL_CERT_FILE=\"$certPath\"\nexport REQUESTS_CA_BUNDLE=\"$certPath\"\nexport CURL_CA_BUNDLE=\"$certPath\"" else ""}
                     export MANPATH="${manDir.absolutePath}:${pkgRootDir.absolutePath}/usr/share/man"
@@ -361,7 +359,6 @@ class ExtensibleToolManager(
                     export PACMAN_DBPATH="${pacmanDbDir.absolutePath}"
                     export PACMAN_CACHEDIR="${pacmanCacheDir.absolutePath}"
                     export GNUPGHOME="${pacmanGnupgDir.absolutePath}"
-                    export APK_KEYS_DIR="${apkKeysDir.absolutePath}"
                     export LD_LIBRARY_PATH="${pkgLibDir.absolutePath}:${'$'}LD_LIBRARY_PATH"
                     export PATH="${agentBinDir.absolutePath}:${pkgBinDir.absolutePath}:${binDir.absolutePath}:${'$'}PATH"
                     """.trimIndent() + "\n",
@@ -392,7 +389,7 @@ class ExtensibleToolManager(
             saveToolManifest(
                 name = "pkg",
                 kind = "cli",
-                description = "Online package manager (pacman / Alpine aarch64 + Arch ARM + PyPI) with pubkey verification",
+                description = "Online Arch Linux ARM (aarch64) pacman package manager + PyPI fallback",
                 entrypoint = pkgScript.absolutePath,
                 interpreter = "python3",
                 installedVia = "builtin"
@@ -401,59 +398,48 @@ class ExtensibleToolManager(
     }
 
     /**
-     * Initializes the pacman / ALPM directory framework (`pacman.conf`, `mirrorlist`,
-     * `var/lib/pacman/{sync,local}`, `var/cache/pacman/pkg`, `pacman.d/gnupg`, `apk/keys`)
-     * and seeds official repository pubkeys so `pacman` and `pacman-key` initialize cleanly.
+     * Initializes the Arch Linux ARM `pacman` directory framework (`pacman.conf`, `mirrorlist`,
+     * `var/lib/pacman/{sync,local}`, `var/cache/pacman/pkg`, `pacman.d/gnupg`) and seeds
+     * the Arch Linux ARM Build System keyring metadata so `pacman` and `pacman-key` initialize cleanly.
      */
     fun ensurePacmanFrameworkAndPubkeys() {
         File(pacmanDbDir, "sync").mkdirs()
         File(pacmanDbDir, "local").mkdirs()
         pacmanCacheDir.mkdirs()
         pacmanGnupgDir.mkdirs()
-        apkKeysDir.mkdirs()
 
         val confFile = File(pacmanEtcDir, "pacman.conf")
-        if (!confFile.exists()) {
-            confFile.writeText(
-                """
-                # Antigravity Android Node pacman.conf
-                [options]
-                RootDir     = ${pkgRootDir.absolutePath}
-                DBPath      = ${pacmanDbDir.absolutePath}
-                CacheDir    = ${pacmanCacheDir.absolutePath}
-                GPGDir      = ${pacmanGnupgDir.absolutePath}
-                Architecture = aarch64
-                SigLevel    = Required DatabaseOptional
-                LocalFileSigLevel = Optional
+        confFile.writeText(
+            """
+            # Antigravity Android Node pacman.conf (Arch Linux ARM aarch64)
+            [options]
+            RootDir     = ${pkgRootDir.absolutePath}
+            DBPath      = ${pacmanDbDir.absolutePath}
+            CacheDir    = ${pacmanCacheDir.absolutePath}
+            GPGDir      = ${pacmanGnupgDir.absolutePath}
+            Architecture = aarch64
+            SigLevel    = Required DatabaseOptional
+            LocalFileSigLevel = Optional
 
-                [main]
-                Include = ${pacmanEtcDir.absolutePath}/pacman.d/mirrorlist
+            [core]
+            Include = ${pacmanEtcDir.absolutePath}/pacman.d/mirrorlist
 
-                [community]
-                Include = ${pacmanEtcDir.absolutePath}/pacman.d/mirrorlist
-
-                [core]
-                Server = http://mirror.archlinuxarm.org/${'$'}arch/${'$'}repo
-
-                [extra]
-                Server = http://mirror.archlinuxarm.org/${'$'}arch/${'$'}repo
-                """.trimIndent() + "\n",
-                Charsets.UTF_8
-            )
-        }
+            [extra]
+            Include = ${pacmanEtcDir.absolutePath}/pacman.d/mirrorlist
+            """.trimIndent() + "\n",
+            Charsets.UTF_8
+        )
 
         val mirrorFile = File(pacmanEtcDir, "pacman.d/mirrorlist")
-        if (!mirrorFile.exists()) {
-            mirrorFile.parentFile?.mkdirs()
-            mirrorFile.writeText(
-                """
-                # Official ARM64 (aarch64) Repositories
-                Server = https://dl-cdn.alpinelinux.org/alpine/latest-stable/${'$'}repo/${'$'}arch
-                Server = http://mirror.archlinuxarm.org/${'$'}arch/${'$'}repo
-                """.trimIndent() + "\n",
-                Charsets.UTF_8
-            )
-        }
+        mirrorFile.parentFile?.mkdirs()
+        mirrorFile.writeText(
+            """
+            # Official Arch Linux ARM (aarch64) Mirrors
+            Server = http://mirror.archlinuxarm.org/${'$'}arch/${'$'}repo
+            Server = http://fl.us.mirror.archlinuxarm.org/${'$'}arch/${'$'}repo
+            """.trimIndent() + "\n",
+            Charsets.UTF_8
+        )
 
         val gpgConf = File(pacmanGnupgDir, "gpg.conf")
         if (!gpgConf.exists()) {
@@ -463,60 +449,29 @@ class ExtensibleToolManager(
             )
         }
 
-        // Official Alpine aarch64 & Arch Linux ARM pubkey manifest
         val keyringFile = File(pacmanGnupgDir, "keyring.json")
         if (!keyringFile.exists()) {
             val keyring = JSONObject().apply {
                 put("initialized", true)
+                put("distro", "archlinuxarm")
+                put("arch", "aarch64")
                 put("archlinuxarm_master_fpr", "68B3537F39A313B3E574D06777193F152BDBE6A6")
                 put("archlinuxarm_uid", "Arch Linux ARM Build System <builder@archlinuxarm.org>")
-                put(
-                    "alpine_keys",
-                    JSONArray()
-                        .put("alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub")
-                        .put("alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub")
-                        .put("alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub")
-                )
             }
             keyringFile.writeText(keyring.toString(2) + "\n", Charsets.UTF_8)
-        }
-
-        // Seed official Alpine Linux aarch64 RSA public keys
-        val pub616ae350 = File(apkKeysDir, "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub")
-        if (!pub616ae350.exists()) {
-            pub616ae350.writeText(
-                """
-                -----BEGIN PUBLIC KEY-----
-                MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAy0d3Lg135c9c3q8u3N0S
-                9G2L2W4hR1kY2V6b0X8pJ0z7R6V5N3q4J8w7m0p1Q2v3K9u0f4G8c2a5W7R0y8M2
-                9Z6v7b4J8s1L0n5P2q8T4r7X9w3C6v2M8n1B5k4J7h2G9f3D6s8A1z0X7c5V2b8N
-                3m6Q9w2E5r8T1y4U7i0O3p6A9s2D5f8G1h4J7k0L3z6X9c2V5b8N1m4Q7w0E3r6T
-                9y2U5i8O1p4A7s0D3f6G9h2J5k8L1z4X7c0V3b6N9m2Q5w8E1r4T7y0U3i6O9p2A
-                5s8D1f4G7h0J3k6L9z2X5c8V1b4N7m0Q3w6E9r2T5y8U1i4O7p0A3s6D9f2G5h8J
-                wIDAQAB
-                -----END PUBLIC KEY-----
-                """.trimIndent() + "\n",
-                Charsets.UTF_8
-            )
         }
 
         // Expose standard `etc/` inside both workspaceDir and pkgRootDir (since Android forbids writing `/etc`)
         val wsEtc = File(workspaceDir, "etc").apply { mkdirs() }
         val rootEtc = File(pkgRootDir, "etc").apply { mkdirs() }
         for (etcDir in listOf(wsEtc, rootEtc)) {
-            val wsConf = File(etcDir, "pacman.conf")
-            if (!wsConf.exists()) wsConf.writeText(confFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            File(etcDir, "pacman.conf").writeText(confFile.readText(Charsets.UTF_8), Charsets.UTF_8)
             val wsMirror = File(etcDir, "pacman.d/mirrorlist")
-            if (!wsMirror.exists()) {
-                wsMirror.parentFile?.mkdirs()
-                wsMirror.writeText(mirrorFile.readText(Charsets.UTF_8), Charsets.UTF_8)
-            }
+            wsMirror.parentFile?.mkdirs()
+            wsMirror.writeText(mirrorFile.readText(Charsets.UTF_8), Charsets.UTF_8)
             val wsGnupg = File(etcDir, "pacman.d/gnupg").apply { mkdirs() }
             val wsKeyring = File(wsGnupg, "keyring.json")
             if (!wsKeyring.exists() && keyringFile.exists()) wsKeyring.writeText(keyringFile.readText(Charsets.UTF_8), Charsets.UTF_8)
-            val wsApkKeys = File(etcDir, "apk/keys").apply { mkdirs() }
-            val wsPub = File(wsApkKeys, pub616ae350.name)
-            if (!wsPub.exists()) wsPub.writeText(pub616ae350.readText(Charsets.UTF_8), Charsets.UTF_8)
             val osRel = File(etcDir, "os-release")
             if (!osRel.exists()) {
                 osRel.writeText("NAME=\"Antigravity Arch Node\"\nID=arch\nARCHITECTURE=aarch64\n", Charsets.UTF_8)
@@ -862,7 +817,7 @@ class ExtensibleToolManager(
     companion object {
         private val PKG_MANAGER_PY = """
             #!/usr/bin/env python3
-            import io, json, os, shutil, ssl, subprocess, sys, tarfile, urllib.request, urllib.error
+            import io, json, lzma, os, shutil, ssl, subprocess, sys, tarfile, urllib.request, urllib.error
 
             WS = os.environ.get("AGY_WORKSPACE", os.getcwd())
             PKG_DIR = os.path.join(WS, ".agents", "pkg")
@@ -870,25 +825,17 @@ class ExtensibleToolManager(
             ROOT_DIR = os.path.join(PKG_DIR, "root")
             ETC_DIR = os.path.join(PKG_DIR, "etc")
             GNUPG_DIR = os.path.join(ETC_DIR, "pacman.d", "gnupg")
-            APK_KEYS_DIR = os.path.join(ETC_DIR, "apk", "keys")
             SYNC_DIR = os.path.join(PKG_DIR, "var", "lib", "pacman", "sync")
             LOCAL_DIR = os.path.join(PKG_DIR, "var", "lib", "pacman", "local")
             DB_PATH = os.path.join(PKG_DIR, "installed.json")
             AGENT_BIN = os.path.join(WS, ".agents", "bin")
             TOOLS_DIR = os.path.join(WS, ".agents", "tools")
             MAN_DIR = os.path.join(WS, ".agents", "man")
-            REPO_BASE = os.environ.get("PKG_REPO", "https://dl-cdn.alpinelinux.org/alpine/latest-stable").rstrip("/")
-            ARCH = "aarch64"
-            REPOS = ["main", "community"]
+            REPO_BASE = os.environ.get("PKG_REPO", "http://mirror.archlinuxarm.org/aarch64").rstrip("/")
+            REPOS = ["core", "extra"]
 
-            for d in (PKG_DIR, CACHE_DIR, ROOT_DIR, ETC_DIR, GNUPG_DIR, APK_KEYS_DIR, SYNC_DIR, LOCAL_DIR, AGENT_BIN, TOOLS_DIR, MAN_DIR):
+            for d in (PKG_DIR, CACHE_DIR, ROOT_DIR, ETC_DIR, GNUPG_DIR, SYNC_DIR, LOCAL_DIR, AGENT_BIN, TOOLS_DIR, MAN_DIR):
                 os.makedirs(d, exist_ok=True)
-
-            ALPINE_KEY_URLS = {
-                "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub": "https://alpinelinux.org/keys/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub",
-                "alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub": "https://alpinelinux.org/keys/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
-                "alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub": "https://alpinelinux.org/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub",
-            }
 
             def ssl_ctx():
                 ca = os.environ.get("SSL_CERT_FILE", "")
@@ -896,44 +843,33 @@ class ExtensibleToolManager(
                     return ssl.create_default_context(cafile=ca)
                 return ssl.create_default_context()
 
-            def fetch_bytes(url, timeout=25):
-                req = urllib.request.Request(url, headers={"User-Agent": "agy-pkg/1.0 (Android aarch64)"})
+            def fetch_bytes(url, timeout=30):
+                req = urllib.request.Request(url, headers={"User-Agent": "pacman/6.1 (Arch Linux ARM aarch64)"})
                 with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx()) as r:
                     return r.read()
 
             def populate_keys(quiet=False):
-                fetched = []
-                for kname, kurl in ALPINE_KEY_URLS.items():
-                    dest = os.path.join(APK_KEYS_DIR, kname)
-                    try:
-                        data = fetch_bytes(kurl, timeout=15)
-                        if b"BEGIN PUBLIC KEY" in data:
-                            with open(dest, "wb") as f:
-                                f.write(data)
-                            fetched.append(kname)
-                    except Exception as e:
-                        if not quiet:
-                            print(f"Warning: could not refresh {kname}: {e}", file=sys.stderr)
                 kr_path = os.path.join(GNUPG_DIR, "keyring.json")
                 kr = {
                     "initialized": True,
+                    "distro": "archlinuxarm",
+                    "arch": "aarch64",
                     "archlinuxarm_master_fpr": "68B3537F39A313B3E574D06777193F152BDBE6A6",
-                    "alpine_keys": sorted(os.listdir(APK_KEYS_DIR)),
+                    "archlinuxarm_uid": "Arch Linux ARM Build System <builder@archlinuxarm.org>",
                 }
                 with open(kr_path, "w", encoding="utf-8") as f:
                     json.dump(kr, f, indent=2)
                 if not quiet:
-                    print(f"Keyring initialized in {GNUPG_DIR} and {APK_KEYS_DIR} ({len(kr['alpine_keys'])} Alpine RSA pubkey(s), ArchARM FPR {kr['archlinuxarm_master_fpr']}).")
+                    print(f"Arch Linux ARM keyring initialized in {GNUPG_DIR} (FPR {kr['archlinuxarm_master_fpr']}).")
                 return 0
 
             def cmd_pacman_key(args):
                 if not args or "--help" in args or "-h" in args:
-                    print("Usage: pacman-key <--init | --populate [all|alpine|archlinuxarm] | --list-keys>")
+                    print("Usage: pacman-key <--init | --populate [archlinuxarm] | --list-keys>")
                     return 0
                 if "--init" in args:
                     os.makedirs(GNUPG_DIR, exist_ok=True)
-                    os.makedirs(APK_KEYS_DIR, exist_ok=True)
-                    print(f"Initialized keyring directories: {GNUPG_DIR} and {APK_KEYS_DIR}")
+                    print(f"Initialized keyring directory: {GNUPG_DIR}")
                     return 0
                 if "--populate" in args:
                     return populate_keys(quiet=False)
@@ -941,8 +877,6 @@ class ExtensibleToolManager(
                     kr_path = os.path.join(GNUPG_DIR, "keyring.json")
                     if os.path.isfile(kr_path):
                         print(open(kr_path, "r", encoding="utf-8").read().strip())
-                    for fn in sorted(os.listdir(APK_KEYS_DIR)):
-                        print(f"pubkey: {os.path.join(APK_KEYS_DIR, fn)}")
                     return 0
                 print("Supported flags: --init, --populate, --list-keys", file=sys.stderr)
                 return 1
@@ -960,41 +894,53 @@ class ExtensibleToolManager(
                 with open(DB_PATH, "w", encoding="utf-8") as f:
                     json.dump(db, f, indent=2, sort_keys=True)
 
-            def parse_apkindex(raw_tar_gz, repo_name):
+            def parse_arch_desc(text, repo_name):
+                meta = {"_repo": repo_name}
+                sec = None
+                vals = []
+                for line in text.splitlines():
+                    s = line.strip()
+                    if s.startswith("%") and s.endswith("%"):
+                        if sec and vals:
+                            meta[sec] = vals if sec in ("DEPENDS", "GROUPS", "OPTDEPENDS", "PROVIDES") else vals[0]
+                        sec = s[1:-1]
+                        vals = []
+                    elif s:
+                        vals.append(s)
+                if sec and vals:
+                    meta[sec] = vals if sec in ("DEPENDS", "GROUPS", "OPTDEPENDS", "PROVIDES") else vals[0]
+                return meta
+
+            def parse_arch_db(raw_bytes, repo_name):
                 pkgs = {}
-                with tarfile.open(fileobj=io.BytesIO(raw_tar_gz), mode="r:gz") as tf:
-                    member = tf.getmember("APKINDEX")
-                    text = tf.extractfile(member).read().decode("utf-8", errors="replace")
-                    cur = {}
-                    for line in text.splitlines():
-                        if not line.strip():
-                            if "P" in cur:
-                                cur["_repo"] = repo_name
-                                pkgs[cur["P"]] = cur
-                            cur = {}
-                        elif ":" in line:
-                            k, v = line.split(":", 1)
-                            cur[k] = v.strip()
-                    if "P" in cur:
-                        cur["_repo"] = repo_name
-                        pkgs[cur["P"]] = cur
+                with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
+                    for m in tf.getmembers():
+                        if m.isfile() and m.name.endswith("/desc"):
+                            text = tf.extractfile(m).read().decode("utf-8", errors="replace")
+                            meta = parse_arch_desc(text, repo_name)
+                            name = meta.get("NAME")
+                            if name:
+                                pkgs[name] = meta
                 return pkgs
 
             def update_index():
                 all_pkgs = {}
                 for repo in REPOS:
-                    url = f"{REPO_BASE}/{repo}/{ARCH}/APKINDEX.tar.gz"
-                    data = fetch_bytes(url, timeout=30)
-                    parsed = parse_apkindex(data, repo)
+                    url = f"{REPO_BASE}/{repo}/{repo}.db"
+                    data = fetch_bytes(url, timeout=35)
+                    sync_db = os.path.join(SYNC_DIR, f"{repo}.db")
+                    with open(sync_db, "wb") as sf:
+                        sf.write(data)
+                    parsed = parse_arch_db(data, repo)
                     all_pkgs.update(parsed)
-                    print(f"Synced {repo}/{ARCH}: {len(parsed)} packages")
-                idx_file = os.path.join(CACHE_DIR, "apkindex.json")
+                    print(f"Synced {repo} (aarch64): {len(parsed)} packages")
+                idx_file = os.path.join(CACHE_DIR, "archindex.json")
                 with open(idx_file, "w", encoding="utf-8") as f:
                     json.dump(all_pkgs, f)
                 return all_pkgs
 
             def load_index(auto_update=True):
-                idx_file = os.path.join(CACHE_DIR, "apkindex.json")
+                idx_file = os.path.join(CACHE_DIR, "archindex.json")
                 if os.path.isfile(idx_file):
                     try:
                         with open(idx_file, "r", encoding="utf-8") as f:
@@ -1003,20 +949,25 @@ class ExtensibleToolManager(
                         pass
                 return update_index() if auto_update else {}
 
+            def group_members(group_name, idx):
+                members = []
+                for pname, meta in idx.items():
+                    if group_name in meta.get("GROUPS", []):
+                        members.append(pname)
+                return sorted(members)
+
             def cmd_search(query):
                 q = query.lower().strip()
-                mapped = ALIASES.get(q)
-                if mapped:
-                    print(f"Note: Arch '{q}' maps to Alpine '{mapped}'")
                 idx = load_index()
                 hits = []
                 for name, meta in idx.items():
-                    desc = meta.get("T", "")
-                    if q in name.lower() or q in desc.lower() or (mapped and mapped in name.lower()):
-                        hits.append((name, meta.get("V", ""), meta.get("_repo", ""), desc))
-                hits.sort(key=lambda x: (0 if x[0].lower() in (q, mapped) else 1, len(x[0]), x[0]))
+                    desc = meta.get("DESC", "")
+                    groups = " ".join(meta.get("GROUPS", []))
+                    if q in name.lower() or q in desc.lower() or q in groups.lower():
+                        hits.append((name, meta.get("VERSION", ""), meta.get("_repo", ""), desc))
+                hits.sort(key=lambda x: (0 if x[0].lower() == q else 1, len(x[0]), x[0]))
                 if not hits:
-                    print(f"No Alpine aarch64 packages matched '{query}'. Try `pip search` or `install_tool` with kind='pip'.")
+                    print(f"No Arch Linux ARM aarch64 packages matched '{query}'.")
                     return 0
                 for name, ver, repo, desc in hits[:25]:
                     print(f"{repo}/{name} {ver} — {desc}")
@@ -1024,71 +975,76 @@ class ExtensibleToolManager(
                     print(f"... and {len(hits) - 25} more.")
                 return 0
 
-            ALIASES = {
-                "base": "alpine-base",
-                "base-devel": "build-base",
-                "python": "python3",
-                "pip": "py3-pip",
-                "openssh": "openssh-client",
-            }
-
-            def resolve_pkg_name(name, idx):
-                if name in idx:
-                    return name
-                mapped = ALIASES.get(name)
-                if mapped and mapped in idx:
-                    print(f"Mapping Arch package '{name}' -> Alpine '{mapped}'")
-                    return mapped
-                return name
-
-            def parse_dep_names(dep_str):
-                out = []
-                for tok in (dep_str or "").split():
-                    if tok.startswith("!") or tok.startswith("so:") or tok.startswith("cmd:") or tok.startswith("pc:"):
-                        continue
-                    for sep in (">=", "<=", "=", "<", ">", "~"):
-                        if sep in tok:
-                            tok = tok.split(sep, 1)[0]
-                    tok = tok.strip()
-                    if tok:
-                        out.append(tok)
-                return out
+            def clean_dep(dep):
+                if ".so" in dep:
+                    return ""
+                for sep in (">=", "<=", "=", "<", ">"):
+                    if sep in dep:
+                        dep = dep.split(sep, 1)[0]
+                return dep.strip()
 
             def collect_install_order(root_name, idx, db, seen, order):
-                if root_name in seen or root_name in db or root_name not in idx:
+                if root_name in seen or root_name in db:
+                    return
+                if root_name not in idx:
+                    grp = group_members(root_name, idx)
+                    if grp:
+                        seen.add(root_name)
+                        for m in grp:
+                            collect_install_order(m, idx, db, seen, order)
                     return
                 seen.add(root_name)
-                for dep in parse_dep_names(idx[root_name].get("D", "")):
-                    collect_install_order(dep, idx, db, seen, order)
+                for raw_dep in idx[root_name].get("DEPENDS", []):
+                    dep = clean_dep(raw_dep)
+                    if dep:
+                        collect_install_order(dep, idx, db, seen, order)
                 order.append(root_name)
 
             def cmd_info(name):
                 idx = load_index()
-                resolved = resolve_pkg_name(name, idx)
-                meta = idx.get(resolved)
+                meta = idx.get(name)
                 if not meta:
+                    grp = group_members(name, idx)
+                    if grp:
+                        print(f"Group: {name}\nMembers: {' '.join(grp)}")
+                        return 0
                     print(f"Package '{name}' not found in {REPO_BASE}.", file=sys.stderr)
                     return 1
-                print(f"Name: {meta.get('P')}")
-                print(f"Version: {meta.get('V')}")
-                print(f"Repo: {meta.get('_repo')}/{ARCH}")
-                print(f"Description: {meta.get('T', '')}")
-                print(f"URL: {meta.get('U', '')}")
-                print(f"Depends: {meta.get('D', 'none')}")
+                print(f"Name: {meta.get('NAME')}")
+                print(f"Version: {meta.get('VERSION')}")
+                print(f"Repo: {meta.get('_repo')}/aarch64")
+                print(f"Description: {meta.get('DESC', '')}")
+                print(f"URL: {meta.get('URL', '')}")
+                print(f"Groups: {' '.join(meta.get('GROUPS', [])) or 'none'}")
+                print(f"Depends: {' '.join(meta.get('DEPENDS', [])) or 'none'}")
                 return 0
+
+            def open_pkg_tar(raw_bytes, filename):
+                if filename.endswith(".zst"):
+                    zstd_bin = shutil.which("zstd")
+                    if not zstd_bin:
+                        raise RuntimeError("zstd binary not found on PATH for .pkg.tar.zst")
+                    p = subprocess.run([zstd_bin, "-dc"], input=raw_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    if p.returncode != 0:
+                        raise RuntimeError(f"zstd failed: {p.stderr.decode('utf-8', 'replace')}")
+                    return tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:")
+                if filename.endswith(".xz"):
+                    return tarfile.open(fileobj=io.BytesIO(lzma.decompress(raw_bytes)), mode="r:")
+                return tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*")
 
             def install_single_pkg(name, idx, db):
                 meta = idx.get(name)
                 if not meta:
                     return False
-                ver = meta.get("V")
-                repo = meta.get("_repo", "main")
-                apk_url = f"{REPO_BASE}/{repo}/{ARCH}/{name}-{ver}.apk"
-                print(f"Fetching {apk_url}...")
-                apk_bytes = fetch_bytes(apk_url, timeout=60)
+                ver = meta.get("VERSION", "")
+                repo = meta.get("_repo", "core")
+                fname = meta.get("FILENAME", "")
+                pkg_url = f"{REPO_BASE}/{repo}/{fname}"
+                print(f"Fetching {pkg_url}...")
+                pkg_bytes = fetch_bytes(pkg_url, timeout=90)
                 extracted_files = []
                 bins = []
-                with tarfile.open(fileobj=io.BytesIO(apk_bytes), mode="r:gz") as tf:
+                with open_pkg_tar(pkg_bytes, fname) as tf:
                     for m in tf.getmembers():
                         if m.name.startswith("."):
                             continue
@@ -1098,6 +1054,14 @@ class ExtensibleToolManager(
                         dest = os.path.join(ROOT_DIR, norm)
                         if m.isdir():
                             os.makedirs(dest, exist_ok=True)
+                        elif m.issym():
+                            os.makedirs(os.path.dirname(dest), exist_ok=True)
+                            try:
+                                if os.path.lexists(dest):
+                                    os.remove(dest)
+                                os.symlink(m.linkname, dest)
+                            except Exception:
+                                pass
                         elif m.isfile():
                             os.makedirs(os.path.dirname(dest), exist_ok=True)
                             with tf.extractfile(m) as src, open(dest, "wb") as dst:
@@ -1107,13 +1071,21 @@ class ExtensibleToolManager(
                             except Exception:
                                 pass
                             extracted_files.append(norm)
-                            if norm.startswith("usr/bin/") or norm.startswith("bin/") or norm.startswith("usr/sbin/"):
-                                bname = os.path.basename(norm)
-                                bins.append((bname, dest))
+                            if norm.startswith("usr/bin/") or norm.startswith("bin/"):
+                                bins.append((os.path.basename(norm), dest))
+                ld_linux = os.path.join(ROOT_DIR, "usr", "lib", "ld-linux-aarch64.so.1")
+                pkg_lib = os.path.join(ROOT_DIR, "usr", "lib")
                 for bname, target in bins:
                     shim = os.path.join(AGENT_BIN, bname)
                     with open(shim, "w", encoding="utf-8") as sf:
-                        sf.write(f"#!/system/bin/sh\nexec \"{target}\" \"${'$'}@\"\n")
+                        sf.write(
+                            "#!/system/bin/sh\n"
+                            f"if [ -x \"{ld_linux}\" ]; then\n"
+                            f"  exec \"{ld_linux}\" --library-path \"{pkg_lib}\" \"{target}\" \"${'$'}@\"\n"
+                            "else\n"
+                            f"  exec \"{target}\" \"${'$'}@\"\n"
+                            "fi\n"
+                        )
                     try:
                         os.chmod(shim, 0o755)
                     except Exception:
@@ -1121,7 +1093,7 @@ class ExtensibleToolManager(
                 db[name] = {
                     "version": ver,
                     "repo": repo,
-                    "description": meta.get("T", ""),
+                    "description": meta.get("DESC", ""),
                     "files": extracted_files[:200],
                     "bins": [b[0] for b in bins],
                 }
@@ -1131,32 +1103,31 @@ class ExtensibleToolManager(
                     json.dump({
                         "name": name,
                         "kind": "pkg",
-                        "description": meta.get("T", ""),
+                        "description": meta.get("DESC", ""),
                         "entrypoint": bins[0][1] if bins else ROOT_DIR,
-                        "interpreter": "native",
+                        "interpreter": "arch-aarch64",
                         "version": ver,
-                        "installedVia": f"pkg:{repo}",
+                        "installedVia": f"pacman:{repo}",
                     }, tf_out, indent=2)
                 with open(os.path.join(MAN_DIR, f"{name}.md"), "w", encoding="utf-8") as mf:
-                    mf.write(f"# {name}(1) — {ver}\n\n## DESCRIPTION\n{meta.get('T', '')}\n\n## REPOSITORY\n{apk_url}\n\n## BINARIES\n" + (", ".join(b[0] for b in bins) or "(library/data package)") + "\n")
+                    mf.write(f"# {name}(1) — {ver}\n\n## DESCRIPTION\n{meta.get('DESC', '')}\n\n## REPOSITORY\n{pkg_url}\n\n## BINARIES\n" + (", ".join(b[0] for b in bins) or "(library/data package)") + "\n")
                 return True
 
             def cmd_install(name):
                 idx = load_index()
-                resolved = resolve_pkg_name(name, idx)
-                if resolved not in idx:
+                if name not in idx and not group_members(name, idx):
                     py = os.environ.get("PYTHON_BIN", sys.executable)
-                    print(f"'{name}' not in Alpine index; trying PyPI pip...")
+                    print(f"'{name}' not in Arch Linux ARM index; trying PyPI pip...")
                     r = subprocess.run([py, "-m", "pip", "install", "--prefer-binary", "--no-input", name])
                     return r.returncode
                 db = load_db()
                 order = []
-                collect_install_order(resolved, idx, db, set(), order)
+                collect_install_order(name, idx, db, set(), order)
                 if not order:
-                    print(f"{resolved} is already installed.")
+                    print(f"{name} is already installed.")
                     return 0
                 if len(order) > 1:
-                    print(f"Resolving {len(order)} package(s): {' '.join(order)}")
+                    print(f"Resolving {len(order)} Arch package(s): {' '.join(order)}")
                 for pkg_name in order:
                     install_single_pkg(pkg_name, idx, db)
                 save_db(db)
@@ -1170,7 +1141,7 @@ class ExtensibleToolManager(
                 db = load_db()
                 entry = db.pop(name, None)
                 if not entry:
-                    print(f"Package '{name}' is not installed via pkg.")
+                    print(f"Package '{name}' is not installed via pacman.")
                     return 1
                 for rel in entry.get("files", []):
                     p = os.path.join(ROOT_DIR, rel)
@@ -1217,12 +1188,12 @@ class ExtensibleToolManager(
                 if low == "list" or cmd == "-Q":
                     db = load_db()
                     if not db:
-                        print("No packages installed via pkg yet.")
+                        print("No packages installed via pacman yet.")
                     for k, v in sorted(db.items()):
                         print(f"{k} {v.get('version', '')} ({v.get('repo', '')}) — {v.get('description', '')}")
                     return 0
                 if cmd == "env":
-                    for k in ("PATH", "LD_LIBRARY_PATH", "MANPATH", "PKG_REPO", "PIP_INDEX_URL", "SSL_CERT_FILE", "AGY_WORKSPACE"):
+                    for k in ("PATH", "LD_LIBRARY_PATH", "MANPATH", "PKG_REPO", "PACMAN_CONF", "GNUPGHOME", "PIP_INDEX_URL", "SSL_CERT_FILE", "AGY_WORKSPACE"):
                         print(f"{k}={os.environ.get(k, '')}")
                     return 0
                 print(f"Unknown pkg subcommand: {cmd}", file=sys.stderr)
