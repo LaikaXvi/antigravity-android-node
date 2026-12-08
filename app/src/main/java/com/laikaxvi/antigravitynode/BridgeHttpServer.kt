@@ -493,7 +493,8 @@ class BridgeHttpServer(
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val (ok, msg) = localGguf.configureAbl(
                             rawKey = body.optString("apiKey", ""),
-                            rawBaseUrl = body.optString("baseUrl", "")
+                            rawBaseUrl = body.optString("baseUrl", ""),
+                            disconnect = body.optBoolean("disconnect", false)
                         )
                         writeJson(
                             out,

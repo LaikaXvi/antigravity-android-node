@@ -67,6 +67,8 @@ class LocalGgufManager(
     private val lastGgufFile: File
         get() = File(workspaceDir, ".agents/last_gguf.txt")
     private val ablConfigFile: File
+        get() = File(context.noBackupFilesDir ?: context.filesDir, "abl_config.json")
+    private val legacyWorkspaceAblConfigFile: File
         get() = File(workspaceDir, ".agents/abl_config.json")
     private val prewarmAttempted = AtomicBoolean(false)
 
@@ -78,8 +80,12 @@ class LocalGgufManager(
 
     private fun loadAblConfig() {
         try {
-            if (!ablConfigFile.exists()) return
-            val obj = JSONObject(ablConfigFile.readText(Charsets.UTF_8))
+            val source = when {
+                ablConfigFile.exists() -> ablConfigFile
+                legacyWorkspaceAblConfigFile.exists() -> legacyWorkspaceAblConfigFile
+                else -> return
+            }
+            val obj = JSONObject(source.readText(Charsets.UTF_8))
             val k = obj.optString("apiKey", "").trim()
             val b = obj.optString("baseUrl", "https://api.abliteration.ai/v1").trim().trimEnd('/')
             val arr = obj.optJSONArray("models")
@@ -93,19 +99,36 @@ class LocalGgufManager(
                 ablApiKey = k
                 ablBaseUrl = if (b.startsWith("http://", true) || b.startsWith("https://", true)) b else "https://api.abliteration.ai/v1"
                 ablModels = if (list.isNotEmpty()) list else listOf("abliterated-model")
+                // Migrate legacy workspace key out of agent-accessible .agents/ into private noBackupFilesDir
+                if (source == legacyWorkspaceAblConfigFile) {
+                    writePrivateAblConfig(obj)
+                    try { legacyWorkspaceAblConfigFile.delete() } catch (_: Exception) {}
+                }
             }
         } catch (_: Exception) {}
     }
 
-    fun configureAbl(rawKey: String, rawBaseUrl: String = ""): Pair<Boolean, String> {
-        val cleanKey = rawKey.trim()
-        val cleanBase = rawBaseUrl.trim().trimEnd('/').ifBlank { "https://api.abliteration.ai/v1" }
-        if (cleanKey.isBlank()) {
+    private fun writePrivateAblConfig(payload: JSONObject) {
+        ablConfigFile.parentFile?.mkdirs()
+        ablConfigFile.writeText(payload.toString(), Charsets.UTF_8)
+        try {
+            android.system.Os.chmod(ablConfigFile.absolutePath, 384) // 0600 owner rw only
+        } catch (_: Throwable) {}
+    }
+
+    fun configureAbl(rawKey: String, rawBaseUrl: String = "", disconnect: Boolean = false): Pair<Boolean, String> {
+        val cleanBase = rawBaseUrl.trim().trimEnd('/').ifBlank { ablBaseUrl.ifBlank { "https://api.abliteration.ai/v1" } }
+        if (disconnect) {
             ablApiKey = ""
             ablBaseUrl = "https://api.abliteration.ai/v1"
             ablModels = emptyList()
             try { if (ablConfigFile.exists()) ablConfigFile.delete() } catch (_: Exception) {}
+            try { if (legacyWorkspaceAblConfigFile.exists()) legacyWorkspaceAblConfigFile.delete() } catch (_: Exception) {}
             return true to "Abliteration.ai API disconnected"
+        }
+        val cleanKey = rawKey.trim().ifBlank { ablApiKey.trim() }
+        if (cleanKey.isBlank()) {
+            return false to "Enter an Abliteration.ai API key first."
         }
         if (!cleanBase.startsWith("http://", true) && !cleanBase.startsWith("https://", true)) {
             return false to "Base URL must start with https:// or http://"
@@ -144,17 +167,15 @@ class LocalGgufManager(
             ablApiKey = cleanKey
             ablBaseUrl = cleanBase
             ablModels = models
-            ablConfigFile.parentFile?.mkdirs()
             val mArr = JSONArray()
             for (m in models) mArr.put(m)
-            ablConfigFile.writeText(
+            writePrivateAblConfig(
                 JSONObject()
                     .put("apiKey", cleanKey)
                     .put("baseUrl", cleanBase)
                     .put("models", mArr)
-                    .toString(),
-                Charsets.UTF_8
             )
+            try { if (legacyWorkspaceAblConfigFile.exists()) legacyWorkspaceAblConfigFile.delete() } catch (_: Exception) {}
             NodeLog.add("[abl] Connected to $cleanBase (${models.size} model(s): ${models.joinToString(", ")})")
             true to "Connected (${models.size} model(s): ${models.first()})"
         } catch (e: Exception) {

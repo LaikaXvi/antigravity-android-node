@@ -5665,18 +5665,18 @@
         } catch {}
       }
 
-      async function saveAblConfig(apiKeyVal, baseUrlVal) {
+      async function saveAblConfig(apiKeyVal, baseUrlVal, disconnect = false) {
         const msgEl = document.getElementById("ablStatusMsg");
-        if (msgEl) msgEl.textContent = apiKeyVal ? "Validating key & syncing Abliteration.ai models…" : "Disconnecting…";
+        if (msgEl) msgEl.textContent = disconnect ? "Disconnecting…" : "Validating key & syncing Abliteration.ai models…";
         try {
           const res = await fetch(`${activeBaseUrl()}/abl/config`, {
             method: "POST",
             headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ apiKey: apiKeyVal, baseUrl: baseUrlVal }),
+            body: JSON.stringify({ apiKey: apiKeyVal, baseUrl: baseUrlVal, disconnect }),
           });
           const d = await res.json().catch(() => ({}));
           if (msgEl) msgEl.textContent = d.message || (res.ok ? "Updated" : "Connection failed");
-          if (res.ok && apiKeyVal && Array.isArray(d.ablModels) && d.ablModels.length && modelSelect) {
+          if (res.ok && !disconnect && Array.isArray(d.ablModels) && d.ablModels.length && modelSelect) {
             const firstId = `abl:${d.ablModels[0]}`;
             if (!Array.from(modelSelect.options).some((o) => o.value === firstId)) {
               const opt = document.createElement("option");
@@ -5696,12 +5696,12 @@
       document.getElementById("ablConnectBtn").onclick = () => {
         const k = document.getElementById("ablApiKeyInput")?.value?.trim() || "";
         const b = document.getElementById("ablBaseUrlInput")?.value?.trim() || "";
-        saveAblConfig(k, b);
+        saveAblConfig(k, b, false);
       };
       document.getElementById("ablDisconnectBtn").onclick = () => {
         const kInp = document.getElementById("ablApiKeyInput");
         if (kInp) { kInp.value = ""; kInp.placeholder = "ak_…"; }
-        saveAblConfig("", "");
+        saveAblConfig("", "", true);
       };
       document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
       document.getElementById("ggufEngineRow").addEventListener("click", async (e) => {
