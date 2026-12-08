@@ -322,8 +322,13 @@ class AgyProcessManager(val appContext: Context) {
         env["TMPDIR"] = tmpDir.absolutePath
         env["TERM"] = "dumb"
         env["SHELL"] = File(binDir, "bash").absolutePath
+        val agentBinDir = File(workspaceDir, ".agents/bin").apply { mkdirs() }
+        val agentManDir = File(workspaceDir, ".agents/man").apply { mkdirs() }
         val existingPath = env["PATH"] ?: "/system/bin:/system/xbin"
-        env["PATH"] = "${binDir.absolutePath}:$existingPath"
+        env["PATH"] = "${binDir.absolutePath}:${agentBinDir.absolutePath}:$existingPath"
+        env["MANPATH"] = agentManDir.absolutePath
+        env["PAGER"] = "cat"
+        env["MANPAGER"] = "cat"
         env["AGY_BIN"] = binaryFile.absolutePath
         env["AGY_WORKSPACE"] = workspaceDir.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"

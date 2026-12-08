@@ -34,8 +34,21 @@ class LocalGgufAgent(
     private val proposalsDir: File get() = File(agy.workspaceDir, ".agents/proposals").apply { mkdirs() }
     private val systemPromptFile: File get() = File(agy.workspaceDir, ".agents/system_prompt.txt")
     private val learnedMemoryFile: File get() = File(agy.workspaceDir, ".agents/learned_memory.json")
+    val extTools = ExtensibleToolManager(
+        workspaceDir = agy.workspaceDir,
+        pythonBin = agy.pythonRuntime.pythonBin,
+        sitePackagesDir = agy.pythonRuntime.sitePackages,
+        binDir = agy.binDir,
+        agyBinary = agy.binaryFile
+    )
     // Cache models whose Jinja template rejects native OpenAI `tools` or `system` role
     private val compatModeModels = ConcurrentHashMap<String, Boolean>()
+
+    init {
+        try {
+            extTools.ensureBuiltinManPages()
+        } catch (_: Exception) {}
+    }
 
     @Synchronized
     private fun loadLearnedMemory(): JSONObject {
@@ -98,9 +111,12 @@ class LocalGgufAgent(
         private val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
             "list_dir", "search_files", "run_python", "run_command", "device_info",
+            "read_man", "install_tool", "run_tool",
             "web_search", "fetch_url",
             "read_skill", "write_skill", "propose_learning", "update_plan"
         )
+
+        private val ANSI_CSI_OSC_RE = Regex("\\x1B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-Z\\\\-_])")
     }
 
     fun getSystemPrompt(): String {
@@ -234,27 +250,36 @@ class LocalGgufAgent(
     private fun buildSystemPrompt(includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt()
         val rules = loadRulesSummary()
+        val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
+        val extBrief = extTools.listInstalledToolsBrief()
+        val manNames = extTools.listManPageNames().take(24).joinToString(", ").ifBlank { "none" }
         return buildString {
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
+            append("\n\n[Workspace & Extensible Tool Framework]\n")
+            append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
+            append("- PTY Shell (`run_command`): runs inside a real PTY with `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`.\n")
+            append("- Python (`run_python`): Python 3.14 with site-packages.\n")
+            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, or `url` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
+            append("- Registered tools: ").append(extBrief).append("\n")
+            append("- Available man pages: ").append(manNames).append("\n")
+            append("- Installed skills: ").append(skillNames)
             if (includeCompatTools) {
-                val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
-                append("\n\nAvailable local tools (workspace: ").append(agy.workspaceDir.absolutePath)
-                append("; bundled: Python 3.14, pip, bash, sh, agy; not installed: node, npm, docker):\n")
+                append("\n\nCompat tool-call format:\n")
                 append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")
                 append("<write_file path=\"greet.py\">\ndef greet(name):\n    print(f\"Hello, {name}!\")\n\nif __name__ == \"__main__\":\n    greet(\"World\")\n</write_file>\n")
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
-                append("Installed skills: ").append(skillNames).append("\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
     }
 
     private fun stripPromptLeakArtifacts(raw: String): String {
-        var s = raw.replace(Regex("<system>[\\s\\S]*?</system>"), "")
+        var s = raw.replace(Regex("(?is)<think>[\\s\\S]*?(?:</think>|$)"), "")
+        s = s.replace(Regex("<system>[\\s\\S]*?</system>"), "")
         s = s.replace(Regex("<tools>[\\s\\S]*?</tools>"), "")
         s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
         s = s.replace(Regex("(?is)<write_file\\b[^>]*>[\\s\\S]*?(?:</write_file>|$)"), "")
@@ -319,6 +344,9 @@ class LocalGgufAgent(
                 copy.remove("tool_args")
                 copy.remove("tool_hint")
                 copy.remove("user_goal")
+                if (m.has("tool_calls") && copy.optString("content", "").isEmpty()) {
+                    copy.put("content", JSONObject.NULL)
+                }
                 out.add(copy)
                 continue
             }
@@ -605,7 +633,10 @@ class LocalGgufAgent(
                                     fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
                                 }
                                 if (!fn.isNull("arguments")) {
-                                    fn.optString("arguments", "").takeIf { it.isNotEmpty() }?.let { entry.third.append(it) }
+                                    when (val argAny = fn.opt("arguments")) {
+                                        is JSONObject -> entry.third.append(argAny.toString())
+                                        is String -> if (argAny.isNotEmpty()) entry.third.append(argAny)
+                                    }
                                 }
                             }
                         }
@@ -665,6 +696,9 @@ class LocalGgufAgent(
             put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
+            put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
+            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url"), "source" to ("string" to "Package name, script code, shell command, or URL"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
+            put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
             put(
                 JSONObject().put("type", "function").put(
@@ -735,6 +769,9 @@ class LocalGgufAgent(
             "fetch_url" -> "Reading web page…"
             "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
+            "read_man" -> "Reading man page ${args.optString("name").ifBlank { "index" }}…"
+            "install_tool" -> "Installing tool ${args.optString("name")}…"
+            "run_tool" -> "Running tool ${args.optString("name")}…"
             "propose_learning" -> "Creating learning proposal…"
             else -> "Running $name…"
         }
@@ -756,6 +793,12 @@ class LocalGgufAgent(
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
         env["PYTHONUNBUFFERED"] = "1"
+        env["TERM"] = "xterm-256color"
+        env["PAGER"] = "cat"
+        env["MANPAGER"] = "cat"
+        env["NO_COLOR"] = "1"
+        env["CLICOLOR"] = "0"
+        env["MANPATH"] = extTools.manDir.absolutePath
         agy.pythonRuntime.applyEnv(env)
     }
 
@@ -927,15 +970,127 @@ class LocalGgufAgent(
         }
     }
 
+    private fun cleanPtyOutput(raw: String): String {
+        return ANSI_CSI_OSC_RE.replace(raw, "")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+    }
+
     private fun runSubprocess(
         cmdArgs: List<String>,
+        timeoutSec: Long,
+        isCancelled: () -> Boolean
+    ): Pair<Boolean, String> {
+        val envMap = LinkedHashMap<String, String>(System.getenv())
+        buildSubprocessEnv(envMap)
+        val envArray = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
+
+        val pty = try {
+            if (cmdArgs.isNotEmpty()) {
+                PtyProcess.spawn(
+                    cmdArgs[0],
+                    cmdArgs.toTypedArray(),
+                    envArray,
+                    agy.workspaceDir.absolutePath
+                )
+            } else null
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (pty != null) {
+            return runViaPtyProcess(pty, timeoutSec, isCancelled)
+        }
+        return runViaProcessBuilder(cmdArgs, envMap, timeoutSec, isCancelled)
+    }
+
+    private fun runViaPtyProcess(
+        pty: PtyProcess,
+        timeoutSec: Long,
+        isCancelled: () -> Boolean
+    ): Pair<Boolean, String> {
+        // Send EOF immediately on stdin so accidental interactive commands don't hang waiting for input
+        try { pty.outputStream.write(4); pty.outputStream.flush() } catch (_: Exception) {}
+
+        val outBuf = StringBuilder()
+        val readerThread = Thread {
+            try {
+                pty.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n <= 0) break
+                        synchronized(outBuf) {
+                            if (outBuf.length < 24_000) {
+                                val take = minOf(n, 24_000 - outBuf.length)
+                                outBuf.append(buf, 0, take)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val exitCodeRef = java.util.concurrent.atomic.AtomicInteger(-1)
+        val doneFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val waiterThread = Thread {
+            try {
+                exitCodeRef.set(pty.waitFor())
+            } catch (_: Exception) {
+                exitCodeRef.set(-1)
+            } finally {
+                doneFlag.set(true)
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
+        while (!doneFlag.get()) {
+            if (isCancelled()) {
+                try { pty.destroy() } catch (_: Exception) {}
+                waiterThread.join(400)
+                readerThread.join(400)
+                return false to "Command cancelled by user."
+            }
+            if (System.currentTimeMillis() >= deadlineMs) {
+                try { pty.destroy() } catch (_: Exception) {}
+                waiterThread.join(500)
+                readerThread.join(600)
+                val partial = cleanPtyOutput(synchronized(outBuf) { outBuf.toString().take(4000) })
+                return false to "Command timed out after ${timeoutSec}s.\n${partial.ifBlank { "(no output)" }}"
+            }
+            try { Thread.sleep(150) } catch (_: InterruptedException) { break }
+        }
+        readerThread.join(1000)
+        try { pty.destroy() } catch (_: Exception) {}
+        val output = cleanPtyOutput(synchronized(outBuf) { outBuf.toString() })
+        val code = exitCodeRef.get()
+        val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
+        val body = trimmed.ifBlank { "(no output)" }
+        return if (code == 0) {
+            true to "Exit code 0\n$body"
+        } else {
+            false to "Command failed (exit code $code):\n$body"
+        }
+    }
+
+    private fun runViaProcessBuilder(
+        cmdArgs: List<String>,
+        envMap: Map<String, String>,
         timeoutSec: Long,
         isCancelled: () -> Boolean
     ): Pair<Boolean, String> {
         val pb = ProcessBuilder(cmdArgs)
         pb.directory(agy.workspaceDir)
         pb.redirectErrorStream(true)
-        buildSubprocessEnv(pb.environment())
+        pb.environment().putAll(envMap)
         val proc = pb.start()
         // Close stdin immediately so interactive commands (python3, bash, cat, read) NEVER deadlock waiting for input
         try { proc.outputStream.close() } catch (_: Exception) {}
@@ -973,13 +1128,13 @@ class LocalGgufAgent(
             if (System.currentTimeMillis() >= deadlineMs) {
                 proc.destroyForcibly()
                 readerThread.join(600)
-                val partial = synchronized(outBuf) { outBuf.toString().take(4000) }
+                val partial = cleanPtyOutput(synchronized(outBuf) { outBuf.toString().take(4000) })
                 return false to "Command timed out after ${timeoutSec}s.\n${partial.ifBlank { "(no output)" }}"
             }
             finished = proc.waitFor(250, TimeUnit.MILLISECONDS)
         }
         readerThread.join(1000)
-        val output = synchronized(outBuf) { outBuf.toString() }
+        val output = cleanPtyOutput(synchronized(outBuf) { outBuf.toString() })
         val code = proc.exitValue()
         val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
         val body = trimmed.ifBlank { "(no output)" }
@@ -1296,20 +1451,27 @@ class LocalGgufAgent(
                     if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
                         return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
                     }
-                    // Expose `pip`/`pip3` and pip-installed console scripts in `$PYTHON_SITE/bin` as POSIX shims (avoids Android W^X/noexec)
-                    val pyBinDir = File(agy.pythonRuntime.sitePackages, "bin")
-                    val scriptShims = pyBinDir.listFiles()
-                        ?.filter { it.isFile && Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it.name) && it.name != "pip" && it.name != "pip3" }
-                        ?.take(30)
-                        ?.joinToString(" ") { s -> "${s.name}() { \"\$PYTHON_BIN\" \"${s.absolutePath}\" \"\$@\"; };" }
-                        .orEmpty()
-                    val wrappedCmd = buildString {
-                        append("pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
-                        if (scriptShims.isNotBlank()) append(scriptShims).append(' ')
-                        append(cmdStr)
-                    }
+                    val wrappedCmd = extTools.buildPtyShellPrefix() + cmdStr
                     val timeoutSec = if (Regex("\\bpip3?\\s+install\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 90L else 25L
                     runSubprocess(listOf("/system/bin/sh", "-c", wrappedCmd), timeoutSec = timeoutSec, isCancelled = isCancelled)
+                }
+                "read_man" -> {
+                    val name = args.optString("name").trim()
+                    extTools.readOrGenerateManPage(name) { cmdArgs, timeoutSec ->
+                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
+                    }
+                }
+                "install_tool" -> {
+                    extTools.installTool(args) { cmdArgs, timeoutSec ->
+                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
+                    }
+                }
+                "run_tool" -> {
+                    val name = args.optString("name").trim()
+                    val toolArgs = args.optString("args").trim()
+                    extTools.runRegisteredTool(name, toolArgs) { cmdArgs, timeoutSec ->
+                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
+                    }
                 }
                 "device_info" -> {
                     val hw = NodeForegroundService.liveRuntime?.hardware ?: DeviceHardwareManager(agy.appContext)
@@ -1485,6 +1647,9 @@ class LocalGgufAgent(
             "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
             "read_skill", "load_skill", "use_skill" -> "read_skill"
             "write_skill", "create_skill", "save_skill" -> "write_skill"
+            "read_man", "man", "manual", "manpage", "tool_help" -> "read_man"
+            "install_tool", "add_tool", "register_tool", "install_package" -> "install_tool"
+            "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
             "propose_learning" -> "propose_learning"
             "update_plan", "update_steps", "plan_steps" -> "update_plan"
             else -> null
@@ -1559,6 +1724,28 @@ class LocalGgufAgent(
                 if (d.isNotEmpty()) norm.put("description", d)
                 if (ins.isNotEmpty()) norm.put("instructions", ins)
             }
+            "read_man" -> {
+                val n = firstStr("name", "tool", "command", "package", "topic")
+                if (n.isNotEmpty()) norm.put("name", n)
+            }
+            "install_tool" -> {
+                val n = firstStr("name", "tool", "package", "pkg")
+                val k = firstStr("kind", "type", "method")
+                val s = firstStr("source", "code", "command", "package", "url", "script")
+                val d = firstStr("description", "desc", "summary")
+                val u = firstStr("usage", "synopsis", "help")
+                if (n.isNotEmpty()) norm.put("name", n)
+                if (k.isNotEmpty()) norm.put("kind", k)
+                if (s.isNotEmpty()) norm.put("source", s)
+                if (d.isNotEmpty()) norm.put("description", d)
+                if (u.isNotEmpty()) norm.put("usage", u)
+            }
+            "run_tool" -> {
+                val n = firstStr("name", "tool", "command")
+                val a = firstStr("args", "arguments", "flags", "input")
+                if (n.isNotEmpty()) norm.put("name", n)
+                if (a.isNotEmpty()) norm.put("args", a)
+            }
         }
         return norm
     }
@@ -1591,6 +1778,10 @@ class LocalGgufAgent(
             "fetch_url" -> {
                 val u = normArgs.optString("url", "").trim().lowercase()
                 u.isBlank() || u == "url" || u == "<url>"
+            }
+            "install_tool", "run_tool" -> {
+                val n = normArgs.optString("name", "").trim().lowercase()
+                n.isBlank() || n == "name" || n == "<name>" || n == "tool_name"
             }
             else -> false
         }
@@ -1712,7 +1903,7 @@ class LocalGgufAgent(
         }
 
         val prefixedRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning|update_plan)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|run_tool|invoke_tool|exec_tool|propose_learning|update_plan)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
         )
         fun extractPrefixedToolCalls(segment: String) {
             for (pm in prefixedRegex.findAll(segment)) {
@@ -1730,7 +1921,7 @@ class LocalGgufAgent(
         }
 
         val pyCallRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|propose_learning|update_plan)\\b\\s*\\("
+            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|run_tool|invoke_tool|exec_tool|propose_learning|update_plan)\\b\\s*\\("
         )
         fun extractPythonicToolCalls(segment: String) {
             for (pm in pyCallRegex.findAll(segment)) {
@@ -1878,6 +2069,15 @@ class LocalGgufAgent(
                     "web_search" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
                     "fetch_url" -> if (positional.isNotEmpty() && !argsObj.has("url")) argsObj.put("url", positional[0])
                     "read_skill" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                    "read_man" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                    "install_tool" -> {
+                        if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                        if (positional.size >= 2 && !argsObj.has("source")) argsObj.put("source", positional[1])
+                    }
+                    "run_tool" -> {
+                        if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                        if (positional.size >= 2 && !argsObj.has("args")) argsObj.put("args", positional[1])
+                    }
                     "write_skill" -> {
                         if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
                         if (positional.size >= 2 && !argsObj.has("description")) argsObj.put("description", positional[1])
@@ -1997,6 +2197,7 @@ class LocalGgufAgent(
                 .replace(Regex("^Listing\\b", RegexOption.IGNORE_CASE), "List")
                 .replace(Regex("^Searching\\b", RegexOption.IGNORE_CASE), "Search")
                 .replace(Regex("^Running\\b", RegexOption.IGNORE_CASE), "Run")
+                .replace(Regex("^Installing\\b", RegexOption.IGNORE_CASE), "Install")
                 .replace(Regex("^Checking\\b", RegexOption.IGNORE_CASE), "Check")
                 .replace(Regex("^Creating\\b", RegexOption.IGNORE_CASE), "Create")
         }
@@ -2239,15 +2440,20 @@ class LocalGgufAgent(
         // Fast, exact response for tool-inventory questions (<10ms, zero prefill delay, zero formatting glitch)
         if (isToolListQuestion) {
             val skillsBrief = loadSkillsBrief().ifBlank { "none installed yet" }
+            val extBrief = extTools.listInstalledToolsBrief()
+            val manNames = extTools.listManPageNames().joinToString(", ").ifBlank { "none" }
             val pyReady = agy.pythonRuntime.pythonBin.exists()
             val listReply = buildString {
                 append("Here are my on-device tools:\n\n")
                 append("- **Files:** `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`\n")
-                append("- **Code & Shell:** ")
+                append("- **PTY Shell & Code:** ")
                 append(if (pyReady) "`run_python` (Python 3.14), " else "")
-                append("`run_command` (`bash`, `sh`, `pip`, `agy`)\n")
+                append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/*`)\n")
+                append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
                 append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
                 append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_plan`\n")
+                append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
+                append("- **Man pages (`.agents/man/`):** $manNames\n")
                 append("- **Installed skills:** $skillsBrief")
             }
             onEvent(JSONObject().put("delta", listReply))
@@ -2688,7 +2894,35 @@ class LocalGgufAgent(
             } else emptyList()
             recordLearnedMemory(moduleApis, unavailableMods)
             val liveApiPkgs = moduleApis.map { it.substringBefore(':').trim().lowercase() }.toSet()
-            val learnedHints = ConversationalHarness.formatLearnedMemoryHints(cleanUserText, learnedJson)
+
+            // Unified extensible tool + man-page discovery across all languages/tools
+            val promptTokens = cleanUserText.lowercase()
+                .split(Regex("[^a-z0-9_-]+"))
+                .filter { it.length >= 2 }
+                .toSet()
+            val extManifests = extTools.listToolManifests()
+            val matchedExtTools = extManifests.filter { obj ->
+                val tName = obj.optString("name", "").lowercase()
+                val tDesc = obj.optString("description", "").lowercase()
+                tName.isNotBlank() && (tName in promptTokens || promptTokens.any { it in tName || it in tDesc })
+            }
+            val matchedManPages = extTools.listManPageNames().filter { it.lowercase() in promptTokens }
+            val extToolHints = buildList {
+                if (matchedExtTools.isNotEmpty()) {
+                    add(
+                        "Registered tools matching request: " + matchedExtTools.joinToString("; ") { obj ->
+                            "${obj.optString("name")} (${obj.optString("kind")}) — ${obj.optString("description").take(80)}"
+                        }
+                    )
+                } else if (extManifests.isNotEmpty()) {
+                    add("Registered extensible tools: " + extManifests.take(12).joinToString(", ") { it.optString("name") })
+                }
+                if (matchedManPages.isNotEmpty()) {
+                    add("Man pages available via read_man/man: ${matchedManPages.joinToString(", ")}")
+                }
+            }
+
+            val learnedHints = (extToolHints + ConversationalHarness.formatLearnedMemoryHints(cleanUserText, learnedJson))
                 .filterNot { hint ->
                     hint.startsWith("Learned API — ") &&
                         hint.removePrefix("Learned API — ").substringBefore(':').trim().lowercase() in liveApiPkgs
@@ -2959,8 +3193,8 @@ class LocalGgufAgent(
                 ) { tok ->
                     onEvent(JSONObject().put("delta", tok))
                 }
-                if (!isAblMode && res.httpCode == 400 && !useCompat) {
-                    NodeLog.add("[gguf] Template rejected native tools/roles (HTTP 400); switching ${gguf.loadedModelName} to universal compat mode.")
+                if (res.httpCode == 400 && !useCompat) {
+                    NodeLog.add("[agent] Endpoint rejected native tools/roles (HTTP 400); switching $modelKey to universal compat mode.")
                     useCompat = true
                     compatModeModels[modelKey] = true
                     res = callLlamaServerStream(
@@ -3041,7 +3275,8 @@ class LocalGgufAgent(
                 var stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
                 if (toolsLog.length() > 0) {
                     // Final answer after real tools: never trust an echo or a claim about work that didn't happen
-                    if (isCodeFlow || !ConversationalHarness.isGroundedFinalReply(stripped, cleanUserText, lastPriorAssistantText, toolsLog)) {
+                    val groundedOk = ConversationalHarness.isGroundedFinalReply(stripped, cleanUserText, lastPriorAssistantText, toolsLog)
+                    if ((isCodeFlow && !isAblMode) || !groundedOk) {
                         val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
                         if (grounded.isNotBlank()) {
                             if (stripped.isNotBlank()) NodeLog.add("[gguf] Replaced ungrounded final reply with tool-verified summary.")
@@ -3302,8 +3537,13 @@ class LocalGgufAgent(
 
         if (!replyEmitted && !isCancelled()) {
             planSummaryStart()
+            val cleanedFinal = stripPromptLeakArtifacts(stripLeadingMetaPreamble(finalReply)).trim()
             val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent, replanNotes)
-            finalReply = grounded.ifBlank { finalReply.ifBlank { "(Empty response from local GGUF model)" } }
+            finalReply = if (isAblMode && cleanedFinal.length >= 24) {
+                cleanedFinal
+            } else {
+                grounded.ifBlank { cleanedFinal.ifBlank { "(Empty response from ${if (isAblMode) "Abliteration.ai" else "local GGUF"} model)" } }
+            }
             onEvent(JSONObject().put("delta", finalReply))
         }
 

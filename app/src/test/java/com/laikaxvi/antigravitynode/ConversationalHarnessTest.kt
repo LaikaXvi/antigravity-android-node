@@ -636,4 +636,51 @@ print("hi")
         assertTrue(ctx.contains("[Active file: test.py"))
         assertTrue(ctx.contains("def hello():"))
     }
+
+    @Test
+    fun extensibleToolManagerRegistersManPagesShimsAndExecutesTools() {
+        val ws = tmpDir.root
+        val binDir = File(ws, "bin").apply { mkdirs() }
+        val siteDir = File(ws, "site").apply { mkdirs() }
+        val pyBin = File(binDir, "python3").apply { writeText("#!/system/bin/sh\necho py\n") }
+        val agyBin = File(binDir, "agy").apply { writeText("#!/system/bin/sh\necho agy\n") }
+
+        val mgr = ExtensibleToolManager(ws, pyBin, siteDir, binDir, agyBin)
+        mgr.ensureBuiltinManPages()
+
+        assertTrue(File(mgr.manDir, "agy.md").exists())
+        assertTrue(File(mgr.manDir, "pip.md").exists())
+        assertTrue(File(mgr.manDir, "python3.md").exists())
+        assertTrue(File(mgr.manDir, "bash.md").exists())
+        assertTrue(File(mgr.manDir, "man.md").exists())
+
+        val (manOk, manOut) = mgr.readOrGenerateManPage("agy") { _, _ -> false to "not called" }
+        assertTrue(manOk)
+        assertTrue(manOut.contains("NAME"))
+
+        val installArgs = JSONObject()
+            .put("name", "greet_cli")
+            .put("kind", "script")
+            .put("source", "#!/system/bin/sh\necho \"hello \$1\"\n")
+            .put("description", "Greets a user from .agents/bin")
+            .put("usage", "greet_cli <name>")
+        val (instOk, instOut) = mgr.installTool(installArgs) { _, _ -> true to "Exit code 0" }
+        assertTrue(instOk)
+        assertTrue(instOut.contains("greet_cli"))
+        assertTrue(File(mgr.toolsDir, "greet_cli/tool.json").exists())
+        assertTrue(File(mgr.agentBinDir, "greet_cli").exists())
+        assertTrue(File(mgr.manDir, "greet_cli.md").exists())
+        assertTrue(mgr.listInstalledToolsBrief().contains("greet_cli"))
+        assertTrue(mgr.buildPtyShellPrefix().contains("man()"))
+        assertTrue(mgr.buildPtyShellPrefix().contains("greet_cli()"))
+
+        var capturedCmd = ""
+        val (runOk, runOut) = mgr.runRegisteredTool("greet_cli", "world") { cmdArgs, _ ->
+            capturedCmd = cmdArgs.joinToString(" ")
+            true to "Exit code 0\nhello world"
+        }
+        assertTrue(runOk)
+        assertTrue(runOut.contains("hello world"))
+        assertTrue(capturedCmd.contains("greet_cli"))
+    }
 }
