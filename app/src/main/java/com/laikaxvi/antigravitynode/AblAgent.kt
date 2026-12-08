@@ -246,7 +246,7 @@ class AblAgent(
                         }
                         put("temperature", if (toolsLog.length() > 0) 0.35 else 0.55)
                         put("top_p", 0.95)
-                        put("max_tokens", 2048)
+                        put("max_tokens", 4096)
                         if (compat) {
                             put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                         }

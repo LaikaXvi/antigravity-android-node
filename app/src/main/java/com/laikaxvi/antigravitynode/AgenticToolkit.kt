@@ -416,6 +416,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }
 
         val contentBuf = StringBuilder()
+        val reasoningBuf = StringBuilder()
+        val rawFallbackBuf = StringBuilder()
+        var sawSseData = false
+        var streamErrorMsg = ""
         val streamPending = StringBuilder()
         val actionOpenTags = listOf("<tool_call>", "<write_file", "<edit_file")
         val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
@@ -496,6 +500,34 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             }
         }
 
+        fun ingestToolCalls(tcArr: JSONArray?) {
+            if (tcArr == null) return
+            suppressLiveStream = true
+            onEngineStatus?.invoke("Working…")
+            for (i in 0 until tcArr.length()) {
+                val tc = tcArr.optJSONObject(i) ?: continue
+                val idx = tc.optInt("index", i)
+                val entry = toolCallBuilders.getOrPut(idx) {
+                    Triple(StringBuilder(), StringBuilder(), StringBuilder())
+                }
+                if (!tc.isNull("id")) {
+                    tc.optString("id", "").takeIf { it.isNotEmpty() }?.let { entry.first.append(it) }
+                }
+                val fn = tc.optJSONObject("function")
+                if (fn != null) {
+                    if (!fn.isNull("name")) {
+                        fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
+                    }
+                    if (!fn.isNull("arguments")) {
+                        when (val argAny = fn.opt("arguments")) {
+                            is JSONObject -> entry.third.append(argAny.toString())
+                            is String -> if (argAny.isNotEmpty()) entry.third.append(argAny)
+                        }
+                    }
+                }
+            }
+        }
+
         try {
             if (!sawEngineTelemetry) onEngineStatus?.invoke("Thinking…")
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
@@ -506,10 +538,22 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         onHeartbeat?.invoke()
                         lastHb = now
                     }
-                    if (!line.startsWith("data:")) continue
+                    if (!line.startsWith("data:")) {
+                        if (!sawSseData && rawFallbackBuf.length < 512_000) {
+                            rawFallbackBuf.append(line).append('\n')
+                        }
+                        continue
+                    }
+                    sawSseData = true
                     val payload = line.removePrefix("data:").trim()
                     if (payload.isEmpty() || payload == "[DONE]") break
                     val chunk = try { JSONObject(payload) } catch (_: Exception) { continue }
+
+                    val errObj = chunk.optJSONObject("error")
+                    if (errObj != null) {
+                        streamErrorMsg = errObj.optString("message", errObj.toString()).trim()
+                        break
+                    }
 
                     val agyStatus = chunk.optString("agy_status", "").trim()
                     if (agyStatus.isNotEmpty()) {
@@ -521,8 +565,15 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         sawEngineTelemetry = true
                     }
 
-                    val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
+                    val choice0 = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    val delta = choice0.optJSONObject("delta") ?: choice0.optJSONObject("message") ?: continue
                     val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
+                    val reasonDelta = when {
+                        !delta.isNull("reasoning_content") -> delta.optString("reasoning_content", "")
+                        !delta.isNull("reasoning") -> delta.optString("reasoning", "")
+                        else -> ""
+                    }
+                    if (reasonDelta.isNotEmpty()) reasoningBuf.append(reasonDelta)
                     if (textDelta.isNotEmpty()) {
                         if (!sawEngineTelemetry) {
                             fallbackChunks++
@@ -552,38 +603,42 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         }
                     }
 
-                    val tcArr = delta.optJSONArray("tool_calls")
-                    if (tcArr != null) {
-                        suppressLiveStream = true
-                        onEngineStatus?.invoke("Working…")
-                        for (i in 0 until tcArr.length()) {
-                            val tc = tcArr.optJSONObject(i) ?: continue
-                            val idx = tc.optInt("index", i)
-                            val entry = toolCallBuilders.getOrPut(idx) {
-                                Triple(StringBuilder(), StringBuilder(), StringBuilder())
-                            }
-                            if (!tc.isNull("id")) {
-                                tc.optString("id", "").takeIf { it.isNotEmpty() }?.let { entry.first.append(it) }
-                            }
-                            val fn = tc.optJSONObject("function")
-                            if (fn != null) {
-                                if (!fn.isNull("name")) {
-                                    fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
-                                }
-                                if (!fn.isNull("arguments")) {
-                                    when (val argAny = fn.opt("arguments")) {
-                                        is JSONObject -> entry.third.append(argAny.toString())
-                                        is String -> if (argAny.isNotEmpty()) entry.third.append(argAny)
-                                    }
-                                }
-                            }
+                    ingestToolCalls(delta.optJSONArray("tool_calls"))
+                }
+            }
+            // Fallback for non-streaming application/json OpenAI responses
+            if (!sawSseData && rawFallbackBuf.isNotEmpty()) {
+                val parsed = try { JSONObject(rawFallbackBuf.toString().trim()) } catch (_: Exception) { null }
+                if (parsed != null) {
+                    val errObj = parsed.optJSONObject("error")
+                    if (errObj != null) {
+                        streamErrorMsg = errObj.optString("message", errObj.toString()).trim()
+                    } else {
+                        val c0 = parsed.optJSONArray("choices")?.optJSONObject(0)
+                        val msg = c0?.optJSONObject("message") ?: c0?.optJSONObject("delta")
+                        val txt = when {
+                            msg != null && !msg.isNull("content") -> msg.optString("content", "")
+                            c0 != null && !c0.isNull("text") -> c0.optString("text", "")
+                            !parsed.isNull("output_text") -> parsed.optString("output_text", "")
+                            else -> ""
                         }
+                        if (txt.isNotEmpty()) {
+                            contentBuf.append(txt)
+                            streamPending.append(txt)
+                        }
+                        val rTxt = msg?.optString("reasoning_content", "")?.ifBlank { msg.optString("reasoning", "") }.orEmpty()
+                        if (rTxt.isNotEmpty()) reasoningBuf.append(rTxt)
+                        ingestToolCalls(msg?.optJSONArray("tool_calls"))
                     }
                 }
             }
             if (!isCancelled()) flushPending(force = true)
         } finally {
             conn.disconnect()
+        }
+
+        if (streamErrorMsg.isNotBlank()) {
+            return StreamedTurnResult(500, streamErrorMsg, "", JSONArray(), false)
         }
 
         val builtCalls = JSONArray()
@@ -600,7 +655,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 )
             }
         }
-        return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny)
+        val finalContent = contentBuf.toString().ifBlank {
+            if (builtCalls.length() == 0) reasoningBuf.toString() else ""
+        }
+        return StreamedTurnResult(code, "", finalContent, builtCalls, streamedAny)
     }
 
     /**
@@ -624,6 +682,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         sock.soTimeout = 0
 
         val contentBuf = StringBuilder()
+        val reasoningBuf = StringBuilder()
+        val rawFallbackBuf = StringBuilder()
+        var sawSseData = false
+        var streamErrorMsg = ""
         val streamPending = StringBuilder()
         val actionOpenTags = listOf("<tool_call>", "<write_file", "<edit_file")
         var streamedAny = false
