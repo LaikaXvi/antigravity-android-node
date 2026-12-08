@@ -152,6 +152,51 @@ class ExtensibleToolManager(
                 `update_plan({"steps": [{"title": "...", "status": "pending|in_progress|done|failed"}]})`
                 ## DESCRIPTION
                 Updates the live multi-step checklist UI for tasks requiring 2 or more steps.
+            """.trimIndent(),
+            "agy" to """
+                # agy(1) — Antigravity CLI & MCP Manager
+                ## NAME
+                agy — Antigravity Engine CLI bundled on-device
+                ## SYNOPSIS
+                `agy [--version | --help | mcp list | mcp add <name> <cmd...>]`
+                ## DESCRIPTION
+                Provides Antigravity runtime commands, MCP server registration, and node bridge utilities inside the PTY shell.
+            """.trimIndent(),
+            "pip" to """
+                # pip(1) — Python Package Installer
+                ## NAME
+                pip — Install and inspect Python packages in bundled site-packages
+                ## SYNOPSIS
+                `pip install <package>` | `pip list` | `pip show <package>`
+                ## DESCRIPTION
+                Runs `\$PYTHON_BIN -m pip` inside the PTY shell and automatically exposes installed console scripts as POSIX shims.
+            """.trimIndent(),
+            "python3" to """
+                # python3(1) — Bundled Python 3.14 Runtime
+                ## NAME
+                python3 — On-device Python 3.14 interpreter
+                ## SYNOPSIS
+                `python3 <script.py> [args...]` | `python3 -c "<code_or_expr>"`
+                ## DESCRIPTION
+                Executes Python scripts non-interactively in the PTY with bundled stdlib, CA certificates, and `.agents/` site-packages.
+            """.trimIndent(),
+            "bash" to """
+                # bash(1) — POSIX / Bash Shell
+                ## NAME
+                bash — Non-interactive shell execution via PTY
+                ## SYNOPSIS
+                `bash -c "<commands>"` | `bash <script.sh>`
+                ## DESCRIPTION
+                Runs shell commands and scripts inside the Android PTY (`/dev/ptmx`) with `.agents/bin` and `MANPATH` configured.
+            """.trimIndent(),
+            "man" to """
+                # man(1) — Extensible Manual Page Viewer
+                ## NAME
+                man — Read manual pages for tools, CLI binaries, and packages
+                ## SYNOPSIS
+                `man` | `man <name>` | `man -k <keyword>`
+                ## DESCRIPTION
+                Displays `.agents/man/<name>.md` or falls back to `<name> --help` inside the PTY shell.
             """.trimIndent()
         )
         for ((name, body) in builtins) {
