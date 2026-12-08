@@ -1429,6 +1429,112 @@ class NativeChatController(
         }
         col.addView(ggCard)
 
+        // 2b. Abliteration.ai API (Node-Only, same security model as agy CLI)
+        if (gg != null) {
+            val ablCard = settingsCard("Abliteration.ai API (Node-Only)")
+            val ablHint = if (gg.ablApiKey.length >= 4) "••••${gg.ablApiKey.takeLast(4)}" else ""
+            val ablStatusTv = TextView(activity).apply {
+                text = if (gg.isAblConfigured()) {
+                    "Connected (${gg.ablModels.size} model(s)) · Saved $ablHint"
+                } else {
+                    "Not configured · API key is stored only on this device"
+                }
+                typeface = firaTypeface
+                setTextColor(if (gg.isAblConfigured()) palette.ok else palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            ablCard.addView(ablStatusTv)
+
+            val ablKeyInput = EditText(activity).apply {
+                hint = if (ablHint.isNotBlank()) "Saved ($ablHint) — enter new key to replace" else "Abliteration.ai API Key (ak_…)"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setSingleLine(true)
+                typeface = firaTypeface
+                setTextColor(palette.text)
+                setHintTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                background = GradientDrawable().apply {
+                    setColor(palette.panelAlt)
+                    setStroke(dp(1), palette.border)
+                    cornerRadius = dp(8).toFloat()
+                }
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+            ablCard.addView(ablKeyInput)
+
+            val ablBaseInput = EditText(activity).apply {
+                setText(gg.ablBaseUrl)
+                hint = "https://api.abliteration.ai/v1"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+                setSingleLine(true)
+                typeface = firaTypeface
+                setTextColor(palette.text)
+                setHintTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                background = GradientDrawable().apply {
+                    setColor(palette.panelAlt)
+                    setStroke(dp(1), palette.border)
+                    cornerRadius = dp(8).toFloat()
+                }
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            ablCard.addView(ablBaseInput)
+
+            val ablBtnRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            ablBtnRow.addView(uiBtn(if (gg.isAblConfigured()) "Sync / Update" else "Connect", primary = true) {
+                val rawKey = ablKeyInput.text?.toString().orEmpty()
+                val rawBase = ablBaseInput.text?.toString().orEmpty()
+                ablStatusTv.text = "Validating key & syncing Abliteration.ai models…"
+                ablStatusTv.setTextColor(palette.muted)
+                bgExec.submit {
+                    val (ok, msg) = gg.configureAbl(rawKey, rawBase, disconnect = false)
+                    mainHandler.post {
+                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                        refreshModelsAsync()
+                        if (ok) {
+                            ablKeyInput.setText("")
+                            navigateSettingsPage("node")
+                        } else {
+                            ablStatusTv.text = msg
+                            ablStatusTv.setTextColor(palette.danger)
+                        }
+                    }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (gg.isAblConfigured()) marginEnd = dp(6)
+                }
+            })
+            if (gg.isAblConfigured()) {
+                ablBtnRow.addView(uiBtn("Disconnect", danger = true) {
+                    bgExec.submit {
+                        val (_, msg) = gg.configureAbl("", "", disconnect = true)
+                        mainHandler.post {
+                            Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                            refreshModelsAsync()
+                            navigateSettingsPage("node")
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+            }
+            ablCard.addView(ablBtnRow)
+            col.addView(ablCard)
+        }
+
         // 3. Device Telemetry (2x2 grid matching app.html `.grid-2`)
         val telCard = settingsCard("Device Telemetry")
         val tel = hardware.getTelemetry()
@@ -1721,6 +1827,18 @@ class NativeChatController(
                         isLocalGguf = true
                     )
                 )
+            }
+            if (rt.server.localGguf.isAblConfigured()) {
+                val ablList = rt.server.localGguf.ablModels.ifEmpty { listOf("abliterated-model") }
+                for (mId in ablList) {
+                    discovered.add(
+                        ModelOption(
+                            id = "abl:$mId",
+                            label = "Abliteration · $mId",
+                            isLocalGguf = false
+                        )
+                    )
+                }
             }
             try {
                 for ((id, label) in rt.agy.listModels(force = false)) {

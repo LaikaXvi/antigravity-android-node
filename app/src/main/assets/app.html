@@ -1996,25 +1996,13 @@
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
           <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
             <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
-              <span>Abliteration.ai API (Harness Mode)</span>
+              <span>Abliteration.ai API (Node-Only)</span>
               <span id="ablApiBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
             </summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
               <p style="font-size:11.5px;color:var(--muted);line-height:1.4">
-                Run the full Antigravity 5-stage harness, live checklists, and on-device tools using your <code>abliteration.ai</code> API key at full cloud speed.
+                Just like <code>agy</code> CLI, your Abliteration.ai API key is configured and stored exclusively on the Android node device (<strong>Settings → Host This Node</strong>), never on remote slide-outs.
               </p>
-              <div class="field">
-                <label for="ablApiKeyInput">Abliteration.ai API Key</label>
-                <input id="ablApiKeyInput" type="password" placeholder="ak_…" />
-              </div>
-              <div class="field">
-                <label for="ablBaseUrlInput">Base URL</label>
-                <input id="ablBaseUrlInput" type="url" value="https://api.abliteration.ai/v1" placeholder="https://api.abliteration.ai/v1" />
-              </div>
-              <div class="btn-row">
-                <button type="button" class="btn btn-primary" id="ablConnectBtn">Connect &amp; Sync Models</button>
-                <button type="button" class="btn" id="ablDisconnectBtn">Disconnect</button>
-              </div>
               <div id="ablStatusMsg" style="font-size:11.5px;color:var(--muted)"></div>
             </div>
           </details>
@@ -2511,8 +2499,9 @@
       function renderAuthUi() {
         const acc = authSession?.account;
         const signedIn = Boolean(authSession?.sessionToken && acc);
+        const isPaired = Boolean(activeToken());
         const gate = document.getElementById("authGateOverlay");
-        if (gate) gate.classList.toggle("unlocked", signedIn);
+        if (gate) gate.classList.toggle("unlocked", signedIn || isPaired);
         const outBox = document.getElementById("authSignedOutBox");
         const inBox = document.getElementById("authSignedInBox");
         const badge = document.getElementById("authRoleBadge");
@@ -5557,18 +5546,17 @@
           }
           const rpcBadge = document.getElementById("rpcClusterBadge");
           const ablBadge = document.getElementById("ablApiBadge");
-          const ablBaseInp = document.getElementById("ablBaseUrlInput");
-          const ablKeyInp = document.getElementById("ablApiKeyInput");
+          const ablMsg = document.getElementById("ablStatusMsg");
           if (ablBadge) {
             const cnt = Array.isArray(d.ablModels) ? d.ablModels.length : 0;
             ablBadge.textContent = d.ablConfigured ? `Connected (${cnt})` : "Off";
             ablBadge.style.color = d.ablConfigured ? "var(--ok)" : "var(--muted)";
           }
-          if (ablBaseInp && typeof d.ablBaseUrl === "string" && d.ablBaseUrl && document.activeElement !== ablBaseInp) {
-            ablBaseInp.value = d.ablBaseUrl;
-          }
-          if (ablKeyInp && d.ablKeyHint && !ablKeyInp.value) {
-            ablKeyInp.placeholder = `Saved (${d.ablKeyHint}) — enter new key to replace`;
+          if (ablMsg) {
+            const cnt = Array.isArray(d.ablModels) ? d.ablModels.length : 0;
+            ablMsg.textContent = d.ablConfigured
+              ? `Active on node (${cnt} model(s) available in model picker).`
+              : "Not configured on node. Open Settings → Host This Node on the Android device to connect.";
           }
           const rpcBtn = document.getElementById("toggleRpcWorkerBtn");
           const rpcLine = document.getElementById("rpcWorkerLine");
@@ -5665,44 +5653,6 @@
         } catch {}
       }
 
-      async function saveAblConfig(apiKeyVal, baseUrlVal, disconnect = false) {
-        const msgEl = document.getElementById("ablStatusMsg");
-        if (msgEl) msgEl.textContent = disconnect ? "Disconnecting…" : "Validating key & syncing Abliteration.ai models…";
-        try {
-          const res = await fetch(`${activeBaseUrl()}/abl/config`, {
-            method: "POST",
-            headers: authHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ apiKey: apiKeyVal, baseUrl: baseUrlVal, disconnect }),
-          });
-          const d = await res.json().catch(() => ({}));
-          if (msgEl) msgEl.textContent = d.message || (res.ok ? "Updated" : "Connection failed");
-          if (res.ok && !disconnect && Array.isArray(d.ablModels) && d.ablModels.length && modelSelect) {
-            const firstId = `abl:${d.ablModels[0]}`;
-            if (!Array.from(modelSelect.options).some((o) => o.value === firstId)) {
-              const opt = document.createElement("option");
-              opt.value = firstId;
-              opt.textContent = `Abliteration · ${d.ablModels[0]}`;
-              modelSelect.appendChild(opt);
-            }
-            modelSelect.value = firstId;
-            localStorage.setItem("ag_model", firstId);
-          }
-        } catch (err) {
-          if (msgEl) msgEl.textContent = `Node offline: ${err?.message || "Failed"}`;
-        }
-        loadLocalGgufModels();
-        loadModels();
-      }
-      document.getElementById("ablConnectBtn").onclick = () => {
-        const k = document.getElementById("ablApiKeyInput")?.value?.trim() || "";
-        const b = document.getElementById("ablBaseUrlInput")?.value?.trim() || "";
-        saveAblConfig(k, b, false);
-      };
-      document.getElementById("ablDisconnectBtn").onclick = () => {
-        const kInp = document.getElementById("ablApiKeyInput");
-        if (kInp) { kInp.value = ""; kInp.placeholder = "ak_…"; }
-        saveAblConfig("", "", true);
-      };
       document.getElementById("refreshGgufBtn").onclick = () => { loadLocalGgufModels(); loadModels(); };
       document.getElementById("ggufEngineRow").addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-gguf-engine]");

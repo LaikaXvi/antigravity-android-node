@@ -329,22 +329,8 @@ class BridgeHttpServer(
 
             val headersSent = AtomicBoolean(false)
             try {
-                // Gate all functional endpoints behind an active Firebase or Node account session
-                val isAuthExempt = path == "/pair-ticket" || path == "/node-info" || path.startsWith("/auth/")
-                if (!isAuthExempt) {
-                    val sessionTok = headers["x-ag-session"] ?: query["session"]
-                    if (accountStore.getSessionAccount(sessionTok) == null) {
-                        writeJson(
-                            out,
-                            401,
-                            JSONObject()
-                                .put("ok", false)
-                                .put("authRequired", true)
-                                .put("error", "Sign in required.")
-                        )
-                        return
-                    }
-                }
+                // Paired Bearer token requests work directly (like agy CLI) without requiring slide-out SSO.
+                // Optional X-AG-Session is still accepted when provided by a signed-in client.
                 when {
                     path == "/pair-ticket" && method == "POST" -> {
                         val ticket = mintPairTicket()
@@ -490,17 +476,33 @@ class BridgeHttpServer(
                         writeJson(out, 200, localGguf.statusJson())
                     }
                     path == "/abl/config" && method == "POST" -> {
-                        val body = JSONObject(bodyStr.ifBlank { "{}" })
-                        val (ok, msg) = localGguf.configureAbl(
-                            rawKey = body.optString("apiKey", ""),
-                            rawBaseUrl = body.optString("baseUrl", ""),
-                            disconnect = body.optBoolean("disconnect", false)
-                        )
-                        writeJson(
-                            out,
-                            if (ok) 200 else 400,
-                            localGguf.statusJson().put("ok", ok).put("message", msg)
-                        )
+                        val hostHdr = headers["host"].orEmpty().lowercase()
+                        val isDirectLoopback = sock.inetAddress.isLoopbackAddress &&
+                            !headers.containsKey("cf-ray") &&
+                            !headers.containsKey("cf-connecting-ip") &&
+                            !headers.containsKey("x-forwarded-for") &&
+                            (hostHdr.startsWith("127.0.0.1") || hostHdr.startsWith("localhost") || hostHdr.startsWith("[::1]"))
+                        if (!isDirectLoopback) {
+                            writeJson(
+                                out,
+                                403,
+                                JSONObject()
+                                    .put("ok", false)
+                                    .put("error", "Abliteration.ai API key can only be configured on the node device (Settings → Host This Node).")
+                            )
+                        } else {
+                            val body = JSONObject(bodyStr.ifBlank { "{}" })
+                            val (ok, msg) = localGguf.configureAbl(
+                                rawKey = body.optString("apiKey", ""),
+                                rawBaseUrl = body.optString("baseUrl", ""),
+                                disconnect = body.optBoolean("disconnect", false)
+                            )
+                            writeJson(
+                                out,
+                                if (ok) 200 else 400,
+                                localGguf.statusJson().put("ok", ok).put("message", msg)
+                            )
+                        }
                     }
                     path == "/gguf/rpc/worker" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
