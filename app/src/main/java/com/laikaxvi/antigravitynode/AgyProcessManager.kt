@@ -159,10 +159,9 @@ class AgyProcessManager(val appContext: Context) {
     private fun ensureBinSymlinks() {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val busybox = File("$nativeDir/libbusybox.so")
-        val shTarget = if (busybox.exists()) busybox.absolutePath else "/system/bin/sh"
         val links = linkedMapOf(
-            "bash" to shTarget,
-            "sh" to shTarget,
+            "bash" to "/system/bin/sh",
+            "sh" to "/system/bin/sh",
             "agy" to "$nativeDir/libagy.so",
             "python3" to "$nativeDir/libpy3.so",
             "python" to "$nativeDir/libpy3.so",

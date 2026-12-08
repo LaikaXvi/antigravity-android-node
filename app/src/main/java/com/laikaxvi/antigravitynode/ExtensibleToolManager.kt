@@ -569,6 +569,12 @@ class ExtensibleToolManager(
         }
         sb.append("pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
         sb.append("pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
+        val pkgPy = File(agentBinDir, "pkg")
+        if (pkgPy.exists()) {
+            sb.append("pkg() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" \"\$@\"; }; ")
+            sb.append("pacman() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" \"\$@\"; }; ")
+            sb.append("pacman-key() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" --key-tool \"\$@\"; }; ")
+        }
         val manDirAbs = manDir.absolutePath
         sb.append("man() { ")
         sb.append("if [ -z \"\$1\" ]; then ls -1 \"$manDirAbs\" | sed 's/\\.md$//'; ")
@@ -999,13 +1005,16 @@ class ExtensibleToolManager(
 
             def cmd_search(query):
                 q = query.lower().strip()
+                mapped = ALIASES.get(q)
+                if mapped:
+                    print(f"Note: Arch '{q}' maps to Alpine '{mapped}'")
                 idx = load_index()
                 hits = []
                 for name, meta in idx.items():
                     desc = meta.get("T", "")
-                    if q in name.lower() or q in desc.lower():
+                    if q in name.lower() or q in desc.lower() or (mapped and mapped in name.lower()):
                         hits.append((name, meta.get("V", ""), meta.get("_repo", ""), desc))
-                hits.sort(key=lambda x: (0 if x[0].lower() == q else 1, len(x[0]), x[0]))
+                hits.sort(key=lambda x: (0 if x[0].lower() in (q, mapped) else 1, len(x[0]), x[0]))
                 if not hits:
                     print(f"No Alpine aarch64 packages matched '{query}'. Try `pip search` or `install_tool` with kind='pip'.")
                     return 0
@@ -1015,9 +1024,48 @@ class ExtensibleToolManager(
                     print(f"... and {len(hits) - 25} more.")
                 return 0
 
+            ALIASES = {
+                "base": "alpine-base",
+                "base-devel": "build-base",
+                "python": "python3",
+                "pip": "py3-pip",
+                "openssh": "openssh-client",
+            }
+
+            def resolve_pkg_name(name, idx):
+                if name in idx:
+                    return name
+                mapped = ALIASES.get(name)
+                if mapped and mapped in idx:
+                    print(f"Mapping Arch package '{name}' -> Alpine '{mapped}'")
+                    return mapped
+                return name
+
+            def parse_dep_names(dep_str):
+                out = []
+                for tok in (dep_str or "").split():
+                    if tok.startswith("!") or tok.startswith("so:") or tok.startswith("cmd:") or tok.startswith("pc:"):
+                        continue
+                    for sep in (">=", "<=", "=", "<", ">", "~"):
+                        if sep in tok:
+                            tok = tok.split(sep, 1)[0]
+                    tok = tok.strip()
+                    if tok:
+                        out.append(tok)
+                return out
+
+            def collect_install_order(root_name, idx, db, seen, order):
+                if root_name in seen or root_name in db or root_name not in idx:
+                    return
+                seen.add(root_name)
+                for dep in parse_dep_names(idx[root_name].get("D", "")):
+                    collect_install_order(dep, idx, db, seen, order)
+                order.append(root_name)
+
             def cmd_info(name):
                 idx = load_index()
-                meta = idx.get(name)
+                resolved = resolve_pkg_name(name, idx)
+                meta = idx.get(resolved)
                 if not meta:
                     print(f"Package '{name}' not found in {REPO_BASE}.", file=sys.stderr)
                     return 1
@@ -1029,15 +1077,10 @@ class ExtensibleToolManager(
                 print(f"Depends: {meta.get('D', 'none')}")
                 return 0
 
-            def cmd_install(name):
-                idx = load_index()
+            def install_single_pkg(name, idx, db):
                 meta = idx.get(name)
                 if not meta:
-                    # Fallback to PyPI pip if available
-                    py = os.environ.get("PYTHON_BIN", sys.executable)
-                    print(f"'{name}' not in Alpine index; trying PyPI pip...")
-                    r = subprocess.run([py, "-m", "pip", "install", "--prefer-binary", "--no-input", name])
-                    return r.returncode
+                    return False
                 ver = meta.get("V")
                 repo = meta.get("_repo", "main")
                 apk_url = f"{REPO_BASE}/{repo}/{ARCH}/{name}-{ver}.apk"
@@ -1075,7 +1118,6 @@ class ExtensibleToolManager(
                         os.chmod(shim, 0o755)
                     except Exception:
                         pass
-                db = load_db()
                 db[name] = {
                     "version": ver,
                     "repo": repo,
@@ -1083,7 +1125,6 @@ class ExtensibleToolManager(
                     "files": extracted_files[:200],
                     "bins": [b[0] for b in bins],
                 }
-                save_db(db)
                 tdir = os.path.join(TOOLS_DIR, name)
                 os.makedirs(tdir, exist_ok=True)
                 with open(os.path.join(tdir, "tool.json"), "w", encoding="utf-8") as tf_out:
@@ -1098,7 +1139,31 @@ class ExtensibleToolManager(
                     }, tf_out, indent=2)
                 with open(os.path.join(MAN_DIR, f"{name}.md"), "w", encoding="utf-8") as mf:
                     mf.write(f"# {name}(1) — {ver}\n\n## DESCRIPTION\n{meta.get('T', '')}\n\n## REPOSITORY\n{apk_url}\n\n## BINARIES\n" + (", ".join(b[0] for b in bins) or "(library/data package)") + "\n")
-                print(f"Installed {name} ({ver}) into {ROOT_DIR}. Binaries on PATH: {', '.join(b[0] for b in bins) or 'none'}")
+                return True
+
+            def cmd_install(name):
+                idx = load_index()
+                resolved = resolve_pkg_name(name, idx)
+                if resolved not in idx:
+                    py = os.environ.get("PYTHON_BIN", sys.executable)
+                    print(f"'{name}' not in Alpine index; trying PyPI pip...")
+                    r = subprocess.run([py, "-m", "pip", "install", "--prefer-binary", "--no-input", name])
+                    return r.returncode
+                db = load_db()
+                order = []
+                collect_install_order(resolved, idx, db, set(), order)
+                if not order:
+                    print(f"{resolved} is already installed.")
+                    return 0
+                if len(order) > 1:
+                    print(f"Resolving {len(order)} package(s): {' '.join(order)}")
+                for pkg_name in order:
+                    install_single_pkg(pkg_name, idx, db)
+                save_db(db)
+                bins_all = []
+                for p in order:
+                    bins_all.extend(db.get(p, {}).get("bins", []))
+                print(f"Installed {', '.join(order)} into {ROOT_DIR}. Binaries on PATH: {', '.join(bins_all) or 'none'}")
                 return 0
 
             def cmd_remove(name):
