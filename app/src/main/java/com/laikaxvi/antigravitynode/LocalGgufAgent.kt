@@ -247,23 +247,51 @@ class LocalGgufAgent(
         }
     }
 
+    private fun buildWorkspaceTreeSummary(maxEntries: Int = 120): String {
+        val entries = mutableListOf<String>()
+        val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules", ".venv", "venv")
+        fun walk(dir: File, depth: Int) {
+            if (entries.size >= maxEntries || depth > 4) return
+            val children = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: return
+            for (c in children) {
+                if (entries.size >= maxEntries) break
+                if (c.isDirectory && c.name in skipDirs) continue
+                val rel = try { c.relativeTo(agy.workspaceDir).path.replace('\\', '/') } catch (_: Exception) { c.name }
+                if (c.isDirectory) {
+                    entries.add("$rel/")
+                    walk(c, depth + 1)
+                } else {
+                    entries.add("$rel (${c.length()} B)")
+                }
+            }
+        }
+        walk(agy.workspaceDir, 0)
+        return if (entries.isEmpty()) "(empty workspace)" else entries.joinToString("\n")
+    }
+
     private fun buildSystemPrompt(includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt()
         val rules = loadRulesSummary()
         val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
         val extBrief = extTools.listInstalledToolsBrief()
         val manNames = extTools.listManPageNames().take(24).joinToString(", ").ifBlank { "none" }
+        val wsTree = buildWorkspaceTreeSummary(80)
         return buildString {
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
+            append("- Workspace tree:\n").append(wsTree).append("\n")
             append("- PTY Shell (`run_command`): runs inside a real PTY with `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
-            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, or `url` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
+            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Registered tools: ").append(extBrief).append("\n")
             append("- Available man pages: ").append(manNames).append("\n")
-            append("- Installed skills: ").append(skillNames)
+            append("- Installed skills: ").append(skillNames).append("\n")
+            append("\n[Systematic & Compound Problem-Solving Protocol]\n")
+            append("1. Explore the full workspace first (`list_dir` with `recursive: true`, `search_files`, `read_file`) before assuming paths or contents.\n")
+            append("2. Chain compound tools systematically across turns (`update_plan` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Never stop after a partial step.\n")
+            append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.")
             if (includeCompatTools) {
                 append("\n\nCompat tool-call format:\n")
                 append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")
@@ -687,7 +715,7 @@ class LocalGgufAgent(
             put(fn("read_file", "Read a file from the workspace or disk.", mapOf("path" to ("string" to "Relative or absolute file path")), listOf("path")))
             put(fn("write_file", "Create or overwrite a file in the workspace.", mapOf("path" to ("string" to "File path"), "content" to ("string" to "Full file contents")), listOf("path", "content")))
             put(fn("edit_file", "Replace an exact target block in an existing file.", mapOf("path" to ("string" to "File path"), "target" to ("string" to "Exact text to replace"), "replacement" to ("string" to "Replacement text")), listOf("path", "target", "replacement")))
-            put(fn("list_dir", "List files and directories inside a folder.", mapOf("path" to ("string" to "Directory path (blank for workspace root)"))))
+            put(fn("list_dir", "List files and directories inside a folder. Set recursive=true to inspect the full directory tree.", mapOf("path" to ("string" to "Directory path (blank for workspace root)"), "recursive" to ("boolean" to "Optional: true to list subdirectories recursively"), "max_depth" to ("integer" to "Optional max recursion depth when recursive=true (default 3)"))))
             put(fn("search_files", "Search for a text pattern across workspace files.", mapOf("query" to ("string" to "Substring or regex to search for")), listOf("query")))
             put(fn("run_python", "Execute Python 3.14 code directly using the pre-bundled on-device Python runtime.", mapOf("code" to ("string" to "Python code to execute")), listOf("code")))
             put(fn("run_command", "Execute a non-interactive bundled bash/sh, pip, or agy command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
@@ -697,7 +725,7 @@ class LocalGgufAgent(
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
-            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url"), "source" to ("string" to "Package name, script code, shell command, or URL"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
+            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
             put(
@@ -1376,18 +1404,43 @@ class LocalGgufAgent(
                 "list_dir" -> {
                     val dir = resolveWorkspaceFile(args.optString("path"))
                     if (!dir.exists() || !dir.isDirectory) return false to "Directory not found: ${dir.path}"
-                    val entries = dir.listFiles()?.sortedBy { it.name }?.take(120)?.joinToString("\n") {
-                        val kind = if (it.isDirectory) "[DIR]" else "${it.length()} B"
-                        "${it.name} ($kind)"
-                    } ?: "(empty)"
-                    true to "Directory: ${dir.path}\n$entries"
+                    val recursive = args.optBoolean("recursive", false)
+                    val maxDepth = args.optInt("max_depth", 3).coerceIn(1, 6)
+                    val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules")
+                    val body = if (!recursive) {
+                        dir.listFiles()?.sortedBy { it.name }?.take(120)?.joinToString("\n") {
+                            val kind = if (it.isDirectory) "[DIR]" else "${it.length()} B"
+                            "${it.name} ($kind)"
+                        } ?: "(empty)"
+                    } else {
+                        val lines = mutableListOf<String>()
+                        fun walk(cur: File, depth: Int) {
+                            if (lines.size >= 200 || depth > maxDepth) return
+                            val children = cur.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: return
+                            for (c in children) {
+                                if (lines.size >= 200) break
+                                if (c.isDirectory && c.name in skipDirs) continue
+                                val rel = try { c.relativeTo(dir).path.replace('\\', '/') } catch (_: Exception) { c.name }
+                                if (c.isDirectory) {
+                                    lines.add("$rel/ [DIR]")
+                                    walk(c, depth + 1)
+                                } else {
+                                    lines.add("$rel (${c.length()} B)")
+                                }
+                            }
+                        }
+                        walk(dir, 1)
+                        if (lines.isEmpty()) "(empty)" else lines.joinToString("\n")
+                    }
+                    true to "Directory: ${dir.path}\n$body"
                 }
                 "search_files" -> {
                     val q = args.optString("query").trim()
                     if (q.isBlank()) return false to "Empty query"
                     val hits = mutableListOf<String>()
+                    val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules")
                     agy.workspaceDir.walkTopDown()
-                        .onEnter { !it.name.startsWith(".") && it.name != "__pycache__" && it.name != "models" }
+                        .onEnter { it.name !in skipDirs && (!it.name.startsWith(".") || it.name == ".agents") }
                         .filter { it.isFile && it.length() < 512 * 1024 }
                         .forEach { f ->
                             if (hits.size >= 40) return@forEach
@@ -2471,11 +2524,11 @@ class LocalGgufAgent(
         }
 
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
-        val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
+        val workspaceCtx = if (!isPureCapabilitiesQuestion && (isAblMode || intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
             ConversationalHarness.buildWorkspaceContextBlock(
                 workspaceDir = agy.workspaceDir,
                 activeFile = recentFile,
-                includeListing = intentPlan.includeWorkspaceListing,
+                includeListing = isAblMode || intentPlan.includeWorkspaceListing,
                 includeActiveFileContent = intentPlan.includeActiveFileContent
             )
         } else ""
@@ -2679,7 +2732,7 @@ class LocalGgufAgent(
             val body = try { writtenFile.readText(Charsets.UTF_8) } catch (_: Exception) { "" }
             val runCmd = ConversationalHarness.runCommandForFile(path)
             if (!ConversationalHarness.isSafeToAutoVerify(path, body) || autoVerifyCount >= 3) {
-                turnComplete = true
+                if (!isAblMode) turnComplete = true
                 return
             }
             if (ConversationalHarness.scriptUsesInteractiveStdin(path, body)) {
@@ -2694,7 +2747,7 @@ class LocalGgufAgent(
                         )
                     )
                 } else {
-                    turnComplete = true
+                    if (!isAblMode) turnComplete = true
                 }
                 return
             }
@@ -2707,7 +2760,7 @@ class LocalGgufAgent(
                         scheduleFix(path)
                         rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(path, missing)))
                     } else {
-                        turnComplete = true
+                        if (!isAblMode) turnComplete = true
                     }
                     return
                 }
@@ -2730,12 +2783,12 @@ class LocalGgufAgent(
                         appendAssistantToolCalls(listOf(Triple(reverifyId, "run_command", runArgs)))
                         val (rok2, rout2) = runTool("run_command", runArgs)
                         appendToolResult(reverifyId, "run_command", runArgs, rok2, rout2, "")
-                        turnComplete = true
+                        if (!isAblMode) turnComplete = true
                         return
                     }
                 }
                 appendToolResult(runId, "run_command", runArgs, true, rout, "")
-                turnComplete = true
+                if (!isAblMode) turnComplete = true
                 return
             }
             val missingMod = ConversationalHarness.missingModuleFromError(rout)
@@ -2748,7 +2801,7 @@ class LocalGgufAgent(
                     scheduleFix(path)
                     rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(path, listOf(missingMod))))
                 } else {
-                    turnComplete = true
+                    if (!isAblMode) turnComplete = true
                 }
                 return
             }
@@ -3086,7 +3139,8 @@ class LocalGgufAgent(
             }
         }
 
-        for (step in 0 until 10) {
+        val maxSteps = if (isAblMode) 16 else 10
+        for (step in 0 until maxSteps) {
             if (turnComplete || isCancelled()) break
             onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
             onHeartbeat?.invoke()
@@ -3120,7 +3174,7 @@ class LocalGgufAgent(
                     put("model", if (isAblMode) ablModelId else (gguf.loadedModelName ?: "local-gguf"))
                     if (!isAblMode) put("conversation_id", cid)
                     put("messages", msgs)
-                    if (!compat && needsTools && !forcePlainText && !isPureCapabilitiesQuestion) {
+                    if (!compat && (needsTools || isAblMode) && !forcePlainText && !isPureCapabilitiesQuestion) {
                         put("tools", toolsDef)
                         put("tool_choice", "auto")
                     }
@@ -3139,10 +3193,10 @@ class LocalGgufAgent(
                     }
                     put("top_p", 0.95)
                     val maxTok = when {
+                        isAblMode -> 2048
                         isCodeWritePrefill -> 960
                         useAssistantPrefill -> 384
                         bufferFinalProse -> 360
-                        isAblMode -> 1536
                         else -> 768
                     }
                     put("max_tokens", maxTok)
@@ -3387,7 +3441,7 @@ class LocalGgufAgent(
                             appendToolResult(callId, fnName, argsObj, true, output, "File saved and syntax-checked.")
                             if (runnable && (intentPlan.preferAutoVerifyWrite || isCodeFlow)) {
                                 verifyWrittenScript(step, writtenPath)
-                            } else if (isCodeFlow || runnable) {
+                            } else if (!isAblMode && (isCodeFlow || runnable)) {
                                 turnComplete = true
                             }
                         } else if (writtenPath.isNotBlank()) {
@@ -3423,7 +3477,7 @@ class LocalGgufAgent(
                         val pyCode = argsObj.optString("code")
                         if (ok) {
                             appendToolResult(callId, fnName, argsObj, true, output, "")
-                            if (intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                            if (!isAblMode && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
                                 turnComplete = true
                             }
                         } else {
@@ -3435,7 +3489,7 @@ class LocalGgufAgent(
                                     appendAssistantToolCalls(listOf(Triple(rerunId, "run_python", argsObj)))
                                     val (rok, rout) = runTool("run_python", argsObj)
                                     appendToolResult(rerunId, "run_python", argsObj, rok, rout, "")
-                                    if (rok && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
+                                    if (!isAblMode && rok && intentPlan.kind == ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET) {
                                         turnComplete = true
                                     }
                                 } else if (useCompat && autoFixCount < 2) {
@@ -3483,7 +3537,7 @@ class LocalGgufAgent(
                         val targetsScript = !targetScript.isNullOrBlank() && cmd.contains(targetScript)
                         if (ok) {
                             appendToolResult(callId, fnName, argsObj, true, output, "")
-                            if (targetsScript || isCodeFlow) turnComplete = true
+                            if (!isAblMode && (targetsScript || isCodeFlow)) turnComplete = true
                         } else if (ConversationalHarness.missingModuleFromError(output)?.let { it !in attemptedInstalls } == true) {
                             val mod = ConversationalHarness.missingModuleFromError(output)!!
                             appendToolResult(callId, fnName, argsObj, false, output, "")
@@ -3493,7 +3547,7 @@ class LocalGgufAgent(
                                 appendAssistantToolCalls(listOf(Triple(rerunId, "run_command", argsObj)))
                                 val (rok, rout) = runTool("run_command", argsObj)
                                 appendToolResult(rerunId, "run_command", argsObj, rok, rout, "")
-                                if (rok && (targetsScript || isCodeFlow)) turnComplete = true
+                                if (!isAblMode && rok && (targetsScript || isCodeFlow)) turnComplete = true
                             } else if (useCompat && autoFixCount < 2 && targetsScript && ConversationalHarness.isRunnableScript(targetScript)) {
                                 scheduleFix(targetScript)
                                 rawHistory.add(JSONObject().put("role", "user").put("content", stdlibRewriteHint(targetScript, listOf(mod))))
