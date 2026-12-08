@@ -398,7 +398,7 @@ jobs:
             make -j"$(nproc)" -C src \
               CC="$CC_BIN" LD="$CC_BIN" AR="$AR_BIN" STRIP="$STRIP_BIN" \
               OBJCOPY="$OBJCOPY_BIN" OBJDUMP="$OBJDUMP_BIN" \
-              CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -DARG_MAX=131072 -DVERSION=\\\"5.1.107\\\" -I. -I/tmp/talloc-stage/include" \
+              CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -DARG_MAX=131072 -DVERSION=\\\"5.1.107\\\" -DPROOT_UNBUNDLE_LOADER=\\\"/tmp/proot-loader-stage\\\" -I. -I/tmp/talloc-stage/include" \
               CFLAGS="-Wall -Wextra -O2 -Wno-implicit-function-declaration" \
               LDFLAGS="/tmp/talloc-stage/lib/libtalloc.a -Wl,-z,noexecstack"
             "$STRIP_BIN" src/proot
