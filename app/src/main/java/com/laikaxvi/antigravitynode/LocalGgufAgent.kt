@@ -836,6 +836,9 @@ class LocalGgufAgent(
         ).joinToString(":")
         env["AGY_BIN"] = agy.binaryFile.absolutePath
         env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
+        env["PROOT_TMP_DIR"] = agy.tmpDir.absolutePath
+        val prootLoader = File(agy.appContext.applicationInfo.nativeLibraryDir, "libproot_loader.so")
+        if (prootLoader.exists()) env["PROOT_LOADER"] = prootLoader.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
         env["PYTHONUNBUFFERED"] = "1"

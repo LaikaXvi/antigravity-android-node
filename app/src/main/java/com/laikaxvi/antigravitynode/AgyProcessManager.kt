@@ -169,7 +169,8 @@ class AgyProcessManager(val appContext: Context) {
             "sqlite3" to "$nativeDir/libsqlite3_cli.so",
             "jq" to "$nativeDir/libjq_cli.so",
             "zstd" to "$nativeDir/libzstd_cli.so",
-            "unzstd" to "$nativeDir/libzstd_cli.so"
+            "unzstd" to "$nativeDir/libzstd_cli.so",
+            "proot" to "$nativeDir/libproot.so"
         )
         if (busybox.exists()) {
             links["busybox"] = busybox.absolutePath
@@ -359,6 +360,9 @@ class AgyProcessManager(val appContext: Context) {
         env["PS1"] = "[arch@android \\W]\\$ "
         env["AGY_BIN"] = binaryFile.absolutePath
         env["AGY_WORKSPACE"] = workspaceDir.absolutePath
+        env["PROOT_TMP_DIR"] = tmpDir.absolutePath
+        val prootLoader = File(context.applicationInfo.nativeLibraryDir, "libproot_loader.so")
+        if (prootLoader.exists()) env["PROOT_LOADER"] = prootLoader.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(context)
         if (pythonRuntime.caCertFile.exists()) {

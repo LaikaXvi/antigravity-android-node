@@ -304,6 +304,91 @@ jobs:
           file app/src/main/jniLibs/arm64-v8a/libbusybox.so app/src/main/jniLibs/arm64-v8a/libzstd_cli.so app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so app/src/main/jniLibs/arm64-v8a/libjq_cli.so
           ls -la app/src/main/jniLibs/arm64-v8a/ | head -n 30
 
+      - name: Cache native Android ARM64 proot + loader
+        id: proot-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/jniLibs/arm64-v8a/libproot.so
+            app/src/main/jniLibs/arm64-v8a/libproot_loader.so
+          key: proot-arm64-v1
+
+      - name: Build native Android ARM64 Bionic proot + loader
+        if: steps.proot-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 pkg-config
+          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/proot-build /tmp/talloc-stage
+
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_BIN="$TOOLCHAIN/aarch64-linux-android26-clang"
+          AR_BIN="$TOOLCHAIN/llvm-ar"
+          STRIP_BIN="$TOOLCHAIN/llvm-strip"
+          OBJCOPY_BIN="$TOOLCHAIN/llvm-objcopy"
+          OBJDUMP_BIN="$TOOLCHAIN/llvm-objdump"
+
+          # 1. Build static libtalloc.a for Android ARM64 Bionic
+          curl -fsSL "https://www.samba.org/ftp/talloc/talloc-2.4.2.tar.gz" -o /tmp/proot-build/talloc.tar.gz
+          tar -xzf /tmp/proot-build/talloc.tar.gz -C /tmp/proot-build
+          (
+            cd /tmp/proot-build/talloc-2.4.2
+            cat <<'EOF' > cross-answers.txt
+          Checking uname sysname type: "Linux"
+          Checking uname machine type: "aarch64"
+          Checking uname release type: "5.15.0"
+          Checking uname version type: "SMP"
+          Checking simple C program: OK
+          building library support: OK
+          Checking for large file support: OK
+          Checking for -D_FILE_OFFSET_BITS=64: OK
+          Checking for WORDS_BIGENDIAN: NO
+          Checking for C99 vsnprintf: OK
+          Checking for HAVE_SECURE_MKSTEMP: OK
+          rpath library support: OK
+          -Wl,--version-script support: FAIL
+          Checking correct behavior of strtoll: OK
+          Checking correct behavior of strptime: OK
+          Checking for HAVE_IFACE_GETIFADDRS: OK
+          Checking for HAVE_IFACE_IFCONF: OK
+          Checking for HAVE_IFACE_IFREQ: OK
+          Checking getconf LFS_CFLAGS: OK
+          Checking for large file support without additional flags: OK
+          Checking for working strptime: OK
+          Checking for HAVE_SHARED_MMAP: OK
+          Checking for HAVE_MREMAP: OK
+          Checking for HAVE_INCOHERENT_MMAP: OK
+          Checking getconf large file support flags work: OK
+          EOF
+            CC="$CC_BIN" AR="$AR_BIN" ./configure \
+              --prefix=/tmp/talloc-stage --disable-rpath --disable-python \
+              --cross-compile --cross-answers=cross-answers.txt >/dev/null
+            make -j"$(nproc)" >/dev/null
+            make install >/dev/null
+            "$AR_BIN" rcu /tmp/talloc-stage/lib/libtalloc.a bin/default/talloc*.o
+          )
+
+          # 2. Build Termux proot + unbundled loader for Android ARM64 Bionic
+          git clone --depth 1 https://github.com/termux/proot.git /tmp/proot-build/proot
+          (
+            cd /tmp/proot-build/proot
+            export PROOT_UNBUNDLE_LOADER=/tmp/proot-loader-stage
+            make -j"$(nproc)" -C src \
+              CC="$CC_BIN" LD="$CC_BIN" AR="$AR_BIN" STRIP="$STRIP_BIN" \
+              OBJCOPY="$OBJCOPY_BIN" OBJDUMP="$OBJDUMP_BIN" \
+              CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -DARG_MAX=131072 -DVERSION=\\\"5.1.107\\\" -I. -I/tmp/talloc-stage/include" \
+              CFLAGS="-Wall -Wextra -O2" \
+              LDFLAGS="/tmp/talloc-stage/lib/libtalloc.a -Wl,-z,noexecstack"
+            "$STRIP_BIN" src/proot
+            cp src/proot "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libproot.so"
+            LOADER_BIN=$(find /tmp/proot-loader-stage src -type f -name "loader" | head -n 1)
+            "$STRIP_BIN" "$LOADER_BIN"
+            cp "$LOADER_BIN" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libproot_loader.so"
+          )
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libproot.so app/src/main/jniLibs/arm64-v8a/libproot_loader.so
+          file app/src/main/jniLibs/arm64-v8a/libproot.so app/src/main/jniLibs/arm64-v8a/libproot_loader.so
+
       - name: Restore persistent debug keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}

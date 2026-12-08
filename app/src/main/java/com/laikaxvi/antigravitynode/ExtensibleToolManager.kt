@@ -252,6 +252,22 @@ class ExtensibleToolManager(
                 `pacman-key --init` | `pacman-key --populate [archlinuxarm]` | `pacman-key --list-keys`
                 ## DESCRIPTION
                 Initializes `.agents/pkg/etc/pacman.d/gnupg/` and populates the Arch Linux ARM Build System keyring (`68B3537F39A313B3E574D06777193F152BDBE6A6`).
+            """.trimIndent(),
+            "proot" to """
+                # proot(1) — User-Space Chroot & Bind-Mount Emulator
+                ## NAME
+                proot — Native Android Bionic ARM64 proot (`libproot.so` + `libproot_loader.so`)
+                ## SYNOPSIS
+                `proot --link2symlink -0 -r ${'$'}PKG_ROOT -b /dev -b /proc -b /sys -b ${'$'}AGY_WORKSPACE:/workspace -w /workspace <cmd>`
+                ## DESCRIPTION
+                Provides real `/etc`, `/usr`, `/lib/ld-linux-aarch64.so.1`, `/var/lib/pacman`, and `/workspace` path virtualization inside `.agents/pkg/root` without root privileges.
+            """.trimIndent(),
+            "arch" to """
+                # arch(1) — Enter Arch Linux ARM Proot Environment
+                ## SYNOPSIS
+                `arch <command...>` | `arch /bin/sh -c "<commands>"`
+                ## DESCRIPTION
+                Executes any command inside the `proot` Arch Linux ARM rootfs (`.agents/pkg/root`) with `/dev`, `/proc`, `/sys`, `/tmp`, and `/workspace` bound.
             """.trimIndent()
         )
         for ((name, body) in builtins) {
@@ -386,6 +402,29 @@ class ExtensibleToolManager(
             val pacmanKeyAlias = File(agentBinDir, "pacman-key")
             pacmanKeyAlias.writeText("#!/system/bin/sh\n\"${'$'}PYTHON_BIN\" \"${pkgScript.absolutePath}\" --key-tool \"${'$'}@\"\n", Charsets.UTF_8)
             try { pacmanKeyAlias.setExecutable(true, false) } catch (_: Exception) {}
+            File(pkgRootDir, "tmp").mkdirs()
+            val archWrapper = File(agentBinDir, "arch")
+            archWrapper.writeText(
+                """
+                #!/system/bin/sh
+                PROOT_BIN="${binDir.absolutePath}/proot"
+                if [ ! -x "${'$'}PROOT_BIN" ]; then
+                  PROOT_BIN="$(command -v proot 2>/dev/null)"
+                fi
+                if [ -z "${'$'}PROOT_BIN" ]; then
+                  echo "proot binary not found" >&2
+                  exit 1
+                fi
+                unset LD_PRELOAD
+                exec "${'$'}PROOT_BIN" --link2symlink -0 -r "${pkgRootDir.absolutePath}" \
+                  -b /dev -b /proc -b /sys \
+                  -b "${workspaceDir.absolutePath}:/workspace" \
+                  -b "${'$'}{TMPDIR:-${pkgRootDir.absolutePath}/tmp}:/tmp" \
+                  -w /workspace "${'$'}@"
+                """.trimIndent() + "\n",
+                Charsets.UTF_8
+            )
+            try { archWrapper.setExecutable(true, false) } catch (_: Exception) {}
             saveToolManifest(
                 name = "pkg",
                 kind = "cli",
@@ -1076,11 +1115,15 @@ class ExtensibleToolManager(
                 ld_linux = os.path.join(ROOT_DIR, "usr", "lib", "ld-linux-aarch64.so.1")
                 pkg_lib = os.path.join(ROOT_DIR, "usr", "lib")
                 for bname, target in bins:
+                    inside_path = "/" + os.path.relpath(target, ROOT_DIR).replace("\\", "/")
                     shim = os.path.join(AGENT_BIN, bname)
                     with open(shim, "w", encoding="utf-8") as sf:
                         sf.write(
                             "#!/system/bin/sh\n"
-                            f"if [ -x \"{ld_linux}\" ]; then\n"
+                            "PROOT_BIN=\"$(command -v proot 2>/dev/null)\"\n"
+                            "if [ -n \"${'$'}PROOT_BIN\" ] && [ -x \"${'$'}PROOT_BIN\" ]; then\n"
+                            f"  exec \"${'$'}PROOT_BIN\" --link2symlink -0 -r \"{ROOT_DIR}\" -b /dev -b /proc -b /sys -b \"{WS}:{WS}\" -w \"${'$'}PWD\" \"{inside_path}\" \"${'$'}@\"\n"
+                            f"elif [ -x \"{ld_linux}\" ]; then\n"
                             f"  exec \"{ld_linux}\" --library-path \"{pkg_lib}\" \"{target}\" \"${'$'}@\"\n"
                             "else\n"
                             f"  exec \"{target}\" \"${'$'}@\"\n"

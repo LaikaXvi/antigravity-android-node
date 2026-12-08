@@ -239,7 +239,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
-            append("- PTY Shell (`run_command`): runs inside a real PTY Arch Linux ARM environment with `busybox` (`ash`, `awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (online Arch Linux ARM `aarch64` `core`/`extra` + PyPI repo package manager), `pip`, `man`, `agy`, `.agents/bin/`, `.agents/pkg/root/usr/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
+            append("- PTY Shell (`run_command`): runs inside a real PTY Arch Linux ARM environment with `proot` (`arch` rootfs shell at `.agents/pkg/root`), `busybox` (`ash`, `awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (online Arch Linux ARM `aarch64` `core`/`extra` + PyPI repo package manager), `pip`, `man`, `agy`, `.agents/bin/`, `.agents/pkg/root/usr/bin/`, and `${'$'}PYTHON_SITE/bin/`.\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
@@ -895,6 +895,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         ).joinToString(":")
         env["AGY_BIN"] = agy.binaryFile.absolutePath
         env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
+        env["PROOT_TMP_DIR"] = agy.tmpDir.absolutePath
+        val prootLoader = File(agy.appContext.applicationInfo.nativeLibraryDir, "libproot_loader.so")
+        if (prootLoader.exists()) env["PROOT_LOADER"] = prootLoader.absolutePath
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
         env["PYTHONUNBUFFERED"] = "1"
