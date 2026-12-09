@@ -867,7 +867,7 @@ class NativeChatController(
         chatFrame.addView(emptyStateLayout)
         mainCol.addView(chatFrame)
 
-        mainCol.addView(buildComposer())
+        mainCol.addView(buildComposer(chatFrame))
 
         drawerLayout.addView(mainCol)
         drawerLayout.addView(buildConversationsDrawer())
@@ -1007,23 +1007,96 @@ class NativeChatController(
                 "Device status" to "Check my device battery and RAM status.",
                 "Workspace files" to "List the files in my workspace."
             )
-            val chipRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
+            val chipRow = object : ViewGroup(activity) {
+                private val hGap = dp(6)
+                private val vGap = dp(6)
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val maxW = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(1)
+                    var lineW = 0
+                    var lineH = 0
+                    var totalH = 0
+                    val childSpecW = MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST)
+                    val childSpecH = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                    for (i in 0 until childCount) {
+                        val c = getChildAt(i)
+                        if (c.visibility == View.GONE) continue
+                        c.measure(childSpecW, childSpecH)
+                        val cw = c.measuredWidth
+                        val ch = c.measuredHeight
+                        val nextW = if (lineW == 0) cw else lineW + hGap + cw
+                        if (nextW > maxW && lineW > 0) {
+                            totalH += lineH + vGap
+                            lineW = cw
+                            lineH = ch
+                        } else {
+                            lineW = nextW
+                            lineH = maxOf(lineH, ch)
+                        }
+                    }
+                    totalH += lineH
+                    setMeasuredDimension(maxW, totalH)
+                }
+                override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                    val maxW = r - l
+                    val rows = mutableListOf<MutableList<View>>()
+                    val rowWidths = mutableListOf<Int>()
+                    val rowHeights = mutableListOf<Int>()
+                    var curRow = mutableListOf<View>()
+                    var lineW = 0
+                    var lineH = 0
+                    for (i in 0 until childCount) {
+                        val c = getChildAt(i)
+                        if (c.visibility == View.GONE) continue
+                        val cw = c.measuredWidth
+                        val ch = c.measuredHeight
+                        val nextW = if (lineW == 0) cw else lineW + hGap + cw
+                        if (nextW > maxW && curRow.isNotEmpty()) {
+                            rows.add(curRow)
+                            rowWidths.add(lineW)
+                            rowHeights.add(lineH)
+                            curRow = mutableListOf(c)
+                            lineW = cw
+                            lineH = ch
+                        } else {
+                            curRow.add(c)
+                            lineW = nextW
+                            lineH = maxOf(lineH, ch)
+                        }
+                    }
+                    if (curRow.isNotEmpty()) {
+                        rows.add(curRow)
+                        rowWidths.add(lineW)
+                        rowHeights.add(lineH)
+                    }
+                    var y = 0
+                    for (rIdx in rows.indices) {
+                        val rw = rowWidths[rIdx]
+                        val rh = rowHeights[rIdx]
+                        var x = ((maxW - rw) / 2).coerceAtLeast(0)
+                        for (c in rows[rIdx]) {
+                            val cw = c.measuredWidth
+                            val ch = c.measuredHeight
+                            val cy = y + (rh - ch) / 2
+                            c.layout(x, cy, x + cw, cy + ch)
+                            x += cw + hGap
+                        }
+                        y += rh + vGap
+                    }
+                }
+            }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
-            for ((idx, pair) in chips.withIndex()) {
+            for ((_, pair) in chips.withIndex()) {
                 val (label, prompt) = pair
                 chipRow.addView(TextView(activity).apply {
                     text = label
                     typeface = uiTypeface
                     setTextColor(palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    maxLines = 1
                     setPadding(dp(11), dp(6), dp(11), dp(6))
                     background = roundedBg(palette.surface, 999, palette.border, 1)
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        if (idx > 0) marginStart = dp(6)
-                    }
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     setOnClickListener {
                         inputEdit.setText(prompt)
                         sendCurrentMessage()
@@ -1035,7 +1108,7 @@ class NativeChatController(
     }
 
     /** Exact match to app.html `.composer-wrap > .composer-card`: input row on top, `+` + `model ▾` + white circular `↑` on bottom. */
-    private fun buildComposer(): View {
+    private fun buildComposer(overlayParent: FrameLayout): View {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1063,16 +1136,18 @@ class NativeChatController(
             SlashCmdSpec("/new", "start new conversation", "/new"),
             SlashCmdSpec("/clear", "clear current chat", "/clear")
         )
-        val maxSlashH = dp(90) // max 3 entries tall (30dp each)
+        val maxSlashH = dp(240) // max 8 entries tall (30dp each)
         val slashMenuCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             alpha = 0f
             translationY = dp(6).toFloat()
-            background = roundedBg(glassFill(palette.surface, 0.88f), 11, glassStroke(), 1)
+            background = roundedBg(glassFill(palette.surface, 0.56f), 11, glassStroke(), 1)
             setPadding(dp(8), dp(3), dp(8), dp(3))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                marginStart = dp(12)
+                marginEnd = dp(12)
+                bottomMargin = dp(4)
             }
         }
         val slashScroll = object : ScrollView(activity) {
@@ -1090,7 +1165,7 @@ class NativeChatController(
         }
         slashScroll.addView(slashListCol)
         slashMenuCard.addView(slashScroll)
-        wrap.addView(slashMenuCard)
+        overlayParent.addView(slashMenuCard)
 
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
