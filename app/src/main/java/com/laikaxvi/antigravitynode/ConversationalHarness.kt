@@ -618,7 +618,7 @@ object ConversationalHarness {
                 includeWorkspaceListing = false
             )
         }
-        if (Regex("\\blist_dir\\b|^\\s*ls\\b|\\b(list|what(?:'s|\\s+is|\\s+are)\\s+in)\\s+(?:the\\s+)?(?:my\\s+)?(files?|dir|directory|folder|workspace)\\b|\\bwhat\\s+files?\\s+(?:do\\s+i\\s+have|are\\s+(?:there|in\\s+(?:my|the)\\s+workspace))\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+        if (Regex("\\blist_dir\\b|^\\s*ls\\b|\\b(list|what(?:'s|\\s+is|\\s+are)\\s+in)\\s+(?:the\\s+)?(?:my\\s+)?(files?|dir|directory|folder|workspace)\\b|\\bwhat\\s+files?\\s+(?:do\\s+i\\s+have|are\\s+(?:there|in\\s+[^?!\\n]{0,30}(?:files?|dir|directory|folder|workspace)))\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
             !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
         ) {
             return IntentPlan(
