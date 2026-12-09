@@ -3813,14 +3813,30 @@ class NativeChatController(
                 background = cardBg
             }
 
-            // Work header (exact app.html `.work-group > summary`)
+            // Main reply body (top of assistant card)
+            val body = TextView(activity).apply {
+                tag = "body"
+                typeface = firaTypeface
+                setTextColor(palette.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setLineSpacing(dp(4).toFloat(), 1.0f)
+                setTextIsSelectable(true)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(4)
+                }
+            }
+            card.addView(body)
+
+            // Work header below message content (`.work-group > summary`)
             val workHeader = LinearLayout(activity).apply {
                 tag = "workHeader"
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 isClickable = true
                 isFocusable = true
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(2)
+                }
                 setPadding(0, dp(2), 0, dp(2))
             }
             val workTitle = ShimmerTextView().apply {
@@ -3850,13 +3866,13 @@ class NativeChatController(
             workHeader.addView(workChev)
             card.addView(workHeader)
 
-            // Exact app.html `.work-steps`: indented container with 1.5dp left border line
+            // Collapsible command/steps accordion inside a max-height scroll box below shimmer text
             val stepsWrap = LinearLayout(activity).apply {
                 tag = "stepsWrap"
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(4)
-                    bottomMargin = dp(4)
+                    bottomMargin = dp(2)
                     marginStart = dp(4)
                 }
             }
@@ -3866,12 +3882,23 @@ class NativeChatController(
                 }
                 setBackgroundColor(palette.border)
             }
+            val maxStepsH = dp(220)
+            val stepsScroll = object : ScrollView(activity) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val capped = MeasureSpec.makeMeasureSpec(maxStepsH, MeasureSpec.AT_MOST)
+                    super.onMeasure(widthMeasureSpec, capped)
+                }
+            }.apply {
+                isNestedScrollingEnabled = true
+                isVerticalScrollBarEnabled = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
             val stepsCol = LinearLayout(activity).apply {
                 tag = "stepsCol"
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
-            // Multi-step checklist card (collapsible under shimmering status inside stepsWrap)
+            // Multi-step checklist card (collapsible under shimmering status inside stepsScroll)
             val planCard = LinearLayout(activity).apply {
                 tag = "planCard"
                 orientation = LinearLayout.VERTICAL
@@ -3883,23 +3910,10 @@ class NativeChatController(
                 }
             }
             stepsCol.addView(planCard)
+            stepsScroll.addView(stepsCol)
             stepsWrap.addView(leftRail)
-            stepsWrap.addView(stepsCol)
+            stepsWrap.addView(stepsScroll)
             card.addView(stepsWrap)
-
-            // Main reply body
-            val body = TextView(activity).apply {
-                tag = "body"
-                typeface = firaTypeface
-                setTextColor(palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setLineSpacing(dp(4).toFloat(), 1.0f)
-                setTextIsSelectable(true)
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(6)
-                }
-            }
-            card.addView(body)
             row.addView(card)
 
             val ts = TextView(activity).apply {
