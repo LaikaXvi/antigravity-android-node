@@ -1278,7 +1278,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         "    print('    ' + (e.text or '').rstrip())\n" +
                         "    sys.exit(1)\n"
                     val pyExec = if (terminal.isProotAvailable()) {
-                        if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+                        if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
                     } else pyBin.absolutePath
                     val (ok, out) = runSubprocess(
                         listOf(pyExec, "-B", "-c", checkCode, f.absolutePath),
@@ -1464,7 +1464,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     scriptFile.writeText(code, Charsets.UTF_8)
                     try {
                         val pyExec = if (terminal.isProotAvailable()) {
-                            if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+                            if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
                         } else pyBin.absolutePath
                         val pyScriptArg = if (terminal.isProotAvailable()) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
                         val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 25L, isCancelled = isCancelled)

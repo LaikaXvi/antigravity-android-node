@@ -154,6 +154,31 @@ class ProotTerminalEmulator(
                 try { dst.delete(); Os.symlink("/opt/agy-native/$soName", dst.absolutePath) } catch (_: Exception) {}
             }
         }
+        // Expose bundled Python 3.14 in /usr/local/bin when Arch /usr/bin/python3 is not installed
+        val archPy = File(rootfsDir, "usr/bin/python3")
+        val localPy3 = File(localBin, "python3")
+        val localPy = File(localBin, "python")
+        val localPip3 = File(localBin, "pip3")
+        val localPip = File(localBin, "pip")
+        if (archPy.exists()) {
+            listOf(localPy3, localPy, localPip3, localPip).forEach { try { it.delete() } catch (_: Exception) {} }
+        } else if (File(nativeDirQuick, "libpy3.so").exists()) {
+            val pyHomeAbs = agy.pythonRuntime.pythonHome.absolutePath
+            val pyLibAbs = File(agy.pythonRuntime.pythonHome, "lib/python3.14").absolutePath
+            val pySiteAbs = agy.pythonRuntime.sitePackages.absolutePath
+            val pyWrapper = "#!/bin/sh\nexport PYTHONHOME=\"$pyHomeAbs\"\nexport PYTHONPATH=\"$pyLibAbs:$pySiteAbs\"\nexport LD_LIBRARY_PATH=\"/opt/agy-native:/system/lib64:/vendor/lib64\"\nexec /opt/agy-native/libpy3.so \"\$@\"\n"
+            try {
+                localPy3.writeText(pyWrapper, Charsets.UTF_8)
+                localPy3.setExecutable(true, false)
+                localPy.delete()
+                Os.symlink("/usr/local/bin/python3", localPy.absolutePath)
+                val pipWrapperLocal = "#!/bin/sh\nexec /usr/local/bin/python3 -m pip \"\$@\"\n"
+                localPip.writeText(pipWrapperLocal, Charsets.UTF_8)
+                localPip.setExecutable(true, false)
+                localPip3.delete()
+                Os.symlink("/usr/local/bin/pip", localPip3.absolutePath)
+            } catch (_: Exception) {}
+        }
         if (realRoot) {
             val pacConf = File(rootfsDir, "etc/pacman.conf")
             if (pacConf.exists()) {
@@ -245,23 +270,11 @@ class ProotTerminalEmulator(
             }
         }
 
-        // Install pip, pkg, pacman, pacman-key wrappers inside rootfs `/usr/bin/`
+        // Install pip wrapper inside pre-bootstrap rootfs `/usr/bin/`
         val pipWrapper = File(usrBin, "pip")
-        pipWrapper.writeText("#!/bin/sh\nexec /usr/bin/python3 -m pip \"\$@\"\n", Charsets.UTF_8)
+        pipWrapper.writeText("#!/bin/sh\nexec /usr/local/bin/python3 -m pip \"\$@\"\n", Charsets.UTF_8)
         try { pipWrapper.setExecutable(true, false) } catch (_: Exception) {}
         safeSymlink("/usr/bin/pip", File(usrBin, "pip3"))
-
-        val pkgInRoot = File(usrBin, "pkg")
-        pkgInRoot.writeText("#!/bin/sh\nexec /usr/bin/python3 /workspace/.agents/bin/pkg \"\$@\"\n", Charsets.UTF_8)
-        try { pkgInRoot.setExecutable(true, false) } catch (_: Exception) {}
-
-        val pacmanInRoot = File(usrBin, "pacman")
-        pacmanInRoot.writeText("#!/bin/sh\nexec /usr/bin/python3 /workspace/.agents/bin/pkg \"\$@\"\n", Charsets.UTF_8)
-        try { pacmanInRoot.setExecutable(true, false) } catch (_: Exception) {}
-
-        val pacmanKeyInRoot = File(usrBin, "pacman-key")
-        pacmanKeyInRoot.writeText("#!/bin/sh\nexec /usr/bin/python3 /workspace/.agents/bin/pkg --key-tool \"\$@\"\n", Charsets.UTF_8)
-        try { pacmanKeyInRoot.setExecutable(true, false) } catch (_: Exception) {}
     }
 
     /**
@@ -363,6 +376,10 @@ class ProotTerminalEmulator(
             add("-b"); add("${agy.homeDir.absolutePath}:${agy.homeDir.absolutePath}")
             add("-b"); add("${agy.tmpDir.absolutePath}:/tmp")
             add("-b"); add("${agy.tmpDir.absolutePath}:${agy.tmpDir.absolutePath}")
+            val pyHome = agy.pythonRuntime.pythonHome
+            if (pyHome.exists()) {
+                add("-b"); add("${pyHome.absolutePath}:${pyHome.absolutePath}")
+            }
             add("-w"); add("/workspace")
             addAll(innerArgs)
         }
