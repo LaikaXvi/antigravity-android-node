@@ -289,6 +289,17 @@ class ProotTerminalEmulator(
         pipWrapper.writeText("#!/bin/sh\nexec /usr/local/bin/python3 -m pip \"\$@\"\n", Charsets.UTF_8)
         try { pipWrapper.setExecutable(true, false) } catch (_: Exception) {}
         safeSymlink("/usr/bin/pip", File(usrBin, "pip3"))
+
+        // Install ag-browser helper so agy CLI / shell agents can invoke browser & DOM tools
+        val agBrowser = File(usrBin, "ag-browser")
+        agBrowser.writeText(
+            "#!/bin/sh\n" +
+            "TOOL=\"\${1:-read_page}\"\n" +
+            "ARGS=\"\${2:-{}}\"\n" +
+            "exec /usr/local/bin/python3 -c 'import json,os,sys,urllib.request;u=os.environ.get(\"AGY_BRIDGE_URL\",\"http://127.0.0.1:8766\")+\"/browser/tool\";t=os.environ.get(\"AGY_BRIDGE_TOKEN\",\"\");req=urllib.request.Request(u,data=json.dumps({\"name\":sys.argv[1],\"args\":json.loads(sys.argv[2])}).encode(),headers={\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer \"+t});print(urllib.request.urlopen(req,timeout=20).read().decode())' \"\$TOOL\" \"\$ARGS\"\n",
+            Charsets.UTF_8
+        )
+        try { agBrowser.setExecutable(true, false) } catch (_: Exception) {}
     }
 
     /**

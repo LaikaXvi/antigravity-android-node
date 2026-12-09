@@ -759,6 +759,17 @@ class BridgeHttpServer(
                         val output = agy.runDirectCli(argsList)
                         writeJson(out, 200, JSONObject().put("ok", true).put("output", output))
                     }
+                    path == "/browser/tool" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val toolName = body.optString("name", "").trim()
+                        val toolArgs = body.optJSONObject("args") ?: JSONObject()
+                        if (toolName.isBlank()) {
+                            writeJson(out, 400, JSONObject().put("ok", false).put("error", "Missing tool name"))
+                        } else {
+                            val (ok, output) = agy.toolkit.browserRelay.executeTool(toolName, toolArgs)
+                            writeJson(out, if (ok) 200 else 502, JSONObject().put("ok", ok).put("output", output))
+                        }
+                    }
                     path == "/reset" && method == "POST" -> {
                         agy.closeProcess(preserveConversation = false)
                         writeJson(out, 200, JSONObject().put("ok", true))

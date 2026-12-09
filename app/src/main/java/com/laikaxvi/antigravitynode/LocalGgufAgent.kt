@@ -101,6 +101,8 @@ class LocalGgufAgent(
             "list_dir", "search_files", "run_python", "run_command", "device_info",
             "read_man", "install_tool", "run_tool",
             "web_search", "fetch_url",
+            "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
+            "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "read_skill", "write_skill", "propose_learning", "update_plan", "update_steps", "update_focus"
         )
 
@@ -740,6 +742,17 @@ class LocalGgufAgent(
             put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
             put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
             put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
+            put(fn("list_tabs", "List open browser tabs (title, url, tabId, active) from the paired Slideout extension.", emptyMap()))
+            put(fn("read_page", "Read the current active browser tab's URL, title, visible text, and interactive elements.", mapOf("tab_id" to ("integer" to "Optional tabId from list_tabs"))))
+            put(fn("query_dom", "Query DOM elements on the active browser tab by CSS selector.", mapOf("selector" to ("string" to "CSS selector"), "limit" to ("integer" to "Max elements to return")), listOf("selector")))
+            put(fn("inspect_dom", "Inspect tag, attributes, text, and computed styles of a DOM element on the active browser tab.", mapOf("selector" to ("string" to "CSS selector")), listOf("selector")))
+            put(fn("edit_dom", "Live-edit a DOM element on the active browser tab (set_text, set_html, set_style, set_attribute, remove_attribute, add_class, remove_class, remove).", mapOf("selector" to ("string" to "CSS selector"), "action" to ("string" to "Edit action"), "value" to ("string" to "New value or CSS"), "attr_name" to ("string" to "Attribute name")), listOf("selector", "action")))
+            put(fn("undo_dom", "Undo the last live DOM edit on the active browser tab.", emptyMap()))
+            put(fn("inject_css", "Inject custom CSS into the active browser tab.", mapOf("css" to ("string" to "CSS rules to inject")), listOf("css")))
+            put(fn("click_element", "Click an element on the active browser tab by CSS selector or text.", mapOf("selector" to ("string" to "CSS selector"), "text" to ("string" to "Optional visible button/link text"))))
+            put(fn("type_text", "Type text into an input/textarea on the active browser tab.", mapOf("selector" to ("string" to "CSS selector"), "text" to ("string" to "Text to enter"), "submit" to ("boolean" to "Optional: press Enter")), listOf("selector", "text")))
+            put(fn("scroll_page", "Scroll the active browser tab.", mapOf("direction" to ("string" to "up | down | top | bottom"), "amount" to ("integer" to "Pixels to scroll"))))
+            put(fn("navigate", "Navigate the active browser tab to a URL.", mapOf("url" to ("string" to "Target URL")), listOf("url")))
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
@@ -827,7 +840,7 @@ class LocalGgufAgent(
     private fun buildSubprocessEnv(env: MutableMap<String, String>) {
         val pySiteBin = File(agy.pythonRuntime.sitePackages, "bin").apply { mkdirs() }
         val agentBin = File(agy.workspaceDir, ".agents/bin").apply { mkdirs() }
-        env["HOME"] = agy.homeDir.absolutePath
+        env["HOME"] = agy.workspaceDir.absolutePath
         env["TMPDIR"] = agy.tmpDir.absolutePath
         env["PATH"] = listOf(
             agy.binDir.absolutePath,
@@ -1564,6 +1577,7 @@ class LocalGgufAgent(
                 }
                 "web_search" -> performWebSearch(args.optString("query"))
                 "fetch_url" -> performFetchUrl(args.optString("url"))
+                in BrowserRelayClient.BROWSER_TOOL_NAMES -> agy.toolkit.browserRelay.executeTool(name, args)
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
                     if (rawName.isBlank()) {
@@ -1709,6 +1723,17 @@ class LocalGgufAgent(
             "device_info", "device_status", "get_device_status" -> "device_info"
             "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
             "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
+            "list_tabs", "browser_tabs", "get_tabs" -> "list_tabs"
+            "read_page", "get_page", "page_info", "current_page", "browser_read_page" -> "read_page"
+            "click_element", "click", "browser_click" -> "click_element"
+            "type_text", "type", "fill", "browser_type" -> "type_text"
+            "scroll_page", "scroll", "browser_scroll" -> "scroll_page"
+            "navigate", "goto", "open_tab_url", "browser_navigate" -> "navigate"
+            "query_dom", "query_selector", "dom_query" -> "query_dom"
+            "inspect_dom", "dom_inspect" -> "inspect_dom"
+            "edit_dom", "dom_edit", "modify_dom" -> "edit_dom"
+            "undo_dom", "dom_undo" -> "undo_dom"
+            "inject_css", "add_css", "css_inject" -> "inject_css"
             "read_skill", "load_skill", "use_skill" -> "read_skill"
             "write_skill", "create_skill", "save_skill" -> "write_skill"
             "read_man", "man", "manual", "manpage", "tool_help" -> "read_man"
