@@ -393,15 +393,11 @@ class ExtensibleToolManager(
                 }
             }
 
-            val pkgScript = File(agentBinDir, "pkg")
-            pkgScript.writeText(PKG_MANAGER_PY, Charsets.UTF_8)
-            try { pkgScript.setExecutable(true, false) } catch (_: Exception) {}
-            val pacmanAlias = File(agentBinDir, "pacman")
-            pacmanAlias.writeText("#!/system/bin/sh\n\"${'$'}PYTHON_BIN\" \"${pkgScript.absolutePath}\" \"${'$'}@\"\n", Charsets.UTF_8)
-            try { pacmanAlias.setExecutable(true, false) } catch (_: Exception) {}
-            val pacmanKeyAlias = File(agentBinDir, "pacman-key")
-            pacmanKeyAlias.writeText("#!/system/bin/sh\n\"${'$'}PYTHON_BIN\" \"${pkgScript.absolutePath}\" --key-tool \"${'$'}@\"\n", Charsets.UTF_8)
-            try { pacmanKeyAlias.setExecutable(true, false) } catch (_: Exception) {}
+            // Clean up any legacy pkg/pacman shims so real proot /usr/bin/pacman is used
+            for (legacyShim in listOf("pkg", "pacman", "pacman-key")) {
+                val f = File(agentBinDir, legacyShim)
+                if (f.exists()) f.delete()
+            }
             File(pkgRootDir, "tmp").mkdirs()
             val archWrapper = File(agentBinDir, "arch")
             archWrapper.writeText(
@@ -416,8 +412,9 @@ class ExtensibleToolManager(
                   exit 1
                 fi
                 unset LD_PRELOAD
-                exec "${'$'}PROOT_BIN" --link2symlink -0 -r "${pkgRootDir.absolutePath}" \
+                exec "${'$'}PROOT_BIN" --link2symlink --sysvipc -0 -r "${pkgRootDir.absolutePath}" \
                   -b /dev -b /proc -b /sys \
+                  -b "${pkgRootDir.absolutePath}/dev/shm:/dev/shm" \
                   -b "${workspaceDir.absolutePath}:/workspace" \
                   -b "${'$'}{TMPDIR:-${pkgRootDir.absolutePath}/tmp}:/tmp" \
                   -w /workspace "${'$'}@"
@@ -426,11 +423,11 @@ class ExtensibleToolManager(
             )
             try { archWrapper.setExecutable(true, false) } catch (_: Exception) {}
             saveToolManifest(
-                name = "pkg",
+                name = "pacman",
                 kind = "cli",
-                description = "Online Arch Linux ARM (aarch64) pacman package manager + PyPI fallback",
-                entrypoint = pkgScript.absolutePath,
-                interpreter = "python3",
+                description = "Real Arch Linux ARM (aarch64) pacman package manager inside proot",
+                entrypoint = "/usr/bin/pacman",
+                interpreter = "",
                 installedVia = "builtin"
             )
         } catch (_: Exception) {}
@@ -563,11 +560,6 @@ class ExtensibleToolManager(
         }
         sb.append("pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
         sb.append("pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
-        val pkgPy = File(agentBinDir, "pkg")
-        if (pkgPy.exists()) {
-            sb.append("pkg() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" \"\$@\"; }; ")
-            sb.append("pacman() { \"\$PYTHON_BIN\" \"${pkgPy.absolutePath}\" \"\$@\"; }; ")
-        }
         val manDirAbs = manDir.absolutePath
         sb.append("man() { ")
         sb.append("if [ -z \"\$1\" ]; then ls -1 \"$manDirAbs\" | sed 's/\\.md$//'; ")

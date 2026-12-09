@@ -47,6 +47,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         try {
             extTools.ensureDefaultEnvAndPkgManager(agy.homeDir, agy.pythonRuntime.caCertFile)
             terminal.bootstrapRootfs()
+            terminal.ensureArchRootfsAsync()
         } catch (_: Exception) {}
     }
 
@@ -1276,7 +1277,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         "    print(f'{type(e).__name__}: {e.msg} (line {e.lineno})')\n" +
                         "    print('    ' + (e.text or '').rstrip())\n" +
                         "    sys.exit(1)\n"
-                    val pyExec = if (terminal.isProotAvailable()) "/usr/bin/python3" else pyBin.absolutePath
+                    val pyExec = if (terminal.isProotAvailable()) {
+                        if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+                    } else pyBin.absolutePath
                     val (ok, out) = runSubprocess(
                         listOf(pyExec, "-B", "-c", checkCode, f.absolutePath),
                         timeoutSec = 8L,
@@ -1460,7 +1463,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     val scriptFile = File(agy.tmpDir, "agy_py_${UUID.randomUUID().toString().take(8)}.py")
                     scriptFile.writeText(code, Charsets.UTF_8)
                     try {
-                        val pyExec = if (terminal.isProotAvailable()) "/usr/bin/python3" else pyBin.absolutePath
+                        val pyExec = if (terminal.isProotAvailable()) {
+                            if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+                        } else pyBin.absolutePath
                         val pyScriptArg = if (terminal.isProotAvailable()) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
                         val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 25L, isCancelled = isCancelled)
                         val lowerOut = rawOut.lowercase()

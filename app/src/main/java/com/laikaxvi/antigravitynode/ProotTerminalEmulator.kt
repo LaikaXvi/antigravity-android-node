@@ -2,6 +2,9 @@ package com.laikaxvi.antigravitynode
 
 import android.system.Os
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -25,8 +28,101 @@ class ProotTerminalEmulator(
     val rootfsDir: File get() = extTools.pkgRootDir
     val prootBin: File get() = File(agy.appContext.applicationInfo.nativeLibraryDir, "libproot.so")
     val prootLoader: File get() = File(agy.appContext.applicationInfo.nativeLibraryDir, "libproot_loader.so")
+    private val bootstrapRunning = AtomicBoolean(false)
+    private val bootstrapExec = Executors.newSingleThreadExecutor()
 
     fun isProotAvailable(): Boolean = prootBin.exists() && prootLoader.exists()
+
+    /** True when a real Arch Linux ARM (aarch64) glibc rootfs with bash and pacman is installed. */
+    fun isRealRootfsInstalled(): Boolean =
+        File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1").exists() &&
+            File(rootfsDir, "usr/bin/pacman").exists() &&
+            File(rootfsDir, "usr/bin/bash").exists()
+
+    /** Starts background Arch Linux ARM rootfs bootstrap if not yet installed. */
+    fun ensureArchRootfsAsync() {
+        if (!isProotAvailable() || isRealRootfsInstalled()) return
+        if (!bootstrapRunning.compareAndSet(false, true)) return
+        bootstrapExec.submit {
+            try {
+                ensureArchRootfs()
+            } finally {
+                bootstrapRunning.set(false)
+            }
+        }
+    }
+
+    /** Downloads and extracts the official Arch Linux ARM aarch64 rootfs into [rootfsDir] for full proot use. */
+    fun ensureArchRootfs(): Boolean {
+        if (!isProotAvailable()) return false
+        if (isRealRootfsInstalled()) {
+            bootstrapRootfs()
+            return true
+        }
+        val nativeDir = File(agy.appContext.applicationInfo.nativeLibraryDir)
+        val busybox = File(nativeDir, "libbusybox.so")
+        if (!busybox.exists()) return false
+
+        val tarFile = File(agy.tmpDir, "ArchLinuxARM-aarch64-latest.tar.gz")
+        val stageDir = File(rootfsDir.parentFile, "root_stage")
+        try {
+            NodeLog.add("[proot] Bootstrapping official Arch Linux ARM (aarch64) rootfs…")
+            agy.tmpDir.mkdirs()
+            val conn = (URL("http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 60_000
+                instanceFollowRedirects = true
+            }
+            if (conn.responseCode !in 200..299) {
+                NodeLog.add("[proot] Arch rootfs download failed: HTTP ${conn.responseCode}")
+                return false
+            }
+            conn.inputStream.use { inp ->
+                tarFile.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+            }
+            conn.disconnect()
+
+            if (stageDir.exists()) stageDir.deleteRecursively()
+            stageDir.mkdirs()
+            val extractProc = ProcessBuilder(
+                busybox.absolutePath, "tar", "-xzf", tarFile.absolutePath,
+                "-C", stageDir.absolutePath, "--exclude=dev/*"
+            ).redirectErrorStream(true).start()
+            extractProc.inputStream.bufferedReader().readText()
+            extractProc.waitFor(180, TimeUnit.SECONDS)
+
+            if (!File(stageDir, "usr/bin/pacman").exists() || !File(stageDir, "usr/lib/ld-linux-aarch64.so.1").exists()) {
+                NodeLog.add("[proot] Extracted rootfs missing pacman or ld-linux-aarch64.so.1")
+                return false
+            }
+
+            if (rootfsDir.exists()) rootfsDir.deleteRecursively()
+            if (!stageDir.renameTo(rootfsDir)) {
+                stageDir.copyRecursively(rootfsDir, overwrite = true)
+                stageDir.deleteRecursively()
+            }
+            for (shimName in listOf("pkg", "pacman", "pacman-key")) {
+                val f = File(extTools.agentBinDir, shimName)
+                if (f.exists()) f.delete()
+            }
+
+            bootstrapRootfs()
+            execCommand(
+                listOf("/usr/bin/bash", "-c", "pacman-key --init && pacman-key --populate archlinuxarm"),
+                timeoutSec = 180,
+                isCancelled = { false },
+                usePty = false
+            )
+            NodeLog.add("[proot] Arch Linux ARM rootfs ready (real bash, glibc, pacman).")
+            return true
+        } catch (e: Exception) {
+            NodeLog.add("[proot] Arch rootfs bootstrap error: ${e.message}")
+            return false
+        } finally {
+            try { tarFile.delete() } catch (_: Exception) {}
+            try { if (stageDir.exists()) stageDir.deleteRecursively() } catch (_: Exception) {}
+        }
+    }
 
     /**
      * Populates the `proot` rootfs (`/bin/sh`, `/bin/bash`, `/usr/bin/`, `/etc/ssl/certs`,
@@ -34,6 +130,43 @@ class ProotTerminalEmulator(
      * holds every shell binary, tool, and bridge config internally.
      */
     fun bootstrapRootfs() {
+        val realRoot = isRealRootfsInstalled()
+        val resolv = File(rootfsDir, "etc/resolv.conf")
+        val hosts = File(rootfsDir, "etc/hosts")
+        val nss = File(rootfsDir, "etc/nsswitch.conf")
+        for (rel in listOf("usr/local/bin", "etc/ssl/certs", "etc/pacman.d", "dev/shm", "run", "tmp", "root", "home", "workspace", "opt/agy-native")) {
+            File(rootfsDir, rel).mkdirs()
+        }
+        if (!resolv.exists() || resolv.length() == 0L) {
+            try { resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n", Charsets.UTF_8) } catch (_: Exception) {}
+        }
+        if (!hosts.exists() || hosts.length() == 0L) {
+            try { hosts.writeText("127.0.0.1 localhost\n::1 localhost\n", Charsets.UTF_8) } catch (_: Exception) {}
+        }
+        if (!nss.exists() || nss.length() == 0L) {
+            try { nss.writeText("passwd: files\ngroup: files\nhosts: files dns\nnetworks: files\n", Charsets.UTF_8) } catch (_: Exception) {}
+        }
+        val nativeDirQuick = File(agy.appContext.applicationInfo.nativeLibraryDir)
+        val localBin = File(rootfsDir, "usr/local/bin")
+        for ((cmdName, soName) in mapOf("agy" to "libagy.so", "cloudflared" to "libcloudflared.so")) {
+            if (File(nativeDirQuick, soName).exists()) {
+                val dst = File(localBin, cmdName)
+                try { dst.delete(); Os.symlink("/opt/agy-native/$soName", dst.absolutePath) } catch (_: Exception) {}
+            }
+        }
+        if (realRoot) {
+            val pacConf = File(rootfsDir, "etc/pacman.conf")
+            if (pacConf.exists()) {
+                try {
+                    val txt = pacConf.readText(Charsets.UTF_8)
+                    if (Regex("^CheckSpace", RegexOption.MULTILINE).containsMatchIn(txt)) {
+                        pacConf.writeText(txt.replace(Regex("^CheckSpace", RegexOption.MULTILINE), "#CheckSpace"), Charsets.UTF_8)
+                    }
+                } catch (_: Exception) {}
+            }
+            return
+        }
+
         val dirs = listOf(
             "bin", "usr/bin", "usr/local/bin", "usr/lib", "usr/share/man",
             "etc/ssl/certs", "etc/pacman.d/gnupg", "var/lib/pacman/sync",
@@ -137,25 +270,16 @@ class ProotTerminalEmulator(
      */
     fun buildInProotEnv(): LinkedHashMap<String, String> {
         val env = LinkedHashMap<String, String>()
+        val realRoot = isRealRootfsInstalled()
         val nativeDir = agy.appContext.applicationInfo.nativeLibraryDir
-        env["HOME"] = "/home"
+        env["HOME"] = if (realRoot) "/root" else "/home"
+        env["USER"] = "root"
+        env["LOGNAME"] = "root"
         env["TMPDIR"] = "/tmp"
         env["TERM"] = "xterm-256color"
         env["SHELL"] = if (File(rootfsDir, "usr/bin/bash").exists()) "/usr/bin/bash" else "/bin/sh"
-        env["PATH"] = listOf(
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/workspace/.agents/bin",
-            "${agy.pythonRuntime.sitePackages.absolutePath}/bin",
-            "/opt/agy-native",
-            "/system/bin",
-            "/system/xbin"
-        ).joinToString(":")
-        env["LD_LIBRARY_PATH"] = "/usr/lib:/opt/agy-native:/system/lib64:/vendor/lib64"
         env["AGY_WORKSPACE"] = "/workspace"
-        env["AGY_BIN"] = "/usr/bin/agy"
-        env["PYTHON_BIN"] = "/usr/bin/python3"
+        env["AGY_BIN"] = "/usr/local/bin/agy"
         env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
         env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
         env["PYTHONUNBUFFERED"] = "1"
@@ -166,14 +290,7 @@ class ProotTerminalEmulator(
         env["EDITOR"] = "vi"
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
-        env["PS1"] = "[arch@android \\W]\\$ "
-        env["MANPATH"] = "/usr/share/man:/workspace/.agents/man"
-        env["PACMAN_CONF"] = "/etc/pacman.conf"
-        env["PACMAN_DBPATH"] = "/var/lib/pacman"
-        env["PACMAN_CACHEDIR"] = "/var/cache/pacman/pkg"
-        env["GNUPGHOME"] = "/etc/pacman.d/gnupg"
-        env["PKG_REPO"] = "http://mirror.archlinuxarm.org/aarch64"
-        env["PIP_INDEX_URL"] = "https://pypi.org/simple"
+        env["PS1"] = "[arch@android \\W]# "
         env["PROOT_TMP_DIR"] = agy.tmpDir.absolutePath
         if (prootLoader.exists()) env["PROOT_LOADER"] = prootLoader.absolutePath
 
@@ -185,8 +302,28 @@ class ProotTerminalEmulator(
             env["REQUESTS_CA_BUNDLE"] = caPath
             env["CURL_CA_BUNDLE"] = caPath
         }
+
+        if (realRoot) {
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin:/workspace/.agents/bin:/opt/agy-native"
+            env["MANPATH"] = "/usr/share/man:/workspace/.agents/man"
+            env["PYTHON_BIN"] = if (File(rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+            return env
+        }
+
+        env["PATH"] = listOf(
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/workspace/.agents/bin",
+            "${agy.pythonRuntime.sitePackages.absolutePath}/bin",
+            "/opt/agy-native",
+            "/system/bin",
+            "/system/xbin"
+        ).joinToString(":")
+        env["LD_LIBRARY_PATH"] = "/usr/lib:$nativeDir:/system/lib64:/vendor/lib64"
+        env["PYTHON_BIN"] = "/usr/bin/python3"
+        env["MANPATH"] = "/usr/share/man:/workspace/.agents/man"
         agy.pythonRuntime.applyEnv(env)
-        // Re-assert container-native paths after PythonRuntimeManager.applyEnv
         env["PYTHON_BIN"] = if (isProotAvailable()) "/usr/bin/python3" else agy.pythonRuntime.pythonBin.absolutePath
         if (caPath.isNotBlank()) env["SSL_CERT_FILE"] = caPath
         if (File(nativeDir).exists()) {
@@ -197,22 +334,25 @@ class ProotTerminalEmulator(
     }
 
     /**
-     * Wraps [cmdArgs] in a `proot` invocation when `libproot.so` + `libproot_loader.so` exist,
-     * binding `/dev`, `/proc`, `/sys`, `/opt/agy-native`, `/workspace` (and host path), `/home`, `/tmp`.
+     * Wraps [cmdArgs] in a full `proot` invocation (`--link2symlink`, `--sysvipc`, `-0`,
+     * `-r rootfsDir`, `/dev`, `/proc`, `/sys`, `/dev/shm`, `/workspace`, `/home`, `/tmp`).
      */
     fun buildProotCommand(innerArgs: List<String>): List<String> {
         bootstrapRootfs()
         if (!isProotAvailable()) return innerArgs
         val nativeDir = agy.appContext.applicationInfo.nativeLibraryDir
         val wsAbs = agy.workspaceDir.absolutePath
+        val shmDir = File(rootfsDir, "dev/shm").apply { mkdirs() }
         return buildList {
             add(prootBin.absolutePath)
             add("--link2symlink")
+            add("--sysvipc")
             add("-0")
             add("-r"); add(rootfsDir.absolutePath)
             add("-b"); add("/dev")
             add("-b"); add("/proc")
             add("-b"); add("/sys")
+            add("-b"); add("${shmDir.absolutePath}:/dev/shm")
             if (File("/system").exists()) { add("-b"); add("/system") }
             if (File("/vendor").exists()) { add("-b"); add("/vendor") }
             add("-b"); add("$nativeDir:/opt/agy-native")
@@ -230,13 +370,18 @@ class ProotTerminalEmulator(
 
     /**
      * Executes a shell command inside the `proot` container through the VT100 terminal emulator.
+     * When the real Arch Linux ARM rootfs is installed, runs directly in `/usr/bin/bash` with zero shims.
      */
     fun execShellCommand(
         shellCmd: String,
         timeoutSec: Long,
         isCancelled: () -> Boolean
     ): Pair<Boolean, String> {
-        val wrapped = extTools.buildPtyShellPrefix() + shellCmd
+        if (isProotAvailable() && !isRealRootfsInstalled()) {
+            ensureArchRootfsAsync()
+        }
+        val useRealBash = isProotAvailable() && isRealRootfsInstalled()
+        val wrapped = if (useRealBash) shellCmd else extTools.buildPtyShellPrefix() + shellCmd
         val shellBin = if (isProotAvailable()) {
             if (File(rootfsDir, "usr/bin/bash").exists()) "/usr/bin/bash" else "/bin/sh"
         } else {
