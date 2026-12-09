@@ -79,7 +79,7 @@ class MultimodalGenerator(
     }
 
     private fun tryOpenAiImageEndpoint(prompt: String, width: Int, height: Int): ByteArray? {
-        val gguf = NodeForegroundService.liveRuntime?.gguf ?: return null
+        val gguf = NodeForegroundService.liveRuntime?.server?.localGguf ?: return null
         val base = gguf.ablBaseUrl.trim().trimEnd('/')
         val key = gguf.ablApiKey.trim()
         if (base.isBlank() || key.isBlank() || base.contains("abliteration.ai", ignoreCase = true)) return null
