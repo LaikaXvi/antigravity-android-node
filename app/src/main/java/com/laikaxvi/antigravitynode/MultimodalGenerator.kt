@@ -79,23 +79,37 @@ class MultimodalGenerator(
     }
 
     private fun tryOpenAiImageEndpoint(prompt: String, width: Int, height: Int): ByteArray? {
-        val gguf = NodeForegroundService.liveRuntime?.server?.localGguf ?: return null
-        val base = gguf.ablBaseUrl.trim().trimEnd('/')
-        val key = gguf.ablApiKey.trim()
-        if (base.isBlank() || key.isBlank() || base.contains("abliteration.ai", ignoreCase = true)) return null
+        val prefs = context.getSharedPreferences("antigravity_node_prefs", Context.MODE_PRIVATE)
+        val customBridge = (prefs.getString("ag_image_bridge_url", "") ?: "").trim()
+            .ifBlank { (System.getenv("AG_IMAGE_BRIDGE_URL") ?: "").trim() }
+        val gguf = NodeForegroundService.liveRuntime?.server?.localGguf
+        val ablBase = gguf?.ablBaseUrl?.trim()?.trimEnd('/') ?: ""
+        val key = gguf?.ablApiKey?.trim() ?: ""
+
+        val endpoint = when {
+            customBridge.isNotBlank() -> customBridge.trimEnd('/')
+            ablBase.isNotBlank() && key.isNotBlank() && !ablBase.contains("abliteration.ai", ignoreCase = true) -> "$ablBase/images/generations"
+            else -> return null
+        }
+
         return try {
-            val payload = JSONObject()
-                .put("prompt", prompt)
-                .put("n", 1)
-                .put("size", "${width}x${height}")
-                .put("response_format", "b64_json")
-            val conn = (URL("$base/images/generations").openConnection() as HttpURLConnection).apply {
+            val (targetUrl, payload) = when {
+                endpoint.endsWith("/txt2img") -> endpoint to JSONObject()
+                    .put("prompt", prompt).put("width", width).put("height", height).put("steps", 24)
+                endpoint.endsWith("/image/generate") -> endpoint to JSONObject()
+                    .put("prompt", prompt).put("width", width).put("height", height)
+                else -> {
+                    val u = if (endpoint.endsWith("/images/generations")) endpoint else "$endpoint/images/generations"
+                    u to JSONObject().put("prompt", prompt).put("n", 1).put("size", "${width}x${height}").put("response_format", "b64_json")
+                }
+            }
+            val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 10_000
-                readTimeout = 60_000
+                readTimeout = 90_000
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Authorization", "Bearer $key")
+                if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
             }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode !in 200..299) {
@@ -104,11 +118,18 @@ class MultimodalGenerator(
             }
             val body = conn.inputStream.bufferedReader().readText()
             conn.disconnect()
-            val item = JSONObject(body).optJSONArray("data")?.optJSONObject(0) ?: return null
+            val j = JSONObject(body)
+            j.optJSONArray("images")?.optString(0)?.takeIf { it.isNotBlank() }?.let { raw ->
+                return Base64.decode(raw.substringAfter(","), Base64.DEFAULT)
+            }
+            j.optString("base64", "").takeIf { it.isNotBlank() }?.let { raw ->
+                return Base64.decode(raw, Base64.DEFAULT)
+            }
+            val item = j.optJSONArray("data")?.optJSONObject(0) ?: return null
             val b64 = item.optString("b64_json", "").trim()
             if (b64.isNotEmpty()) return Base64.decode(b64, Base64.DEFAULT)
             val imgUrl = item.optString("url", "").trim()
-            if (imgUrl.isNotEmpty()) return downloadBytes(imgUrl, 30_000)
+            if (imgUrl.isNotEmpty()) return downloadBytes(imgUrl, 45_000)
             null
         } catch (_: Exception) {
             null

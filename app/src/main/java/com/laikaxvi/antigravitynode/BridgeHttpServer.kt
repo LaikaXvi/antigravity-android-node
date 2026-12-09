@@ -770,6 +770,11 @@ class BridgeHttpServer(
                             writeJson(out, if (ok) 200 else 502, JSONObject().put("ok", ok).put("output", output))
                         }
                     }
+                    path == "/image/generate" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (ok, output) = agy.toolkit.multimodal.executeTool("generate_image", body)
+                        writeJson(out, if (ok) 200 else 502, JSONObject().put("ok", ok).put("output", output))
+                    }
                     path == "/reset" && method == "POST" -> {
                         agy.closeProcess(preserveConversation = false)
                         writeJson(out, 200, JSONObject().put("ok", true))

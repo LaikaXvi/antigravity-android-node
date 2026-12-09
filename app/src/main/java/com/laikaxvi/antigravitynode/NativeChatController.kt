@@ -2009,6 +2009,27 @@ class NativeChatController(
             }
             ablCard.addView(ablBaseInput)
 
+            val ablImgBridgeInput = EditText(activity).apply {
+                setText(prefs.getString("ag_image_bridge_url", "") ?: "")
+                hint = "Image Bridge URL (optional, e.g. http://127.0.0.1:7860/sdapi/v1/txt2img)"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                setSingleLine(true)
+                typeface = uiTypeface
+                setTextColor(palette.text)
+                setHintTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                background = GradientDrawable().apply {
+                    setColor(palette.bg)
+                    setStroke(dp(1), palette.border)
+                    cornerRadius = dp(8).toFloat()
+                }
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            ablCard.addView(ablImgBridgeInput)
+
             val ablBtnRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -2016,6 +2037,7 @@ class NativeChatController(
             ablBtnRow.addView(uiBtn(if (gg.isAblConfigured()) "Sync / Update" else "Connect", primary = true) {
                 val rawKey = ablKeyInput.text?.toString().orEmpty()
                 val rawBase = ablBaseInput.text?.toString().orEmpty()
+                prefs.edit().putString("ag_image_bridge_url", ablImgBridgeInput.text?.toString()?.trim() ?: "").apply()
                 ablStatusTv.text = "Validating key & syncing Abliteration.ai models…"
                 ablStatusTv.setTextColor(palette.muted)
                 bgExec.submit {
