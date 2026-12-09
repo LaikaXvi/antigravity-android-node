@@ -80,7 +80,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val errorText: String,
         val content: String,
         val toolCalls: JSONArray,
-        val streamedDeltas: Boolean
+        val streamedDeltas: Boolean,
+        val reasoning: String = ""
     )
 
     fun getSystemPrompt(): String {
@@ -663,10 +664,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 )
             }
         }
-        val finalContent = contentBuf.toString().ifBlank {
-            if (builtCalls.length() == 0) reasoningBuf.toString() else ""
-        }
-        return StreamedTurnResult(code, "", finalContent, builtCalls, streamedAny)
+        val finalContent = contentBuf.toString()
+            .replace(Regex("(?is)<think>[\\s\\S]*?(?:</think>|$)"), "")
+            .trim()
+        return StreamedTurnResult(code, "", finalContent, builtCalls, streamedAny, reasoningBuf.toString())
     }
 
     /**

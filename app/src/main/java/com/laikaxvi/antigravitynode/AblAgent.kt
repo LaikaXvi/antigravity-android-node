@@ -265,6 +265,7 @@ class AblAgent(
                 )
             }
 
+            var reasoningOnlyRetries = 0
             for (step in 0 until 16) {
                 if (isCancelled()) break
                 onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
@@ -282,7 +283,7 @@ class AblAgent(
                         }
                         put("temperature", if (toolsLog.length() > 0) 0.35 else 0.55)
                         put("top_p", 0.95)
-                        put("max_tokens", 4096)
+                        put("max_tokens", 16384)
                         if (compat) {
                             put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                         }
@@ -365,11 +366,24 @@ class AblAgent(
                         toolkit.parseFallbackToolCalls(contentText, allowBareJson = false).forEachIndexed { idx, (n, a) ->
                             callsToRun.add(Triple("xml_${step}_$idx", n, a))
                         }
+                    } else if (contentText.isBlank() && turnRes.reasoning.isNotBlank()) {
+                        toolkit.parseFallbackToolCalls(turnRes.reasoning, allowBareJson = false).forEachIndexed { idx, (n, a) ->
+                            callsToRun.add(Triple("rsn_${step}_$idx", n, a))
+                        }
                     }
                 }
 
                 if (callsToRun.isEmpty()) {
                     val stripped = toolkit.stripPromptLeakArtifacts(toolkit.stripLeadingMetaPreamble(contentText)).trim()
+                    if (stripped.isBlank() && turnRes.reasoning.isNotBlank() && reasoningOnlyRetries < 1) {
+                        reasoningOnlyRetries++
+                        rawHistory.add(
+                            JSONObject()
+                                .put("role", "user")
+                                .put("content", "Your previous turn spent all tokens in reasoning without emitting a tool call or final reply. Immediately call the required tool or provide a concise final response.")
+                        )
+                        continue
+                    }
                     finalReply = stripped.ifBlank {
                         ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
                             .ifBlank { "(Empty response from Abliteration.ai)" }
