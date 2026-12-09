@@ -101,7 +101,7 @@ class LocalGgufAgent(
             "list_dir", "search_files", "run_python", "run_command", "device_info",
             "read_man", "install_tool", "run_tool",
             "web_search", "fetch_url",
-            "read_skill", "write_skill", "propose_learning", "update_plan"
+            "read_skill", "write_skill", "propose_learning", "update_plan", "update_steps", "update_focus"
         )
 
         private val ANSI_CSI_OSC_RE = Regex("\\x1B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-Z\\\\-_])")
@@ -278,7 +278,7 @@ class LocalGgufAgent(
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
             append("1. Explore the full workspace first (`list_dir` with `recursive: true`, `search_files`, `read_file`) before assuming paths or contents.\n")
-            append("2. Chain compound tools systematically across turns (`update_plan` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Never stop after a partial step.\n")
+            append("2. Chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
             append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
             append("4. Whenever you run a shell, script, or tool command (`run_command`, `run_python`, `run_tool`), always send the relevant command and its neatly formatted output inline in your reply inside a fenced code block (e.g. ```sh or ```text), trimming noisy ANSI/control sequences while preserving key results and exit status.")
             if (includeCompatTools) {
@@ -288,7 +288,7 @@ class LocalGgufAgent(
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -746,11 +746,12 @@ class LocalGgufAgent(
             put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
+            put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
                     "function",
                     JSONObject()
-                        .put("name", "update_plan")
+                        .put("name", "update_steps")
                         .put("description", "Create or update the live multi-step checklist for tasks with 2+ steps.")
                         .put(
                             "parameters",
@@ -762,7 +763,7 @@ class LocalGgufAgent(
                                         "steps",
                                         JSONObject()
                                             .put("type", "array")
-                                            .put("description", "List of {title, status} steps where status is pending, in_progress, done, or failed.")
+                                            .put("description", "List of {title, status} steps where status is pending, in_progress, done, skipped, or failed.")
                                             .put(
                                                 "items",
                                                 JSONObject()
@@ -1715,6 +1716,7 @@ class LocalGgufAgent(
             "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
             "propose_learning" -> "propose_learning"
             "update_plan", "update_steps", "plan_steps" -> "update_plan"
+            "update_focus", "set_focus", "focus" -> "update_focus"
             else -> null
         }
     }
@@ -2269,13 +2271,13 @@ class LocalGgufAgent(
             val out = JSONArray()
             val arr = argsObj.optJSONArray("steps") ?: return out
             val curIdx = argsObj.optInt("current", -1)
-            for (i in 0 until minOf(arr.length(), 10)) {
+            for (i in 0 until minOf(arr.length(), 12)) {
                 when (val item = arr.opt(i)) {
                     is JSONObject -> {
                         val title = item.optString("title", item.optString("label", "")).trim()
                         val st = item.optString("status", if (i == 0) "in_progress" else "pending").trim().lowercase()
                         if (title.isNotBlank()) {
-                            val normSt = if (st in setOf("pending", "in_progress", "done", "failed")) st else "pending"
+                            val normSt = if (st in setOf("pending", "in_progress", "done", "skipped", "failed")) st else "pending"
                             out.put(JSONObject().put("title", title).put("status", normSt))
                         }
                     }
@@ -2299,6 +2301,42 @@ class LocalGgufAgent(
         // ---------------- Unified live checklist tracker ----------------
         // Each step: [title, status, touched("1" once a real tool ran for it)]
         val planSteps = mutableListOf<Array<String>>()
+        val phasesLog = JSONArray()
+        var activePhaseId: String? = null
+        var activePhaseLabel = ""
+        var activePhaseStartMs = 0L
+        var phaseCounter = 0
+
+        fun closeActivePhase() {
+            val pid = activePhaseId ?: return
+            val dur = maxOf(0L, System.currentTimeMillis() - activePhaseStartMs)
+            val obj = JSONObject().put("id", pid).put("status", "done").put("label", activePhaseLabel).put("durationMs", dur)
+            for (i in 0 until phasesLog.length()) {
+                val p = phasesLog.optJSONObject(i)
+                if (p?.optString("id") == pid) {
+                    p.put("status", "done")
+                    p.put("durationMs", dur)
+                    break
+                }
+            }
+            onEvent(JSONObject().put("phase", obj))
+            activePhaseId = null
+        }
+
+        fun startFocusPhase(focus: String) {
+            val clean = focus.trim()
+            if (clean.isBlank() || clean == activePhaseLabel) return
+            closeActivePhase()
+            phaseCounter++
+            val pid = "p_$phaseCounter"
+            activePhaseId = pid
+            activePhaseLabel = clean
+            activePhaseStartMs = System.currentTimeMillis()
+            val obj = JSONObject().put("id", pid).put("status", "running").put("label", clean)
+            phasesLog.put(obj)
+            onEvent(JSONObject().put("status", clean))
+            onEvent(JSONObject().put("phase", obj))
+        }
         val summaryTitleRx = Regex("^(?:summarize|verify\\s+and\\s+summarize|report|explain)", RegexOption.IGNORE_CASE)
         fun isSummaryStep(t: String) = summaryTitleRx.containsMatchIn(t)
         fun stepCategory(t: String): String = when {
@@ -2503,7 +2541,7 @@ class LocalGgufAgent(
                 append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/*`)\n")
                 append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
                 append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
-                append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_plan`\n")
+                append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_steps`, `update_focus`\n")
                 append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
                 append("- **Man pages (`.agents/man/`):** $manNames\n")
                 append("- **Installed skills:** $skillsBrief")
@@ -2646,6 +2684,7 @@ class LocalGgufAgent(
                 .put("args", argsObj)
                 .put("output", output.take(4000))
                 .put("durationMs", toolMs)
+            agy.toolkit.attachToolEditMeta(doneTool, fnName, argsObj, output)
             toolsLog.put(doneTool)
             onEvent(JSONObject().put("tool", doneTool))
             planToolDone(ok)
@@ -3393,9 +3432,10 @@ class LocalGgufAgent(
             appendAssistantToolCalls(freshCalls)
 
             val readOnlyTools = setOf("read_file", "list_dir", "search_files", "device_info", "web_search", "fetch_url", "read_skill")
+            val readBatch = freshCalls.filter { it.second in readOnlyTools }
             val precomputedReads: Map<String, Pair<Boolean, String>> =
-                if (freshCalls.size >= 2 && freshCalls.all { it.second in readOnlyTools } && !isCancelled()) {
-                    freshCalls.map { (cidItem, fnItem, argsItem) ->
+                if (readBatch.size >= 2 && !isCancelled()) {
+                    readBatch.map { (cidItem, fnItem, argsItem) ->
                         cidItem to CompletableFuture.supplyAsync { executeTool(fnItem, argsItem, isCancelled) }
                     }.associate { (cidItem, fut) -> cidItem to fut.join() }
                 } else {
@@ -3404,6 +3444,12 @@ class LocalGgufAgent(
 
             for ((callId, fnName, argsObj) in freshCalls) {
                 if (isCancelled()) break
+                if (fnName == "update_focus") {
+                    val focus = argsObj.optString("focus", argsObj.optString("label", "")).trim()
+                    if (focus.isNotBlank()) startFocusPhase(focus)
+                    appendToolResult(callId, fnName, JSONObject(), true, "Focus updated.", "")
+                    continue
+                }
                 if (fnName == "update_plan") {
                     val parsed = normalizePlanSteps(argsObj)
                     if (parsed.length() > 0) {
@@ -3411,12 +3457,12 @@ class LocalGgufAgent(
                         for (i in 0 until parsed.length()) {
                             val o = parsed.optJSONObject(i) ?: continue
                             val st = o.optString("status", "pending")
-                            planSteps.add(arrayOf(o.optString("title"), st, if (st == "done" || st == "failed") "1" else "0"))
+                            planSteps.add(arrayOf(o.optString("title"), st, if (st == "done" || st == "failed" || st == "skipped") "1" else "0"))
                         }
                         if (planSteps.none { isSummaryStep(it[0]) }) planSteps.add(arrayOf("Summarize result", "pending", "0"))
                         emitPlan()
                     }
-                    appendToolResult(callId, fnName, JSONObject(), true, "Plan updated (${planSteps.size} steps). Execute the next step now.", "")
+                    appendToolResult(callId, fnName, JSONObject(), true, "Steps updated (${planSteps.size}). Execute the next step now.", "")
                     continue
                 }
 
@@ -3589,11 +3635,13 @@ class LocalGgufAgent(
             onEvent(JSONObject().put("delta", finalReply))
         }
 
+        closeActivePhase()
         planFinalize()
         return JSONObject().apply {
             put("reply", finalReply)
             put("conversationId", cid)
             put("tools", toolsLog)
+            put("phases", phasesLog)
             put("steps", activePlanSteps)
         }
         } finally {

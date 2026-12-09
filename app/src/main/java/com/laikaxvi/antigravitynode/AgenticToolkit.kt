@@ -67,7 +67,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "list_dir", "search_files", "run_python", "run_command", "device_info",
             "read_man", "install_tool", "run_tool",
             "web_search", "fetch_url",
-            "read_skill", "write_skill", "propose_learning", "update_plan"
+            "read_skill", "write_skill", "propose_learning", "update_plan", "update_steps", "update_focus"
         )
 
         private val ANSI_CSI_OSC_RE =
@@ -250,7 +250,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
             append("1. Explore the full workspace first (`list_dir` with `recursive: true`, `search_files`, `read_file`) before assuming paths or contents.\n")
-            append("2. Chain compound tools systematically across turns (`update_plan` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Never stop after a partial step.\n")
+            append("2. Chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
             append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
             append("4. Whenever you run a shell, script, or tool command (`run_command`, `run_python`, `run_tool`), always send the relevant command and its neatly formatted output inline in your reply inside a fenced code block (e.g. ```sh or ```text), trimming noisy ANSI/control sequences while preserving key results and exit status.")
             if (includeCompatTools) {
@@ -260,7 +260,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_plan(steps)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -863,11 +863,12 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
+            put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
                     "function",
                     JSONObject()
-                        .put("name", "update_plan")
+                        .put("name", "update_steps")
                         .put("description", "Create or update the live multi-step checklist for tasks with 2+ steps.")
                         .put(
                             "parameters",
@@ -879,7 +880,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                                         "steps",
                                         JSONObject()
                                             .put("type", "array")
-                                            .put("description", "List of {title, status} steps where status is pending, in_progress, done, or failed.")
+                                            .put("description", "List of {title, status} steps where status is pending, in_progress, done, skipped, or failed.")
                                             .put(
                                                 "items",
                                                 JSONObject()
@@ -1658,7 +1659,24 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
             "propose_learning" -> "propose_learning"
             "update_plan", "update_steps", "plan_steps" -> "update_plan"
+            "update_focus", "set_focus", "focus" -> "update_focus"
             else -> null
+        }
+    }
+
+    /** Attaches workspace-relative path and diff line-count metadata onto a completed tool event JSON. */
+    fun attachToolEditMeta(toolObj: JSONObject, fnName: String, argsObj: JSONObject, output: String) {
+        val fp = agy.extractToolPath(argsObj)
+        if (fp.isNotEmpty()) {
+            toolObj.put("filePath", fp)
+            toolObj.put("relPath", agy.toWorkspaceRelPath(fp))
+        }
+        val editMeta = agy.extractEditMeta(fnName, argsObj, output)
+        if (editMeta != null) {
+            toolObj.put("isEdit", true)
+            toolObj.put("added", editMeta.optInt("added"))
+            toolObj.put("removed", editMeta.optInt("removed"))
+            toolObj.put("diff", editMeta.optString("diff"))
         }
     }
 

@@ -119,6 +119,7 @@ class NativeChatController(
     )
 
     data class ToolItem(
+        val id: String = "",
         val name: String,
         var status: String,
         var label: String,
@@ -126,12 +127,17 @@ class NativeChatController(
         var output: String = "",
         var startedAt: Long = System.currentTimeMillis(),
         var durationMs: Long? = null,
-        var detailOpen: Boolean = false
+        var detailOpen: Boolean = false,
+        var isEdit: Boolean = false,
+        var added: Int = 0,
+        var removed: Int = 0,
+        var diff: String = "",
+        var relPath: String = ""
     )
 
     data class StepItem(
         val title: String,
-        val status: String // "pending" | "in_progress" | "done" | "failed"
+        val status: String // "pending" | "in_progress" | "done" | "skipped" | "failed"
     )
 
     data class ChatMsg(
@@ -702,6 +708,14 @@ class NativeChatController(
                     paint.color = palette.danger
                     canvas.drawLine(w * 0.36f, h * 0.36f, w * 0.64f, h * 0.64f, paint)
                     canvas.drawLine(w * 0.64f, h * 0.36f, w * 0.36f, h * 0.64f, paint)
+                }
+                "skipped" -> {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.4f)
+                    paint.strokeCap = Paint.Cap.ROUND
+                    paint.color = withAlpha(palette.muted, 0.55f)
+                    canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, paint)
+                    canvas.drawLine(w * 0.33f, h * 0.5f, w * 0.67f, h * 0.5f, paint)
                 }
                 else -> {
                     paint.style = Paint.Style.STROKE
@@ -3238,13 +3252,19 @@ class NativeChatController(
                             val tSt = to.optString("status", "done")
                             msg.tools.add(
                                 ToolItem(
+                                    id = to.optString("id", ""),
                                     name = tNameLoaded,
                                     status = tSt,
                                     label = to.optString("label", tNameLoaded),
                                     args = to.optJSONObject("args") ?: JSONObject(),
                                     output = to.optString("output", ""),
                                     durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null,
-                                    detailOpen = false
+                                    detailOpen = false,
+                                    isEdit = to.optBoolean("isEdit", false),
+                                    added = to.optInt("added", 0),
+                                    removed = to.optInt("removed", 0),
+                                    diff = to.optString("diff", ""),
+                                    relPath = to.optString("relPath", "")
                                 )
                             )
                         }
@@ -3500,9 +3520,16 @@ class NativeChatController(
                 needsStructUpdate = true
             }
             if (toolObj != null) {
+                val tId = toolObj.optString("id", "")
                 val tName = toolObj.optString("name", "tool")
                 val tStatus = toolObj.optString("status", "running")
-                val runningIdx = msg.tools.indexOfFirst { it.name == tName && it.status == "running" }
+                val runningIdx = if (tId.isNotBlank()) {
+                    msg.tools.indexOfFirst { it.id == tId && it.status == "running" }
+                        .takeIf { it >= 0 }
+                        ?: msg.tools.indexOfFirst { it.name == tName && it.status == "running" }
+                } else {
+                    msg.tools.indexOfFirst { it.name == tName && it.status == "running" }
+                }
                 val now = System.currentTimeMillis()
                 if (runningIdx >= 0 && tStatus != "running") {
                     val cur = msg.tools[runningIdx]
@@ -3510,18 +3537,31 @@ class NativeChatController(
                     cur.label = toolObj.optString("label", cur.label)
                     toolObj.optJSONObject("args")?.let { cur.args = it }
                     cur.output = toolObj.optString("output", cur.output)
-                    cur.durationMs = maxOf(0L, now - cur.startedAt)
+                    cur.durationMs = if (toolObj.has("durationMs")) toolObj.optLong("durationMs") else maxOf(0L, now - cur.startedAt)
+                    if (toolObj.optBoolean("isEdit", false)) {
+                        cur.isEdit = true
+                        cur.added = toolObj.optInt("added", cur.added)
+                        cur.removed = toolObj.optInt("removed", cur.removed)
+                        cur.diff = toolObj.optString("diff", cur.diff)
+                    }
+                    toolObj.optString("relPath", "").takeIf { it.isNotBlank() }?.let { cur.relPath = it }
                 } else {
                     msg.tools.add(
                         ToolItem(
+                            id = tId,
                             name = tName,
                             status = tStatus,
                             label = toolObj.optString("label", tName),
                             args = toolObj.optJSONObject("args") ?: JSONObject(),
                             output = toolObj.optString("output", ""),
                             startedAt = now,
-                            durationMs = if (tStatus == "running") null else 0L,
-                            detailOpen = false
+                            durationMs = if (tStatus == "running") null else if (toolObj.has("durationMs")) toolObj.optLong("durationMs") else 0L,
+                            detailOpen = false,
+                            isEdit = toolObj.optBoolean("isEdit", false),
+                            added = toolObj.optInt("added", 0),
+                            removed = toolObj.optInt("removed", 0),
+                            diff = toolObj.optString("diff", ""),
+                            relPath = toolObj.optString("relPath", "")
                         )
                     )
                 }
@@ -3557,6 +3597,12 @@ class NativeChatController(
         msg.durationMs = maxOf(0L, now - msg.startedAt)
         msg.content = finalContent
         msg.isError = isErr
+        for (p in msg.phases) {
+            if (p.status == "running") {
+                p.status = "done"
+                p.durationMs = maxOf(0L, now - p.startedAt)
+            }
+        }
         for (t in msg.tools) {
             if (t.status == "running") {
                 t.status = "done"
@@ -3938,7 +3984,16 @@ class NativeChatController(
             vh.workTitle.text = heading
             vh.workTitle.setTextColor(palette.muted)
             vh.workTitle.setShimmerActive(isWorking)
-            vh.workDur.text = if (isWorking || hasTools || hasSteps) formatElapsed(durMs) else ""
+            val stepProgress = if (hasSteps) {
+                val doneCnt = msg.steps.count { it.status == "done" || it.status == "skipped" }
+                "$doneCnt/${msg.steps.size}"
+            } else ""
+            vh.workDur.text = when {
+                stepProgress.isNotEmpty() && (isWorking || hasTools) -> "$stepProgress · ${formatElapsed(durMs)}"
+                stepProgress.isNotEmpty() -> stepProgress
+                isWorking || hasTools -> formatElapsed(durMs)
+                else -> ""
+            }
 
             val hasDetails = hasTools || hasPhases || hasSteps
             val expanded = msg.workExpanded ?: false
@@ -3961,20 +4016,67 @@ class NativeChatController(
             if (hasSteps) {
                 vh.planCard.visibility = View.VISIBLE
                 vh.planCard.removeAllViews()
+                val doneSteps = msg.steps.count { it.status == "done" || it.status == "skipped" }
+                val totalSteps = msg.steps.size
+                val allDone = doneSteps == totalSteps && msg.steps.none { it.status == "failed" }
+                val planHead = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(5)
+                    }
+                }
+                planHead.addView(TextView(activity).apply {
+                    text = "TASKS"
+                    typeface = firaTypeface
+                    setTypeface(firaTypeface, Typeface.BOLD)
+                    setTextColor(withAlpha(palette.muted, 0.85f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    letterSpacing = 0.06f
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                planHead.addView(TextView(activity).apply {
+                    text = "$doneSteps/$totalSteps"
+                    typeface = firaTypeface
+                    setTypeface(firaTypeface, Typeface.BOLD)
+                    setTextColor(if (allDone) palette.ok else palette.accent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                })
+                vh.planCard.addView(planHead)
+
+                val barTrack = FrameLayout(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                        bottomMargin = dp(8)
+                    }
+                    background = roundedBg(withAlpha(palette.border, 0.55f), 999)
+                }
+                val pct = if (totalSteps > 0) (doneSteps.toFloat() / totalSteps.toFloat()).coerceIn(0f, 1f) else 0f
+                barTrack.addView(View(activity).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ((activity.resources.displayMetrics.widthPixels * 0.72f) * pct).toInt().coerceAtLeast(if (doneSteps > 0) dp(8) else 0),
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    background = roundedBg(if (allDone) palette.ok else palette.accent, 999)
+                })
+                vh.planCard.addView(barTrack)
+
                 for ((idx, st) in msg.steps.withIndex()) {
                     val sRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, if (idx == 0) 0 else dp(6), 0, 0)
+                        setPadding(0, if (idx == 0) 0 else dp(5), 0, 0)
                     }
                     sRow.addView(PlanIconView(st.status))
                     sRow.addView(TextView(activity).apply {
                         text = st.title
                         typeface = firaTypeface
+                        if (st.status == "in_progress") setTypeface(firaTypeface, Typeface.BOLD)
                         setTextColor(
                             when (st.status) {
                                 "done" -> palette.muted
+                                "skipped" -> withAlpha(palette.muted, 0.58f)
                                 "failed" -> palette.danger
+                                "pending" -> withAlpha(palette.text, 0.72f)
                                 else -> palette.text
                             }
                         )
@@ -4026,7 +4128,13 @@ class NativeChatController(
             }
 
             // Render tools (matching `.work-step` + expandable `.work-step-detail`)
-            for (t in msg.tools) {
+            for (p in msg.phases) {
+            if (p.status == "running") {
+                p.status = "done"
+                p.durationMs = maxOf(0L, now - p.startedAt)
+            }
+        }
+        for (t in msg.tools) {
                 val tWrap = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(0, dp(2), 0, dp(2))
@@ -4044,7 +4152,13 @@ class NativeChatController(
                 tRow.addView(TextView(activity).apply {
                     text = "$mark "
                     typeface = firaTypeface
-                    setTextColor(if (t.status == "error") palette.danger else withAlpha(palette.muted, 0.85f))
+                    setTextColor(
+                        when (t.status) {
+                            "error" -> palette.danger
+                            "running" -> palette.accent
+                            else -> palette.ok
+                        }
+                    )
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 })
                 tRow.addView(TextView(activity).apply {
@@ -4054,6 +4168,34 @@ class NativeChatController(
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
+                if (t.isEdit && (t.added > 0 || t.removed > 0)) {
+                    if (t.added > 0) {
+                        tRow.addView(TextView(activity).apply {
+                            text = "+${t.added}"
+                            typeface = firaTypeface
+                            setTextColor(palette.ok)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                            setPadding(dp(4), dp(1), dp(4), dp(1))
+                            background = roundedBg(withAlpha(palette.ok, 0.14f), 4)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = dp(4)
+                            }
+                        })
+                    }
+                    if (t.removed > 0) {
+                        tRow.addView(TextView(activity).apply {
+                            text = "-${t.removed}"
+                            typeface = firaTypeface
+                            setTextColor(palette.danger)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                            setPadding(dp(4), dp(1), dp(4), dp(1))
+                            background = roundedBg(withAlpha(palette.danger, 0.14f), 4)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = dp(3)
+                            }
+                        })
+                    }
+                }
                 tRow.addView(TextView(activity).apply {
                     text = "${t.durationMs?.let { formatStepElapsed(it) + " " } ?: ""}${if (t.detailOpen) "⌄" else "›"}"
                     typeface = firaTypeface
@@ -4064,13 +4206,31 @@ class NativeChatController(
                 tWrap.addView(tRow)
 
                 if (t.detailOpen) {
-                    val detail = buildString {
-                        if (t.args.length() > 0) append(t.args.toString(2)).append("\n\n")
-                        if (t.output.isNotBlank()) append(t.output.take(1600))
-                    }.trim()
-                    if (detail.isNotEmpty()) {
+                    val detailText: CharSequence = if (t.diff.isNotBlank()) {
+                        val diffSb = SpannableStringBuilder()
+                        val lines = t.diff.lines()
+                        for ((li, dl) in lines.withIndex()) {
+                            val st = diffSb.length
+                            diffSb.append(dl)
+                            val col = when {
+                                dl.startsWith("+") -> palette.ok
+                                dl.startsWith("-") -> palette.danger
+                                dl.startsWith("@@") -> palette.accent
+                                else -> palette.muted
+                            }
+                            diffSb.setSpan(ForegroundColorSpan(col), st, diffSb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            if (li < lines.lastIndex) diffSb.append("\n")
+                        }
+                        diffSb
+                    } else {
+                        buildString {
+                            if (t.args.length() > 0) append(t.args.toString(2)).append("\n\n")
+                            if (t.output.isNotBlank()) append(t.output.take(1600))
+                        }.trim()
+                    }
+                    if (detailText.isNotEmpty()) {
                         tWrap.addView(TextView(activity).apply {
-                            text = detail
+                            text = detailText
                             typeface = firaTypeface
                             setTextColor(palette.muted)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)

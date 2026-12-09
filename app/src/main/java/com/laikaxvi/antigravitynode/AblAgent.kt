@@ -60,6 +60,42 @@ class AblAgent(
         try {
             val planSteps = mutableListOf<Array<String>>()
             var planFinalized = false
+            val phasesLog = JSONArray()
+            var activePhaseId: String? = null
+            var activePhaseLabel = ""
+            var activePhaseStartMs = 0L
+            var phaseCounter = 0
+
+            fun closeActivePhase() {
+                val pid = activePhaseId ?: return
+                val dur = maxOf(0L, System.currentTimeMillis() - activePhaseStartMs)
+                val obj = JSONObject().put("id", pid).put("status", "done").put("label", activePhaseLabel).put("durationMs", dur)
+                for (i in 0 until phasesLog.length()) {
+                    val p = phasesLog.optJSONObject(i)
+                    if (p?.optString("id") == pid) {
+                        p.put("status", "done")
+                        p.put("durationMs", dur)
+                        break
+                    }
+                }
+                onEvent(JSONObject().put("phase", obj))
+                activePhaseId = null
+            }
+
+            fun startFocusPhase(focus: String) {
+                val clean = focus.trim()
+                if (clean.isBlank() || clean == activePhaseLabel) return
+                closeActivePhase()
+                phaseCounter++
+                val pid = "p_$phaseCounter"
+                activePhaseId = pid
+                activePhaseLabel = clean
+                activePhaseStartMs = System.currentTimeMillis()
+                val obj = JSONObject().put("id", pid).put("status", "running").put("label", clean)
+                phasesLog.put(obj)
+                onEvent(JSONObject().put("status", clean))
+                onEvent(JSONObject().put("phase", obj))
+            }
 
             fun emitPlan() {
                 val arr = JSONArray()
@@ -157,7 +193,7 @@ class AblAgent(
                     append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/`)\n")
                     append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
                     append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
-                    append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_plan`\n")
+                    append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_steps`, `update_focus`\n")
                     append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
                     append("- **Man pages (`.agents/man/`):** $manNames\n")
                     append("- **Installed skills:** $skillsBrief")
@@ -348,7 +384,7 @@ class AblAgent(
                 val uniqueCalls = mutableListOf<Triple<String, String, JSONObject>>()
                 for (c in callsToRun) {
                     val sig = "${c.second}:${c.third}"
-                    if (c.second in setOf("update_plan", "write_file", "edit_file", "run_command", "run_python", "run_tool", "install_tool") || sig !in seenToolCalls) {
+                    if (c.second in setOf("update_plan", "update_steps", "update_focus", "write_file", "edit_file", "run_command", "run_python", "run_tool", "install_tool") || sig !in seenToolCalls) {
                         seenToolCalls.add(sig)
                         uniqueCalls.add(c)
                     }
@@ -380,41 +416,54 @@ class AblAgent(
 
                 for ((callId, fnName, argsObj) in uniqueCalls) {
                     if (isCancelled()) break
+                    if (fnName == "update_focus") {
+                        val focus = argsObj.optString("focus", argsObj.optString("label", "")).trim()
+                        if (focus.isNotBlank()) startFocusPhase(focus)
+                        appendToolResult(callId, fnName, argsObj, true, "Focus updated.")
+                        continue
+                    }
                     if (fnName == "update_plan") {
                         val arr = argsObj.optJSONArray("steps")
                         if (arr != null && arr.length() > 0) {
                             planSteps.clear()
-                            for (i in 0 until minOf(arr.length(), 10)) {
+                            for (i in 0 until minOf(arr.length(), 12)) {
                                 val item = arr.optJSONObject(i) ?: continue
-                                val title = item.optString("title").trim()
-                                val st = item.optString("status", "pending").trim().lowercase()
-                                if (title.isNotBlank()) planSteps.add(arrayOf(title, st, "0"))
+                                val title = item.optString("title", item.optString("label", "")).trim()
+                                val rawSt = item.optString("status", "pending").trim().lowercase()
+                                val st = if (rawSt in setOf("pending", "in_progress", "done", "skipped", "failed")) rawSt else "pending"
+                                if (title.isNotBlank()) planSteps.add(arrayOf(title, st, if (st == "done" || st == "failed" || st == "skipped") "1" else "0"))
                             }
                             emitPlan()
                         }
-                        appendToolResult(callId, fnName, argsObj, true, "Plan updated.")
+                        appendToolResult(callId, fnName, argsObj, true, "Steps updated (${planSteps.size}).")
                         continue
                     }
 
                     val label = toolkit.actionLabel(fnName, argsObj)
                     planToolStart(fnName, argsObj)
                     onEvent(JSONObject().put("status", label))
+                    val toolT0 = System.currentTimeMillis()
                     val toolEntry = JSONObject()
                         .put("id", callId)
                         .put("name", fnName)
+                        .put("label", label)
                         .put("status", "running")
                         .put("args", argsObj)
                     onEvent(JSONObject().put("tool", toolEntry))
 
                     val (ok, output) = precomputedReads[callId] ?: toolkit.executeTool(fnName, argsObj, isCancelled)
+                    val toolMs = maxOf(0L, System.currentTimeMillis() - toolT0)
                     planToolDone(ok)
 
                     val doneEntry = JSONObject()
                         .put("id", callId)
                         .put("name", fnName)
+                        .put("label", label)
                         .put("status", if (ok) "done" else "error")
                         .put("args", argsObj)
-                        .put("output", output.take(1200))
+                        .put("output", output.take(1600))
+                        .put("durationMs", toolMs)
+                    toolkit.attachToolEditMeta(doneEntry, fnName, argsObj, output)
                     toolsLog.put(doneEntry)
                     onEvent(JSONObject().put("tool", doneEntry))
                     appendToolResult(callId, fnName, argsObj, ok, output)
@@ -432,11 +481,13 @@ class AblAgent(
                 onEvent(JSONObject().put("delta", finalReply))
             }
 
+            closeActivePhase()
             planFinalize()
             return JSONObject().apply {
                 put("reply", finalReply)
                 put("conversationId", cid)
                 put("tools", toolsLog)
+                put("phases", phasesLog)
                 put("steps", activePlanSteps)
             }
         } finally {

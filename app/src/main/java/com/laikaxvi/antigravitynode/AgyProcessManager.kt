@@ -847,7 +847,7 @@ class AgyProcessManager(val appContext: Context) {
         return ""
     }
 
-    private fun extractToolPath(args: JSONObject?): String {
+    internal fun extractToolPath(args: JSONObject?): String {
         return optStringAny(
             args,
             "AbsolutePath", "Path", "TargetFile", "DirectoryPath",
@@ -855,7 +855,7 @@ class AgyProcessManager(val appContext: Context) {
         )
     }
 
-    private fun toWorkspaceRelPath(rawPath: String): String {
+    internal fun toWorkspaceRelPath(rawPath: String): String {
         if (rawPath.isBlank()) return ""
         val norm = rawPath.replace('\\', '/')
         val ws = workspaceDir.absolutePath.replace('\\', '/').trimEnd('/') + "/"
@@ -881,7 +881,7 @@ class AgyProcessManager(val appContext: Context) {
         return Triple(addSlice.size, remSlice.size, sb.toString().trimEnd().take(6000))
     }
 
-    private fun extractEditMeta(name: String, args: JSONObject, outputText: String = ""): JSONObject? {
+    internal fun extractEditMeta(name: String, args: JSONObject, outputText: String = ""): JSONObject? {
         val n = name.lowercase()
         val rawPath = extractToolPath(args)
         if (rawPath.isBlank()) return null
