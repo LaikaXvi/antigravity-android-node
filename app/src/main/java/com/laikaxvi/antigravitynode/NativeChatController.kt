@@ -3379,8 +3379,8 @@ class NativeChatController(
                     val ep = NodeForegroundService.getRemoteEndpoint(activity).trimEnd('/')
                     val tok = NodeForegroundService.getRemoteToken(activity)
                     val out = try {
-                        val url = URL("$ep/system-prompt")
-                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                        val url = java.net.URL("$ep/system-prompt")
+                        val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
                             connectTimeout = 10_000
                             readTimeout = 15_000
                             setRequestProperty("Authorization", "Bearer $tok")
