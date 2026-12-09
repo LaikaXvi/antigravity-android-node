@@ -244,7 +244,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
-            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory ($HOME, ~). Paths outside /workspace/ and package-manager directories (.agents/pkg, .agents/bin, .agents/tools) are sensitive system paths and must only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
+            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Paths outside /workspace/ and package-manager directories (.agents/pkg, .agents/bin, .agents/tools) are sensitive system paths and must only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
             append("- PTY Shell (`run_command`): runs inside the `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (Arch Linux ARM `core`/`extra` + PyPI), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`).\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
