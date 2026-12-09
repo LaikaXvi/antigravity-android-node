@@ -907,7 +907,8 @@ class NativeChatController(
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
+            background = roundedBg(Color.TRANSPARENT, 8)
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(6) }
             setOnClickListener { startNewChat() }
         }
         bar.addView(newChatBtn)
@@ -1013,7 +1014,7 @@ class NativeChatController(
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setPadding(dp(12), dp(8), dp(12), dp(12))
-            setBackgroundColor(palette.bg)
+            setBackgroundColor(Color.TRANSPARENT)
         }
 
         val card = LinearLayout(activity).apply {
@@ -1195,9 +1196,9 @@ class NativeChatController(
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
-            setPadding(dp(10), 0, dp(12), 0)
-            setBackgroundColor(glassFill(palette.bg, 0.68f))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54))
+            setPadding(dp(12), 0, dp(12), 0)
+            setBackgroundColor(glassFill(palette.surface, 0.78f))
         }
         val backBtn = TextView(activity).apply {
             text = "‹"
@@ -1205,14 +1206,15 @@ class NativeChatController(
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(4) }
+            background = roundedBg(Color.TRANSPARENT, 999)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
             setOnClickListener { navigateSettingsPage("home") }
         }
         val title = TextView(activity).apply {
             text = "Settings"
             typeface = uiTypeface
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(uiTypeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -1220,9 +1222,10 @@ class NativeChatController(
             text = "Done"
             typeface = uiTypeface
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = roundedBg(palette.surface, 8, palette.border, 1)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            background = roundedBg(glassFill(palette.surface2), 9, glassStroke(), 1)
             setOnClickListener { dlg.dismiss() }
         }
         header.addView(backBtn)
@@ -1307,10 +1310,10 @@ class NativeChatController(
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(12), dp(12), dp(12))
-                background = roundedBg(glassFill(palette.surface), 12, glassStroke(), 1)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = roundedBg(glassFill(palette.surface), 16, glassStroke(), 1)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(8)
+                    bottomMargin = dp(6)
                 }
                 setOnClickListener { onClick() }
             }
@@ -1318,10 +1321,10 @@ class NativeChatController(
                 text = glyph
                 typeface = uiTypeface
                 setTextColor(palette.accent)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
-                background = roundedBg(palette.surface2, 9)
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) }
+                background = roundedBg(mixColor(palette.accent, palette.surface2, 0.16f), 12)
             })
             val body = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1331,14 +1334,14 @@ class NativeChatController(
                 text = title
                 typeface = uiTypeface
                 setTextColor(palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                 setTypeface(uiTypeface, Typeface.BOLD)
             })
             body.addView(TextView(activity).apply {
                 text = sub
                 typeface = uiTypeface
                 setTextColor(palette.muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(2)
                 }
@@ -1400,11 +1403,12 @@ class NativeChatController(
             }
         }
         card.addView(TextView(activity).apply {
-            text = title
+            text = title.uppercase(Locale.US)
             typeface = uiTypeface
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(uiTypeface, Typeface.BOLD)
+            letterSpacing = 0.04f
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
@@ -1432,10 +1436,10 @@ class NativeChatController(
             text = label
             typeface = uiTypeface
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            if (primary) setTypeface(uiTypeface, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(uiTypeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(9), dp(10), dp(9))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             background = roundedBg(bg, 9, stroke, if (stroke == Color.TRANSPARENT) 0 else 1)
             setOnClickListener { onClick() }
         }
