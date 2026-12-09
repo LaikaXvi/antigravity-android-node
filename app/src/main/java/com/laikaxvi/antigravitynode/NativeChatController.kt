@@ -1,4 +1,4 @@
-package com.laikaxvi.antigravitynode
+﻿package com.laikaxvi.antigravitynode
 
 import android.animation.ValueAnimator
 import android.app.ActivityManager
@@ -177,6 +177,7 @@ class NativeChatController(
 
     private val isDarkTheme: Boolean = computeIsDark()
     private val palette: Palette = buildPalette(isDarkTheme)
+    private val uiTypeface: Typeface = Typeface.SANS_SERIF
     private val firaTypeface: Typeface = loadFiraCodeFont()
 
     private var activeSessionToken: String
@@ -863,10 +864,10 @@ class NativeChatController(
         })
         topConvTitle = TextView(activity).apply {
             text = "Antigravity"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            setTypeface(firaTypeface, Typeface.BOLD)
+            setTypeface(uiTypeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -875,7 +876,7 @@ class NativeChatController(
 
         val newChatBtn = TextView(activity).apply {
             text = "+"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             gravity = Gravity.CENTER
@@ -898,7 +899,7 @@ class NativeChatController(
         }
         topNodeLabel = TextView(activity).apply {
             text = "Local"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
@@ -928,16 +929,16 @@ class NativeChatController(
 
             addView(TextView(activity).apply {
                 text = "What are we working on?"
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.text)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                setTypeface(firaTypeface, Typeface.BOLD)
+                setTypeface(uiTypeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
             })
 
             addView(TextView(activity).apply {
                 text = "Chat directly with your on-device Antigravity agent, attach files with +, or prefix with /agy to run CLI commands."
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 gravity = Gravity.CENTER
@@ -961,7 +962,7 @@ class NativeChatController(
                 val (label, prompt) = pair
                 chipRow.addView(TextView(activity).apply {
                     text = label
-                    typeface = firaTypeface
+                    typeface = uiTypeface
                     setTextColor(palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     setPadding(dp(11), dp(6), dp(11), dp(6))
@@ -1011,7 +1012,7 @@ class NativeChatController(
         // Row 1 (TOP): Borderless multiline textarea
         inputEdit = EditText(activity).apply {
             hint = "Ask Antigravity or run /agy …"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setHintTextColor(palette.muted)
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -1043,7 +1044,7 @@ class NativeChatController(
 
         val attachBtn = TextView(activity).apply {
             text = "+"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             gravity = Gravity.CENTER
@@ -1055,7 +1056,7 @@ class NativeChatController(
 
         modelSelectBtn = TextView(activity).apply {
             text = "${shortModelLabel(activeModelLabel)} ▾"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
@@ -1104,18 +1105,18 @@ class NativeChatController(
         }
         head.addView(TextView(activity).apply {
             text = "Conversations"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTypeface(firaTypeface, Typeface.BOLD)
+            setTypeface(uiTypeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         head.addView(TextView(activity).apply {
             text = "+ New"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.accentFg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(firaTypeface, Typeface.BOLD)
+            setTypeface(uiTypeface, Typeface.BOLD)
             setPadding(dp(10), dp(5), dp(10), dp(5))
             background = roundedBg(palette.accent, 8)
             setOnClickListener {
@@ -1173,7 +1174,7 @@ class NativeChatController(
         }
         val backBtn = TextView(activity).apply {
             text = "‹"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             gravity = Gravity.CENTER
@@ -1182,15 +1183,15 @@ class NativeChatController(
         }
         val title = TextView(activity).apply {
             text = "Settings"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTypeface(firaTypeface, Typeface.BOLD)
+            setTypeface(uiTypeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val doneBtn = TextView(activity).apply {
             text = "Done"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -1267,10 +1268,10 @@ class NativeChatController(
         fun groupLabel(text: String) {
             col.addView(TextView(activity).apply {
                 this.text = text.uppercase(Locale.US)
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setTypeface(firaTypeface, Typeface.BOLD)
+                setTypeface(uiTypeface, Typeface.BOLD)
                 setPadding(dp(4), dp(12), dp(4), dp(6))
             })
         }
@@ -1288,7 +1289,7 @@ class NativeChatController(
             }
             row.addView(TextView(activity).apply {
                 text = glyph
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.accent)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 gravity = Gravity.CENTER
@@ -1301,14 +1302,14 @@ class NativeChatController(
             }
             body.addView(TextView(activity).apply {
                 text = title
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.text)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setTypeface(firaTypeface, Typeface.BOLD)
+                setTypeface(uiTypeface, Typeface.BOLD)
             })
             body.addView(TextView(activity).apply {
                 text = sub
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1318,7 +1319,7 @@ class NativeChatController(
             row.addView(body)
             row.addView(TextView(activity).apply {
                 text = "›"
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 setPadding(dp(8), 0, 0, 0)
@@ -1373,10 +1374,10 @@ class NativeChatController(
         }
         card.addView(TextView(activity).apply {
             text = title
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTypeface(firaTypeface, Typeface.BOLD)
+            setTypeface(uiTypeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
@@ -1402,10 +1403,10 @@ class NativeChatController(
         }
         return TextView(activity).apply {
             text = label
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(fg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            if (primary) setTypeface(firaTypeface, Typeface.BOLD)
+            if (primary) setTypeface(uiTypeface, Typeface.BOLD)
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(9), dp(10), dp(9))
             background = roundedBg(bg, 9, stroke, if (stroke == Color.TRANSPARENT) 0 else 1)
@@ -1420,7 +1421,7 @@ class NativeChatController(
             setPadding(dp(14), dp(12), dp(14), dp(24))
         }
 
-        // 1. Server Controls
+        // 1. Server Controls (1-1 with app.html)
         val srvCard = settingsCard("Server Controls")
         val running = NodeForegroundService.isRunning
         val row1 = LinearLayout(activity).apply {
@@ -1429,21 +1430,90 @@ class NativeChatController(
                 bottomMargin = dp(8)
             }
         }
-        row1.addView(uiBtn(if (running) "● Host Node: Running" else "○ Host Node: Stopped", primary = running) {
-            onToggleNodeService()
-            mainHandler.postDelayed({ navigateSettingsPage("node"); refreshTopNodePill() }, 500)
-        }.apply {
+        val toggleNodeBtn = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            val bgCol = if (running) Color.argb(46, Color.red(palette.ok), Color.green(palette.ok), Color.blue(palette.ok)) else palette.bg
+            val stCol = if (running) palette.ok else palette.border
+            background = roundedBg(bgCol, 9, stCol, 1)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                onToggleNodeService()
+                mainHandler.postDelayed({ navigateSettingsPage("node"); refreshTopNodePill() }, 500)
+            }
+        }
+        toggleNodeBtn.addView(View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(7) }
+            background = roundedBg(if (running) palette.ok else withAlpha(palette.muted, 0.55f), 999)
         })
-        row1.addView(uiBtn("Storage Access") { onRequestStorageAccess() }.apply {
+        toggleNodeBtn.addView(TextView(activity).apply {
+            text = "Host Node"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(if (running) palette.text else palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(7) }
+        })
+        toggleNodeBtn.addView(TextView(activity).apply {
+            text = if (running) "ENABLED" else "DISABLED"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(if (running) palette.ok else palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = roundedBg(if (running) withAlpha(palette.ok, 0.22f) else withAlpha(palette.text, 0.08f), 999)
+        })
+        row1.addView(toggleNodeBtn)
+        row1.addView(uiBtn("Google Sign-In") {
+            val agy = NodeForegroundService.liveRuntime?.agy
+            if (agy == null) {
+                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
+            } else {
+                agy.triggerAuthFlow(
+                    onUrl = { url ->
+                        mainHandler.post {
+                            try { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } catch (_: Exception) {}
+                        }
+                    },
+                    onDone = { msg -> mainHandler.post { Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show() } }
+                )
+            }
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         srvCard.addView(row1)
 
+        srvCard.addView(CheckBox(activity).apply {
+            text = "Auto-approve tools (unattended self-extension)"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isChecked = NodeForegroundService.getSkipPermissions(activity)
+            setOnCheckedChangeListener { _, checked ->
+                NodeForegroundService.setSkipPermissions(activity, checked)
+                NodeForegroundService.liveRuntime?.agy?.closeProcess()
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        })
+        val permRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        permRow.addView(uiBtn("Battery Exempt") { (activity as? MainActivity)?.requestBatteryExemptNative() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        permRow.addView(uiBtn("All Files Access") { onRequestStorageAccess() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        srvCard.addView(permRow)
+
         val ep = NodeForegroundService.currentEndpoint()
         srvCard.addView(TextView(activity).apply {
             text = "Endpoint (tap to copy): $ep"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(8), dp(7), dp(8), dp(7))
@@ -1452,19 +1522,61 @@ class NativeChatController(
         })
         col.addView(srvCard)
 
-        // 2. Local GGUF Engine (On-Device)
-        val ggCard = settingsCard("Local GGUF Engine (On-Device)")
+        // 2. Local GGUF Engine (On-Device, 1-1 with app.html)
+        val ggCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBg(palette.surface, 12, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
         val rt = NodeForegroundService.liveRuntime
         val gg = rt?.server?.localGguf
+        val ggHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        ggHeader.addView(TextView(activity).apply {
+            text = "Local GGUF Engine (On-Device)"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        ggHeader.addView(uiBtn("Scan") {
+            refreshModelsAsync()
+            navigateSettingsPage("node")
+        }.apply { setPadding(dp(10), dp(4), dp(10), dp(4)) })
+        if (gg?.isRunning() == true) {
+            ggHeader.addView(uiBtn("Unload", danger = true) {
+                bgExec.submit {
+                    gg.unload()
+                    mainHandler.post {
+                        Toast.makeText(activity, "Model unloaded", Toast.LENGTH_SHORT).show()
+                        navigateSettingsPage("node")
+                    }
+                }
+            }.apply {
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) }
+            })
+        }
+        ggCard.addView(ggHeader)
         if (gg != null) {
+            val discoveredGgufs = gg.discoverModels()
             val statusTxt = if (gg.isRunning()) {
                 "Loaded: ${gg.loadedModelName} (${gg.loadedBackend})"
             } else {
-                "Idle · ${gg.discoverModels().size} GGUF model(s) on disk"
+                "Place .gguf files in Download/, Models/, or workspace/models/ · ${discoveredGgufs.size} found"
             }
             ggCard.addView(TextView(activity).apply {
                 text = statusTxt
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(if (gg.isRunning()) palette.ok else palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1513,37 +1625,63 @@ class NativeChatController(
             // GPU CoExec checkbox
             ggCard.addView(CheckBox(activity).apply {
                 text = "Adreno OpenCL GPU Offload (auto speed gate)"
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.text)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 isChecked = gg.gpuOffloadEnabled
                 setOnCheckedChangeListener { _, checked -> gg.gpuOffloadEnabled = checked }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
             })
 
-            val actRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(8)
-                }
-            }
-            actRow.addView(uiBtn("Scan Models") {
-                refreshModelsAsync()
-                navigateSettingsPage("node")
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-            })
-            actRow.addView(uiBtn("Unload", danger = true) {
-                bgExec.submit {
-                    gg.unload()
-                    mainHandler.post {
-                        Toast.makeText(activity, "Model unloaded", Toast.LENGTH_SHORT).show()
-                        navigateSettingsPage("node")
+            // Interactive GGUF model list (#ggufModelList)
+            for (g in discoveredGgufs) {
+                val isLoaded = gg.isRunning() && gg.loadedModelId == g.id
+                val mRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = roundedBg(palette.bg, 9, if (isLoaded) palette.ok else palette.border, 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(6)
                     }
                 }
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            ggCard.addView(actRow)
+                val metaCol = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                metaCol.addView(TextView(activity).apply {
+                    text = g.name
+                    typeface = uiTypeface
+                    setTypeface(uiTypeface, Typeface.BOLD)
+                    setTextColor(palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                metaCol.addView(TextView(activity).apply {
+                    text = gg.formatSize(g.sizeBytes) + if (isLoaded) " · Loaded" else ""
+                    typeface = uiTypeface
+                    setTextColor(if (isLoaded) palette.ok else palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                })
+                mRow.addView(metaCol)
+                mRow.addView(uiBtn(if (isLoaded) "Loaded" else "Load", primary = isLoaded) {
+                    if (!isLoaded) {
+                        Toast.makeText(activity, "Loading ${g.name}…", Toast.LENGTH_SHORT).show()
+                        bgExec.submit {
+                            val tel = hardware.getTelemetry()
+                            val ok = gg.ensureLoaded(g, tel.optDouble("tempC", 34.0), tel.optInt("batteryPct", 80), tel.optBoolean("charging", false))
+                            mainHandler.post {
+                                Toast.makeText(activity, if (ok) "Loaded ${g.name}" else (gg.lastError ?: "Load failed"), Toast.LENGTH_SHORT).show()
+                                navigateSettingsPage("node")
+                            }
+                        }
+                    }
+                }.apply { setPadding(dp(10), dp(5), dp(10), dp(5)) })
+                ggCard.addView(mRow)
+            }
         }
         col.addView(ggCard)
 
@@ -1557,7 +1695,7 @@ class NativeChatController(
                 } else {
                     "Not configured · API key is stored only on this device"
                 }
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(if (gg.isAblConfigured()) palette.ok else palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1570,7 +1708,7 @@ class NativeChatController(
                 hint = if (ablHint.isNotBlank()) "Saved ($ablHint) — enter new key to replace" else "Abliteration.ai API Key (ak_…)"
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
                 setSingleLine(true)
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.text)
                 setHintTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1591,7 +1729,7 @@ class NativeChatController(
                 hint = "https://api.abliteration.ai/v1"
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
                 setSingleLine(true)
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.text)
                 setHintTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1670,16 +1808,16 @@ class NativeChatController(
                 background = roundedBg(palette.bg, 9, palette.border, 1)
                 addView(TextView(activity).apply {
                     text = k
-                    typeface = firaTypeface
+                    typeface = uiTypeface
                     setTextColor(palette.muted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 })
                 addView(TextView(activity).apply {
                     text = v
-                    typeface = firaTypeface
+                    typeface = uiTypeface
                     setTextColor(palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                    setTypeface(firaTypeface, Typeface.BOLD)
+                    setTypeface(uiTypeface, Typeface.BOLD)
                 })
             }
         }
@@ -1717,7 +1855,7 @@ class NativeChatController(
             val rpcAddr = gg.getRpcWorkerAddr()
             rpcCard.addView(TextView(activity).apply {
                 text = if (rpcRunning) "Worker listening on $rpcAddr" else "Pool RAM & Adreno GPUs across phones on Wi-Fi."
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(if (rpcRunning) palette.ok else palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1767,7 +1905,7 @@ class NativeChatController(
             val spCard = settingsCard("System Prompt (Local Persona)")
             spCard.addView(TextView(activity).apply {
                 text = if (ggufAgent.hasCustomSystemPrompt()) "Status: Custom persona active" else "Status: Default (Antigravity)"
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(if (ggufAgent.hasCustomSystemPrompt()) palette.accent else palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1798,7 +1936,7 @@ class NativeChatController(
             if (props.length() == 0) {
                 propCard.addView(TextView(activity).apply {
                     text = "No learning proposals yet."
-                    typeface = firaTypeface
+                    typeface = uiTypeface
                     setTextColor(palette.muted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 })
@@ -1819,16 +1957,16 @@ class NativeChatController(
                     }
                     itemBox.addView(TextView(activity).apply {
                         text = "[$pKind · $pStatus] $pTitle"
-                        typeface = firaTypeface
+                        typeface = uiTypeface
                         setTextColor(palette.text)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        setTypeface(firaTypeface, Typeface.BOLD)
+                        setTypeface(uiTypeface, Typeface.BOLD)
                     })
                     val rationale = p.optString("rationale")
                     if (rationale.isNotBlank()) {
                         itemBox.addView(TextView(activity).apply {
                             text = rationale
-                            typeface = firaTypeface
+                            typeface = uiTypeface
                             setTextColor(palette.muted)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                         })
@@ -1864,15 +2002,15 @@ class NativeChatController(
 
         val shortCodeTv = TextView(activity).apply {
             text = "……"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.accent)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-            setTypeface(firaTypeface, Typeface.BOLD)
+            setTypeface(uiTypeface, Typeface.BOLD)
             gravity = Gravity.CENTER
         }
         val shortUrlTv = TextView(activity).apply {
             text = "Generating 6-char pairing code…"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
@@ -1942,7 +2080,7 @@ class NativeChatController(
 
         shareCard.addView(TextView(activity).apply {
             text = "Endpoint: $shareEp\nToken: ${if (shareTok.length > 8) shareTok.take(4) + "••••" + shareTok.takeLast(4) else "••••"}"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2000,7 +2138,7 @@ class NativeChatController(
                 maxLines = 8
                 gravity = Gravity.TOP or Gravity.START
             }
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setHintTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -2028,7 +2166,7 @@ class NativeChatController(
             val passInp = styledInput("Password (at least 4 chars)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
             val statusTv = TextView(activity).apply {
                 text = "Sign in or create a local node account for identity, #tag, and role permissions."
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2073,7 +2211,7 @@ class NativeChatController(
             val accId = acc.optString("id", "—")
             accCard.addView(TextView(activity).apply {
                 text = "Signed in as $uName#$tag (${role.uppercase(Locale.US)}) · ID: $accId"
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.ok)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2137,7 +2275,7 @@ class NativeChatController(
         val grpCard = settingsCard("Group Chat Behavior")
         grpCard.addView(CheckBox(activity).apply {
             text = "Enable Group Chat mode (show sender labels)"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             isChecked = groupChatMode
@@ -2145,7 +2283,7 @@ class NativeChatController(
         })
         grpCard.addView(CheckBox(activity).apply {
             text = "Only summon Antigravity AI when @agy or @ai is mentioned"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             isChecked = groupMentionOnly
@@ -2159,7 +2297,7 @@ class NativeChatController(
         if (accounts.length() == 0) {
             usersCard.addView(TextView(activity).apply {
                 text = "No accounts registered on this node yet."
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             })
@@ -2180,7 +2318,7 @@ class NativeChatController(
                 }
                 row.addView(TextView(activity).apply {
                     text = uLabel
-                    typeface = firaTypeface
+                    typeface = uiTypeface
                     setTextColor(palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2216,7 +2354,7 @@ class NativeChatController(
         val tgtCard = settingsCard("Active Chat Target")
         val statusTv = TextView(activity).apply {
             text = if (isRemoteActive) "Active target: Remote Node ($remoteEp)" else "Active target: This Device (Local Node)"
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(if (isRemoteActive) palette.accent else palette.ok)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2315,7 +2453,7 @@ class NativeChatController(
         val cfCard = settingsCard("Persistent Cloudflare Named Tunnel")
         cfCard.addView(TextView(activity).apply {
             text = "Paste a Tunnel Token from Cloudflare Zero Trust (pointing to http://127.0.0.1:8766) for a permanent URL across restarts, or leave blank for automatic Quick Tunnels."
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2352,13 +2490,42 @@ class NativeChatController(
             setPadding(dp(14), dp(12), dp(14), dp(24))
         }
 
-        // 1. Material You & Mode
-        val myCard = settingsCard("Material You & ColorBlendr")
+        // 1. Material You & ColorBlendr (1-1 with app.html)
+        val myCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBg(palette.surface, 12, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        val myHead = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        myHead.addView(TextView(activity).apply {
+            text = "Material You & ColorBlendr"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        for (dotCol in listOf(palette.accent, palette.accent2, palette.userBg, palette.surface2)) {
+            myHead.addView(View(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginStart = dp(5) }
+                background = roundedBg(dotCol, 999, withAlpha(Color.WHITE, 0.22f), 1)
+            })
+        }
+        myCard.addView(myHead)
         myCard.addView(TextView(activity).apply {
             text = "Reads live Android Dynamic Color & ColorBlendr overlays automatically."
-            typeface = firaTypeface
+            typeface = uiTypeface
             setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
@@ -2378,34 +2545,72 @@ class NativeChatController(
         myCard.addView(modeRow)
         col.addView(myCard)
 
-        // 2. Color Presets
+        // 2. Color Presets (2-column .preset-grid with circular 2-tone gradient swatches)
         val preCard = settingsCard("Color Presets")
         val curPre = prefs.getString("theme_preset", "material_you") ?: "material_you"
+        data class PresetSpec(val id: String, val name: String, val sub: String, val c1: Int, val c2: Int)
         val presets = listOf(
-            "material_you" to "Material You",
-            "midnight" to "Midnight",
-            "ocean" to "Ocean",
-            "sunset" to "Sunset",
-            "forest" to "Forest",
-            "rose" to "Rose",
-            "monochrome" to "Mono"
+            PresetSpec("material_you", "Material You", "System dynamic", palette.accent, palette.accent2),
+            PresetSpec("midnight", "Midnight", "Indigo & Violet", Color.parseColor("#7C8CFF"), Color.parseColor("#B388FF")),
+            PresetSpec("ocean", "Ocean", "Sky & Teal", Color.parseColor("#38BDF8"), Color.parseColor("#2DD4BF")),
+            PresetSpec("sunset", "Sunset", "Rose & Amber", Color.parseColor("#FB7185"), Color.parseColor("#F59E0B")),
+            PresetSpec("forest", "Forest", "Emerald & Cyan", Color.parseColor("#4ADE80"), Color.parseColor("#22D3EE")),
+            PresetSpec("rose", "Rose", "Pink & Lavender", Color.parseColor("#F472B6"), Color.parseColor("#C084FC")),
+            PresetSpec("monochrome", "Monochrome", "Minimal neutral", Color.parseColor("#E5E7EB"), Color.parseColor("#6B7280"))
         )
-        for (chunk in presets.chunked(3)) {
+        for (chunk in presets.chunked(2)) {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(6)
+                    bottomMargin = dp(8)
                 }
             }
             chunk.forEachIndexed { idx, p ->
-                row.addView(uiBtn(p.second, primary = curPre == p.first) {
-                    prefs.edit().putString("theme_preset", p.first).apply()
-                    applyThemeAndReload("theme")
-                }.apply {
+                val active = curPre == p.id
+                val pCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(9), dp(10), dp(9))
+                    background = roundedBg(
+                        if (active) withAlpha(palette.accent, 0.14f) else palette.bg,
+                        11,
+                        if (active) palette.accent else palette.border,
+                        if (active) 2 else 1
+                    )
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx > 0) marginStart = dp(6)
+                        if (idx > 0) marginStart = dp(8)
+                    }
+                    setOnClickListener {
+                        prefs.edit().putString("theme_preset", p.id).apply()
+                        applyThemeAndReload("theme")
+                    }
+                }
+                pCard.addView(View(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(9) }
+                    background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(p.c1, p.c2)).apply {
+                        shape = GradientDrawable.OVAL
+                        setStroke(dp(1), withAlpha(Color.WHITE, 0.22f))
                     }
                 })
+                val txtCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                txtCol.addView(TextView(activity).apply {
+                    text = p.name
+                    typeface = uiTypeface
+                    setTypeface(uiTypeface, Typeface.BOLD)
+                    setTextColor(palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                })
+                txtCol.addView(TextView(activity).apply {
+                    text = p.sub
+                    typeface = uiTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                })
+                pCard.addView(txtCol)
+                row.addView(pCard)
+            }
+            if (chunk.size == 1) {
+                row.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(8) } })
             }
             preCard.addView(row)
         }
@@ -2416,7 +2621,7 @@ class NativeChatController(
         fun segGroup(label: String, prefKey: String, defVal: String, options: List<Pair<String, String>>) {
             styleCard.addView(TextView(activity).apply {
                 text = label
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2498,44 +2703,83 @@ class NativeChatController(
         if (ws == null) {
             col.addView(TextView(activity).apply {
                 text = "Node workspace not ready."
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
             })
             scroll.addView(col)
             return scroll
         }
-        col.addView(TextView(activity).apply {
-            text = ws.absolutePath
-            typeface = firaTypeface
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        col.addView(uiBtn("Refresh Workspace Files") { navigateSettingsPage("files") }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
         })
         val files = ws.walkTopDown()
             .maxDepth(3)
-            .filter { it != ws && it.name != "__pycache__" }
+            .filter { it != ws && it.name != "__pycache__" && !it.path.contains(".agents/pkg/root") }
             .sortedBy { it.relativeTo(ws).path }
             .take(80)
             .toList()
         if (files.isEmpty()) {
             col.addView(TextView(activity).apply {
                 text = "(workspace empty)"
-                typeface = firaTypeface
+                typeface = uiTypeface
                 setTextColor(palette.muted)
             })
         } else {
+            val imgExts = setOf("png", "jpg", "jpeg", "webp", "gif")
+            val mediaFiles = files.filter { it.isFile && it.extension.lowercase(Locale.US) in imgExts }.take(12)
+            if (mediaFiles.isNotEmpty()) {
+                for (pair in mediaFiles.chunked(2)) {
+                    val gridRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(8)
+                        }
+                    }
+                    pair.forEachIndexed { idx, imgFile ->
+                        val tile = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = roundedBg(palette.bg, 10, palette.border, 1)
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                if (idx > 0) marginStart = dp(8)
+                            }
+                        }
+                        val iv = ImageView(activity).apply {
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(115))
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                        }
+                        tile.addView(iv)
+                        bgExec.submit {
+                            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                            val bmp = try { BitmapFactory.decodeFile(imgFile.absolutePath, opts) } catch (_: Exception) { null }
+                            if (bmp != null) mainHandler.post { iv.setImageBitmap(bmp) }
+                        }
+                        tile.addView(TextView(activity).apply {
+                            text = imgFile.name
+                            typeface = uiTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setPadding(dp(8), dp(6), dp(8), dp(6))
+                        })
+                        gridRow.addView(tile)
+                    }
+                    if (pair.size == 1) {
+                        gridRow.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(8) } })
+                    }
+                    col.addView(gridRow)
+                }
+            }
             for (f in files) {
                 val rel = f.relativeTo(ws).path
-                val meta = if (f.isDirectory) "[DIR]" else "${f.length()} B"
-                col.addView(TextView(activity).apply {
-                    text = "$rel  $meta"
-                    typeface = firaTypeface
-                    setTextColor(if (f.isDirectory) palette.accent else palette.text)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                val meta = if (f.isDirectory) "DIR" else "${f.length()} B"
+                val fRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10), dp(8), dp(10), dp(8))
-                    background = roundedBg(palette.surface, 9, palette.border, 1)
+                    background = roundedBg(palette.bg, 8, palette.border, 1)
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(6)
                     }
@@ -2549,7 +2793,21 @@ class NativeChatController(
                                 .show()
                         }
                     }
+                }
+                fRow.addView(TextView(activity).apply {
+                    text = rel
+                    typeface = uiTypeface
+                    setTextColor(if (f.isDirectory) palette.accent else palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
+                fRow.addView(TextView(activity).apply {
+                    text = meta
+                    typeface = uiTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                })
+                col.addView(fRow)
             }
         }
         scroll.addView(col)
