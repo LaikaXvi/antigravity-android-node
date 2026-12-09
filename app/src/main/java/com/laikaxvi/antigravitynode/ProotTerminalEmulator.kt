@@ -397,7 +397,7 @@ class ProotTerminalEmulator(
             if (File("/system").exists()) { add("-b"); add("/system") }
             if (File("/vendor").exists()) { add("-b"); add("/vendor") }
             if (File("/apex").exists()) { add("-b"); add("/apex") }
-            if (File("/linkerconfig").exists()) { add("-b"); add("/linkerconfig") }
+            if (File("/linkerconfig").canRead()) { add("-b"); add("/linkerconfig") }
             add("-b"); add("$nativeDir:/opt/agy-native")
             add("-b"); add("$nativeDir:$nativeDir")
             add("-b"); add("$wsAbs:/workspace")
@@ -518,6 +518,8 @@ class ProotTerminalEmulator(
         readerThread.join(1000)
         try { pty.destroy() } catch (_: Exception) {}
         val output = synchronized(screen) { screen.render() }
+            .replace(Regex("(?m)^proot warning: can't sanitize binding [^\\r\\n]*\\r?\\n?"), "")
+            .trim()
         val code = exitCodeRef.get()
         val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
         val body = trimmed.ifBlank { "(no output)" }
@@ -569,6 +571,8 @@ class ProotTerminalEmulator(
         }
         readerThread.join(1000)
         val output = synchronized(screen) { screen.render() }
+            .replace(Regex("(?m)^proot warning: can't sanitize binding [^\\r\\n]*\\r?\\n?"), "")
+            .trim()
         val code = proc.exitValue()
         val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
         val body = trimmed.ifBlank { "(no output)" }
