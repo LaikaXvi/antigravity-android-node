@@ -154,19 +154,34 @@ class ProotTerminalEmulator(
                 try { dst.delete(); Os.symlink("/opt/agy-native/$soName", dst.absolutePath) } catch (_: Exception) {}
             }
         }
-        // Expose bundled Python 3.14 in /usr/local/bin when Arch /usr/bin/python3 is not installed
+        // Expose bundled Python 3.14 in /usr/local/bin when real Arch /usr/bin/python3 is not installed
         val archPy = File(rootfsDir, "usr/bin/python3")
+        val archPyLink = try { Os.readlink(archPy.absolutePath) } catch (_: Exception) { "" }
+        if (archPyLink.contains("libpy3.so")) {
+            try { archPy.delete() } catch (_: Exception) {}
+            try { File(rootfsDir, "usr/bin/python").delete() } catch (_: Exception) {}
+        }
+        val hasRealArchPy = realRoot && archPy.exists() && !archPyLink.contains("libpy3.so")
         val localPy3 = File(localBin, "python3")
         val localPy = File(localBin, "python")
         val localPip3 = File(localBin, "pip3")
         val localPip = File(localBin, "pip")
-        if (archPy.exists()) {
+        if (hasRealArchPy) {
             listOf(localPy3, localPy, localPip3, localPip).forEach { try { it.delete() } catch (_: Exception) {} }
         } else if (File(nativeDirQuick, "libpy3.so").exists()) {
             val pyHomeAbs = agy.pythonRuntime.pythonHome.absolutePath
             val pyLibAbs = File(agy.pythonRuntime.pythonHome, "lib/python3.14").absolutePath
             val pySiteAbs = agy.pythonRuntime.sitePackages.absolutePath
-            val pyWrapper = "#!/bin/sh\nexport PYTHONHOME=\"$pyHomeAbs\"\nexport PYTHONPATH=\"$pyLibAbs:$pySiteAbs\"\nexport LD_LIBRARY_PATH=\"/opt/agy-native:/system/lib64:/vendor/lib64\"\nexec /opt/agy-native/libpy3.so \"\$@\"\n"
+            val pyWrapper = buildString {
+                append("#!/bin/sh\n")
+                append("export PYTHONHOME=\"$pyHomeAbs\"\n")
+                append("export PYTHONPATH=\"$pyLibAbs:$pySiteAbs\"\n")
+                append("export PIP_TARGET=\"$pySiteAbs\"\n")
+                append("export PIP_DISABLE_PIP_VERSION_CHECK=1\n")
+                append("export SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
+                append("export LD_LIBRARY_PATH=\"/opt/agy-native:/system/lib64:/vendor/lib64\"\n")
+                append("exec /opt/agy-native/libpy3.so \"\$@\"\n")
+            }
             try {
                 localPy3.writeText(pyWrapper, Charsets.UTF_8)
                 localPy3.setExecutable(true, false)
@@ -256,8 +271,6 @@ class ProotTerminalEmulator(
 
         val nativeMap = mapOf(
             "agy" to "libagy.so",
-            "python3" to "libpy3.so",
-            "python" to "libpy3.so",
             "cloudflared" to "libcloudflared.so",
             "zstd" to "libzstd_cli.so",
             "unzstd" to "libzstd_cli.so",
@@ -368,6 +381,8 @@ class ProotTerminalEmulator(
             add("-b"); add("${shmDir.absolutePath}:/dev/shm")
             if (File("/system").exists()) { add("-b"); add("/system") }
             if (File("/vendor").exists()) { add("-b"); add("/vendor") }
+            if (File("/apex").exists()) { add("-b"); add("/apex") }
+            if (File("/linkerconfig").exists()) { add("-b"); add("/linkerconfig") }
             add("-b"); add("$nativeDir:/opt/agy-native")
             add("-b"); add("$nativeDir:$nativeDir")
             add("-b"); add("$wsAbs:/workspace")
