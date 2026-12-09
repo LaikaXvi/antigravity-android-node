@@ -4167,20 +4167,24 @@ class NativeChatController(
                     spArg.isEmpty() -> "Current system prompt:\n\n${rt.server.ggufAgent.getSystemPrompt()}"
                     spArg.equals("reset", ignoreCase = true) || spArg.equals("default", ignoreCase = true) -> {
                         rt.server.ggufAgent.setSystemPrompt("")
+                        rt.agy.toolkit.setSystemPrompt("")
                         "System prompt reset to default."
                     }
                     else -> {
                         rt.server.ggufAgent.setSystemPrompt(spArg)
+                        rt.agy.toolkit.setSystemPrompt(spArg)
                         "Saved new system prompt."
                     }
                 }
                 messages.add(ChatMsg(role = "assistant", content = replyText, createdAt = nowSp, startedAt = nowSp, completedAt = nowSp))
+                syncEmptyState()
                 chatAdapter.notifyDataSetChanged()
                 chatRecycler.scrollToPosition(messages.lastIndex)
                 return
             } else {
                 val replyMsg = ChatMsg(role = "assistant", content = "", status = "Updating system prompt…", createdAt = nowSp, startedAt = nowSp)
                 messages.add(replyMsg)
+                syncEmptyState()
                 chatAdapter.notifyDataSetChanged()
                 bgExec.submit {
                     val ep = NodeForegroundService.getRemoteEndpoint(activity).trimEnd('/')
