@@ -666,9 +666,11 @@ class ExtensibleToolManager(
         return when (kind) {
             "pkg" -> {
                 val pkgName = source.ifBlank { rawName }
-                val pkgScript = File(agentBinDir, "pkg")
-                if (!pkgScript.exists()) return false to "pkg manager not initialized."
-                val (ok, out) = runPty(listOf(pythonBin.absolutePath, pkgScript.absolutePath, "install", pkgName), 120L)
+                val pacmanBin = File(pkgRootDir, "usr/bin/pacman")
+                if (!pacmanBin.exists()) {
+                    return false to "Arch Linux ARM rootfs is still bootstrapping; use kind=\"pip\" for Python packages or wait for pacman."
+                }
+                val (ok, out) = runPty(listOf("/usr/bin/pacman", "-Sy", "--noconfirm", pkgName), 180L)
                 if (!ok) return false to out
                 true to out
             }

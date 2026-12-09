@@ -33,10 +33,22 @@ class ProotTerminalEmulator(
 
     fun isProotAvailable(): Boolean = prootBin.exists() && prootLoader.exists()
 
+    private fun isElfBinary(f: File): Boolean {
+        if (!f.exists() || !f.isFile || f.length() < 4L) return false
+        return try {
+            f.inputStream().use { inp ->
+                val b = ByteArray(4)
+                inp.read(b) == 4 && b[0] == 0x7F.toByte() && b[1] == 'E'.code.toByte() && b[2] == 'L'.code.toByte() && b[3] == 'F'.code.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /** True when a real Arch Linux ARM (aarch64) glibc rootfs with bash and pacman is installed. */
     fun isRealRootfsInstalled(): Boolean =
         File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1").exists() &&
-            File(rootfsDir, "usr/bin/pacman").exists() &&
+            isElfBinary(File(rootfsDir, "usr/bin/pacman")) &&
             File(rootfsDir, "usr/bin/bash").exists()
 
     /** Starts background Arch Linux ARM rootfs bootstrap if not yet installed. */
@@ -130,6 +142,16 @@ class ProotTerminalEmulator(
      * holds every shell binary, tool, and bridge config internally.
      */
     fun bootstrapRootfs() {
+        for (legacyName in listOf("usr/bin/pkg", "usr/bin/pacman", "usr/bin/pacman-key")) {
+            val lf = File(rootfsDir, legacyName)
+            if (lf.exists() && !isElfBinary(lf)) {
+                try {
+                    if (lf.length() < 4096L && lf.readText(Charsets.UTF_8).contains(".agents/bin/pkg")) {
+                        lf.delete()
+                    }
+                } catch (_: Exception) {}
+            }
+        }
         val realRoot = isRealRootfsInstalled()
         val resolv = File(rootfsDir, "etc/resolv.conf")
         val hosts = File(rootfsDir, "etc/hosts")
@@ -328,6 +350,16 @@ class ProotTerminalEmulator(
      */
     fun buildInProotEnv(): LinkedHashMap<String, String> {
         val env = LinkedHashMap<String, String>()
+        for (legacyName in listOf("usr/bin/pkg", "usr/bin/pacman", "usr/bin/pacman-key")) {
+            val lf = File(rootfsDir, legacyName)
+            if (lf.exists() && !isElfBinary(lf)) {
+                try {
+                    if (lf.length() < 4096L && lf.readText(Charsets.UTF_8).contains(".agents/bin/pkg")) {
+                        lf.delete()
+                    }
+                } catch (_: Exception) {}
+            }
+        }
         val realRoot = isRealRootfsInstalled()
         val nativeDir = agy.appContext.applicationInfo.nativeLibraryDir
         env["HOME"] = "/workspace"
@@ -364,10 +396,17 @@ class ProotTerminalEmulator(
             env["CURL_CA_BUNDLE"] = caPath
         }
 
+        val hasArchPy = realRoot && isElfBinary(File(rootfsDir, "usr/bin/python3"))
+        if (!hasArchPy) {
+            agy.pythonRuntime.applyEnv(env)
+        }
         if (realRoot) {
             env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin:/workspace/.agents/bin:/opt/agy-native"
             env["MANPATH"] = "/usr/share/man:/workspace/.agents/man"
-            env["PYTHON_BIN"] = if (File(rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+            env["PYTHON_BIN"] = if (hasArchPy) "/usr/bin/python3" else "/opt/agy-native/libpy3.so"
+            if (caPath.isNotBlank()) env["SSL_CERT_FILE"] = caPath
+            env["LD_LIBRARY_PATH"] = "/usr/lib:$nativeDir:/system/lib64:/vendor/lib64"
+            extTools.applyEnvFile(env)
             return env
         }
 
