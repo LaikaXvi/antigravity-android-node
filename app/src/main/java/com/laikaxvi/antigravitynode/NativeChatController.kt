@@ -3517,7 +3517,7 @@ class NativeChatController(
         }
     }
 
-    private fun buildLoginStyleDialog(titleText: String, subtitleText: String): Triple<Dialog, LinearLayout, LinearLayout> {
+    private fun buildLoginStyleDialog(titleText: String, subtitleText: String): Triple<Dialog, LinearLayout, FrameLayout> {
         val dlg = Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val scrim = FrameLayout(activity).apply {
@@ -3585,7 +3585,7 @@ class NativeChatController(
             setHintTextColor(palette.muted)
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            singleLine = true
+            isSingleLine = true
             background = roundedBg(palette.bg, 9, palette.border, 1)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -3682,7 +3682,7 @@ class NativeChatController(
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            singleLine = true
+            isSingleLine = true
             background = roundedBg(palette.bg, 9, palette.border, 1)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -3767,7 +3767,7 @@ class NativeChatController(
             setHintTextColor(palette.muted)
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            singleLine = true
+            isSingleLine = true
             background = roundedBg(palette.bg, 9, palette.border, 1)
             setPadding(dp(12), dp(9), dp(12), dp(9))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -3829,7 +3829,7 @@ class NativeChatController(
                     typeface = uiTypeface
                     setTextColor(palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                    singleLine = true
+                    isSingleLine = true
                     background = roundedBg(palette.bg, 9, palette.border, 1)
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
