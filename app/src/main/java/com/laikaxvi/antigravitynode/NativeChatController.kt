@@ -4600,9 +4600,9 @@ class NativeChatController(
         if (rt != null) {
             val direct = if (clean.startsWith("/")) File(clean) else null
             if (direct != null && direct.exists() && direct.isFile) return direct to null
-            val wsFile = File(rt.workspaceDir, relPath)
+            val wsFile = File(rt.agy.workspaceDir, relPath)
             if (wsFile.exists() && wsFile.isFile) return wsFile to null
-            val baseOnly = File(rt.workspaceDir, relPath.substringAfterLast('/'))
+            val baseOnly = File(rt.agy.workspaceDir, relPath.substringAfterLast('/'))
             if (baseOnly.exists() && baseOnly.isFile) return baseOnly to null
         }
         return null to null
@@ -4881,15 +4881,17 @@ class NativeChatController(
                 canvas.drawCircle(cx, cy, r, bgPaint)
                 canvas.drawCircle(cx, cy, r, strokePaint)
                 if (isPlaying) {
-                    val bw = dp(3).toFloat()
-                    val bh = dp(11).toFloat()
-                    canvas.drawRoundRect(cx - bw - dp(1.5f), cy - bh / 2f, cx - dp(1.5f), cy + bh / 2f, 2f, 2f, iconPaint)
-                    canvas.drawRoundRect(cx + dp(1.5f), cy - bh / 2f, cx + bw + dp(1.5f), cy + bh / 2f, 2f, 2f, iconPaint)
+                    val d = activity.resources.displayMetrics.density
+                    val bw = 3f * d
+                    val bh = 11f * d
+                    canvas.drawRoundRect(cx - bw - 1.5f * d, cy - bh / 2f, cx - 1.5f * d, cy + bh / 2f, 2f, 2f, iconPaint)
+                    canvas.drawRoundRect(cx + 1.5f * d, cy - bh / 2f, cx + bw + 1.5f * d, cy + bh / 2f, 2f, 2f, iconPaint)
                 } else {
+                    val d = activity.resources.displayMetrics.density
                     tri.reset()
-                    tri.moveTo(cx - dp(3.5f), cy - dp(5.5f))
-                    tri.lineTo(cx + dp(6f), cy)
-                    tri.lineTo(cx - dp(3.5f), cy + dp(5.5f))
+                    tri.moveTo(cx - 3.5f * d, cy - 5.5f * d)
+                    tri.lineTo(cx + 6f * d, cy)
+                    tri.lineTo(cx - 3.5f * d, cy + 5.5f * d)
                     tri.close()
                     canvas.drawPath(tri, iconPaint)
                 }
@@ -4967,7 +4969,8 @@ class NativeChatController(
                     canvas.drawRoundRect(x, cy - bh / 2f, x + barW, cy + bh / 2f, barW / 2f, barW / 2f, p)
                 }
                 val bx = padX + progressFrac.coerceIn(0f, 1f) * usableW
-                val br = if (scrubbing) dp(6.5f).toFloat() else dp(5).toFloat()
+                val d = activity.resources.displayMetrics.density
+                val br = if (scrubbing) 6.5f * d else 5f * d
                 canvas.drawCircle(bx, cy, br, bulbFill)
                 canvas.drawCircle(bx, cy, br, bulbStroke)
             }
