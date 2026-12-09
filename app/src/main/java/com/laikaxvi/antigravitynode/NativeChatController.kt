@@ -168,17 +168,22 @@ class NativeChatController(
     private val bgExec = Executors.newCachedThreadPool()
 
     private fun computeIsDark(): Boolean {
-        return when (prefs.getString("theme_mode", "auto")) {
-            "dark" -> true
-            "light" -> false
-            else -> (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val preset = prefs.getString("theme_preset", "material-you") ?: "material-you"
+        return when (preset) {
+            "cotton-candy" -> false
+            "antigravity", "ig-love", "sunset", "ocean", "aurora", "berry", "solarized", "monochrome" -> true
+            else -> when (prefs.getString("theme_mode", "auto")) {
+                "dark" -> true
+                "light" -> false
+                else -> (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+            }
         }
     }
 
     private val isDarkTheme: Boolean = computeIsDark()
     private val palette: Palette = buildPalette(isDarkTheme)
-    private val uiTypeface: Typeface = Typeface.SANS_SERIF
     private val firaTypeface: Typeface = loadFiraCodeFont()
+    private val uiTypeface: Typeface = firaTypeface
 
     private var activeSessionToken: String
         get() = prefs.getString("account_session_token", "") ?: ""
@@ -282,6 +287,20 @@ class NativeChatController(
         return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
     }
 
+    private fun mixColor(a: Int, b: Int, fracA: Float): Int {
+        val t = fracA.coerceIn(0f, 1f)
+        val u = 1f - t
+        return Color.argb(
+            (Color.alpha(a) * t + Color.alpha(b) * u).toInt(),
+            (Color.red(a) * t + Color.red(b) * u).toInt(),
+            (Color.green(a) * t + Color.green(b) * u).toInt(),
+            (Color.blue(a) * t + Color.blue(b) * u).toInt()
+        )
+    }
+
+    private fun glassFill(color: Int, opacity: Float = 0.76f): Int = withAlpha(color, opacity)
+
+    private fun glassStroke(p: Palette = palette): Int = withAlpha(mixColor(p.accent, p.border, 0.24f), 0.78f)
     private fun parseHexOrNull(hex: String?): Int? {
         val clean = hex?.trim().orEmpty()
         if (clean.isBlank()) return null
@@ -377,33 +396,42 @@ class NativeChatController(
             )
         }
 
-        // Apply named Color Presets
-        when (prefs.getString("theme_preset", "material_you")) {
-            "midnight" -> {
-                val a1 = Color.parseColor("#7C8CFF"); val a2 = Color.parseColor("#B388FF")
-                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#2E3A7A"), userBg2 = Color.parseColor("#54388C"))
-            }
-            "ocean" -> {
-                val a1 = Color.parseColor("#38BDF8"); val a2 = Color.parseColor("#2DD4BF")
-                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#0369A1"), userBg2 = Color.parseColor("#0F766E"))
-            }
-            "sunset" -> {
-                val a1 = Color.parseColor("#FB7185"); val a2 = Color.parseColor("#F59E0B")
-                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#9F1239"), userBg2 = Color.parseColor("#B45309"))
-            }
-            "forest" -> {
-                val a1 = Color.parseColor("#4ADE80"); val a2 = Color.parseColor("#22D3EE")
-                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#166534"), userBg2 = Color.parseColor("#155E75"))
-            }
-            "rose" -> {
-                val a1 = Color.parseColor("#F472B6"); val a2 = Color.parseColor("#C084FC")
-                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#831843"), userBg2 = Color.parseColor("#581C87"))
-            }
-            "monochrome" -> {
-                val a1 = if (isDark) Color.parseColor("#E5E7EB") else Color.parseColor("#1F2937")
-                val a2 = Color.parseColor("#6B7280")
-                base = base.copy(accent = a1, accent2 = a2, userBg = Color.parseColor("#374151"), userBg2 = Color.parseColor("#1F2937"))
-            }
+        // Exact hex presets matching app.html THEME_PRESETS 1-1
+        fun applyPresetHex(
+            bg: String, surface: String, surface2: String, border: String,
+            text: String, muted: String, accent: String, accent2: String,
+            accentFg: String, userBg: String, userBg2: String, userFg: String
+        ) {
+            val s = Color.parseColor(surface)
+            val b = Color.parseColor(bg)
+            base = base.copy(
+                bg = b,
+                surface = s,
+                surface2 = Color.parseColor(surface2),
+                composer = s,
+                border = Color.parseColor(border),
+                borderStrong = Color.parseColor(border),
+                text = Color.parseColor(text),
+                muted = Color.parseColor(muted),
+                accent = Color.parseColor(accent),
+                accent2 = Color.parseColor(accent2),
+                accentFg = Color.parseColor(accentFg),
+                userBg = Color.parseColor(userBg),
+                userBg2 = Color.parseColor(userBg2),
+                userFg = Color.parseColor(userFg),
+                codeBg = mixColor(b, Color.BLACK, 0.75f)
+            )
+        }
+        when (prefs.getString("theme_preset", "material-you")) {
+            "antigravity" -> applyPresetHex("#0f1115", "#161920", "#1f242e", "#252a35", "#e6e8ec", "#8e96a4", "#8ab4f8", "#c58af9", "#0f1115", "#2855a8", "#5a46b8", "#ffffff")
+            "ig-love" -> applyPresetHex("#140b12", "#1f121c", "#2c1a27", "#3d2336", "#fceef5", "#b890a8", "#ff4d9e", "#ff7a6b", "#ffffff", "#e11d74", "#ff5c77", "#ffffff")
+            "sunset" -> applyPresetHex("#140e0c", "#1f1613", "#2d1f1b", "#402c25", "#fbf0ea", "#bda094", "#ff7849", "#e83e8c", "#ffffff", "#f9532c", "#d62976", "#ffffff")
+            "ocean" -> applyPresetHex("#08121c", "#0f1d2b", "#172b3e", "#223d56", "#eaf4fc", "#8aa8c2", "#2cc6ff", "#3b82f6", "#061522", "#0284c7", "#2563eb", "#ffffff")
+            "aurora" -> applyPresetHex("#091311", "#101e1c", "#182c29", "#24403c", "#e9f7f3", "#88aba2", "#34d399", "#a78bfa", "#062018", "#059669", "#6d28d9", "#ffffff")
+            "berry" -> applyPresetHex("#110c18", "#1a1324", "#261c34", "#37294a", "#f3ecfc", "#a593bd", "#c084fc", "#f43f5e", "#14091f", "#7c3aed", "#db2777", "#ffffff")
+            "solarized" -> applyPresetHex("#002b36", "#073642", "#0d4352", "#165261", "#93a1a1", "#657b83", "#268bd2", "#2aa198", "#fdf6e3", "#268bd2", "#2aa198", "#fdf6e3")
+            "monochrome" -> applyPresetHex("#000000", "#111111", "#1c1c1c", "#2a2a2a", "#f5f5f5", "#8e8e8e", "#ffffff", "#a3a3a3", "#000000", "#e5e5e5", "#ffffff", "#000000")
+            "cotton-candy" -> applyPresetHex("#faf7fc", "#ffffff", "#f2ecf7", "#e2d8eb", "#1e1626", "#6f637a", "#db2777", "#3b82f6", "#ffffff", "#ec4899", "#6366f1", "#ffffff")
         }
 
         if (isDark && prefs.getString("theme_backdrop", "ambient") == "oled") {
@@ -475,7 +503,7 @@ class NativeChatController(
         }
     }
 
-    /** Subtle radial-glow chat canvas matching `body.chat-bg-ambient #chat` in app.html. */
+    /** Glassy dual-radial ambient backdrop matching antigravity-slideout sidebar.css. */
     private inner class AmbientChatDrawable : Drawable() {
         private val basePaint = Paint().apply { color = palette.bg }
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -483,16 +511,16 @@ class NativeChatController(
             val b = bounds
             if (b.width() <= 0 || b.height() <= 0) return
             canvas.drawRect(b, basePaint)
-            val rad1 = maxOf(b.width(), b.height()) * 0.48f
+            val rad1 = maxOf(b.width(), b.height()) * 0.72f
             glowPaint.shader = RadialGradient(
-                b.width() * 0.12f, b.height() * 0.16f, rad1,
-                withAlpha(palette.accent, 0.14f), Color.TRANSPARENT, Shader.TileMode.CLAMP
+                b.width() * 0.08f, b.height() * 0.18f, rad1,
+                withAlpha(palette.accent, 0.22f), Color.TRANSPARENT, Shader.TileMode.CLAMP
             )
             canvas.drawRect(b, glowPaint)
-            val rad2 = maxOf(b.width(), b.height()) * 0.50f
+            val rad2 = maxOf(b.width(), b.height()) * 0.72f
             glowPaint.shader = RadialGradient(
-                b.width() * 0.88f, b.height() * 0.82f, rad2,
-                withAlpha(palette.accent2, 0.13f), Color.TRANSPARENT, Shader.TileMode.CLAMP
+                b.width() * 0.92f, b.height() * 0.84f, rad2,
+                withAlpha(palette.accent2, 0.18f), Color.TRANSPARENT, Shader.TileMode.CLAMP
             )
             canvas.drawRect(b, glowPaint)
         }
@@ -775,7 +803,11 @@ class NativeChatController(
         val mainCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = DrawerLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundColor(palette.bg)
+            if (prefs.getString("theme_backdrop", "ambient") == "ambient") {
+                background = AmbientChatDrawable()
+            } else {
+                setBackgroundColor(palette.bg)
+            }
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(mainCol) { v, insets ->
@@ -791,12 +823,7 @@ class NativeChatController(
         // Main chat canvas (#chat)
         val chatFrame = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            val bd = prefs.getString("theme_backdrop", "ambient")
-            if (bd == "ambient") {
-                background = AmbientChatDrawable()
-            } else {
-                setBackgroundColor(palette.bg)
-            }
+            setBackgroundColor(Color.TRANSPARENT)
         }
 
         chatAdapter = ChatAdapter()
@@ -844,7 +871,7 @@ class NativeChatController(
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
             setPadding(dp(10), 0, dp(12), 0)
-            setBackgroundColor(palette.bg)
+            setBackgroundColor(glassFill(palette.bg, 0.68f))
         }
 
         val brandBtn = LinearLayout(activity).apply {
@@ -993,7 +1020,7 @@ class NativeChatController(
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setPadding(dp(12), dp(10), dp(10), dp(8))
-            background = roundedBg(palette.composer, 16, palette.border, 1)
+            background = roundedBg(glassFill(palette.composer), 16, glassStroke(), 1)
         }
 
         // Row 0: Pending attachments strip
@@ -1156,7 +1183,7 @@ class NativeChatController(
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(palette.bg)
+            background = AmbientChatDrawable()
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -1170,7 +1197,7 @@ class NativeChatController(
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
             setPadding(dp(10), 0, dp(12), 0)
-            setBackgroundColor(palette.bg)
+            setBackgroundColor(glassFill(palette.bg, 0.68f))
         }
         val backBtn = TextView(activity).apply {
             text = "‹"
@@ -1281,7 +1308,7 @@ class NativeChatController(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12), dp(12), dp(12), dp(12))
-                background = roundedBg(palette.surface, 12, palette.border, 1)
+                background = roundedBg(glassFill(palette.surface), 12, glassStroke(), 1)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(8)
                 }
@@ -1342,7 +1369,7 @@ class NativeChatController(
         }
         val cfHost = NodeForegroundService.getCloudflareHostname(activity)
         val tunnelSub = if (cfHost.isNotBlank()) "Named tunnel: $cfHost" else "Quick Tunnel (ephemeral) or persistent Named Tunnel"
-        val curPreset = prefs.getString("theme_preset", "material_you") ?: "material_you"
+        val curPreset = prefs.getString("theme_preset", "material-you") ?: "material-you"
         val curMode = prefs.getString("theme_mode", "auto") ?: "auto"
         val themeSub = "Mode: $curMode · Preset: $curPreset · Bubbles & custom colors"
 
@@ -1367,7 +1394,7 @@ class NativeChatController(
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = roundedBg(palette.surface, 12, palette.border, 1)
+            background = roundedBg(glassFill(palette.surface), 12, glassStroke(), 1)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(12)
             }
@@ -1389,7 +1416,7 @@ class NativeChatController(
         val bg = when {
             danger -> withAlpha(palette.danger, 0.16f)
             primary -> palette.accent
-            else -> palette.surface2
+            else -> glassFill(palette.surface2)
         }
         val fg = when {
             danger -> palette.danger
@@ -1399,7 +1426,7 @@ class NativeChatController(
         val stroke = when {
             danger -> palette.danger
             primary -> Color.TRANSPARENT
-            else -> palette.border
+            else -> glassStroke()
         }
         return TextView(activity).apply {
             text = label
@@ -2545,18 +2572,21 @@ class NativeChatController(
         myCard.addView(modeRow)
         col.addView(myCard)
 
-        // 2. Color Presets (2-column .preset-grid with circular 2-tone gradient swatches)
+        // 2. Color Presets (exact 10 presets & hex codes from app.html THEME_PRESETS)
         val preCard = settingsCard("Color Presets")
-        val curPre = prefs.getString("theme_preset", "material_you") ?: "material_you"
+        val curPre = prefs.getString("theme_preset", "material-you") ?: "material-you"
         data class PresetSpec(val id: String, val name: String, val sub: String, val c1: Int, val c2: Int)
         val presets = listOf(
-            PresetSpec("material_you", "Material You", "System dynamic", palette.accent, palette.accent2),
-            PresetSpec("midnight", "Midnight", "Indigo & Violet", Color.parseColor("#7C8CFF"), Color.parseColor("#B388FF")),
-            PresetSpec("ocean", "Ocean", "Sky & Teal", Color.parseColor("#38BDF8"), Color.parseColor("#2DD4BF")),
-            PresetSpec("sunset", "Sunset", "Rose & Amber", Color.parseColor("#FB7185"), Color.parseColor("#F59E0B")),
-            PresetSpec("forest", "Forest", "Emerald & Cyan", Color.parseColor("#4ADE80"), Color.parseColor("#22D3EE")),
-            PresetSpec("rose", "Rose", "Pink & Lavender", Color.parseColor("#F472B6"), Color.parseColor("#C084FC")),
-            PresetSpec("monochrome", "Monochrome", "Minimal neutral", Color.parseColor("#E5E7EB"), Color.parseColor("#6B7280"))
+            PresetSpec("material-you", "Material You", "System / ColorBlendr", Color.parseColor("#8ab4f8"), Color.parseColor("#c58af9")),
+            PresetSpec("antigravity", "Antigravity", "Classic dark blue", Color.parseColor("#3b6fd8"), Color.parseColor("#8ab4f8")),
+            PresetSpec("ig-love", "Love", "Instagram rose", Color.parseColor("#ff2e93"), Color.parseColor("#ff6b6b")),
+            PresetSpec("sunset", "Sunset", "Warm coral glow", Color.parseColor("#ff512f"), Color.parseColor("#dd2476")),
+            PresetSpec("ocean", "Ocean", "Cyan to royal", Color.parseColor("#00c6ff"), Color.parseColor("#0072ff")),
+            PresetSpec("aurora", "Aurora", "Emerald & violet", Color.parseColor("#10b981"), Color.parseColor("#7c3aed")),
+            PresetSpec("berry", "Berry", "Deep IG gradient", Color.parseColor("#833ab4"), Color.parseColor("#fd1d1d")),
+            PresetSpec("solarized", "Solarized", "Solarized Dark", Color.parseColor("#268bd2"), Color.parseColor("#2aa198")),
+            PresetSpec("monochrome", "Monochrome", "Pure OLED contrast", Color.parseColor("#f5f5f5"), Color.parseColor("#737373")),
+            PresetSpec("cotton-candy", "Cotton Candy", "Soft pastel light", Color.parseColor("#ec4899"), Color.parseColor("#60a5fa"))
         )
         for (chunk in presets.chunked(2)) {
             val row = LinearLayout(activity).apply {
@@ -2676,7 +2706,7 @@ class NativeChatController(
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
         customRow.addView(uiBtn("Reset to Material You") {
             prefs.edit()
-                .putString("theme_preset", "material_you")
+                .putString("theme_preset", "material-you")
                 .remove("theme_custom_accent")
                 .remove("theme_custom_accent2")
                 .remove("theme_custom_bg")

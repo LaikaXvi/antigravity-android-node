@@ -34,6 +34,12 @@
         --warn: #fdd663;
         --danger: #f28b82;
         --code-bg: #0a0c10;
+        --glass-opacity: 76%;
+        --glass-blur: 20px;
+        --glass-surface: color-mix(in srgb, var(--surface) var(--glass-opacity), transparent);
+        --glass-surface-2: color-mix(in srgb, var(--surface-2) var(--glass-opacity), transparent);
+        --glass-composer: color-mix(in srgb, var(--composer) var(--glass-opacity), transparent);
+        --glass-border: color-mix(in srgb, var(--accent) 24%, color-mix(in srgb, var(--border) 78%, transparent));
         --bubble-radius: 18px;
         --chat-gap: 15px;
         --msg-pad: 10px 14px;
@@ -65,8 +71,10 @@
         align-items: center;
         justify-content: space-between;
         padding: 0 12px 0 14px;
-        border-bottom: 1px solid var(--border);
-        background: var(--bg);
+        border-bottom: 1px solid var(--glass-border);
+        background: color-mix(in srgb, var(--bg) 72%, transparent);
+        backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+        -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
         user-select: none;
       }
       .brand {
@@ -237,10 +245,11 @@
         gap: var(--chat-gap);
         background: var(--bg);
       }
-      body.chat-bg-ambient #chat {
+      body.chat-bg-ambient #chat,
+      body.chat-bg-ambient {
         background:
-          radial-gradient(circle at 12% 16%, color-mix(in srgb, var(--accent) 16%, transparent) 0%, transparent 48%),
-          radial-gradient(circle at 88% 82%, color-mix(in srgb, var(--accent-2) 15%, transparent) 0%, transparent 50%),
+          radial-gradient(ellipse 88% 55% at 0% 18%, color-mix(in srgb, var(--accent) 22%, transparent) 0%, transparent 72%),
+          radial-gradient(ellipse 82% 52% at 100% 84%, color-mix(in srgb, var(--accent-2) 18%, transparent) 0%, transparent 72%),
           var(--bg);
       }
       body.chat-bg-oled #chat { background: #000000; }
@@ -711,15 +720,17 @@
       }
 
       /* Composer */
-      .composer-wrap { flex: 0 0 auto; padding: 8px 12px 12px; background: var(--bg); }
+      .composer-wrap { flex: 0 0 auto; padding: 8px 12px 12px; background: transparent; }
       .composer-card {
         display: flex;
         flex-direction: column;
         gap: 6px;
         padding: 10px 10px 8px 12px;
         border-radius: 16px;
-        border: 1px solid var(--border);
-        background: var(--composer);
+        border: 1px solid var(--glass-border);
+        background: var(--glass-composer);
+        backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+        -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
       }
       .composer-card:focus-within { border-color: var(--border-strong); }
       .attach-row {
@@ -908,8 +919,10 @@
         gap: 14px;
         padding: 13px 14px;
         border-radius: 16px;
-        border: 1px solid var(--border);
-        background: var(--surface);
+        border: 1px solid var(--glass-border);
+        background: var(--glass-surface);
+        backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+        -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
         color: var(--text);
         text-align: left;
       }
@@ -949,8 +962,10 @@
       .card {
         padding: 12px;
         border-radius: 12px;
-        border: 1px solid var(--border);
-        background: var(--surface);
+        border: 1px solid var(--glass-border);
+        background: var(--glass-surface);
+        backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+        -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
         display: flex;
         flex-direction: column;
         gap: 8px;
