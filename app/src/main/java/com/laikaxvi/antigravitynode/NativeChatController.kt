@@ -3348,6 +3348,73 @@ class NativeChatController(
             topConvTitle.text = displayUser.replace(Regex("\\s+"), " ").take(40)
         }
 
+        val spMatch = Regex("^/system(?:-prompt)?(?:\\s+([\\s\\S]+))?$", RegexOption.IGNORE_CASE).matchEntire(rawText)
+        if (spMatch != null) {
+            val spArg = spMatch.groupValues[1].trim()
+            val nowSp = System.currentTimeMillis()
+            messages.add(ChatMsg(role = "user", content = displayUser, createdAt = nowSp, startedAt = nowSp))
+            val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+                NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+            if (!isRemote) {
+                val replyText = when {
+                    spArg.isEmpty() -> "Current system prompt:\n\n${rt.server.localGguf.getSystemPrompt()}"
+                    spArg.equals("reset", ignoreCase = true) || spArg.equals("default", ignoreCase = true) -> {
+                        rt.server.localGguf.setSystemPrompt("")
+                        "System prompt reset to default."
+                    }
+                    else -> {
+                        rt.server.localGguf.setSystemPrompt(spArg)
+                        "Saved new system prompt."
+                    }
+                }
+                messages.add(ChatMsg(role = "assistant", content = replyText, createdAt = nowSp, startedAt = nowSp, completedAt = nowSp))
+                chatAdapter.notifyDataSetChanged()
+                chatRecycler.scrollToPosition(messages.lastIndex)
+                return
+            } else {
+                val replyMsg = ChatMsg(role = "assistant", content = "", status = "Updating system prompt…", createdAt = nowSp, startedAt = nowSp)
+                messages.add(replyMsg)
+                chatAdapter.notifyDataSetChanged()
+                bgExec.submit {
+                    val ep = NodeForegroundService.getRemoteEndpoint(activity).trimEnd('/')
+                    val tok = NodeForegroundService.getRemoteToken(activity)
+                    val out = try {
+                        val url = URL("$ep/system-prompt")
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 10_000
+                            readTimeout = 15_000
+                            setRequestProperty("Authorization", "Bearer $tok")
+                            if (spArg.isNotEmpty()) {
+                                requestMethod = "POST"
+                                doOutput = true
+                                setRequestProperty("Content-Type", "application/json")
+                                val payload = JSONObject().put("systemPrompt", if (spArg.equals("reset", true) || spArg.equals("default", true)) "" else spArg)
+                                outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                            } else {
+                                requestMethod = "GET"
+                            }
+                        }
+                        val body = conn.inputStream.bufferedReader().readText()
+                        val j = JSONObject(body)
+                        when {
+                            spArg.isEmpty() -> "Current system prompt:\n\n${j.optString("systemPrompt")}"
+                            spArg.equals("reset", true) || spArg.equals("default", true) -> "System prompt reset to default."
+                            else -> "Saved new system prompt on remote node."
+                        }
+                    } catch (e: Exception) {
+                        "Failed to update system prompt: ${e.message}"
+                    }
+                    mainHandler.post {
+                        replyMsg.status = ""
+                        replyMsg.content = out
+                        replyMsg.completedAt = System.currentTimeMillis()
+                        chatAdapter.notifyDataSetChanged()
+                    }
+                }
+                return
+            }
+        }
+
         val priorJson = JSONArray()
         for (m in messages) {
             val obj = JSONObject()
