@@ -387,7 +387,7 @@ class ProotTerminalEmulator(
         } else {
             "/system/bin/sh"
         }
-        return execCommand(listOf(shellBin, "-c", wrapped), timeoutSec, isCancelled)
+        return execCommand(listOf(shellBin, "-c", wrapped), timeoutSec, isCancelled, usePty = false)
     }
 
     /**

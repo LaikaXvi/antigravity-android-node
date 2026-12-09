@@ -689,10 +689,10 @@ class NativeChatController(
                     paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.5f)
                     paint.strokeCap = Paint.Cap.ROUND
                     paint.strokeJoin = Paint.Join.ROUND
-                    paint.color = withAlpha(palette.ok, 0.55f)
+                    paint.color = withAlpha(palette.muted, 0.65f)
                     canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, paint)
-                    paint.color = palette.ok
-                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(2f)
+                    paint.color = palette.muted
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.8f)
                     path.reset()
                     path.moveTo(w * 0.33f, h * 0.51f)
                     path.lineTo(w * 0.45f, h * 0.63f)
@@ -701,11 +701,11 @@ class NativeChatController(
                 }
                 "failed" -> {
                     paint.style = Paint.Style.STROKE
-                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.8f)
+                    paint.strokeWidth = dp(1).toFloat().coerceAtLeast(1.6f)
                     paint.strokeCap = Paint.Cap.ROUND
-                    paint.color = withAlpha(palette.danger, 0.65f)
+                    paint.color = withAlpha(palette.muted, 0.65f)
                     canvas.drawCircle(w * 0.5f, h * 0.5f, w * 0.38f, paint)
-                    paint.color = palette.danger
+                    paint.color = palette.muted
                     canvas.drawLine(w * 0.36f, h * 0.36f, w * 0.64f, h * 0.64f, paint)
                     canvas.drawLine(w * 0.64f, h * 0.36f, w * 0.36f, h * 0.64f, paint)
                 }
@@ -3956,7 +3956,7 @@ class NativeChatController(
 
             vh.workHeader.visibility = View.VISIBLE
             val heading = when {
-                isWorking -> msg.tools.firstOrNull { it.status == "running" }?.label ?: msg.status.ifBlank { "Thinking…" }
+                isWorking -> msg.tools.lastOrNull { it.status == "running" }?.label ?: msg.status.ifBlank { "Thinking…" }
                 hasTools && msg.tools.size == 1 -> {
                     val t0 = msg.tools[0]
                     if (t0.status == "error") {
@@ -4105,13 +4105,13 @@ class NativeChatController(
                 pRow.addView(TextView(activity).apply {
                     text = "$mark "
                     typeface = firaTypeface
-                    setTextColor(if (p.status == "error") palette.danger else withAlpha(palette.muted, 0.75f))
+                    setTextColor(withAlpha(palette.muted, 0.72f))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 })
                 pRow.addView(TextView(activity).apply {
                     text = p.label
                     typeface = firaTypeface
-                    setTextColor(if (p.status == "running") palette.text else palette.muted)
+                    setTextColor(palette.muted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
@@ -4146,19 +4146,13 @@ class NativeChatController(
                 tRow.addView(TextView(activity).apply {
                     text = "$mark "
                     typeface = firaTypeface
-                    setTextColor(
-                        when (t.status) {
-                            "error" -> palette.danger
-                            "running" -> palette.accent
-                            else -> palette.ok
-                        }
-                    )
+                    setTextColor(withAlpha(palette.muted, 0.72f))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 })
                 tRow.addView(TextView(activity).apply {
                     text = labelText
                     typeface = firaTypeface
-                    setTextColor(if (t.status == "error") palette.danger else palette.text)
+                    setTextColor(palette.muted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
@@ -4167,10 +4161,10 @@ class NativeChatController(
                         tRow.addView(TextView(activity).apply {
                             text = "+${t.added}"
                             typeface = firaTypeface
-                            setTextColor(palette.ok)
+                            setTextColor(palette.muted)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                             setPadding(dp(4), dp(1), dp(4), dp(1))
-                            background = roundedBg(withAlpha(palette.ok, 0.14f), 4)
+                            background = roundedBg(withAlpha(palette.muted, 0.14f), 4)
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                                 marginStart = dp(4)
                             }
@@ -4180,10 +4174,10 @@ class NativeChatController(
                         tRow.addView(TextView(activity).apply {
                             text = "-${t.removed}"
                             typeface = firaTypeface
-                            setTextColor(palette.danger)
+                            setTextColor(palette.muted)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                             setPadding(dp(4), dp(1), dp(4), dp(1))
-                            background = roundedBg(withAlpha(palette.danger, 0.14f), 4)
+                            background = roundedBg(withAlpha(palette.muted, 0.14f), 4)
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                                 marginStart = dp(3)
                             }

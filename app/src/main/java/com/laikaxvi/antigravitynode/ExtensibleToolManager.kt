@@ -554,41 +554,10 @@ class ExtensibleToolManager(
     }
 
     fun buildPtyShellPrefix(): String {
-        val sb = StringBuilder()
-        if (envFile.exists()) {
-            sb.append("[ -f \"${envFile.absolutePath}\" ] && . \"${envFile.absolutePath}\"; ")
-        }
-        sb.append("pip() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
-        sb.append("pip3() { \"\$PYTHON_BIN\" -m pip \"\$@\"; }; ")
-        val manDirAbs = manDir.absolutePath
-        sb.append("man() { ")
-        sb.append("if [ -z \"\$1\" ]; then ls -1 \"$manDirAbs\" | sed 's/\\.md$//'; ")
-        sb.append("elif [ \"\$1\" = \"-k\" ]; then grep -rnFi \"\$2\" \"$manDirAbs\" 2>/dev/null || echo \"No matches\"; ")
-        sb.append("elif [ -f \"$manDirAbs/\$1.md\" ]; then cat \"$manDirAbs/\$1.md\"; ")
-        sb.append("elif command -v \"\$1\" >/dev/null 2>&1; then \"\$1\" --help 2>&1 | head -n 80; ")
-        sb.append("else echo \"No manual entry for \$1\" >&2; return 1; fi; ")
-        sb.append("}; ")
-
-        val pyBinDir = File(sitePackagesDir, "bin")
-        pyBinDir.listFiles()
-            ?.filter { it.isFile && Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it.name) && it.name != "pip" && it.name != "pip3" }
-            ?.take(30)
-            ?.forEach { s ->
-                sb.append("${s.name}() { \"\$PYTHON_BIN\" \"${s.absolutePath}\" \"\$@\"; }; ")
-            }
-
-        agentBinDir.listFiles()
-            ?.filter { it.isFile && Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it.name) }
-            ?.take(30)
-            ?.forEach { s ->
-                val head = try { s.readLines(Charsets.UTF_8).firstOrNull().orEmpty() } catch (_: Exception) { "" }
-                if (head.contains("python")) {
-                    sb.append("${s.name}() { \"\$PYTHON_BIN\" \"${s.absolutePath}\" \"\$@\"; }; ")
-                } else {
-                    sb.append("${s.name}() { sh \"${s.absolutePath}\" \"\$@\"; }; ")
-                }
-            }
-        return sb.toString()
+        val hasRealRoot = File(pkgRootDir, "usr/bin/pacman").exists() &&
+            File(pkgRootDir, "usr/bin/bash").exists()
+        if (hasRealRoot) return ""
+        return if (envFile.exists()) "[ -f \"${envFile.absolutePath}\" ] && . \"${envFile.absolutePath}\"; " else ""
     }
 
     /**

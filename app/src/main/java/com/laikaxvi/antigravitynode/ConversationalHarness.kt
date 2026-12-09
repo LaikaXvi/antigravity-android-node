@@ -1868,10 +1868,6 @@ object ConversationalHarness {
             if (first.isNotBlank()) sb.append(": ").append(first)
             sb.append("\n")
         }
-        val multiOut = if (lastRun != null) commandOutputBody(lastRun.output) else ""
-        if (multiOut.contains('\n')) {
-            sb.append("\nOutput:\n\n").append(fenced(multiOut))
-        }
         return sb.toString().trimEnd() + replanSuffix
     }
 
