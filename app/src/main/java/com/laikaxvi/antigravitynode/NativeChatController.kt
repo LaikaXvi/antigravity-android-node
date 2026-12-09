@@ -1637,7 +1637,7 @@ class NativeChatController(
 
             // Interactive GGUF model list (#ggufModelList)
             for (g in discoveredGgufs) {
-                val isLoaded = gg.isRunning() && gg.loadedModelId == g.id
+                val isLoaded = gg.isRunning() && gg.loadedModelPath == g.path
                 val mRow = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -1672,9 +1672,9 @@ class NativeChatController(
                         Toast.makeText(activity, "Loading ${g.name}…", Toast.LENGTH_SHORT).show()
                         bgExec.submit {
                             val tel = hardware.getTelemetry()
-                            val ok = gg.ensureLoaded(g, tel.optDouble("tempC", 34.0), tel.optInt("batteryPct", 80), tel.optBoolean("charging", false))
+                            val (ok, errMsg) = gg.ensureModelLoaded(g.path, tempC = tel.optDouble("tempC", 34.0), batteryPct = tel.optInt("batteryPct", 80), charging = tel.optBoolean("charging", false))
                             mainHandler.post {
-                                Toast.makeText(activity, if (ok) "Loaded ${g.name}" else (gg.lastError ?: "Load failed"), Toast.LENGTH_SHORT).show()
+                                Toast.makeText(activity, if (ok) "Loaded ${g.name}" else errMsg, Toast.LENGTH_SHORT).show()
                                 navigateSettingsPage("node")
                             }
                         }
