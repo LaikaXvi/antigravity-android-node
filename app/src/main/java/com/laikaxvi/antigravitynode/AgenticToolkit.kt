@@ -43,6 +43,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     )
     val terminal = ProotTerminalEmulator(agy, extTools)
     val browserRelay = BrowserRelayClient(agy.appContext)
+    val multimodal = MultimodalGenerator(agy.appContext, agy.workspaceDir)
 
     init {
         try {
@@ -71,6 +72,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "web_search", "fetch_url",
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
+            "generate_image", "generate_audio", "generate_video",
             "read_skill", "write_skill", "propose_learning", "update_plan", "update_steps", "update_focus"
         )
 
@@ -252,6 +254,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Registered tools: ").append(extBrief).append("\n")
             append("- Browser & DOM Tools (via Slideout Extension, also available in shell via `ag-browser <tool> '<json>'`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate` — use these whenever the user asks about the webpage they are viewing or requests live DOM/CSS edits.\n")
+            append("- Multimodal Generation Tools: `generate_image(prompt, output_path, width, height)`, `generate_audio(text, mode, output_path, duration_sec)`, and `generate_video(prompt, output_path, duration_sec)` — save generated PNG/WAV/MP4 files directly into `/workspace/` so chat UIs display or play them inline.\n")
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
@@ -874,6 +877,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("type_text", "Type text into an input/textarea on the active browser tab.", mapOf("selector" to ("string" to "CSS selector"), "text" to ("string" to "Text to enter"), "submit" to ("boolean" to "Optional: press Enter")), listOf("selector", "text")))
             put(fn("scroll_page", "Scroll the active browser tab.", mapOf("direction" to ("string" to "up | down | top | bottom"), "amount" to ("integer" to "Pixels to scroll"))))
             put(fn("navigate", "Navigate the active browser tab to a URL.", mapOf("url" to ("string" to "Target URL")), listOf("url")))
+            put(fn("generate_image", "Generate an image from a text prompt and save it into /workspace/ as a PNG.", mapOf("prompt" to ("string" to "Detailed visual prompt"), "output_path" to ("string" to "Optional workspace relative path (e.g. trex.png)"), "width" to ("integer" to "Optional width (256-1536)"), "height" to ("integer" to "Optional height (256-1536)")), listOf("prompt")))
+            put(fn("generate_audio", "Generate speech (TTS) or synthesized music/SFX audio and save it into /workspace/ as a playable WAV.", mapOf("text" to ("string" to "Spoken text for speech mode or sound description for music/sfx"), "mode" to ("string" to "speech | music | sfx"), "output_path" to ("string" to "Optional workspace relative path (e.g. clip.wav)"), "duration_sec" to ("number" to "Duration in seconds for music/sfx (1-20)")), listOf("text")))
+            put(fn("generate_video", "Generate an animated MP4 video from a prompt and save it into /workspace/.", mapOf("prompt" to ("string" to "Visual scene prompt"), "output_path" to ("string" to "Optional workspace relative path (e.g. clip.mp4)"), "duration_sec" to ("number" to "Duration in seconds (2-12)"), "width" to ("integer" to "Optional width"), "height" to ("integer" to "Optional height")), listOf("prompt")))
             put(fn("read_skill", "Read and activate an installed Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Antigravity skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
@@ -1586,6 +1592,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "web_search" -> performWebSearch(args.optString("query"))
                 "fetch_url" -> performFetchUrl(args.optString("url"))
                 in BrowserRelayClient.BROWSER_TOOL_NAMES -> browserRelay.executeTool(name, args)
+                in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> multimodal.executeTool(name, args)
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
                     if (rawName.isBlank()) {
@@ -1710,6 +1717,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "edit_dom", "dom_edit", "modify_dom" -> "edit_dom"
             "undo_dom", "dom_undo" -> "undo_dom"
             "inject_css", "add_css", "css_inject" -> "inject_css"
+            "generate_image", "create_image", "draw_image", "make_image", "text_to_image" -> "generate_image"
+            "generate_audio", "create_audio", "text_to_speech", "tts", "generate_speech", "generate_music" -> "generate_audio"
+            "generate_video", "create_video", "text_to_video" -> "generate_video"
             "read_skill", "load_skill", "use_skill" -> "read_skill"
             "write_skill", "create_skill", "save_skill" -> "write_skill"
             "read_man", "man", "manual", "manpage", "tool_help" -> "read_man"
