@@ -1003,7 +1003,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         timeoutSec: Long,
         isCancelled: () -> Boolean
     ): Pair<Boolean, String> {
-        return terminal.execCommand(cmdArgs, timeoutSec, isCancelled)
+        return terminal.execCommand(cmdArgs, timeoutSec, isCancelled, usePty = false)
     }
 
     private fun runViaPtyProcess(

@@ -252,7 +252,8 @@ class ProotTerminalEmulator(
     fun execCommand(
         innerArgs: List<String>,
         timeoutSec: Long,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        usePty: Boolean = true
     ): Pair<Boolean, String> {
         val cmdArgs = buildProotCommand(innerArgs)
         val envMap = if (isProotAvailable()) buildInProotEnv() else LinkedHashMap<String, String>(System.getenv()).also {
@@ -260,15 +261,17 @@ class ProotTerminalEmulator(
         }
         val envArray = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
 
-        val pty = try {
-            if (cmdArgs.isNotEmpty()) {
-                PtyProcess.spawn(cmdArgs[0], cmdArgs.toTypedArray(), envArray, agy.workspaceDir.absolutePath)
-            } else null
-        } catch (_: UnsatisfiedLinkError) {
-            null
-        } catch (_: Throwable) {
-            null
-        }
+        val pty = if (usePty) {
+            try {
+                if (cmdArgs.isNotEmpty()) {
+                    PtyProcess.spawn(cmdArgs[0], cmdArgs.toTypedArray(), envArray, agy.workspaceDir.absolutePath)
+                } else null
+            } catch (_: UnsatisfiedLinkError) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+        } else null
 
         if (pty != null) {
             return runViaPtyEmulator(pty, timeoutSec, isCancelled)
