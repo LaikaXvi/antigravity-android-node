@@ -192,10 +192,14 @@ jobs:
             -o /tmp/py-android/python.tar.gz
           tar -xzf /tmp/py-android/python.tar.gz -C /tmp/py-android
 
-          # Copy all native shared libraries (libpython3.14.so, openssl, ffi, sqlite, dynloads) into jniLibs
-          find /tmp/py-android/prefix/lib -maxdepth 1 -name "*.so*" -type f -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \;
+          # Copy all native shared libraries (libpython3.14.so, openssl, ffi, sqlite) into jniLibs
+          find /tmp/py-android/prefix/lib -maxdepth 1 -name "lib*.so" -type f -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \;
+          # Android PackageManager only extracts jniLibs matching lib*.so; prefix dynload .so modules with libpymod_
           if [ -d /tmp/py-android/prefix/lib/python3.14/lib-dynload ]; then
-            find /tmp/py-android/prefix/lib/python3.14/lib-dynload -name "*.so" -type f -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \;
+            for f in /tmp/py-android/prefix/lib/python3.14/lib-dynload/*.so; do
+              [ -f "$f" ] || continue
+              cp -L "$f" "app/src/main/jniLibs/arm64-v8a/libpymod_$(basename "$f")"
+            done
           fi
 
           # Copy pure-Python stdlib (strip tests/idle/tkinter/pycache to keep APK lean)

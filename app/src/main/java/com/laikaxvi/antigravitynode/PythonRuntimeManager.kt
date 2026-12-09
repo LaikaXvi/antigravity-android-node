@@ -14,6 +14,7 @@ class PythonRuntimeManager(private val context: Context) {
 
     val pythonHome: File = File(context.filesDir, "python").apply { mkdirs() }
     val sitePackages: File = File(pythonHome, "site-packages").apply { mkdirs() }
+    val dynloadDir: File = File(pythonHome, "lib/python3.14/lib-dynload")
     val caCertFile: File = File(pythonHome, "cacert.pem")
     val pythonBin: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libpy3.so")
@@ -27,7 +28,9 @@ class PythonRuntimeManager(private val context: Context) {
             "1"
         }
 
-        if (markerFile.exists() && markerFile.readText().trim() == currentVersion) {
+        val needsExtract = !markerFile.exists() || markerFile.readText().trim() != currentVersion
+        if (!needsExtract) {
+            syncDynloadSymlinks()
             return
         }
 
@@ -66,10 +69,27 @@ class PythonRuntimeManager(private val context: Context) {
                 }
             }
             sitePackages.mkdirs()
+            syncDynloadSymlinks()
             markerFile.writeText(currentVersion)
             NodeLog.add("[python] Python 3.14 ready at ${pythonBin.absolutePath}")
         } catch (e: Exception) {
             NodeLog.add("[python] Extraction warning: ${e.message}")
+        }
+    }
+
+    private fun syncDynloadSymlinks() {
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+        val mods = nativeDir.listFiles { _, name -> name.startsWith("libpymod_") && name.endsWith(".so") } ?: return
+        if (mods.isEmpty()) return
+        dynloadDir.mkdirs()
+        for (mod in mods) {
+            val origName = mod.name.removePrefix("libpymod_")
+            val link = File(dynloadDir, origName)
+            try {
+                if (link.exists()) link.delete()
+                android.system.Os.symlink(mod.absolutePath, link.absolutePath)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -80,6 +100,7 @@ class PythonRuntimeManager(private val context: Context) {
         env["PYTHONPATH"] = listOf(
             sitePackages.absolutePath,
             File(pythonHome, "lib/python3.14").absolutePath,
+            dynloadDir.absolutePath,
             nativeDir
         ).joinToString(":")
         env["PYTHON_SITE"] = sitePackages.absolutePath

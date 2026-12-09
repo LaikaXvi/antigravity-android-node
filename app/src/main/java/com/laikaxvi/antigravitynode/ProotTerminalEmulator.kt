@@ -171,11 +171,12 @@ class ProotTerminalEmulator(
         } else if (File(nativeDirQuick, "libpy3.so").exists()) {
             val pyHomeAbs = agy.pythonRuntime.pythonHome.absolutePath
             val pyLibAbs = File(agy.pythonRuntime.pythonHome, "lib/python3.14").absolutePath
+            val pyDynAbs = agy.pythonRuntime.dynloadDir.absolutePath
             val pySiteAbs = agy.pythonRuntime.sitePackages.absolutePath
             val pyWrapper = buildString {
                 append("#!/bin/sh\n")
                 append("export PYTHONHOME=\"$pyHomeAbs\"\n")
-                append("export PYTHONPATH=\"$pyLibAbs:$pySiteAbs\"\n")
+                append("export PYTHONPATH=\"$pyLibAbs:$pyDynAbs:$pySiteAbs\"\n")
                 append("export PIP_TARGET=\"$pySiteAbs\"\n")
                 append("export PIP_DISABLE_PIP_VERSION_CHECK=1\n")
                 append("export SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
