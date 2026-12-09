@@ -6,8 +6,10 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
@@ -23,10 +25,13 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.text.InputType
 import android.text.Spannable
 import android.text.SpannableStringBuilder
@@ -36,8 +41,11 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -1041,6 +1049,17 @@ class NativeChatController(
             SlashCmdSpec("/system-prompt reset", "restore default prompt", "/system-prompt reset"),
             SlashCmdSpec("/system <new prompt>", "alias for /system-prompt", "/system "),
             SlashCmdSpec("/agy <prompt>", "run via agy CLI", "/agy "),
+            SlashCmdSpec("/shrug [text]", "append ¯\\_(ツ)_/¯", "/shrug "),
+            SlashCmdSpec("/tableflip [text]", "append (╯°□°）╯︵ ┻━┻", "/tableflip "),
+            SlashCmdSpec("/unflip [text]", "append ┬─┬ノ( º _ ºノ)", "/unflip "),
+            SlashCmdSpec("/lenny [text]", "append ( ͡° ͜ʖ ͡°)", "/lenny "),
+            SlashCmdSpec("/disapprove [text]", "append ಠ_ಠ", "/disapprove "),
+            SlashCmdSpec("/coin", "flip a coin", "/coin"),
+            SlashCmdSpec("/roll [NdM]", "roll dice (e.g. 2d20)", "/roll "),
+            SlashCmdSpec("/8ball <question>", "ask the magic 8-ball", "/8ball "),
+            SlashCmdSpec("/time", "show local date & time", "/time"),
+            SlashCmdSpec("/export", "copy chat as markdown", "/export"),
+            SlashCmdSpec("/help", "list slash commands", "/help"),
             SlashCmdSpec("/new", "start new conversation", "/new"),
             SlashCmdSpec("/clear", "clear current chat", "/clear")
         )
@@ -3432,13 +3451,92 @@ class NativeChatController(
         renderAttachmentsRow()
         inputEdit.setText("")
 
-        val displayUser = rawText.ifBlank { "Please inspect the attached file(s)." }
+        val kaomojis = mapOf(
+            "shrug" to "¯\\_(ツ)_/¯",
+            "tableflip" to "(╯°□°）╯︵ ┻━┻",
+            "unflip" to "┬─┬ノ( º _ ºノ)",
+            "lenny" to "( ͡° ͜ʖ ͡°)",
+            "disapprove" to "ಠ_ಠ"
+        )
+        val kMatch = Regex("^/(shrug|tableflip|unflip|lenny|disapprove)(?:\\s+([\\s\\S]+))?$", RegexOption.IGNORE_CASE).matchEntire(rawText)
+        val effectiveText = if (kMatch != null) {
+            val face = kaomojis[kMatch.groupValues[1].lowercase()] ?: ""
+            val body = kMatch.groupValues[2].trim()
+            if (body.isNotEmpty()) "$body $face" else face
+        } else rawText
+
+        val displayUser = effectiveText.ifBlank { "Please inspect the attached file(s)." }
         if (messages.isEmpty()) {
             topConvTitle.text = displayUser.replace(Regex("\\s+"), " ").take(40)
         }
 
         if (rawText.equals("/new", ignoreCase = true) || rawText.equals("/clear", ignoreCase = true)) {
             startNewChat()
+            return
+        }
+
+        val localCmd = Regex("^/(coin|roll|8ball|time|export|help)(?:\\s+([\\s\\S]+))?$", RegexOption.IGNORE_CASE).matchEntire(rawText)
+        if (localCmd != null) {
+            val cmd = localCmd.groupValues[1].lowercase()
+            val arg = localCmd.groupValues[2].trim()
+            val nowCmd = System.currentTimeMillis()
+            val replyText = when (cmd) {
+                "coin" -> "Coin flip: **${if (Math.random() < 0.5) "Heads" else "Tails"}**"
+                "roll" -> {
+                    val m = Regex("^(\\d{1,2})d(\\d{1,4})$", RegexOption.IGNORE_CASE).matchEntire(arg.ifBlank { "1d6" })
+                    if (m == null) {
+                        "Usage: `/roll [NdM]` (e.g. `/roll 2d20`)"
+                    } else {
+                        val n = m.groupValues[1].toInt().coerceIn(1, 20)
+                        val sides = m.groupValues[2].toInt().coerceIn(2, 1000)
+                        val rolls = (1..n).map { 1 + (Math.random() * sides).toInt() }
+                        "Rolled **${n}d${sides}**: [${rolls.joinToString(", ")}] = **${rolls.sum()}**"
+                    }
+                }
+                "8ball" -> {
+                    val answers = listOf(
+                        "It is certain.", "Without a doubt.", "You may rely on it.",
+                        "Yes, definitely.", "Most likely.", "Outlook good.",
+                        "Ask again later.", "Cannot predict now.", "Concentrate and ask again.",
+                        "Don't count on it.", "My reply is no.", "Outlook not so good."
+                    )
+                    val pick = answers[(Math.random() * answers.size).toInt().coerceIn(0, answers.lastIndex)]
+                    if (arg.isNotEmpty()) "**Q:** $arg\n\n**8-Ball:** $pick" else "**8-Ball:** $pick"
+                }
+                "time" -> {
+                    val fmt = java.text.SimpleDateFormat("EEE, MMM d, yyyy h:mm:ss a", java.util.Locale.getDefault())
+                    "Local time: **${fmt.format(java.util.Date())}**"
+                }
+                "export" -> {
+                    val md = messages.joinToString("\n\n") { m ->
+                        "### ${if (m.role == "user") "User" else "Assistant"}\n${m.content}"
+                    }.ifBlank { "(empty chat)" }
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Antigravity Chat", md))
+                    "Copied ${messages.size} message(s) to clipboard as Markdown."
+                }
+                else -> listOf(
+                    "**Available Slash Commands:**",
+                    "- `/system-prompt <prompt>` / `reset` — update or reset system prompt",
+                    "- `/agy <prompt>` — run via agy CLI",
+                    "- `/shrug [text]` — `¯\\_(ツ)_/¯`",
+                    "- `/tableflip [text]` — `(╯°□°）╯︵ ┻━┻`",
+                    "- `/unflip [text]` — `┬─┬ノ( º _ ºノ)`",
+                    "- `/lenny [text]` — `( ͡° ͜ʖ ͡°)`",
+                    "- `/disapprove [text]` — `ಠ_ಠ`",
+                    "- `/coin` — flip a coin",
+                    "- `/roll [NdM]` — roll dice (default `1d6`)",
+                    "- `/8ball <question>` — ask the magic 8-ball",
+                    "- `/time` — show local date & time",
+                    "- `/export` — copy chat as Markdown",
+                    "- `/new` or `/clear` — clear current chat"
+                ).joinToString("\n")
+            }
+            messages.add(ChatMsg(role = "user", content = rawText, createdAt = nowCmd, startedAt = nowCmd))
+            messages.add(ChatMsg(role = "assistant", content = replyText, createdAt = nowCmd, startedAt = nowCmd, completedAt = nowCmd))
+            syncEmptyState()
+            chatAdapter.notifyDataSetChanged()
+            chatRecycler.scrollToPosition(messages.lastIndex)
             return
         }
 
@@ -3988,6 +4086,17 @@ class NativeChatController(
             }
             card.addView(body)
 
+            // Inline media container (images & audio player pills) below message body
+            val mediaCol = LinearLayout(activity).apply {
+                tag = "mediaCol"
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+            card.addView(mediaCol)
+
             // Work header below message content (`.work-group > summary`)
             val workHeader = LinearLayout(activity).apply {
                 tag = "workHeader"
@@ -4112,6 +4221,11 @@ class NativeChatController(
                 vh.body.setTextColor(if (msg.isError) palette.danger else palette.text)
                 vh.body.text = if (msg.status.isNotEmpty()) msg.content else formatMarkdownLite(msg.content)
                 vh.ts.text = formatRelativeAge(msg.createdAt)
+                if (msg.status.isEmpty()) {
+                    bindAssistantMedia(vh, msg.content)
+                } else {
+                    vh.mediaCol.visibility = View.GONE
+                }
             }
         }
 
@@ -4430,7 +4544,556 @@ class NativeChatController(
         val stepsWrap: LinearLayout = root.findViewWithTag("stepsWrap")
         val stepsCol: LinearLayout = root.findViewWithTag("stepsCol")
         val body: TextView = root.findViewWithTag("body")
+        val mediaCol: LinearLayout = root.findViewWithTag("mediaCol")
         val ts: TextView = root.findViewWithTag("ts")
+    }
+
+    private var activeAudioPlayer: MediaPlayer? = null
+    private var activeAudioStopUi: (() -> Unit)? = null
+
+    private fun extractMediaPaths(content: String): Pair<List<String>, List<String>> {
+        if (content.isBlank()) return emptyList<String>() to emptyList()
+        val imgExts = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
+        val audExts = setOf("mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "weba")
+        val imgs = linkedSetOf<String>()
+        val auds = linkedSetOf<String>()
+        fun classify(raw: String) {
+            val clean = raw.trim().trim('`', '"', '\'', '(', ')', '<', '>', ',', ';')
+                .removePrefix("file://")
+            if (clean.isEmpty()) return
+            val noQuery = clean.substringBefore('?').substringBefore('#')
+            val ext = noQuery.substringAfterLast('.', "").lowercase()
+            when {
+                ext in imgExts -> imgs.add(clean)
+                ext in audExts -> auds.add(clean)
+            }
+        }
+        Regex("!\\[[^\\]]*\\]\\(([^)\\s]+)\\)").findAll(content).forEach { classify(it.groupValues[1]) }
+        Regex("\\[[^\\]]+\\]\\(([^)\\s]+)\\)").findAll(content).forEach { classify(it.groupValues[1]) }
+        Regex("`([^`\\n]+)`").findAll(content).forEach { classify(it.groupValues[1]) }
+        Regex("(?:https?://|file:///|/workspace/|[A-Za-z0-9_./-]+/)?[A-Za-z0-9_.-]+\\.(?:png|jpe?g|gif|webp|bmp|mp3|wav|m4a|aac|ogg|opus|flac|weba)(?:\\?[^\\s)]*)?", RegexOption.IGNORE_CASE)
+            .findAll(content).forEach { classify(it.value) }
+        return imgs.toList() to auds.toList()
+    }
+
+    private fun resolveWorkspaceOrRemoteMedia(rawPath: String): Pair<File?, String?> {
+        val clean = rawPath.trim()
+        if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
+            return null to clean
+        }
+        val rt = NodeForegroundService.liveRuntime
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+        val wsIdx = clean.indexOf("/workspace/", ignoreCase = true)
+        val relPath = when {
+            wsIdx >= 0 -> clean.substring(wsIdx + "/workspace/".length).trimStart('/')
+            clean.startsWith("/files/", ignoreCase = true) -> clean.substring("/files/".length).trimStart('/')
+            else -> clean.trimStart('.', '/')
+        }
+        if (isRemote) {
+            val ep = NodeForegroundService.getRemoteEndpoint(activity).trimEnd('/')
+            val tok = NodeForegroundService.getRemoteToken(activity)
+            val encRel = relPath.split('/').joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+            val q = if (tok.isNotBlank()) "?token=${java.net.URLEncoder.encode(tok, "UTF-8")}" else ""
+            return null to "$ep/files/$encRel$q"
+        }
+        if (rt != null) {
+            val direct = if (clean.startsWith("/")) File(clean) else null
+            if (direct != null && direct.exists() && direct.isFile) return direct to null
+            val wsFile = File(rt.workspaceDir, relPath)
+            if (wsFile.exists() && wsFile.isFile) return wsFile to null
+            val baseOnly = File(rt.workspaceDir, relPath.substringAfterLast('/'))
+            if (baseOnly.exists() && baseOnly.isFile) return baseOnly to null
+        }
+        return null to null
+    }
+
+    private fun bindAssistantMedia(vh: AssistantVH, content: String) {
+        val (imgs, auds) = extractMediaPaths(content)
+        val key = (imgs + auds).joinToString("|")
+        if (vh.mediaCol.tag == "bound:$key" && vh.mediaCol.childCount > 0) {
+            vh.mediaCol.visibility = if (imgs.isEmpty() && auds.isEmpty()) View.GONE else View.VISIBLE
+            return
+        }
+        vh.mediaCol.removeAllViews()
+        vh.mediaCol.tag = "bound:$key"
+        if (imgs.isEmpty() && auds.isEmpty()) {
+            vh.mediaCol.visibility = View.GONE
+            return
+        }
+        vh.mediaCol.visibility = View.VISIBLE
+
+        for (imgPath in imgs.take(6)) {
+            val (localFile, remoteUrl) = resolveWorkspaceOrRemoteMedia(imgPath)
+            if (localFile == null && remoteUrl == null) continue
+            val title = imgPath.substringAfterLast('/').substringBefore('?')
+            val thumb = ImageView(activity).apply {
+                adjustViewBounds = true
+                maxHeight = dp(220)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                background = roundedBg(glassFill(palette.surface, 0.7f), 10, glassStroke(), 1)
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                }
+            }
+            vh.mediaCol.addView(thumb)
+            bgExec.submit {
+                val bmp = try {
+                    if (localFile != null) {
+                        BitmapFactory.decodeFile(localFile.absolutePath)
+                    } else {
+                        val conn = (java.net.URL(remoteUrl).openConnection() as java.net.HttpURLConnection).apply {
+                            connectTimeout = 8_000
+                            readTimeout = 15_000
+                            val tok = NodeForegroundService.getRemoteToken(activity)
+                            if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                        }
+                        conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                    }
+                } catch (_: Exception) { null }
+                if (bmp != null) {
+                    mainHandler.post {
+                        thumb.setImageBitmap(bmp)
+                        thumb.setOnClickListener { showImageLightbox(bmp, title) }
+                    }
+                } else {
+                    mainHandler.post { thumb.visibility = View.GONE }
+                }
+            }
+        }
+
+        for (audPath in auds.take(6)) {
+            val (localFile, remoteUrl) = resolveWorkspaceOrRemoteMedia(audPath)
+            if (localFile == null && remoteUrl == null) continue
+            val title = audPath.substringAfterLast('/').substringBefore('?')
+            vh.mediaCol.addView(buildAudioPlayerPill(title, localFile, remoteUrl))
+        }
+    }
+
+    private fun showImageLightbox(bitmap: Bitmap, title: String) {
+        val dlg = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = FrameLayout(activity).apply {
+            setBackgroundColor(Color.argb(242, 8, 10, 14))
+        }
+
+        var currentScale = 1f
+        var panX = 0f
+        var panY = 0f
+        lateinit var zoomBadge: TextView
+
+        val zoomView = object : View(activity) {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            private val drawMatrix = Matrix()
+            private var lastX = 0f
+            private var lastY = 0f
+            private var dragging = false
+
+            private val scaleDetector = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val prev = currentScale
+                    currentScale = (currentScale * detector.scaleFactor).coerceIn(0.5f, 8f)
+                    if (currentScale <= 1f) {
+                        panX = 0f
+                        panY = 0f
+                    } else if (prev != currentScale) {
+                        val ratio = currentScale / prev
+                        panX = (panX - (detector.focusX - width / 2f)) * ratio + (detector.focusX - width / 2f)
+                        panY = (panY - (detector.focusY - height / 2f)) * ratio + (detector.focusY - height / 2f)
+                    }
+                    zoomBadge.text = "${(currentScale * 100).toInt()}%"
+                    invalidate()
+                    return true
+                }
+            })
+
+            private val gestureDetector = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (currentScale > 1.05f) {
+                        currentScale = 1f
+                        panX = 0f
+                        panY = 0f
+                    } else {
+                        currentScale = 2.5f
+                    }
+                    zoomBadge.text = "${(currentScale * 100).toInt()}%"
+                    invalidate()
+                    return true
+                }
+            })
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                gestureDetector.onTouchEvent(event)
+                scaleDetector.onTouchEvent(event)
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        lastX = event.x
+                        lastY = event.y
+                        dragging = true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (dragging && !scaleDetector.isInProgress && currentScale > 1f && event.pointerCount == 1) {
+                            panX += event.x - lastX
+                            panY += event.y - lastY
+                            lastX = event.x
+                            lastY = event.y
+                            invalidate()
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = false
+                }
+                return true
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                if (width <= 0 || height <= 0) return
+                val baseScale = minOf(width.toFloat() / bitmap.width, height.toFloat() / bitmap.height)
+                val totalScale = baseScale * currentScale
+                drawMatrix.reset()
+                drawMatrix.postTranslate(-bitmap.width / 2f, -bitmap.height / 2f)
+                drawMatrix.postScale(totalScale, totalScale)
+                drawMatrix.postTranslate(width / 2f + panX, height / 2f + panY)
+                canvas.drawBitmap(bitmap, drawMatrix, paint)
+            }
+        }
+        root.addView(zoomView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(210, 15, 17, 21))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val titleTv = TextView(activity).apply {
+            text = title.ifBlank { "Image" }
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        zoomBadge = TextView(activity).apply {
+            text = "100%"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        val saveBtn = TextView(activity).apply {
+            text = "Save"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = roundedBg(glassFill(palette.surface, 0.85f), 8, glassStroke(), 1)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener {
+                bgExec.submit {
+                    val saved = saveBitmapToGallery(bitmap, title.ifBlank { "antigravity_${System.currentTimeMillis()}.png" })
+                    mainHandler.post {
+                        Toast.makeText(activity, if (saved) "Saved image to Pictures" else "Failed to save image", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        val closeBtn = TextView(activity).apply {
+            text = "×"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            background = roundedBg(glassFill(palette.surface, 0.85f), 8, glassStroke(), 1)
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener { dlg.dismiss() }
+        }
+        topBar.addView(titleTv)
+        topBar.addView(zoomBadge)
+        topBar.addView(saveBtn)
+        topBar.addView(closeBtn)
+        root.addView(topBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+
+        dlg.setContentView(root)
+        dlg.show()
+    }
+
+    private fun saveBitmapToGallery(bitmap: Bitmap, fileName: String): Boolean {
+        return try {
+            val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]+"), "_").let {
+                if (it.contains('.')) it else "$it.png"
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Antigravity")
+                }
+                val uri = activity.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+                activity.contentResolver.openOutputStream(uri)?.use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                } ?: return false
+                true
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Antigravity").apply { mkdirs() }
+                File(dir, safeName).outputStream().use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildAudioPlayerPill(title: String, localFile: File?, remoteUrl: String?): View {
+        val pill = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(glassFill(palette.surface, 0.88f), 999, glassStroke(), 1)
+            setPadding(dp(8), dp(7), dp(12), dp(7))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+        }
+
+        var isPlaying = false
+        var durationMs = 0
+        var progressFrac = 0f
+        var player: MediaPlayer? = null
+        var tickerRunnable: Runnable? = null
+
+        val playBtn = object : View(activity) {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = withAlpha(palette.accent, 0.18f) }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(1).toFloat()
+                color = withAlpha(palette.accent, 0.55f)
+            }
+            private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.accent }
+            private val tri = Path()
+            override fun onDraw(canvas: Canvas) {
+                val r = minOf(width, height) / 2f - dp(1)
+                val cx = width / 2f
+                val cy = height / 2f
+                canvas.drawCircle(cx, cy, r, bgPaint)
+                canvas.drawCircle(cx, cy, r, strokePaint)
+                if (isPlaying) {
+                    val bw = dp(3).toFloat()
+                    val bh = dp(11).toFloat()
+                    canvas.drawRoundRect(cx - bw - dp(1.5f), cy - bh / 2f, cx - dp(1.5f), cy + bh / 2f, 2f, 2f, iconPaint)
+                    canvas.drawRoundRect(cx + dp(1.5f), cy - bh / 2f, cx + bw + dp(1.5f), cy + bh / 2f, 2f, 2f, iconPaint)
+                } else {
+                    tri.reset()
+                    tri.moveTo(cx - dp(3.5f), cy - dp(5.5f))
+                    tri.lineTo(cx + dp(6f), cy)
+                    tri.lineTo(cx - dp(3.5f), cy + dp(5.5f))
+                    tri.close()
+                    canvas.drawPath(tri, iconPaint)
+                }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        }
+        pill.addView(playBtn)
+
+        val center = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+            }
+        }
+        val metaRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val nameTv = TextView(activity).apply {
+            text = title.ifBlank { "Audio" }
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val timeTv = TextView(activity).apply {
+            text = "0:00 / 0:00"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        }
+        metaRow.addView(nameTv)
+        metaRow.addView(timeTv)
+        center.addView(metaRow)
+
+        fun fmtMs(ms: Int): String {
+            val totalSec = (ms / 1000).coerceAtLeast(0)
+            return "%d:%02d".format(totalSec / 60, totalSec % 60)
+        }
+
+        val bars = FloatArray(32).also { arr ->
+            var h = title.hashCode().takeIf { it != 0 } ?: 1337
+            for (i in arr.indices) {
+                h = h * 1664525 + 1013904223
+                arr[i] = 0.24f + (kotlin.math.abs(h) % 74) / 100f
+            }
+        }
+
+        var scrubbing = false
+        val waveSeek = object : View(activity) {
+            private val unplayedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = withAlpha(palette.muted, 0.36f) }
+            private val playedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.accent }
+            private val bulbFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+            private val bulbStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+                color = palette.accent
+            }
+            override fun onDraw(canvas: Canvas) {
+                if (width <= 0 || height <= 0) return
+                val padX = dp(6).toFloat()
+                val usableW = (width - padX * 2).coerceAtLeast(1f)
+                val step = usableW / bars.size
+                val barW = (step * 0.58f).coerceAtLeast(2f)
+                val maxH = height * 0.82f
+                val cy = height / 2f
+                val activeCount = (progressFrac * bars.size).toInt()
+                for (i in bars.indices) {
+                    val bh = maxH * bars[i]
+                    val x = padX + i * step
+                    val p = if (i < activeCount) playedPaint else unplayedPaint
+                    canvas.drawRoundRect(x, cy - bh / 2f, x + barW, cy + bh / 2f, barW / 2f, barW / 2f, p)
+                }
+                val bx = padX + progressFrac.coerceIn(0f, 1f) * usableW
+                val br = if (scrubbing) dp(6.5f).toFloat() else dp(5).toFloat()
+                canvas.drawCircle(bx, cy, br, bulbFill)
+                canvas.drawCircle(bx, cy, br, bulbStroke)
+            }
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                val padX = dp(6).toFloat()
+                val usableW = (width - padX * 2).coerceAtLeast(1f)
+                val frac = ((event.x - padX) / usableW).coerceIn(0f, 1f)
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        scrubbing = true
+                        progressFrac = frac
+                        if (durationMs > 0) timeTv.text = "${fmtMs((frac * durationMs).toInt())} / ${fmtMs(durationMs)}"
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        progressFrac = frac
+                        if (durationMs > 0) timeTv.text = "${fmtMs((frac * durationMs).toInt())} / ${fmtMs(durationMs)}"
+                        invalidate()
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        scrubbing = false
+                        progressFrac = frac
+                        player?.let { mp ->
+                            if (durationMs > 0) mp.seekTo((frac * durationMs).toInt())
+                        }
+                        invalidate()
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        return true
+                    }
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24)).apply {
+                topMargin = dp(2)
+            }
+        }
+        center.addView(waveSeek)
+        pill.addView(center)
+
+        fun stopPlaybackUi() {
+            isPlaying = false
+            tickerRunnable?.let { mainHandler.removeCallbacks(it) }
+            playBtn.invalidate()
+        }
+
+        fun startTicker() {
+            tickerRunnable?.let { mainHandler.removeCallbacks(it) }
+            val r = object : Runnable {
+                override fun run() {
+                    val mp = player ?: return
+                    if (isPlaying && !scrubbing && durationMs > 0) {
+                        val cur = mp.currentPosition.coerceIn(0, durationMs)
+                        progressFrac = cur.toFloat() / durationMs
+                        timeTv.text = "${fmtMs(cur)} / ${fmtMs(durationMs)}"
+                        waveSeek.invalidate()
+                    }
+                    if (isPlaying) mainHandler.postDelayed(this, 60L)
+                }
+            }
+            tickerRunnable = r
+            mainHandler.post(r)
+        }
+
+        playBtn.setOnClickListener {
+            if (isPlaying) {
+                player?.pause()
+                stopPlaybackUi()
+                return@setOnClickListener
+            }
+            if (activeAudioPlayer != null && activeAudioPlayer !== player) {
+                try { activeAudioPlayer?.pause() } catch (_: Exception) {}
+                activeAudioStopUi?.invoke()
+            }
+            if (player != null) {
+                activeAudioPlayer = player
+                activeAudioStopUi = ::stopPlaybackUi
+                player?.start()
+                isPlaying = true
+                playBtn.invalidate()
+                startTicker()
+                return@setOnClickListener
+            }
+            bgExec.submit {
+                try {
+                    val mp = MediaPlayer()
+                    if (localFile != null) {
+                        mp.setDataSource(localFile.absolutePath)
+                    } else if (remoteUrl != null) {
+                        mp.setDataSource(remoteUrl)
+                    }
+                    mp.prepare()
+                    durationMs = mp.duration.coerceAtLeast(0)
+                    mp.setOnCompletionListener {
+                        mainHandler.post {
+                            stopPlaybackUi()
+                            progressFrac = 0f
+                            timeTv.text = "0:00 / ${fmtMs(durationMs)}"
+                            waveSeek.invalidate()
+                        }
+                    }
+                    mainHandler.post {
+                        player = mp
+                        activeAudioPlayer = mp
+                        activeAudioStopUi = ::stopPlaybackUi
+                        if (progressFrac > 0f && durationMs > 0) {
+                            mp.seekTo((progressFrac * durationMs).toInt())
+                        }
+                        mp.start()
+                        isPlaying = true
+                        timeTv.text = "${fmtMs(mp.currentPosition)} / ${fmtMs(durationMs)}"
+                        playBtn.invalidate()
+                        waveSeek.invalidate()
+                        startTicker()
+                    }
+                } catch (_: Exception) {
+                    mainHandler.post {
+                        Toast.makeText(activity, "Could not play $title", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        return pill
     }
 
     private inner class ConsoleAdapter : RecyclerView.Adapter<ConsoleVH>() {
