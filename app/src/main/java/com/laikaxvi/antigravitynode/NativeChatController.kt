@@ -1035,6 +1035,44 @@ class NativeChatController(
             setBackgroundColor(Color.TRANSPARENT)
         }
 
+        data class SlashCmdSpec(val usage: String, val desc: String, val insert: String)
+        val slashCommands = listOf(
+            SlashCmdSpec("/system-prompt <new prompt>", "save new system prompt", "/system-prompt "),
+            SlashCmdSpec("/system-prompt reset", "restore default prompt", "/system-prompt reset"),
+            SlashCmdSpec("/system <new prompt>", "alias for /system-prompt", "/system "),
+            SlashCmdSpec("/agy <prompt>", "run via agy CLI", "/agy "),
+            SlashCmdSpec("/new", "start new conversation", "/new"),
+            SlashCmdSpec("/clear", "clear current chat", "/clear")
+        )
+        val maxSlashH = dp(90) // max 3 entries tall (30dp each)
+        val slashMenuCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            alpha = 0f
+            translationY = dp(6).toFloat()
+            background = roundedBg(glassFill(palette.surface, 0.88f), 11, glassStroke(), 1)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        val slashScroll = object : ScrollView(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxSlashH, MeasureSpec.AT_MOST))
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = true
+            isNestedScrollingEnabled = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val slashListCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        slashScroll.addView(slashListCol)
+        slashMenuCard.addView(slashScroll)
+        wrap.addView(slashMenuCard)
+
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1078,6 +1116,57 @@ class NativeChatController(
                     false
                 }
             }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    val txt = s?.toString() ?: ""
+                    val show = txt.startsWith("/") && !txt.contains('\n') && !txt.contains(' ')
+                    val matches = if (show) {
+                        slashCommands.filter {
+                            it.usage.startsWith(txt, ignoreCase = true) ||
+                                it.insert.trim().startsWith(txt, ignoreCase = true)
+                        }
+                    } else emptyList()
+                    if (matches.isEmpty()) {
+                        slashMenuCard.animate().cancel()
+                        slashMenuCard.visibility = View.GONE
+                        slashMenuCard.alpha = 0f
+                        return
+                    }
+                    slashListCol.removeAllViews()
+                    for (cmd in matches) {
+                        val rowTv = TextView(activity).apply {
+                            typeface = firaTypeface
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            gravity = Gravity.CENTER_VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30))
+                            setPadding(dp(4), 0, dp(4), 0)
+                            val sb = SpannableStringBuilder(cmd.usage)
+                            sb.setSpan(ForegroundColorSpan(withAlpha(palette.text, 0.85f)), 0, cmd.usage.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            val sep = "  ${cmd.desc}"
+                            val dStart = sb.length
+                            sb.append(sep)
+                            sb.setSpan(ForegroundColorSpan(withAlpha(palette.muted, 0.72f)), dStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            text = sb
+                            setOnClickListener {
+                                inputEdit.setText(cmd.insert)
+                                inputEdit.setSelection(cmd.insert.length)
+                                slashMenuCard.visibility = View.GONE
+                            }
+                        }
+                        slashListCol.addView(rowTv)
+                    }
+                    if (slashMenuCard.visibility != View.VISIBLE) {
+                        slashMenuCard.alpha = 0f
+                        slashMenuCard.translationY = dp(6).toFloat()
+                        slashMenuCard.visibility = View.VISIBLE
+                        slashMenuCard.animate().alpha(1f).translationY(0f).setDuration(130L).start()
+                    }
+                }
+            })
         }
         card.addView(inputEdit)
 
@@ -3346,6 +3435,11 @@ class NativeChatController(
         val displayUser = rawText.ifBlank { "Please inspect the attached file(s)." }
         if (messages.isEmpty()) {
             topConvTitle.text = displayUser.replace(Regex("\\s+"), " ").take(40)
+        }
+
+        if (rawText.equals("/new", ignoreCase = true) || rawText.equals("/clear", ignoreCase = true)) {
+            startNewChat()
+            return
         }
 
         val spMatch = Regex("^/system(?:-prompt)?(?:\\s+([\\s\\S]+))?$", RegexOption.IGNORE_CASE).matchEntire(rawText)
