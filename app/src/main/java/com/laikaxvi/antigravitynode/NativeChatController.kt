@@ -1142,7 +1142,7 @@ class NativeChatController(
             visibility = View.GONE
             alpha = 0f
             translationY = dp(6).toFloat()
-            background = roundedBg(glassFill(palette.surface, 0.56f), 11, glassStroke(), 1)
+            background = roundedBg(palette.surface, 11, glassStroke(), 1)
             setPadding(dp(8), dp(3), dp(8), dp(3))
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
                 marginStart = dp(12)
