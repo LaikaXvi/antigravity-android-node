@@ -1041,6 +1041,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return ANSI_CSI_OSC_RE.replace(raw, "")
             .replace("\r\n", "\n")
             .replace('\r', '\n')
+            .replace(Regex("(?m)^WARNING: linker: Warning: failed to find generated linker configuration[^\\r\\n]*\\r?\\n?"), "")
     }
 
     fun runSubprocess(

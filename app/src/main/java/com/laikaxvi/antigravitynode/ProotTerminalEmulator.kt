@@ -134,8 +134,28 @@ class ProotTerminalEmulator(
         val resolv = File(rootfsDir, "etc/resolv.conf")
         val hosts = File(rootfsDir, "etc/hosts")
         val nss = File(rootfsDir, "etc/nsswitch.conf")
-        for (rel in listOf("usr/local/bin", "etc/ssl/certs", "etc/pacman.d", "dev/shm", "run", "tmp", "root", "home", "workspace", "opt/agy-native")) {
+        for (rel in listOf("usr/local/bin", "etc/ssl/certs", "etc/pacman.d", "dev/shm", "run", "tmp", "root", "home", "workspace", "opt/agy-native", "linkerconfig")) {
             File(rootfsDir, rel).mkdirs()
+        }
+        val dstLdCfg = File(rootfsDir, "linkerconfig/ld.config.txt")
+        if (!dstLdCfg.exists() || dstLdCfg.length() == 0L) {
+            try {
+                val hostLd = File("/linkerconfig/ld.config.txt")
+                val sysLd = File("/system/etc/ld.config.txt")
+                when {
+                    hostLd.canRead() -> hostLd.copyTo(dstLdCfg, overwrite = true)
+                    sysLd.canRead() -> sysLd.copyTo(dstLdCfg, overwrite = true)
+                    else -> dstLdCfg.writeText(
+                        "dir.system = /system/bin\n" +
+                            "dir.vendor = /vendor/bin\n" +
+                            "[system]\n" +
+                            "namespace.default.isolated = false\n" +
+                            "namespace.default.search.paths = /system/lib64:/vendor/lib64:/apex/com.android.runtime/lib64/bionic:/apex/com.android.art/lib64:/opt/agy-native\n" +
+                            "namespace.default.permitted.paths = /system:/vendor:/apex:/data:/opt/agy-native:/workspace\n",
+                        Charsets.UTF_8
+                    )
+                }
+            } catch (_: Exception) {}
         }
         if (!resolv.exists() || resolv.length() == 0L) {
             try { resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n", Charsets.UTF_8) } catch (_: Exception) {}
@@ -397,7 +417,9 @@ class ProotTerminalEmulator(
             if (File("/system").exists()) { add("-b"); add("/system") }
             if (File("/vendor").exists()) { add("-b"); add("/vendor") }
             if (File("/apex").exists()) { add("-b"); add("/apex") }
-            if (File("/linkerconfig").canRead()) { add("-b"); add("/linkerconfig") }
+            if (File("/linkerconfig/ld.config.txt").canRead()) {
+                add("-b"); add("/linkerconfig/ld.config.txt:/linkerconfig/ld.config.txt")
+            }
             add("-b"); add("$nativeDir:/opt/agy-native")
             add("-b"); add("$nativeDir:$nativeDir")
             add("-b"); add("$wsAbs:/workspace")
@@ -519,6 +541,7 @@ class ProotTerminalEmulator(
         try { pty.destroy() } catch (_: Exception) {}
         val output = synchronized(screen) { screen.render() }
             .replace(Regex("(?m)^proot warning: can't sanitize binding [^\\r\\n]*\\r?\\n?"), "")
+            .replace(Regex("(?m)^WARNING: linker: Warning: failed to find generated linker configuration[^\\r\\n]*\\r?\\n?"), "")
             .trim()
         val code = exitCodeRef.get()
         val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
@@ -572,6 +595,7 @@ class ProotTerminalEmulator(
         readerThread.join(1000)
         val output = synchronized(screen) { screen.render() }
             .replace(Regex("(?m)^proot warning: can't sanitize binding [^\\r\\n]*\\r?\\n?"), "")
+            .replace(Regex("(?m)^WARNING: linker: Warning: failed to find generated linker configuration[^\\r\\n]*\\r?\\n?"), "")
             .trim()
         val code = proc.exitValue()
         val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
