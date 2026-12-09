@@ -4128,13 +4128,7 @@ class NativeChatController(
             }
 
             // Render tools (matching `.work-step` + expandable `.work-step-detail`)
-            for (p in msg.phases) {
-            if (p.status == "running") {
-                p.status = "done"
-                p.durationMs = maxOf(0L, now - p.startedAt)
-            }
-        }
-        for (t in msg.tools) {
+            for (t in msg.tools) {
                 val tWrap = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(0, dp(2), 0, dp(2))
