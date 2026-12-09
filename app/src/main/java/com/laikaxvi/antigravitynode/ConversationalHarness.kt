@@ -618,7 +618,7 @@ object ConversationalHarness {
                 includeWorkspaceListing = false
             )
         }
-        if (Regex("\\blist_dir\\b|\\b(list|show|see|check|what(?:'s|\\s+is|\\s+are)\\s+(?:in|inside|files?)|what\\s+(?:files?|folders?))\\b[^?!\\n]{0,40}\\b(files?|dir|directory|folder|workspace)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+        if (Regex("\\blist_dir\\b|^\\s*ls\\b|\\b(list|what(?:'s|\\s+is|\\s+are)\\s+in)\\s+(?:the\\s+)?(?:my\\s+)?(files?|dir|directory|folder|workspace)\\b|\\bwhat\\s+files?\\s+(?:do\\s+i\\s+have|are\\s+(?:there|in\\s+(?:my|the)\\s+workspace))\\b", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
             !Regex("\\b(run|execute|pwd|uname|whoami|python3?|bash|pip|install|delete|remove|rm|mkdir)\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)
         ) {
             return IntentPlan(
@@ -718,7 +718,7 @@ object ConversationalHarness {
             } else "",
             preferAutoVerifyWrite = looksLikeCodeFollowup,
             includeActiveFileContent = looksLikeCodeFollowup,
-            includeWorkspaceListing = needs && !looksLikeCodeFollowup
+            includeWorkspaceListing = false
         )
     }
 
