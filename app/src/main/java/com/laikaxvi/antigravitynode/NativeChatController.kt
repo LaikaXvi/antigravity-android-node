@@ -1136,13 +1136,20 @@ class NativeChatController(
             SlashCmdSpec("/new", "start new conversation", "/new"),
             SlashCmdSpec("/clear", "clear current chat", "/clear")
         )
-        val maxSlashH = dp(240) // max 8 entries tall (30dp each)
+        val maxSlashH = dp(150) // max 5 entries tall (30dp each), shrinks as results match
         val slashMenuCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             alpha = 0f
             translationY = dp(6).toFloat()
-            background = roundedBg(palette.surface, 11, glassStroke(), 1)
+            elevation = dp(10).toFloat()
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(glassFill(palette.surface, 0.92f), glassFill(palette.surface, 0.80f))
+            ).apply {
+                cornerRadius = dp(11).toFloat()
+                setStroke(dp(1), withAlpha(Color.WHITE, 0.16f))
+            }
             setPadding(dp(8), dp(3), dp(8), dp(3))
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
                 marginStart = dp(12)
@@ -1187,6 +1194,34 @@ class NativeChatController(
         attachScroll.addView(attachRow)
         card.addView(attachScroll)
 
+        var slashMatches: List<SlashCmdSpec> = emptyList()
+        var slashActiveIdx = 0
+
+        fun refreshSlashHighlight() {
+            for (i in 0 until slashListCol.childCount) {
+                val child = slashListCol.getChildAt(i)
+                child.background = if (i == slashActiveIdx) roundedBg(withAlpha(palette.accent, 0.22f), 7) else null
+                if (i == slashActiveIdx) {
+                    slashScroll.post {
+                        val top = child.top
+                        val bot = child.bottom
+                        if (top < slashScroll.scrollY) slashScroll.smoothScrollTo(0, top)
+                        else if (bot > slashScroll.scrollY + slashScroll.height) slashScroll.smoothScrollTo(0, bot - slashScroll.height)
+                    }
+                }
+            }
+        }
+
+        fun commitSlashSelection(): Boolean {
+            if (slashMenuCard.visibility != View.VISIBLE || slashMatches.isEmpty()) return false
+            val cmd = slashMatches[slashActiveIdx.coerceIn(0, slashMatches.lastIndex)]
+            inputEdit.setText(cmd.insert)
+            inputEdit.setSelection(cmd.insert.length)
+            slashMatches = emptyList()
+            slashMenuCard.visibility = View.GONE
+            return true
+        }
+
         // Row 1 (TOP): Borderless multiline textarea
         inputEdit = EditText(activity).apply {
             hint = "Ask Antigravity or run /agy …"
@@ -1200,8 +1235,41 @@ class NativeChatController(
             setPadding(0, dp(2), 0, dp(6))
             imeOptions = EditorInfo.IME_ACTION_SEND
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN && slashMenuCard.visibility == View.VISIBLE && slashMatches.isNotEmpty()) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            slashActiveIdx = (slashActiveIdx + 1) % slashMatches.size
+                            refreshSlashHighlight()
+                            return@setOnKeyListener true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            slashActiveIdx = (slashActiveIdx - 1 + slashMatches.size) % slashMatches.size
+                            refreshSlashHighlight()
+                            return@setOnKeyListener true
+                        }
+                        KeyEvent.KEYCODE_TAB -> {
+                            return@setOnKeyListener commitSlashSelection()
+                        }
+                        KeyEvent.KEYCODE_ENTER -> {
+                            if (!event.isShiftPressed) return@setOnKeyListener commitSlashSelection()
+                        }
+                        KeyEvent.KEYCODE_ESCAPE -> {
+                            slashMatches = emptyList()
+                            slashMenuCard.visibility = View.GONE
+                            return@setOnKeyListener true
+                        }
+                    }
+                }
+                false
+            }
             setOnEditorActionListener { _, actionId, event ->
-                if (actionId == EditorInfo.IME_ACTION_SEND ||
+                if (slashMenuCard.visibility == View.VISIBLE && slashMatches.isNotEmpty() &&
+                    (actionId == EditorInfo.IME_ACTION_SEND || (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && !event.isShiftPressed))
+                ) {
+                    commitSlashSelection()
+                    true
+                } else if (actionId == EditorInfo.IME_ACTION_SEND ||
                     (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN && !event.isShiftPressed)
                 ) {
                     sendCurrentMessage()
@@ -1222,14 +1290,17 @@ class NativeChatController(
                                 it.insert.trim().startsWith(txt, ignoreCase = true)
                         }
                     } else emptyList()
+                    slashMatches = matches
                     if (matches.isEmpty()) {
+                        slashActiveIdx = 0
                         slashMenuCard.animate().cancel()
                         slashMenuCard.visibility = View.GONE
                         slashMenuCard.alpha = 0f
                         return
                     }
+                    slashActiveIdx = 0
                     slashListCol.removeAllViews()
-                    for (cmd in matches) {
+                    for ((idx, cmd) in matches.withIndex()) {
                         val rowTv = TextView(activity).apply {
                             typeface = firaTypeface
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -1237,7 +1308,7 @@ class NativeChatController(
                             ellipsize = TextUtils.TruncateAt.END
                             gravity = Gravity.CENTER_VERTICAL
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30))
-                            setPadding(dp(4), 0, dp(4), 0)
+                            setPadding(dp(6), 0, dp(6), 0)
                             val sb = SpannableStringBuilder(cmd.usage)
                             sb.setSpan(ForegroundColorSpan(withAlpha(palette.text, 0.85f)), 0, cmd.usage.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                             val sep = "  ${cmd.desc}"
@@ -1246,13 +1317,13 @@ class NativeChatController(
                             sb.setSpan(ForegroundColorSpan(withAlpha(palette.muted, 0.72f)), dStart, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                             text = sb
                             setOnClickListener {
-                                inputEdit.setText(cmd.insert)
-                                inputEdit.setSelection(cmd.insert.length)
-                                slashMenuCard.visibility = View.GONE
+                                slashActiveIdx = idx
+                                commitSlashSelection()
                             }
                         }
                         slashListCol.addView(rowTv)
                     }
+                    refreshSlashHighlight()
                     if (slashMenuCard.visibility != View.VISIBLE) {
                         slashMenuCard.alpha = 0f
                         slashMenuCard.translationY = dp(6).toFloat()
