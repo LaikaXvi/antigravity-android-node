@@ -671,8 +671,8 @@ print("hi")
         assertTrue(File(mgr.agentBinDir, "greet_cli").exists())
         assertTrue(File(mgr.manDir, "greet_cli.md").exists())
         assertTrue(mgr.listInstalledToolsBrief().contains("greet_cli"))
-        assertTrue(mgr.buildPtyShellPrefix().contains("man()"))
-        assertTrue(mgr.buildPtyShellPrefix().contains("greet_cli()"))
+        assertFalse(mgr.buildPtyShellPrefix().contains("man()"))
+        assertFalse(mgr.buildPtyShellPrefix().contains("greet_cli()"))
 
         var capturedCmd = ""
         val (runOk, runOut) = mgr.runRegisteredTool("greet_cli", "world") { cmdArgs, _ ->
