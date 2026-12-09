@@ -728,6 +728,27 @@ class BridgeHttpServer(
                         val deleted = convStore.deleteConversation(cid)
                         writeJson(out, 200, JSONObject().put("ok", true).put("deleted", deleted))
                     }
+                    path == "/conversations/create" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val title = body.optString("title", "").trim()
+                        val folder = body.optString("folder", "").trim()
+                        val created = convStore.createConversation(title, folder)
+                        writeJson(out, 200, JSONObject().put("ok", true).put("conversation", created))
+                    }
+                    path == "/conversations/rename" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val cid = body.optString("conversationId", body.optString("id", "")).trim()
+                        val title = body.optString("title", "").trim()
+                        val ok = cid.isNotBlank() && title.isNotBlank() && convStore.renameConversation(cid, title)
+                        writeJson(out, if (ok) 200 else 400, JSONObject().put("ok", ok))
+                    }
+                    path == "/conversations/folder" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val cid = body.optString("conversationId", body.optString("id", "")).trim()
+                        val folder = body.optString("folder", "").trim()
+                        val ok = cid.isNotBlank() && convStore.setConversationFolder(cid, folder)
+                        writeJson(out, if (ok) 200 else 400, JSONObject().put("ok", ok))
+                    }
                     path == "/agy" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val argsArr = body.optJSONArray("args")

@@ -216,6 +216,8 @@ class NativeChatController(
     private val availableModels = mutableListOf<ModelOption>()
 
     private var activeConversationId: String? = null
+    private var activeCustomTitle: String? = null
+    private val collapsedFolders = mutableSetOf<String>()
     private var activeModelId: String = prefs.getString("selected_model_id", "") ?: ""
     private var activeModelLabel: String = prefs.getString("selected_model_label", "Local GGUF") ?: "Local GGUF"
     private var activeCancelFlag: AtomicBoolean? = null
@@ -935,7 +937,7 @@ class NativeChatController(
             gravity = Gravity.CENTER
             background = roundedBg(Color.TRANSPARENT, 8)
             layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(6) }
-            setOnClickListener { startNewChat() }
+            setOnClickListener { showNewConversationDialog() }
         }
         bar.addView(newChatBtn)
 
@@ -1421,7 +1423,7 @@ class NativeChatController(
             background = roundedBg(palette.accent, 8)
             setOnClickListener {
                 drawerLayout.closeDrawer(GravityCompat.START)
-                startNewChat()
+                showNewConversationDialog()
             }
         })
         drawer.addView(head)
@@ -3394,11 +3396,18 @@ class NativeChatController(
                     })
                     return@post
                 }
+                val items = mutableListOf<JSONObject>()
                 for (i in 0 until arr.length()) {
-                    val c = arr.optJSONObject(i) ?: continue
+                    arr.optJSONObject(i)?.let { items.add(it) }
+                }
+                val folderNames = items.map { it.optString("folder", "").trim() }.filter { it.isNotBlank() }.distinct()
+                val grouped = items.groupBy { it.optString("folder", "").trim() }
+
+                fun buildConvRow(c: JSONObject): View {
                     val cid = c.optString("conversationId", c.optString("id"))
                     val title = c.optString("title", "Conversation").ifBlank { "Conversation" }
                     val count = c.optInt("messageCount", 0)
+                    val folder = c.optString("folder", "").trim()
                     val isActive = cid == activeConversationId
 
                     val row = LinearLayout(activity).apply {
@@ -3417,6 +3426,10 @@ class NativeChatController(
                         setOnClickListener {
                             drawerLayout.closeDrawer(GravityCompat.START)
                             loadConversation(cid)
+                        }
+                        setOnLongClickListener {
+                            showConversationContextMenu(cid, title, folder, folderNames)
+                            true
                         }
                     }
                     val meta = LinearLayout(activity).apply {
@@ -3438,30 +3451,462 @@ class NativeChatController(
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                     })
                     row.addView(meta)
-                    row.addView(TextView(activity).apply {
-                        text = "×"
-                        typeface = firaTypeface
-                        setTextColor(palette.muted)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                        gravity = Gravity.CENTER
-                        layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+                    return row
+                }
+
+                for (folderName in folderNames) {
+                    val fList = grouped[folderName] ?: continue
+                    val collapsed = folderName in collapsedFolders
+                    val fHead = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(7), dp(8), dp(7))
+                        background = roundedBg(glassFill(palette.surface2, 0.55f), 8, glassStroke(), 1)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(4)
+                            bottomMargin = dp(4)
+                        }
                         setOnClickListener {
-                            rt.server.convStore.deleteConversation(cid)
-                            if (cid == activeConversationId) startNewChat()
+                            if (collapsed) collapsedFolders.remove(folderName) else collapsedFolders.add(folderName)
                             refreshConversationsDrawer()
                         }
+                        setOnLongClickListener {
+                            showFolderContextMenu(folderName)
+                            true
+                        }
+                    }
+                    fHead.addView(TextView(activity).apply {
+                        text = if (collapsed) "▸" else "▾"
+                        typeface = firaTypeface
+                        setTextColor(palette.accent)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setPadding(0, 0, dp(6), 0)
                     })
-                    drawerConvList.addView(row)
+                    fHead.addView(TextView(activity).apply {
+                        text = folderName
+                        typeface = uiTypeface
+                        setTypeface(uiTypeface, Typeface.BOLD)
+                        setTextColor(palette.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    fHead.addView(TextView(activity).apply {
+                        text = "${fList.size}"
+                        typeface = firaTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    })
+                    drawerConvList.addView(fHead)
+                    if (!collapsed) {
+                        val subCol = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(10), 0, 0, dp(2))
+                        }
+                        for (c in fList) subCol.addView(buildConvRow(c))
+                        drawerConvList.addView(subCol)
+                    }
+                }
+
+                val ungrouped = grouped[""].orEmpty()
+                for (c in ungrouped) {
+                    drawerConvList.addView(buildConvRow(c))
                 }
             }
         }
     }
 
-    private fun startNewChat() {
+    private fun buildLoginStyleDialog(titleText: String, subtitleText: String): Triple<Dialog, LinearLayout, LinearLayout> {
+        val dlg = Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val scrim = FrameLayout(activity).apply {
+            setBackgroundColor(Color.argb(175, 8, 10, 14))
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            setOnClickListener { dlg.dismiss() }
+        }
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(palette.surface, 14, palette.border, 1)
+            elevation = dp(18).toFloat()
+            setPadding(dp(18), dp(20), dp(18), dp(18))
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(dp(340).coerceAtMost(activity.resources.displayMetrics.widthPixels - dp(40)), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        }
+        val brandRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        val logoBox = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+            background = roundedBg(withAlpha(palette.accent, 0.18f), 10, withAlpha(palette.accent, 0.40f), 1)
+            addView(BrandMarkView(18, palette.accent).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+            })
+        }
+        val titleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(activity).apply {
+            text = titleText
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        })
+        if (subtitleText.isNotBlank()) {
+            titleCol.addView(TextView(activity).apply {
+                text = subtitleText
+                typeface = uiTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            })
+        }
+        brandRow.addView(logoBox)
+        brandRow.addView(titleCol)
+        card.addView(brandRow)
+        scrim.addView(card)
+        dlg.setContentView(scrim)
+        return Triple(dlg, card, scrim)
+    }
+
+    private fun showNewConversationDialog(defaultFolder: String = "") {
+        val (dlg, card, _) = buildLoginStyleDialog(
+            "New Conversation",
+            "Name this chat, or leave blank to auto-title."
+        )
+        val input = EditText(activity).apply {
+            hint = "Conversation name…"
+            typeface = uiTypeface
+            setHintTextColor(palette.muted)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            singleLine = true
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        card.addView(input)
+
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(TextView(activity).apply {
+            text = "Cancel"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener { dlg.dismiss() }
+        })
+        btnRow.addView(TextView(activity).apply {
+            text = "Create"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.accentFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            background = roundedBg(palette.accent, 9)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener {
+                val chosen = input.text.toString().trim()
+                dlg.dismiss()
+                startNewChat(customTitle = chosen, folder = defaultFolder)
+            }
+        })
+        card.addView(btnRow)
+        input.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_DONE || (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)) {
+                val chosen = input.text.toString().trim()
+                dlg.dismiss()
+                startNewChat(customTitle = chosen, folder = defaultFolder)
+                true
+            } else false
+        }
+        dlg.show()
+        input.requestFocus()
+    }
+
+    private fun showConversationContextMenu(cid: String, currentTitle: String, currentFolder: String, existingFolders: List<String>) {
+        val (dlg, card, _) = buildLoginStyleDialog(currentTitle, if (currentFolder.isNotBlank()) "Folder: $currentFolder" else "Conversation options")
+        fun actionBtn(label: String, color: Int, onClick: () -> Unit): TextView {
+            return TextView(activity).apply {
+                text = label
+                typeface = uiTypeface
+                setTextColor(color)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                background = roundedBg(palette.bg, 9, palette.border, 1)
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+                setOnClickListener {
+                    dlg.dismiss()
+                    onClick()
+                }
+            }
+        }
+        card.addView(actionBtn("Rename conversation", palette.text) {
+            showRenameConversationDialog(cid, currentTitle)
+        })
+        card.addView(actionBtn("Move to folder", palette.text) {
+            showFolderPickerDialog(cid, currentFolder, existingFolders)
+        })
+        card.addView(actionBtn("Delete conversation", palette.danger) {
+            val rt = NodeForegroundService.liveRuntime ?: return@actionBtn
+            bgExec.submit {
+                rt.server.convStore.deleteConversation(cid)
+                mainHandler.post {
+                    if (cid == activeConversationId) startNewChat()
+                    refreshConversationsDrawer()
+                }
+            }
+        })
+        dlg.show()
+    }
+
+    private fun showRenameConversationDialog(cid: String, currentTitle: String) {
+        val (dlg, card, _) = buildLoginStyleDialog("Rename Conversation", "Enter a new name for this chat.")
+        val input = EditText(activity).apply {
+            setText(currentTitle)
+            setSelection(currentTitle.length)
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            singleLine = true
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        card.addView(input)
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(TextView(activity).apply {
+            text = "Cancel"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener { dlg.dismiss() }
+        })
+        fun saveRename() {
+            val next = input.text.toString().trim()
+            if (next.isBlank()) return
+            dlg.dismiss()
+            val rt = NodeForegroundService.liveRuntime ?: return
+            bgExec.submit {
+                rt.server.convStore.renameConversation(cid, next)
+                mainHandler.post {
+                    if (cid == activeConversationId) {
+                        activeCustomTitle = next
+                        topConvTitle.text = next
+                    }
+                    refreshConversationsDrawer()
+                }
+            }
+        }
+        btnRow.addView(TextView(activity).apply {
+            text = "Save"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.accentFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            background = roundedBg(palette.accent, 9)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener { saveRename() }
+        })
+        card.addView(btnRow)
+        dlg.show()
+        input.requestFocus()
+    }
+
+    private fun showFolderPickerDialog(cid: String, currentFolder: String, existingFolders: List<String>) {
+        val (dlg, card, _) = buildLoginStyleDialog("Move to Folder", "Group this conversation into a folder.")
+        val rt = NodeForegroundService.liveRuntime ?: return
+        fun moveTo(folder: String) {
+            dlg.dismiss()
+            bgExec.submit {
+                rt.server.convStore.setConversationFolder(cid, folder)
+                mainHandler.post { refreshConversationsDrawer() }
+            }
+        }
+        for (f in existingFolders) {
+            val isCur = f == currentFolder
+            card.addView(TextView(activity).apply {
+                text = if (isCur) "$f  (current)" else f
+                typeface = uiTypeface
+                setTextColor(if (isCur) palette.accent else palette.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                background = roundedBg(palette.bg, 9, if (isCur) palette.accent else palette.border, 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnClickListener { moveTo(f) }
+            })
+        }
+        val newFolderInput = EditText(activity).apply {
+            hint = "New folder name…"
+            typeface = uiTypeface
+            setHintTextColor(palette.muted)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            singleLine = true
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(10)
+            }
+        }
+        card.addView(newFolderInput)
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        if (currentFolder.isNotBlank()) {
+            btnRow.addView(TextView(activity).apply {
+                text = "Ungroup"
+                typeface = uiTypeface
+                setTextColor(palette.danger)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnClickListener { moveTo("") }
+            })
+        }
+        btnRow.addView(TextView(activity).apply {
+            text = "Create & Move"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.accentFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            background = roundedBg(palette.accent, 9)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener {
+                val fName = newFolderInput.text.toString().trim()
+                if (fName.isNotBlank()) moveTo(fName)
+            }
+        })
+        card.addView(btnRow)
+        dlg.show()
+    }
+
+    private fun showFolderContextMenu(folderName: String) {
+        val (dlg, card, _) = buildLoginStyleDialog(folderName, "Folder options")
+        val rt = NodeForegroundService.liveRuntime ?: return
+        card.addView(TextView(activity).apply {
+            text = "Rename folder"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+            setOnClickListener {
+                dlg.dismiss()
+                val (rDlg, rCard, _) = buildLoginStyleDialog("Rename Folder", "Enter a new name for \"$folderName\".")
+                val input = EditText(activity).apply {
+                    setText(folderName)
+                    setSelection(folderName.length)
+                    typeface = uiTypeface
+                    setTextColor(palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    singleLine = true
+                    background = roundedBg(palette.bg, 9, palette.border, 1)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(12)
+                    }
+                }
+                rCard.addView(input)
+                val rBtns = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                rBtns.addView(TextView(activity).apply {
+                    text = "Cancel"
+                    typeface = uiTypeface
+                    setTextColor(palette.muted)
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    setOnClickListener { rDlg.dismiss() }
+                })
+                rBtns.addView(TextView(activity).apply {
+                    text = "Save"
+                    typeface = uiTypeface
+                    setTypeface(uiTypeface, Typeface.BOLD)
+                    setTextColor(palette.accentFg)
+                    background = roundedBg(palette.accent, 9)
+                    setPadding(dp(16), dp(8), dp(16), dp(8))
+                    setOnClickListener {
+                        val next = input.text.toString().trim()
+                        if (next.isBlank()) return@setOnClickListener
+                        rDlg.dismiss()
+                        bgExec.submit {
+                            rt.server.convStore.renameFolder(folderName, next)
+                            mainHandler.post { refreshConversationsDrawer() }
+                        }
+                    }
+                })
+                rCard.addView(rBtns)
+                rDlg.show()
+            }
+        })
+        card.addView(TextView(activity).apply {
+            text = "Ungroup all chats in folder"
+            typeface = uiTypeface
+            setTextColor(palette.danger)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setOnClickListener {
+                dlg.dismiss()
+                bgExec.submit {
+                    rt.server.convStore.deleteFolder(folderName)
+                    mainHandler.post { refreshConversationsDrawer() }
+                }
+            }
+        })
+        dlg.show()
+    }
+
+    private fun startNewChat(customTitle: String? = null, folder: String = "") {
         if (turnInFlight) activeCancelFlag?.set(true)
-        activeConversationId = null
         messages.clear()
-        topConvTitle.text = "Antigravity"
+        val cleanTitle = customTitle?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanTitle != null) {
+            activeCustomTitle = cleanTitle
+            topConvTitle.text = cleanTitle
+            val rt = NodeForegroundService.liveRuntime
+            if (rt != null) {
+                val created = rt.server.convStore.createConversation(cleanTitle, folder)
+                activeConversationId = created.optString("id")
+                refreshConversationsDrawer()
+            } else {
+                activeConversationId = null
+            }
+        } else {
+            activeCustomTitle = null
+            activeConversationId = null
+            topConvTitle.text = "Antigravity"
+        }
         syncEmptyState()
         chatAdapter.notifyDataSetChanged()
     }
@@ -3537,8 +3982,10 @@ class NativeChatController(
                 }
             }
             val title = conv.optString("title", "Antigravity").ifBlank { "Antigravity" }
+            val hasCustom = conv.optBoolean("customTitle", false) || (title != "Antigravity" && title != "Conversation")
             mainHandler.post {
                 activeConversationId = cid
+                activeCustomTitle = if (hasCustom) title else null
                 topConvTitle.text = title
                 messages.clear()
                 messages.addAll(loaded)
@@ -3612,7 +4059,7 @@ class NativeChatController(
         } else rawText
 
         val displayUser = effectiveText.ifBlank { "Please inspect the attached file(s)." }
-        if (messages.isEmpty()) {
+        if (messages.isEmpty() && activeCustomTitle.isNullOrBlank()) {
             topConvTitle.text = displayUser.replace(Regex("\\s+"), " ").take(40)
         }
 

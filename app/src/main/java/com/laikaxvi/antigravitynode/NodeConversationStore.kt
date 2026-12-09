@@ -457,7 +457,9 @@ class NodeConversationStore(baseDir: File) {
                 }
                 existing.put("messages", trimmed)
             }
-            if (existing.optString("title").isBlank() || existing.optString("title") == "Conversation") {
+            if (!existing.optBoolean("customTitle", false) &&
+                (existing.optString("title").isBlank() || existing.optString("title") == "Conversation")
+            ) {
                 val t = userText.trim().replace(Regex("\\s+"), " ").take(48)
                 if (t.isNotBlank()) existing.put("title", t)
             }
@@ -484,6 +486,8 @@ class NodeConversationStore(baseDir: File) {
                     put("id", c.optString("id", cid))
                     put("conversationId", cid)
                     put("title", c.optString("title", "Conversation"))
+                    put("customTitle", c.optBoolean("customTitle", false))
+                    put("folder", c.optString("folder", ""))
                     put("updatedAt", if (inProg) System.currentTimeMillis() else c.optLong("updatedAt", 0L))
                     put("messageCount", count)
                     put("isLive", isLive)
@@ -531,6 +535,89 @@ class NodeConversationStore(baseDir: File) {
                 })
             }
             return copy
+        }
+    }
+
+    fun createConversation(title: String, folder: String = ""): JSONObject {
+        val now = System.currentTimeMillis()
+        val cid = "conv-${UUID.randomUUID().toString().take(8)}"
+        val cleanTitle = title.trim().replace(Regex("\\s+"), " ").take(80)
+        val cleanFolder = folder.trim().replace(Regex("\\s+"), " ").take(40)
+        val obj = JSONObject().apply {
+            put("id", cid)
+            put("conversationId", cid)
+            put("title", cleanTitle.ifBlank { "Conversation" })
+            put("customTitle", cleanTitle.isNotBlank())
+            put("folder", cleanFolder)
+            put("isGroup", false)
+            put("createdAt", now)
+            put("updatedAt", now)
+            put("messages", JSONArray())
+        }
+        synchronized(lock) {
+            val list = loadLocked()
+            list.add(0, obj)
+            saveLocked(list)
+        }
+        return JSONObject(obj.toString())
+    }
+
+    fun renameConversation(id: String, newTitle: String): Boolean {
+        val clean = newTitle.trim().replace(Regex("\\s+"), " ").take(80)
+        if (clean.isBlank()) return false
+        synchronized(lock) {
+            val list = loadLocked()
+            val found = list.firstOrNull { it.optString("id") == id || it.optString("conversationId") == id }
+                ?: return false
+            found.put("title", clean)
+            found.put("customTitle", true)
+            saveLocked(list)
+            return true
+        }
+    }
+
+    fun setConversationFolder(id: String, folder: String): Boolean {
+        val clean = folder.trim().replace(Regex("\\s+"), " ").take(40)
+        synchronized(lock) {
+            val list = loadLocked()
+            val found = list.firstOrNull { it.optString("id") == id || it.optString("conversationId") == id }
+                ?: return false
+            found.put("folder", clean)
+            saveLocked(list)
+            return true
+        }
+    }
+
+    fun renameFolder(oldName: String, newName: String): Int {
+        val cleanNew = newName.trim().replace(Regex("\\s+"), " ").take(40)
+        if (oldName.isBlank() || cleanNew.isBlank()) return 0
+        synchronized(lock) {
+            val list = loadLocked()
+            var count = 0
+            for (c in list) {
+                if (c.optString("folder") == oldName) {
+                    c.put("folder", cleanNew)
+                    count++
+                }
+            }
+            if (count > 0) saveLocked(list)
+            return count
+        }
+    }
+
+    fun deleteFolder(folderName: String): Int {
+        if (folderName.isBlank()) return 0
+        synchronized(lock) {
+            val list = loadLocked()
+            var count = 0
+            for (c in list) {
+                if (c.optString("folder") == folderName) {
+                    c.put("folder", "")
+                    count++
+                }
+            }
+            if (count > 0) saveLocked(list)
+            return count
         }
     }
 
