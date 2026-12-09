@@ -268,9 +268,13 @@ class NativeChatController(
 
     private fun loadFiraCodeFont(): Typeface {
         return try {
-            Typeface.createFromAsset(activity.assets, "FiraCode-VF.woff2")
+            Typeface.createFromAsset(activity.assets, "FiraCode-Regular.ttf")
         } catch (_: Exception) {
-            Typeface.MONOSPACE
+            try {
+                Typeface.createFromAsset(activity.assets, "FiraCode-VF.woff2")
+            } catch (_: Exception) {
+                Typeface.MONOSPACE
+            }
         }
     }
 
@@ -3634,6 +3638,11 @@ class NativeChatController(
         val fenceRegex = Regex("```[a-zA-Z0-9_-]*\\n?([\\s\\S]*?)```")
         var cursor = 0
 
+        fun firaSpan() = object : android.text.style.MetricAffectingSpan() {
+            override fun updateDrawState(tp: android.text.TextPaint) { tp.typeface = firaTypeface }
+            override fun updateMeasureState(tp: android.text.TextPaint) { tp.typeface = firaTypeface }
+        }
+
         fun appendInline(seg: String) {
             val inlineRegex = Regex("(`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*)")
             var pos = 0
@@ -3643,7 +3652,7 @@ class NativeChatController(
                 val start = sb.length
                 if (tok.startsWith("`")) {
                     sb.append(tok.substring(1, tok.length - 1))
-                    sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(firaSpan(), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(BackgroundColorSpan(glassFill(palette.codeBg)), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(ForegroundColorSpan(palette.accent), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 } else if (tok.startsWith("**")) {
@@ -3660,7 +3669,7 @@ class NativeChatController(
             val code = m.groupValues[1].trimEnd()
             val start = sb.length
             sb.append(code)
-            sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(firaSpan(), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(BackgroundColorSpan(glassFill(palette.codeBg)), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(ForegroundColorSpan(palette.text), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             cursor = m.range.last + 1
