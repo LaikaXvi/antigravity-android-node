@@ -299,7 +299,10 @@ class ProotTerminalEmulator(
         val env = LinkedHashMap<String, String>()
         val realRoot = isRealRootfsInstalled()
         val nativeDir = agy.appContext.applicationInfo.nativeLibraryDir
-        env["HOME"] = if (realRoot) "/root" else "/home"
+        env["HOME"] = "/workspace"
+        env["XDG_CONFIG_HOME"] = "/workspace/.config"
+        env["XDG_DATA_HOME"] = "/workspace/.local/share"
+        env["XDG_CACHE_HOME"] = "/workspace/.cache"
         env["USER"] = "root"
         env["LOGNAME"] = "root"
         env["TMPDIR"] = "/tmp"

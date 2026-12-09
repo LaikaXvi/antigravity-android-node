@@ -241,7 +241,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
-            append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
+            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory ($HOME, ~). Paths outside /workspace/ and package-manager directories (.agents/pkg, .agents/bin, .agents/tools) are sensitive system paths and must only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
             append("- PTY Shell (`run_command`): runs inside the `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (Arch Linux ARM `core`/`extra` + PyPI), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`).\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
@@ -908,7 +908,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         if (clean.isBlank()) return agy.workspaceDir
         val wsAbs = agy.workspaceDir.absolutePath.replace('\\', '/')
         if (!clean.startsWith(wsAbs)) {
-            clean = clean.replace(Regex("^(?:/workspace|~|\\.)(?=/|$)"), "").trimStart('/')
+            clean = clean.replace(Regex("^(?:/workspace|\\\$HOME|~|\\.)(?=/|$)"), "").trimStart('/')
             if (clean.isBlank()) return agy.workspaceDir
         }
         val f = File(clean)
@@ -916,6 +916,27 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             return File(agy.workspaceDir, clean.trimStart('/'))
         }
         return if (f.isAbsolute) f else File(agy.workspaceDir, clean)
+    }
+
+    fun resolveSafeWorkspaceFile(rawPath: String, forWrite: Boolean = false): Pair<File?, String?> {
+        val f = resolveWorkspaceFile(rawPath)
+        val wsCanon = try { agy.workspaceDir.canonicalPath } catch (_: Exception) { agy.workspaceDir.absolutePath }
+        val fCanon = try { f.canonicalPath } catch (_: Exception) { f.absolutePath }
+        if (fCanon != wsCanon && !fCanon.startsWith("$wsCanon${File.separator}")) {
+            return null to "Access denied: '$rawPath' is outside /workspace/ ($wsCanon). Paths outside /workspace/ are sensitive system directories and may only be interfaced with via package managers."
+        }
+        val rel = if (fCanon == wsCanon) "" else fCanon.removePrefix("$wsCanon${File.separator}").replace('\\', '/')
+        val pkgProtected = rel == ".agents/pkg" || rel.startsWith(".agents/pkg/") ||
+            rel == ".agents/bin" || rel.startsWith(".agents/bin/") ||
+            rel == ".agents/tools" || rel.startsWith(".agents/tools/")
+        val internalProtected = rel == ".agents/system_prompt.txt" || rel == ".agents/learned_memory.json"
+        if (pkgProtected && forWrite) {
+            return null to "Access denied: '/workspace/$rel' is managed exclusively by package managers (use install_tool, pip, pkg, or pacman instead)."
+        }
+        if (internalProtected) {
+            return null to "Access denied: '/workspace/$rel' is a protected agent configuration file."
+        }
+        return f to null
     }
 
     fun actionLabel(name: String, args: JSONObject): String {
@@ -1339,7 +1360,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return try {
             when (name) {
                 "read_file", "view_file" -> {
-                    val f = resolveWorkspaceFile(args.optString("path"))
+                    val (f, err) = resolveSafeWorkspaceFile(args.optString("path"), forWrite = false)
+                    if (f == null) return false to (err ?: "Access denied")
                     if (!f.exists() || !f.isFile) return false to "File not found: ${f.path}"
                     val content = f.readText(Charsets.UTF_8)
                     val trimmed = if (content.length > 24_000) content.take(24_000) + "\n… [truncated]" else content
@@ -1347,7 +1369,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 }
                 "write_file" -> {
                     val rawPath = args.optString("path").trim()
-                    val f = resolveWorkspaceFile(rawPath)
+                    val (f, err) = resolveSafeWorkspaceFile(rawPath, forWrite = true)
+                    if (f == null) return false to (err ?: "Access denied")
                     val newText = args.optString("content")
                     if (ConversationalHarness.isEmptyOrCommentOnlyCode(f.name, newText)) {
                         return false to "File ${f.name} has no runnable code (only blank or comment lines). Write complete, functional code using <write_file path=\"$rawPath\">...</write_file>."
@@ -1380,7 +1403,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     true to "${if (existedBefore) "Updated" else "Created"} ${f.path} (+$added/-$removed lines)$synNote"
                 }
                 "edit_file" -> {
-                    val f = resolveWorkspaceFile(args.optString("path"))
+                    val (f, err) = resolveSafeWorkspaceFile(args.optString("path"), forWrite = true)
+                    if (f == null) return false to (err ?: "Access denied")
                     if (!f.exists() || !f.isFile) return false to "File not found: ${f.path}"
                     val target = args.optString("target")
                     val repl = args.optString("replacement")
@@ -1398,7 +1422,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     true to "Edited ${f.path}$synNote"
                 }
                 "list_dir" -> {
-                    val dir = resolveWorkspaceFile(args.optString("path"))
+                    val (dir, err) = resolveSafeWorkspaceFile(args.optString("path"), forWrite = false)
+                    if (dir == null) return false to (err ?: "Access denied")
                     if (!dir.exists() || !dir.isDirectory) return false to "Directory not found: ${dir.path}"
                     val recursive = args.optBoolean("recursive", false)
                     val maxDepth = args.optInt("max_depth", 3).coerceIn(1, 6)
