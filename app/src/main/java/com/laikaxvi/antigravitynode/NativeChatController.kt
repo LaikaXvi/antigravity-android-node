@@ -6152,12 +6152,14 @@ class NativeChatController(
     private var activeAudioPlayer: MediaPlayer? = null
     private var activeAudioStopUi: (() -> Unit)? = null
 
-    private fun extractMediaPaths(content: String): Pair<List<String>, List<String>> {
-        if (content.isBlank()) return emptyList<String>() to emptyList()
-        val imgExts = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
-        val audExts = setOf("mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "weba")
+    private fun extractMediaPaths(content: String): Triple<List<String>, List<String>, List<String>> {
+        if (content.isBlank()) return Triple(emptyList(), emptyList(), emptyList())
+        val imgExts = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "heic", "heif", "ico")
+        val audExts = setOf("mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "weba", "amr", "aiff", "aif", "wma", "mid", "midi", "mka")
+        val vidExts = setOf("mp4", "m4v", "webm", "mov", "mkv", "avi", "3gp", "ogv")
         val imgs = linkedSetOf<String>()
         val auds = linkedSetOf<String>()
+        val vids = linkedSetOf<String>()
         fun classify(raw: String) {
             val clean = raw.trim().trim('`', '"', '\'', '(', ')', '<', '>', ',', ';')
                 .removePrefix("file://")
@@ -6167,14 +6169,15 @@ class NativeChatController(
             when {
                 ext in imgExts -> imgs.add(clean)
                 ext in audExts -> auds.add(clean)
+                ext in vidExts -> vids.add(clean)
             }
         }
         Regex("!\\[[^\\]]*\\]\\(([^)\\s]+)\\)").findAll(content).forEach { classify(it.groupValues[1]) }
         Regex("\\[[^\\]]+\\]\\(([^)\\s]+)\\)").findAll(content).forEach { classify(it.groupValues[1]) }
         Regex("`([^`\\n]+)`").findAll(content).forEach { classify(it.groupValues[1]) }
-        Regex("(?:https?://|file:///|/workspace/|[A-Za-z0-9_./-]+/)?[A-Za-z0-9_.-]+\\.(?:png|jpe?g|gif|webp|bmp|mp3|wav|m4a|aac|ogg|opus|flac|weba)(?:\\?[^\\s)]*)?", RegexOption.IGNORE_CASE)
+        Regex("(?:https?://|file:///|/workspace/|[A-Za-z0-9_./-]+/)?[A-Za-z0-9_.-]+\\.(?:png|jpe?g|gif|webp|bmp|avif|heic|heif|ico|mp3|wav|m4a|aac|ogg|opus|flac|weba|amr|aiff?|wma|midi?|mka|mp4|m4v|webm|mov|mkv|avi|3gp|ogv)(?:\\?[^\\s)]*)?", RegexOption.IGNORE_CASE)
             .findAll(content).forEach { classify(it.value) }
-        return imgs.toList() to auds.toList()
+        return Triple(imgs.toList(), auds.toList(), vids.toList())
     }
 
     private fun resolveWorkspaceOrRemoteMedia(rawPath: String): Pair<File?, String?> {
@@ -6210,15 +6213,15 @@ class NativeChatController(
     }
 
     private fun bindAssistantMedia(vh: AssistantVH, content: String) {
-        val (imgs, auds) = extractMediaPaths(content)
-        val key = (imgs + auds).joinToString("|")
+        val (imgs, auds, vids) = extractMediaPaths(content)
+        val key = (imgs + auds + vids).joinToString("|")
         if (vh.mediaCol.tag == "bound:$key" && vh.mediaCol.childCount > 0) {
-            vh.mediaCol.visibility = if (imgs.isEmpty() && auds.isEmpty()) View.GONE else View.VISIBLE
+            vh.mediaCol.visibility = if (imgs.isEmpty() && auds.isEmpty() && vids.isEmpty()) View.GONE else View.VISIBLE
             return
         }
         vh.mediaCol.removeAllViews()
         vh.mediaCol.tag = "bound:$key"
-        if (imgs.isEmpty() && auds.isEmpty()) {
+        if (imgs.isEmpty() && auds.isEmpty() && vids.isEmpty()) {
             vh.mediaCol.visibility = View.GONE
             return
         }
@@ -6270,6 +6273,78 @@ class NativeChatController(
             val title = audPath.substringAfterLast('/').substringBefore('?')
             vh.mediaCol.addView(buildAudioPlayerPill(title, localFile, remoteUrl))
         }
+
+        for (vidPath in vids.take(4)) {
+            val (localFile, remoteUrl) = resolveWorkspaceOrRemoteMedia(vidPath)
+            if (localFile == null && remoteUrl == null) continue
+            val title = vidPath.substringAfterLast('/').substringBefore('?')
+            vh.mediaCol.addView(buildVideoPlayerCard(title, localFile, remoteUrl))
+        }
+    }
+
+    private fun buildVideoPlayerCard(title: String, localFile: File?, remoteUrl: String?): View {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(glassFill(palette.surface, 0.90f), 12, glassStroke(), 1)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+        }
+        val videoView = android.widget.VideoView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(210), Gravity.CENTER)
+        }
+        val frame = FrameLayout(activity).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(210))
+            addView(videoView)
+        }
+        val mc = android.widget.MediaController(activity).apply {
+            setAnchorView(frame)
+        }
+        videoView.setMediaController(mc)
+        if (localFile != null) {
+            videoView.setVideoPath(localFile.absolutePath)
+        } else if (remoteUrl != null) {
+            val headers = mutableMapOf<String, String>()
+            val tok = NodeForegroundService.getRemoteToken(activity)
+            if (tok.isNotBlank()) headers["Authorization"] = "Bearer $tok"
+            videoView.setVideoURI(android.net.Uri.parse(remoteUrl), headers)
+        }
+        val head = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
+        head.addView(TextView(activity).apply {
+            text = title.ifBlank { "Video" }
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        head.addView(TextView(activity).apply {
+            text = "Play"
+            typeface = firaTypeface
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = roundedBg(withAlpha(palette.accent, 0.16f), 6)
+            setOnClickListener {
+                if (videoView.isPlaying) {
+                    videoView.pause()
+                    text = "Play"
+                } else {
+                    videoView.start()
+                    text = "Pause"
+                }
+            }
+        })
+        card.addView(head)
+        card.addView(frame)
+        return card
     }
 
     private fun showImageLightbox(bitmap: Bitmap, title: String) {
@@ -6660,11 +6735,23 @@ class NativeChatController(
             }
             bgExec.submit {
                 try {
-                    val mp = MediaPlayer()
+                    val mp = MediaPlayer().apply {
+                        setAudioAttributes(
+                            android.media.AudioAttributes.Builder()
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .build()
+                        )
+                    }
                     if (localFile != null) {
-                        mp.setDataSource(localFile.absolutePath)
+                        java.io.FileInputStream(localFile).use { fis ->
+                            mp.setDataSource(fis.fd)
+                        }
                     } else if (remoteUrl != null) {
-                        mp.setDataSource(remoteUrl)
+                        val headers = mutableMapOf<String, String>()
+                        val tok = NodeForegroundService.getRemoteToken(activity)
+                        if (tok.isNotBlank()) headers["Authorization"] = "Bearer $tok"
+                        mp.setDataSource(activity, android.net.Uri.parse(remoteUrl), headers)
                     }
                     mp.prepare()
                     durationMs = mp.duration.coerceAtLeast(0)
