@@ -238,6 +238,12 @@ class NodeForegroundService : Service() {
             liveRuntime = LiveRuntime(agyManager, hardwareManager, bridge)
             isRunning = true
             NodeLog.add("Local bridge listening on 127.0.0.1:$PORT")
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                    NodeLog.add("[power] Tip: tap Battery Exempt in Host Node settings for unrestricted screen-off reliability.")
+                }
+            } catch (_: Exception) {}
             // Always refresh the tunnel on first start so the initial pairing endpoint is valid
             startTunnel(refreshOnFirstStart = true)
         } else {
@@ -270,10 +276,9 @@ class NodeForegroundService : Service() {
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    // Only ensure local socket is bound; do not trigger tunnel probes on routine
+                    // screen-off DHCP/IPv6 link-property updates (which can disturb active Quick Tunnels).
                     server?.ensureListening()
-                    if (currentTunnelUrl != null) {
-                        tunnelManager.onNetworkChanged()
-                    }
                     refreshNotification()
                 }
 
@@ -345,13 +350,10 @@ class NodeForegroundService : Service() {
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (wifiLock == null) {
+                // WIFI_MODE_FULL_LOW_LATENCY is automatically disabled by Android when the screen
+                // turns off; WIFI_MODE_FULL_HIGH_PERF keeps Wi-Fi awake while the screen is off.
                 @Suppress("DEPRECATION")
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = wm.createWifiLock(mode, "AntigravityNode::WifiLock")
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AntigravityNode::WifiLock")
             }
             if (wifiLock?.isHeld == false) {
                 wifiLock?.acquire()

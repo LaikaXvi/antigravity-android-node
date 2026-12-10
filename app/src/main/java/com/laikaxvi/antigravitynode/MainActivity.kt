@@ -669,9 +669,23 @@ class MainActivity : AppCompatActivity() {
     internal fun requestBatteryExemptNative() {
         runOnUiThread {
             try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                    Toast.makeText(this@MainActivity, "Already exempt from battery optimization", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                startActivity(
+                    Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
             } catch (_: Exception) {
-                Toast.makeText(this@MainActivity, "Open Android Battery settings manually", Toast.LENGTH_SHORT).show()
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Exception) {
+                    Toast.makeText(this@MainActivity, "Open Android Battery settings manually", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -906,14 +920,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun requestBatteryExempt() {
-            runOnUiThread {
-                try {
-                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    Toast.makeText(this@MainActivity, "Open Android Battery settings manually", Toast.LENGTH_SHORT).show()
-                }
-            }
+            requestBatteryExemptNative()
         }
 
         @JavascriptInterface

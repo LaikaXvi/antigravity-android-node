@@ -1,6 +1,8 @@
 package com.laikaxvi.antigravitynode
 
 import android.content.Context
+import android.os.Build
+import android.os.PowerManager
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -16,14 +18,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * Manages libcloudflared.so with support for both:
  *  - Persistent Cloudflare Named Tunnels (`tunnel run --token <token>`)
  *  - Zero-config Quick Tunnels (`tunnel --url http://127.0.0.1:<port>`)
- * Includes automatic exponential-backoff reconnects AND an end-to-end HTTP /health
- * watchdog that detects zombie / half-open tunnels after Android Wi-Fi/cellular switches
- * or Doze windows and recycles cloudflared automatically without restarting the host node.
+ * Includes automatic first-start tunnel refresh, Doze/screen-off-safe health checks
+ * (never killing a live Quick Tunnel due to throttled outbound screen-off probes),
+ * and automatic edge-connection recovery.
  */
 class CloudflareTunnelManager(private val context: Context) {
 
     private val executor = Executors.newSingleThreadExecutor()
-    private val watchdogExec = Executors.newSingleThreadScheduledExecutor()
+    private val watchdogExec = Executors.newScheduledThreadPool(2)
     @Volatile private var watchdogTask: ScheduledFuture<*>? = null
     @Volatile private var networkCheckTask: ScheduledFuture<*>? = null
     @Volatile private var verifyTask: ScheduledFuture<*>? = null
@@ -33,6 +35,8 @@ class CloudflareTunnelManager(private val context: Context) {
     @Volatile private var proc: Process? = null
     @Volatile private var currentPort: Int = NodeForegroundService.PORT
     @Volatile private var procStartedAtMs: Long = 0L
+    @Volatile private var allConnectionsLostAtMs: Long = 0L
+    @Volatile private var isNamedMode: Boolean = false
 
     private val sessionSeq = AtomicInteger(0)
     private val activeConnections = AtomicInteger(0)
@@ -49,6 +53,16 @@ class CloudflareTunnelManager(private val context: Context) {
 
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libcloudflared.so")
+
+    private fun isScreenOffOrDoze(): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+            val doze = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isDeviceIdleMode else false
+            doze || !pm.isInteractive
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun start(
         port: Int,
@@ -69,10 +83,12 @@ class CloudflareTunnelManager(private val context: Context) {
         currentPort = port
         wantedRunning = true
         consecutiveHealthFailures.set(0)
+        allConnectionsLostAtMs = 0L
         status = if (refreshOnFirstStart) "refreshing" else "starting"
         onStateChanged(null, status)
 
         val useNamed = namedToken.isNotBlank()
+        isNamedMode = useNamed
         val normalizedHost = customHostname.trim().removeSuffix("/").let { h ->
             when {
                 h.isBlank() -> ""
@@ -86,6 +102,7 @@ class CloudflareTunnelManager(private val context: Context) {
         executor.submit {
             var backoffMs = 2000L
             var pendingInitialRefresh = refreshOnFirstStart
+            val verifyRecycles = AtomicInteger(0)
 
             while (wantedRunning && sessionSeq.get() == mySession) {
                 val isWarmupPass = pendingInitialRefresh
@@ -128,6 +145,7 @@ class CloudflareTunnelManager(private val context: Context) {
 
                     activeConnections.set(0)
                     consecutiveHealthFailures.set(0)
+                    allConnectionsLostAtMs = 0L
                     verifyTask?.cancel(false)
                     verifyTask = null
                     warmupRefreshTask?.cancel(false)
@@ -161,6 +179,19 @@ class CloudflareTunnelManager(private val context: Context) {
                         }, 5, TimeUnit.SECONDS)
                     }
 
+                    fun publishLive(candidate: String, verifiedLabel: Boolean) {
+                        publicUrl = candidate
+                        isConnected = true
+                        consecutiveHealthFailures.set(0)
+                        allConnectionsLostAtMs = 0L
+                        status = "live"
+                        NodeLog.add(
+                            if (verifiedLabel) "[tunnel] Live & verified: $candidate/chat"
+                            else "[tunnel] Live: $candidate/chat"
+                        )
+                        onStateChanged(candidate, "live")
+                    }
+
                     fun maybeVerifyAndPublish() {
                         if (isWarmupPass) return
                         if (activeConnections.get() <= 0) return
@@ -175,44 +206,53 @@ class CloudflareTunnelManager(private val context: Context) {
                             return
                         }
                         if (!verificationStarted.compareAndSet(false, true)) return
+
+                        // When screen is off / Doze is active (or we already did a verification recycle),
+                        // publish directly after edge registration so Doze-throttled probes never loop-kill cloudflared.
+                        if (isScreenOffOrDoze() || verifyRecycles.get() >= 1) {
+                            publishLive(candidate, verifiedLabel = false)
+                            return
+                        }
+
                         status = "verifying"
                         onStateChanged(null, "verifying")
                         verifyTask?.cancel(false)
                         verifyTask = watchdogExec.schedule({
                             if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
+                            if (isScreenOffOrDoze()) {
+                                publishLive(candidate, verifiedLabel = false)
+                                return@schedule
+                            }
                             var verified = false
-                            for (attempt in 1..5) {
+                            for (attempt in 1..4) {
                                 if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
-                                if (probeHealth("$candidate/health", 7_000)) {
+                                if (isScreenOffOrDoze()) {
+                                    publishLive(candidate, verifiedLabel = false)
+                                    return@schedule
+                                }
+                                if (probeHealth("$candidate/health", 6_000)) {
                                     verified = true
                                     break
                                 }
-                                if (attempt < 5) {
+                                if (attempt < 4) {
                                     try { Thread.sleep(1500L) } catch (_: InterruptedException) { return@schedule }
                                 }
                             }
                             if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
                             if (verified) {
-                                publicUrl = candidate
-                                isConnected = true
-                                consecutiveHealthFailures.set(0)
-                                status = "live"
-                                NodeLog.add("[tunnel] Live & verified: $candidate/chat")
-                                onStateChanged(candidate, "live")
-                            } else if (probeHealth("http://127.0.0.1:$currentPort/health", 4_000)) {
-                                NodeLog.add("[tunnel] Tunnel endpoint failed health verification; refreshing…")
+                                publishLive(candidate, verifiedLabel = true)
+                            } else if (!isScreenOffOrDoze() && verifyRecycles.incrementAndGet() <= 1 &&
+                                probeHealth("http://127.0.0.1:$currentPort/health", 4_000)
+                            ) {
+                                NodeLog.add("[tunnel] Tunnel endpoint failed health verification; refreshing once…")
                                 isConnected = false
                                 publicUrl = null
                                 status = "refreshing"
                                 onStateChanged(null, "refreshing")
                                 recycleProcess(started)
                             } else {
-                                // Local bridge temporarily busy; publish candidate so watchdog monitors it
-                                publicUrl = candidate
-                                isConnected = true
-                                status = "live"
-                                NodeLog.add("[tunnel] Live: $candidate/chat")
-                                onStateChanged(candidate, "live")
+                                // Publish registered tunnel rather than recycle-looping
+                                publishLive(candidate, verifiedLabel = false)
                             }
                         }, 2000L, TimeUnit.MILLISECONDS)
                     }
@@ -237,21 +277,34 @@ class CloudflareTunnelManager(private val context: Context) {
                             if (line.contains("Registered tunnel connection")) {
                                 val count = activeConnections.incrementAndGet()
                                 consecutiveHealthFailures.set(0)
+                                allConnectionsLostAtMs = 0L
                                 backoffMs = 2000L
                                 if (isWarmupPass) {
                                     triggerWarmupRecycle()
                                     break
                                 }
                                 if (count == 1) {
-                                    NodeLog.add("[tunnel] Connected to Cloudflare edge; verifying endpoint…")
+                                    if (publicUrl != null) {
+                                        isConnected = true
+                                        NodeLog.add("[tunnel] Reconnected to Cloudflare edge.")
+                                    } else {
+                                        NodeLog.add("[tunnel] Connected to Cloudflare edge; verifying endpoint…")
+                                    }
                                 }
                                 maybeVerifyAndPublish()
                             } else if (line.contains("Unregistered tunnel connection")) {
                                 val remaining = activeConnections.updateAndGet { (it - 1).coerceAtLeast(0) }
                                 if (remaining == 0 && !isWarmupPass) {
                                     isConnected = false
-                                    NodeLog.add("[tunnel] All edge connections dropped; verifying tunnel…")
-                                    onNetworkChanged()
+                                    if (allConnectionsLostAtMs == 0L) {
+                                        allConnectionsLostAtMs = System.currentTimeMillis()
+                                    }
+                                    NodeLog.add("[tunnel] Edge connections dropped; waiting for cloudflared auto-reconnect…")
+                                    // For Named Tunnels (stable hostname), schedule a fast check when screen is on.
+                                    // For Quick Tunnels, let cloudflared reconnect on the SAME URL instead of rotating it.
+                                    if (useNamed && !isScreenOffOrDoze()) {
+                                        onNetworkChanged()
+                                    }
                                 }
                             } else if (line.contains("ERR ") || line.contains("failed")) {
                                 if (!isWarmupPass) NodeLog.add("[tunnel] $line")
@@ -305,14 +358,15 @@ class CloudflareTunnelManager(private val context: Context) {
 
     /**
      * Called by NodeForegroundService when Android switches Wi-Fi/cellular or regains connectivity.
-     * Schedules a fast end-to-end tunnel probe to recycle stale HTTP/2 streams immediately.
+     * Schedules a fast end-to-end tunnel probe for Named Tunnels (or unestablished Quick Tunnels).
      */
     fun onNetworkChanged() {
         if (!wantedRunning) return
+        if (isScreenOffOrDoze()) return
         networkCheckTask?.cancel(false)
         networkCheckTask = watchdogExec.schedule({
             runWatchdogProbe(fastRecycle = true)
-        }, 4, TimeUnit.SECONDS)
+        }, 6, TimeUnit.SECONDS)
     }
 
     private fun startWatchdog() {
@@ -346,14 +400,44 @@ class CloudflareTunnelManager(private val context: Context) {
         val p = proc ?: return
         if (!p.isAlive) return
 
-        val ageMs = System.currentTimeMillis() - procStartedAtMs
+        val now = System.currentTimeMillis()
+        val ageMs = now - procStartedAtMs
         // Give a freshly started cloudflared process 30s to register before probing
         if (ageMs < 30_000L) return
 
-        // If cloudflared never established any edge connection within 60s, recycle it
-        if (activeConnections.get() <= 0 && ageMs >= 60_000L) {
-            NodeLog.add("[tunnel] Watchdog: no active edge connections after ${ageMs / 1000}s; recycling cloudflared…")
-            recycleCurrentProcess()
+        val screenOffOrDoze = isScreenOffOrDoze()
+        val activeConns = activeConnections.get()
+
+        // While screen is off or Doze is active, outbound Java HTTP probes get throttled by Android
+        // and cause false-positive tunnel kills. Rely strictly on cloudflared's own edge connection
+        // state, and never rotate a Quick Tunnel while the screen is off.
+        if (screenOffOrDoze) {
+            consecutiveHealthFailures.set(0)
+            if (isNamedMode && activeConns <= 0) {
+                val lostForMs = if (allConnectionsLostAtMs > 0L) now - allConnectionsLostAtMs else ageMs
+                if (lostForMs >= 120_000L) {
+                    NodeLog.add("[tunnel] Watchdog: Named Tunnel had no edge connections for ${lostForMs / 1000}s; recycling…")
+                    recycleCurrentProcess()
+                }
+            }
+            return
+        }
+
+        // If cloudflared has 0 active edge connections for an extended period, recycle it
+        if (activeConns <= 0) {
+            val lostForMs = if (allConnectionsLostAtMs > 0L) now - allConnectionsLostAtMs else ageMs
+            val limitMs = if (isNamedMode) 60_000L else 120_000L
+            if (lostForMs >= limitMs) {
+                NodeLog.add("[tunnel] Watchdog: no active edge connections for ${lostForMs / 1000}s; recycling cloudflared…")
+                recycleCurrentProcess()
+            }
+            return
+        }
+
+        // For Quick Tunnels with active edge connections, NEVER kill cloudflared based on outbound
+        // probe timeouts — restarting rotates the *.trycloudflare.com URL and disconnects all clients.
+        if (!isNamedMode) {
+            consecutiveHealthFailures.set(0)
             return
         }
 
@@ -374,7 +458,7 @@ class CloudflareTunnelManager(private val context: Context) {
         if (fails >= threshold) {
             consecutiveHealthFailures.set(0)
             isConnected = false
-            NodeLog.add("[tunnel] Watchdog: stale/zombie tunnel detected; restarting cloudflared…")
+            NodeLog.add("[tunnel] Watchdog: stale/zombie Named Tunnel detected; restarting cloudflared…")
             recycleCurrentProcess()
         }
     }
@@ -398,6 +482,7 @@ class CloudflareTunnelManager(private val context: Context) {
         isConnected = false
         publicUrl = null
         status = "stopped"
+        allConnectionsLostAtMs = 0L
         activeConnections.set(0)
         consecutiveHealthFailures.set(0)
         watchdogTask?.cancel(false)
