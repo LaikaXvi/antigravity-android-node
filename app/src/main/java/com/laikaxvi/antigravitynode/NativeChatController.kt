@@ -253,6 +253,11 @@ class NativeChatController(
     private var activeConversationId: String? = null
     private var activeCustomTitle: String? = null
     private val collapsedFolders = mutableSetOf<String>()
+    private var fbRootMode: String = "workspace"
+    private var fbRelPath: String = ""
+    private var fbCategory: String = "all"
+    private var fbQuery: String = ""
+    private var fbGridMode: Boolean = true
     private var activeModelId: String = prefs.getString("selected_model_id", "") ?: ""
     private var activeModelLabel: String = prefs.getString("selected_model_label", "Local GGUF") ?: "Local GGUF"
     private var activeCancelFlag: AtomicBoolean? = null
@@ -3840,51 +3845,527 @@ class NativeChatController(
         return scroll
     }
 
+    private fun fbCategoryOf(f: File): String {
+        val ext = f.extension.lowercase(Locale.US)
+        return when (ext) {
+            "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "heic", "heif", "tiff", "tif" -> "images"
+            "mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "amr", "aiff", "wma", "mid", "midi", "mka" -> "audio"
+            "mp4", "webm", "mov", "mkv", "avi", "3gp", "m4v" -> "video"
+            else -> "files"
+        }
+    }
+
+    private fun fbFormatSize(bytes: Long): String {
+        return when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+            else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        }
+    }
+
+    private fun fbGuessMime(f: File): String {
+        return when (f.extension.lowercase(Locale.US)) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "heic", "heif" -> "image/heic"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg", "opus" -> "audio/ogg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "amr" -> "audio/amr"
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "mkv" -> "video/x-matroska"
+            "avi" -> "video/x-msvideo"
+            "3gp" -> "video/3gpp"
+            "json" -> "application/json"
+            "md", "txt", "kt", "java", "py", "js", "ts", "html", "css", "xml", "sh", "c", "cpp", "h" -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun attachFileFromBrowser(f: File) {
+        if (!f.exists() || !f.isFile) return
+        if (f.length() > 12L * 1024L * 1024L) {
+            Toast.makeText(activity, "File too large to attach (>12 MB).", Toast.LENGTH_SHORT).show()
+            return
+        }
+        bgExec.submit {
+            try {
+                val bytes = f.readBytes()
+                val mime = fbGuessMime(f)
+                mainHandler.post {
+                    addPickedAttachment(f.name, mime, bytes)
+                    Toast.makeText(activity, "Attached ${f.name} to chat", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(activity, "Attach failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun openFileBrowserItem(f: File, rootDir: File, onChanged: () -> Unit) {
+        if (!f.exists() || !f.isFile) return
+        val cat = fbCategoryOf(f)
+        val rel = try { f.relativeTo(rootDir).path.ifEmpty { f.name } } catch (_: Exception) { f.name }
+        when (cat) {
+            "images" -> {
+                bgExec.submit {
+                    val bmp = try { BitmapFactory.decodeFile(f.absolutePath) } catch (_: Exception) { null }
+                    mainHandler.post {
+                        if (bmp != null) {
+                            showImageLightbox(bmp, f.name)
+                        } else {
+                            Toast.makeText(activity, "Unable to decode image.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            "audio", "video" -> {
+                val wrap = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(14), dp(12), dp(14), dp(10))
+                }
+                val mediaView = if (cat == "audio") {
+                    buildAudioPlayerPill(f.name, f, null)
+                } else {
+                    buildVideoPlayerCard(f.name, f, null)
+                }
+                wrap.addView(mediaView)
+                AlertDialog.Builder(activity)
+                    .setTitle(rel)
+                    .setView(wrap)
+                    .setPositiveButton("Attach to Chat") { _, _ -> attachFileFromBrowser(f) }
+                    .setNegativeButton("Delete") { _, _ ->
+                        AlertDialog.Builder(activity)
+                            .setTitle("Delete ${f.name}?")
+                            .setMessage("This cannot be undone.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                if (f.delete()) onChanged()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    .setNeutralButton("Close", null)
+                    .show()
+            }
+            else -> {
+                val body = if (f.length() <= 256_000L) {
+                    try { f.readText(Charsets.UTF_8).take(8000) } catch (e: Exception) { "Binary or unreadable file (${fbFormatSize(f.length())})" }
+                } else {
+                    "File size: ${fbFormatSize(f.length())}\nPath: ${f.absolutePath}"
+                }
+                val msgScroll = ScrollView(activity).apply {
+                    setPadding(dp(16), dp(10), dp(16), dp(8))
+                    addView(TextView(activity).apply {
+                        text = body
+                        typeface = firaTypeface
+                        setTextColor(palette.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setTextIsSelectable(true)
+                    })
+                }
+                AlertDialog.Builder(activity)
+                    .setTitle(rel)
+                    .setView(msgScroll)
+                    .setPositiveButton("Attach to Chat") { _, _ -> attachFileFromBrowser(f) }
+                    .setNegativeButton("Delete") { _, _ ->
+                        AlertDialog.Builder(activity)
+                            .setTitle("Delete ${f.name}?")
+                            .setMessage("This cannot be undone.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                if (f.delete()) onChanged()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    .setNeutralButton("Close", null)
+                    .show()
+            }
+        }
+    }
+
     private fun buildWorkspaceFilesTab(): View {
-        val scroll = ScrollView(activity)
-        val col = LinearLayout(activity).apply {
+        val outer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(24))
+            setPadding(dp(14), dp(10), dp(14), dp(12))
         }
         val ws = NodeForegroundService.liveRuntime?.agy?.workspaceDir
-        if (ws == null) {
-            col.addView(TextView(activity).apply {
-                text = "Node workspace not ready."
+        @Suppress("DEPRECATION")
+        val sharedRoot = try { Environment.getExternalStorageDirectory() } catch (_: Exception) { null }
+        if (ws == null && sharedRoot == null) {
+            outer.addView(TextView(activity).apply {
+                text = "Storage not ready."
                 typeface = uiTypeface
                 setTextColor(palette.muted)
             })
-            scroll.addView(col)
-            return scroll
+            return outer
         }
-        col.addView(uiBtn("Refresh Workspace Files") { navigateSettingsPage("files") }.apply {
+        if (fbRootMode == "workspace" && ws == null) fbRootMode = "shared"
+
+        val rootBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(10)
+                bottomMargin = dp(8)
             }
+        }
+        val permBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(palette.bg, 10, palette.accent, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+            visibility = View.GONE
+        }
+        permBanner.addView(TextView(activity).apply {
+            text = "Shared storage requires All Files Access"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        val files = ws.walkTopDown()
-            .maxDepth(3)
-            .filter { it != ws && it.name != "__pycache__" && !it.path.contains(".agents/pkg/root") }
-            .sortedBy { it.relativeTo(ws).path }
-            .take(80)
-            .toList()
-        if (files.isEmpty()) {
-            col.addView(TextView(activity).apply {
-                text = "(workspace empty)"
+        permBanner.addView(uiBtn("Grant", primary = true) { onRequestStorageAccess() })
+
+        val controlsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val searchBox = EditText(activity).apply {
+            hint = "Filter files & media…"
+            setText(fbQuery)
+            setHintTextColor(palette.muted)
+            setTextColor(palette.text)
+            typeface = uiTypeface
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isSingleLine = true
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val viewModeBtn = TextView(activity).apply {
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            }
+        }
+        val refreshBtn = TextView(activity).apply {
+            text = "↻"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            }
+        }
+        controlsRow.addView(searchBox)
+        controlsRow.addView(viewModeBtn)
+        controlsRow.addView(refreshBtn)
+
+        val tabsScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val tabsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        tabsScroll.addView(tabsRow)
+
+        val crumbsScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val crumbsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        crumbsScroll.addView(crumbsRow)
+
+        val listScroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val listCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(24))
+        }
+        listScroll.addView(listCol)
+
+        outer.addView(rootBar)
+        outer.addView(permBanner)
+        outer.addView(controlsRow)
+        outer.addView(tabsScroll)
+        outer.addView(crumbsScroll)
+        outer.addView(listScroll)
+
+        fun renderBrowser() {
+            val activeRoot = if (fbRootMode == "shared" && sharedRoot != null) sharedRoot else (ws ?: sharedRoot!!)
+            val needsStoragePerm = fbRootMode == "shared" &&
+                Build.VERSION.SDK_INT >= 30 &&
+                !Environment.isExternalStorageManager()
+            permBanner.visibility = if (needsStoragePerm) View.VISIBLE else View.GONE
+
+            rootBar.removeAllViews()
+            val roots = listOfNotNull(
+                ws?.let { "workspace" to "Workspace" },
+                sharedRoot?.let { "shared" to "Shared Storage" }
+            )
+            roots.forEachIndexed { idx, (key, label) ->
+                val active = fbRootMode == key
+                rootBar.addView(TextView(activity).apply {
+                    text = label
+                    typeface = uiTypeface
+                    setTextColor(if (active) palette.accent else palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = roundedBg(palette.bg, 9, if (active) palette.accent else palette.border, if (active) 2 else 1)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = dp(8)
+                    }
+                    setOnClickListener {
+                        if (fbRootMode != key) {
+                            fbRootMode = key
+                            fbRelPath = ""
+                            renderBrowser()
+                        }
+                    }
+                })
+            }
+
+            viewModeBtn.text = if (fbGridMode) "⊞ Grid" else "☰ List"
+
+            tabsRow.removeAllViews()
+            val cats = listOf(
+                "all" to "All",
+                "media" to "Media",
+                "images" to "Images",
+                "audio" to "Audio",
+                "video" to "Video",
+                "files" to "Files"
+            )
+            cats.forEachIndexed { idx, (catKey, catLabel) ->
+                val active = fbCategory == catKey
+                tabsRow.addView(TextView(activity).apply {
+                    text = catLabel
+                    typeface = uiTypeface
+                    setTextColor(if (active) palette.accent else palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = roundedBg(palette.bg, 8, if (active) palette.accent else palette.border, if (active) 2 else 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        if (idx > 0) marginStart = dp(6)
+                    }
+                    setOnClickListener {
+                        fbCategory = catKey
+                        renderBrowser()
+                    }
+                })
+            }
+
+            val currentDir = if (fbRelPath.isEmpty()) activeRoot else File(activeRoot, fbRelPath)
+            val safeDir = if (currentDir.exists() && currentDir.isDirectory) currentDir else {
+                fbRelPath = ""
+                activeRoot
+            }
+
+            crumbsRow.removeAllViews()
+            if (fbRelPath.isNotEmpty()) {
+                crumbsRow.addView(TextView(activity).apply {
+                    text = "↑ Up"
+                    typeface = uiTypeface
+                    setTextColor(palette.accent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    background = roundedBg(palette.bg, 7, palette.border, 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(6)
+                    }
+                    setOnClickListener {
+                        val parentRel = fbRelPath.substringBeforeLast('/', "")
+                        fbRelPath = if (parentRel == fbRelPath) "" else parentRel
+                        renderBrowser()
+                    }
+                })
+            }
+            val rootTitle = if (fbRootMode == "shared") "Shared Storage" else "Workspace"
+            crumbsRow.addView(TextView(activity).apply {
+                text = rootTitle
                 typeface = uiTypeface
-                setTextColor(palette.muted)
+                setTextColor(if (fbRelPath.isEmpty()) palette.text else palette.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                setOnClickListener {
+                    if (fbRelPath.isNotEmpty()) {
+                        fbRelPath = ""
+                        renderBrowser()
+                    }
+                }
             })
-        } else {
-            val imgExts = setOf("png", "jpg", "jpeg", "webp", "gif")
-            val mediaFiles = files.filter { it.isFile && it.extension.lowercase(Locale.US) in imgExts }.take(12)
-            if (mediaFiles.isNotEmpty()) {
-                for (pair in mediaFiles.chunked(2)) {
+            val segments = if (fbRelPath.isEmpty()) emptyList() else fbRelPath.split('/').filter { it.isNotEmpty() }
+            var acc = ""
+            segments.forEachIndexed { idx, seg ->
+                acc = if (acc.isEmpty()) seg else "$acc/$seg"
+                val targetAcc = acc
+                crumbsRow.addView(TextView(activity).apply {
+                    text = "›"
+                    typeface = uiTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(2), dp(4), dp(2), dp(4))
+                })
+                val isLast = idx == segments.lastIndex
+                crumbsRow.addView(TextView(activity).apply {
+                    text = seg
+                    typeface = uiTypeface
+                    setTextColor(if (isLast) palette.text else palette.accent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(6), dp(4), dp(6), dp(4))
+                    setOnClickListener {
+                        if (!isLast) {
+                            fbRelPath = targetAcc
+                            renderBrowser()
+                        }
+                    }
+                })
+            }
+
+            listCol.removeAllViews()
+            val q = fbQuery.trim().lowercase(Locale.US)
+            val deepSearch = q.isNotEmpty() || fbCategory != "all"
+            val rawItems = if (!deepSearch) {
+                (safeDir.listFiles()?.toList() ?: emptyList())
+                    .filter { it.name != "__pycache__" && !it.path.contains(".agents/pkg/root") }
+            } else {
+                safeDir.walkTopDown()
+                    .maxDepth(3)
+                    .onEnter { dir ->
+                        val n = dir.name
+                        n != "__pycache__" && n != ".git" && !dir.path.contains(".agents/pkg/root") &&
+                            !dir.path.endsWith("/Android/data") && !dir.path.endsWith("/Android/obb")
+                    }
+                    .filter { it != safeDir }
+                    .take(240)
+                    .toList()
+            }
+
+            val filtered = rawItems.filter { item ->
+                if (q.isNotEmpty() && !item.name.lowercase(Locale.US).contains(q)) return@filter false
+                if (item.isDirectory) return@filter fbCategory == "all"
+                val cat = fbCategoryOf(item)
+                when (fbCategory) {
+                    "all" -> true
+                    "media" -> cat == "images" || cat == "audio" || cat == "video"
+                    else -> cat == fbCategory
+                }
+            }.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase(Locale.US) })).take(160)
+
+            if (filtered.isEmpty()) {
+                listCol.addView(TextView(activity).apply {
+                    text = if (needsStoragePerm) "Grant All Files Access above to browse Shared Storage." else "(empty)"
+                    typeface = uiTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(4), dp(14), dp(4), dp(8))
+                })
+                return
+            }
+
+            val dirs = filtered.filter { it.isDirectory }
+            val files = filtered.filter { it.isFile }
+
+            fun bindItemActions(v: View, item: File) {
+                v.setOnClickListener {
+                    if (item.isDirectory) {
+                        fbRelPath = try { item.relativeTo(activeRoot).path.replace('\\', '/') } catch (_: Exception) { fbRelPath }
+                        renderBrowser()
+                    } else {
+                        openFileBrowserItem(item, activeRoot) { renderBrowser() }
+                    }
+                }
+                if (item.isFile) {
+                    v.setOnLongClickListener {
+                        AlertDialog.Builder(activity)
+                            .setTitle(item.name)
+                            .setItems(arrayOf("Open / Preview", "Attach to Chat", "Delete")) { _, which ->
+                                when (which) {
+                                    0 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
+                                    1 -> attachFileFromBrowser(item)
+                                    2 -> AlertDialog.Builder(activity)
+                                        .setTitle("Delete ${item.name}?")
+                                        .setMessage("This cannot be undone.")
+                                        .setPositiveButton("Delete") { _, _ ->
+                                            if (item.delete()) renderBrowser()
+                                        }
+                                        .setNegativeButton("Cancel", null)
+                                        .show()
+                                }
+                            }
+                            .show()
+                        true
+                    }
+                }
+            }
+
+            for (dir in dirs) {
+                val relName = try { dir.relativeTo(safeDir).path } catch (_: Exception) { dir.name }
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(9), dp(10), dp(9))
+                    background = roundedBg(palette.bg, 9, palette.border, 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(6)
+                    }
+                }
+                row.addView(TextView(activity).apply {
+                    text = "📁  $relName"
+                    typeface = uiTypeface
+                    setTextColor(palette.accent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                row.addView(TextView(activity).apply {
+                    text = "DIR"
+                    typeface = uiTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                })
+                bindItemActions(row, dir)
+                listCol.addView(row)
+            }
+
+            if (fbGridMode && files.isNotEmpty()) {
+                for (pair in files.chunked(2)) {
                     val gridRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             bottomMargin = dp(8)
                         }
                     }
-                    pair.forEachIndexed { idx, imgFile ->
+                    pair.forEachIndexed { idx, file ->
+                        val cat = fbCategoryOf(file)
                         val tile = LinearLayout(activity).apply {
                             orientation = LinearLayout.VERTICAL
                             background = roundedBg(palette.bg, 10, palette.border, 1)
@@ -3892,73 +4373,126 @@ class NativeChatController(
                                 if (idx > 0) marginStart = dp(8)
                             }
                         }
-                        val iv = ImageView(activity).apply {
-                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(115))
-                            scaleType = ImageView.ScaleType.CENTER_CROP
-                        }
-                        tile.addView(iv)
-                        bgExec.submit {
-                            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                            val bmp = try { BitmapFactory.decodeFile(imgFile.absolutePath, opts) } catch (_: Exception) { null }
-                            if (bmp != null) mainHandler.post { iv.setImageBitmap(bmp) }
+                        if (cat == "images") {
+                            val iv = ImageView(activity).apply {
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(105))
+                                scaleType = ImageView.ScaleType.CENTER_CROP
+                            }
+                            tile.addView(iv)
+                            bgExec.submit {
+                                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                val bmp = try { BitmapFactory.decodeFile(file.absolutePath, opts) } catch (_: Exception) { null }
+                                if (bmp != null) mainHandler.post { iv.setImageBitmap(bmp) }
+                            }
+                        } else {
+                            val badge = when (cat) {
+                                "audio" -> "🎵"
+                                "video" -> "🎬"
+                                else -> "📄"
+                            }
+                            val extLabel = file.extension.uppercase(Locale.US).ifEmpty { "FILE" }
+                            val box = LinearLayout(activity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                gravity = Gravity.CENTER
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(82))
+                                addView(TextView(activity).apply {
+                                    text = badge
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                                    gravity = Gravity.CENTER
+                                })
+                                addView(TextView(activity).apply {
+                                    text = extLabel
+                                    typeface = firaTypeface
+                                    setTextColor(palette.muted)
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                                    gravity = Gravity.CENTER
+                                })
+                            }
+                            tile.addView(box)
                         }
                         tile.addView(TextView(activity).apply {
-                            text = imgFile.name
+                            text = file.name
                             typeface = uiTypeface
-                            setTextColor(palette.muted)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setTextColor(palette.text)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
-                            setPadding(dp(8), dp(6), dp(8), dp(6))
+                            setPadding(dp(8), dp(6), dp(8), dp(1))
                         })
+                        tile.addView(TextView(activity).apply {
+                            text = fbFormatSize(file.length())
+                            typeface = uiTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                            setPadding(dp(8), 0, dp(8), dp(7))
+                        })
+                        bindItemActions(tile, file)
                         gridRow.addView(tile)
                     }
                     if (pair.size == 1) {
-                        gridRow.addView(View(activity).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(8) } })
+                        gridRow.addView(View(activity).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(8) }
+                        })
                     }
-                    col.addView(gridRow)
+                    listCol.addView(gridRow)
                 }
-            }
-            for (f in files) {
-                val rel = f.relativeTo(ws).path
-                val meta = if (f.isDirectory) "DIR" else "${f.length()} B"
-                val fRow = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    background = roundedBg(palette.bg, 8, palette.border, 1)
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(6)
+            } else {
+                for (file in files) {
+                    val cat = fbCategoryOf(file)
+                    val icon = when (cat) {
+                        "images" -> "🖼"
+                        "audio" -> "🎵"
+                        "video" -> "🎬"
+                        else -> "📄"
                     }
-                    setOnClickListener {
-                        if (f.isFile && f.length() < 64_000) {
-                            val txt = try { f.readText(Charsets.UTF_8) } catch (e: Exception) { "Error: ${e.message}" }
-                            AlertDialog.Builder(activity)
-                                .setTitle(rel)
-                                .setMessage(txt.take(4000))
-                                .setPositiveButton("Close", null)
-                                .show()
+                    val display = try { file.relativeTo(safeDir).path } catch (_: Exception) { file.name }
+                    val fRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBg(palette.bg, 8, palette.border, 1)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(6)
                         }
                     }
+                    fRow.addView(TextView(activity).apply {
+                        text = "$icon  $display"
+                        typeface = uiTypeface
+                        setTextColor(palette.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    fRow.addView(TextView(activity).apply {
+                        text = fbFormatSize(file.length())
+                        typeface = uiTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        setPadding(dp(8), 0, 0, 0)
+                    })
+                    bindItemActions(fRow, file)
+                    listCol.addView(fRow)
                 }
-                fRow.addView(TextView(activity).apply {
-                    text = rel
-                    typeface = uiTypeface
-                    setTextColor(if (f.isDirectory) palette.accent else palette.text)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                })
-                fRow.addView(TextView(activity).apply {
-                    text = meta
-                    typeface = uiTypeface
-                    setTextColor(palette.muted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                })
-                col.addView(fRow)
             }
         }
-        scroll.addView(col)
-        return scroll
+
+        searchBox.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                fbQuery = s?.toString() ?: ""
+                renderBrowser()
+            }
+        })
+        viewModeBtn.setOnClickListener {
+            fbGridMode = !fbGridMode
+            renderBrowser()
+        }
+        refreshBtn.setOnClickListener { renderBrowser() }
+
+        renderBrowser()
+        return outer
     }
 
     /** Exact Solarized Dark AGY Console matching app.html (`#002b36` background + bottom action pills + Copy Logs). */
