@@ -596,11 +596,17 @@ class BridgeHttpServer(
                         serveAbsoluteFile(out, absPath, headers["range"])
                     }
                     path == "/files" && method == "GET" -> {
-                        writeJson(out, 200, listWorkspaceFiles())
+                        val incHidden = query["includeHidden"] == "1" || query["includeHidden"] == "true"
+                        writeJson(out, 200, listWorkspaceFiles(incHidden))
                     }
                     path.startsWith("/files/") && method == "GET" -> {
                         val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
                         serveWorkspaceFile(out, rel, headers["range"])
+                    }
+                    path.startsWith("/files/") && method == "DELETE" -> {
+                        val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
+                        val (code, resp) = deleteWorkspaceFile(rel)
+                        writeJson(out, code, resp)
                     }
                     path == "/auth/register" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
@@ -875,34 +881,84 @@ class BridgeHttpServer(
         }
     }
 
-    private fun listWorkspaceFiles(): JSONObject {
+    private fun listWorkspaceFiles(includeHidden: Boolean = false): JSONObject {
         val root = agy.workspaceDir.canonicalFile
+        val rootPath = root.path
         val items = JSONArray()
         val files = root.walkTopDown()
-            .onEnter { dir -> !dir.name.startsWith(".") && dir.name != "__pycache__" }
-            .filter { it.isFile }
+            .onEnter { dir ->
+                if (dir == root) return@onEnter true
+                val name = dir.name
+                if (name == "__pycache__" || name == ".git" || name == "node_modules") return@onEnter false
+                val relDir = try { dir.canonicalFile.relativeTo(root).path.replace('\\', '/') } catch (_: Exception) { name }
+                if (relDir == ".agents/pkg/root" || relDir.startsWith(".agents/pkg/root/")) return@onEnter false
+                includeHidden || !name.startsWith(".")
+            }
+            .filter { it.isFile && (includeHidden || !it.name.startsWith(".")) }
             .sortedByDescending { it.lastModified() }
-            .take(150)
+            .take(500)
 
         for (f in files) {
             val rel = f.canonicalFile.relativeTo(root).path.replace('\\', '/')
             val mime = guessMime(f.name)
+            val isImage = mime.startsWith("image/")
+            val isAudio = mime.startsWith("audio/")
+            val isVideo = mime.startsWith("video/")
+            val category = when {
+                isImage -> "image"
+                isAudio -> "audio"
+                isVideo -> "video"
+                mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") || mime.contains("javascript") -> "code"
+                mime == "application/pdf" -> "document"
+                else -> "file"
+            }
+            val dir = if (rel.contains('/')) rel.substringBeforeLast('/') else ""
             items.put(JSONObject().apply {
                 put("path", rel)
                 put("name", f.name)
+                put("dir", dir)
                 put("size", f.length())
                 put("modified", f.lastModified())
                 put("mime", mime)
-                put("isImage", mime.startsWith("image/"))
+                put("isImage", isImage)
+                put("isAudio", isAudio)
+                put("isVideo", isVideo)
+                put("category", category)
             })
         }
-        return JSONObject().put("ok", true).put("files", items)
+        return JSONObject()
+            .put("ok", true)
+            .put("workspace", rootPath)
+            .put("files", items)
+    }
+
+    private fun deleteWorkspaceFile(relPath: String): Pair<Int, JSONObject> {
+        val root = agy.workspaceDir.canonicalFile
+        val clean = relPath.trim().trimStart('/')
+        if (clean.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Missing path")
+        }
+        val target = try { File(root, clean).canonicalFile } catch (_: Exception) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid path")
+        }
+        if (target == root || !target.path.startsWith(root.path + File.separator)) {
+            return 403 to JSONObject().put("ok", false).put("error", "Access denied")
+        }
+        if (!target.exists()) {
+            return 404 to JSONObject().put("ok", false).put("error", "File not found")
+        }
+        val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
+        return if (deleted) {
+            200 to JSONObject().put("ok", true).put("deleted", clean)
+        } else {
+            500 to JSONObject().put("ok", false).put("error", "Failed to delete file")
+        }
     }
 
     private fun serveWorkspaceFile(out: BufferedOutputStream, relPath: String, rangeHeader: String? = null) {
         val root = agy.workspaceDir.canonicalFile
         val target = File(root, relPath).canonicalFile
-        if (!target.path.startsWith(root.path) || !target.exists() || !target.isFile) {
+        if (!target.path.startsWith(root.path + File.separator) || !target.exists() || !target.isFile) {
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
