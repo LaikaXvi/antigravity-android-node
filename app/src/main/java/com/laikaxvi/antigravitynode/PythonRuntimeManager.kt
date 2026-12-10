@@ -28,7 +28,9 @@ class PythonRuntimeManager(private val context: Context) {
             "1"
         }
 
-        val needsExtract = !markerFile.exists() || markerFile.readText().trim() != currentVersion
+        val nativeStamp = File(context.applicationInfo.nativeLibraryDir).name
+        val expectedMarker = "$currentVersion:$nativeStamp"
+        val needsExtract = !markerFile.exists() || markerFile.readText().trim() != expectedMarker
         if (!needsExtract) {
             syncDynloadSymlinks()
             return
@@ -70,7 +72,7 @@ class PythonRuntimeManager(private val context: Context) {
             }
             sitePackages.mkdirs()
             syncDynloadSymlinks()
-            markerFile.writeText(currentVersion)
+            markerFile.writeText(expectedMarker)
             NodeLog.add("[python] Python 3.14 ready at ${pythonBin.absolutePath}")
         } catch (e: Exception) {
             NodeLog.add("[python] Extraction warning: ${e.message}")
@@ -86,7 +88,8 @@ class PythonRuntimeManager(private val context: Context) {
             val origName = mod.name.removePrefix("libpymod_")
             val link = File(dynloadDir, origName)
             try {
-                if (link.exists()) link.delete()
+                try { android.system.Os.remove(link.absolutePath) } catch (_: Exception) {}
+                try { link.delete() } catch (_: Exception) {}
                 android.system.Os.symlink(mod.absolutePath, link.absolutePath)
             } catch (_: Exception) {
             }
