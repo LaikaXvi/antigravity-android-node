@@ -883,6 +883,49 @@ class BridgeHttpServer(
         }
     }
 
+    private val videoProbeCache = ConcurrentHashMap<String, Boolean>()
+
+    private fun hasVideoData(f: File): Boolean {
+        val len = f.length()
+        if (len <= 0L) return false
+        val key = "${f.absolutePath}:$len:${f.lastModified()}"
+        videoProbeCache[key]?.let { return it }
+        val result = try {
+            val extractor = android.media.MediaExtractor()
+            try {
+                extractor.setDataSource(f.absolutePath)
+                var sawVideo = false
+                var sawTrack = false
+                for (i in 0 until extractor.trackCount) {
+                    sawTrack = true
+                    val trackMime = extractor.getTrackFormat(i)
+                        .getString(android.media.MediaFormat.KEY_MIME)
+                        ?.lowercase() ?: ""
+                    if (trackMime.startsWith("video/")) {
+                        sawVideo = true
+                        break
+                    }
+                }
+                if (sawTrack) sawVideo else false
+            } finally {
+                try { extractor.release() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+            true
+        }
+        if (videoProbeCache.size > 1000) videoProbeCache.clear()
+        videoProbeCache[key] = result
+        return result
+    }
+
+    private fun audioMimeForContainer(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "webm" -> "audio/webm"
+        "mp4", "m4v", "mov" -> "audio/mp4"
+        "ogv" -> "audio/ogg"
+        "mkv" -> "audio/x-matroska"
+        else -> "audio/mpeg"
+    }
+
     private fun listWorkspaceFiles(includeHidden: Boolean = false): JSONObject {
         val root = agy.workspaceDir.canonicalFile
         val rootPath = root.path
@@ -902,10 +945,15 @@ class BridgeHttpServer(
 
         for (f in files) {
             val rel = f.canonicalFile.relativeTo(root).path.replace('\\', '/')
-            val mime = guessMime(f.name)
+            var mime = guessMime(f.name)
             val isImage = mime.startsWith("image/")
-            val isAudio = mime.startsWith("audio/")
-            val isVideo = mime.startsWith("video/")
+            var isVideo = mime.startsWith("video/")
+            var isAudio = mime.startsWith("audio/")
+            if (isVideo && !hasVideoData(f)) {
+                isVideo = false
+                isAudio = true
+                mime = audioMimeForContainer(f.name)
+            }
             val category = when {
                 isImage -> "image"
                 isAudio -> "audio"
