@@ -246,7 +246,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append(basePrompt)
             if (rules.isNotBlank()) append("\nRules:\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
-            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Paths outside /workspace/ and package-manager directories (.agents/pkg, .agents/bin, .agents/tools) are sensitive system paths and must only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
+            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Everything inside /workspace/ is yours to read and write freely. Only paths outside /workspace/ are sensitive system directories and may only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
             append("- PTY Shell (`run_command`): runs inside the `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `base64`, `sha256sum`, `hexdump`, `od`, `strings`), native TLS 1.3 `curl` & `wget`, `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (Arch Linux ARM `core`/`extra` + PyPI), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`).\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
@@ -939,23 +939,12 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return if (f.isAbsolute) f else File(agy.workspaceDir, clean)
     }
 
-    fun resolveSafeWorkspaceFile(rawPath: String, forWrite: Boolean = false): Pair<File?, String?> {
+    fun resolveSafeWorkspaceFile(rawPath: String, @Suppress("UNUSED_PARAMETER") forWrite: Boolean = false): Pair<File?, String?> {
         val f = resolveWorkspaceFile(rawPath)
         val wsCanon = try { agy.workspaceDir.canonicalPath } catch (_: Exception) { agy.workspaceDir.absolutePath }
         val fCanon = try { f.canonicalPath } catch (_: Exception) { f.absolutePath }
         if (fCanon != wsCanon && !fCanon.startsWith("$wsCanon${File.separator}")) {
             return null to "Access denied: '$rawPath' is outside /workspace/ ($wsCanon). Paths outside /workspace/ are sensitive system directories and may only be interfaced with via package managers."
-        }
-        val rel = if (fCanon == wsCanon) "" else fCanon.removePrefix("$wsCanon${File.separator}").replace('\\', '/')
-        val pkgProtected = rel == ".agents/pkg" || rel.startsWith(".agents/pkg/") ||
-            rel == ".agents/bin" || rel.startsWith(".agents/bin/") ||
-            rel == ".agents/tools" || rel.startsWith(".agents/tools/")
-        val internalProtected = rel == ".agents/system_prompt.txt" || rel == ".agents/learned_memory.json"
-        if (pkgProtected && forWrite) {
-            return null to "Access denied: '/workspace/$rel' is managed exclusively by package managers (use install_tool, pip, pkg, or pacman instead)."
-        }
-        if (internalProtected) {
-            return null to "Access denied: '/workspace/$rel' is a protected agent configuration file."
         }
         return f to null
     }
