@@ -2288,8 +2288,10 @@ class NativeChatController(
 
         // 1. Share Active Node (6-char typable code + QR Bitmap — top of Host tab)
         val shareCard = settingsCard("Share Active Node")
-        val (shareEp, shareTok, _) = mainAct?.resolveNodeForScopeNative("active")
-            ?: Triple(NodeForegroundService.currentEndpoint(), NodeForegroundService.getOrCreateToken(activity), "Android Node")
+        fun currentShareTuple(): Triple<String, String, String> =
+            mainAct?.resolveNodeForScopeNative("active")
+                ?: Triple(NodeForegroundService.currentEndpoint(), NodeForegroundService.getOrCreateToken(activity), "Android Node")
+        val (initEp, initTok, _) = currentShareTuple()
 
         val shortCodeTv = TextView(activity).apply {
             text = "……"
@@ -2300,7 +2302,11 @@ class NativeChatController(
             gravity = Gravity.CENTER
         }
         val shortUrlTv = TextView(activity).apply {
-            text = "Generating 6-char pairing code…"
+            text = if (NodeForegroundService.isTunnelStarting()) {
+                "Refreshing tunnel & generating code…"
+            } else {
+                "Generating 6-char pairing code…"
+            }
             typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -2308,9 +2314,17 @@ class NativeChatController(
         }
         var currentShortCode = ""
         var currentShortUrl = ""
+        var shortPairReqSeq = 0
         fun fetchShortPair(force: Boolean) {
-            shortUrlTv.text = "Generating 6-char pairing code…"
+            val reqId = ++shortPairReqSeq
+            shortCodeTv.text = "……"
+            shortUrlTv.text = if (NodeForegroundService.isTunnelStarting()) {
+                "Refreshing tunnel & generating code…"
+            } else {
+                "Generating 6-char pairing code…"
+            }
             mainAct?.requestShortPairNative("active", force) { code, sUrl, err ->
+                if (reqId != shortPairReqSeq) return@requestShortPairNative
                 if (code.isNotBlank()) {
                     currentShortCode = code
                     currentShortUrl = sUrl
@@ -2362,22 +2376,26 @@ class NativeChatController(
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         shareCard.addView(qrIv)
-        val pairUrl = PairingHelper.buildPairUrl(shareEp, shareTok, "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" })
-        bgExec.submit {
-            val png = try { PairingHelper.generateQrPngBytes(pairUrl, sizePx = 420, margin = 2) } catch (_: Exception) { null }
-            val bmp = if (png != null) BitmapFactory.decodeByteArray(png, 0, png.size) else null
-            if (bmp != null) mainHandler.post { qrIv.setImageBitmap(bmp) }
+        fun updateQrFor(ep: String, tok: String) {
+            val pUrl = PairingHelper.buildPairUrl(ep, tok, "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" })
+            bgExec.submit {
+                val png = try { PairingHelper.generateQrPngBytes(pUrl, sizePx = 420, margin = 2) } catch (_: Exception) { null }
+                val bmp = if (png != null) BitmapFactory.decodeByteArray(png, 0, png.size) else null
+                if (bmp != null) mainHandler.post { qrIv.setImageBitmap(bmp) }
+            }
         }
+        updateQrFor(initEp, initTok)
 
-        shareCard.addView(TextView(activity).apply {
-            text = "Endpoint: $shareEp\nToken: ${if (shareTok.length > 8) shareTok.take(4) + "••••" + shareTok.takeLast(4) else "••••"}"
+        val shareMetaTv = TextView(activity).apply {
+            text = "Endpoint: $initEp\nToken: ${if (initTok.length > 8) initTok.take(4) + "••••" + initTok.takeLast(4) else "••••"}"
             typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
-        })
+        }
+        shareCard.addView(shareMetaTv)
         val shareRow1 = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2486,20 +2504,74 @@ class NativeChatController(
         permRow.addView(uiBtn("Battery Exempt") { (activity as? MainActivity)?.requestBatteryExemptNative() }
             .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
         permRow.addView(uiBtn("All Files Access") { onRequestStorageAccess() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        permRow.addView(uiBtn("Refresh Tunnel") { mainAct?.refreshTunnelNative() }
             .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         srvCard.addView(permRow)
 
-        val ep = NodeForegroundService.currentEndpoint()
-        srvCard.addView(TextView(activity).apply {
-            text = "Endpoint (tap to copy): $ep"
+        val endpointCopyTv = TextView(activity).apply {
+            val ep = NodeForegroundService.currentEndpoint()
+            val st = NodeForegroundService.tunnelStatus
+            text = when (st) {
+                "refreshing" -> "Tunnel: Refreshing endpoint…"
+                "starting" -> "Tunnel: Starting…"
+                "verifying" -> "Tunnel: Verifying reachability…"
+                else -> "Endpoint (tap to copy): $ep"
+            }
             typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(8), dp(7), dp(8), dp(7))
             background = roundedBg(palette.bg, 8, palette.border, 1)
-            setOnClickListener { copyToClipboard("Node Endpoint", ep) }
-        })
+            setOnClickListener { copyToClipboard("Node Endpoint", NodeForegroundService.currentEndpoint()) }
+        }
+        srvCard.addView(endpointCopyTv)
         col.addView(srvCard)
+
+        fun isSharingLocalNode(): Boolean {
+            val mode = NodeForegroundService.getTargetMode(activity)
+            val remoteEp = NodeForegroundService.getRemoteEndpoint(activity)
+            return mode != "remote" || remoteEp.isBlank()
+        }
+        var lastRenderedEp = initEp
+        val hostTunnelListener: (String?, String) -> Unit = { url, st ->
+            mainHandler.post {
+                val (newEp, newTok, _) = currentShareTuple()
+                shareMetaTv.text = "Endpoint: $newEp\nToken: ${if (newTok.length > 8) newTok.take(4) + "••••" + newTok.takeLast(4) else "••••"}"
+                endpointCopyTv.text = when (st) {
+                    "refreshing" -> "Tunnel: Refreshing endpoint…"
+                    "starting" -> "Tunnel: Starting…"
+                    "verifying" -> "Tunnel: Verifying reachability…"
+                    else -> "Endpoint (tap to copy): ${NodeForegroundService.currentEndpoint()}"
+                }
+                if (isSharingLocalNode()) {
+                    if (st in setOf("starting", "refreshing", "verifying")) {
+                        shortCodeTv.text = "……"
+                        shortUrlTv.text = when (st) {
+                            "refreshing" -> "Refreshing tunnel & generating code…"
+                            "verifying" -> "Verifying tunnel endpoint…"
+                            else -> "Starting tunnel…"
+                        }
+                    } else if (st == "live" && (!url.isNullOrBlank() || newEp != lastRenderedEp)) {
+                        lastRenderedEp = newEp
+                        updateQrFor(newEp, newTok)
+                        fetchShortPair(true)
+                    }
+                }
+            }
+        }
+        scroll.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                NodeForegroundService.addTunnelListener(hostTunnelListener)
+                val (curEp, _, _) = currentShareTuple()
+                if (isSharingLocalNode() && NodeForegroundService.tunnelStatus == "live" && curEp != lastRenderedEp) {
+                    hostTunnelListener(NodeForegroundService.currentTunnelUrl, "live")
+                }
+            }
+            override fun onViewDetachedFromWindow(v: View) {
+                NodeForegroundService.removeTunnelListener(hostTunnelListener)
+            }
+        })
 
         val rt = NodeForegroundService.liveRuntime
         val gg = rt?.server?.localGguf
@@ -4630,7 +4702,6 @@ class NativeChatController(
             return
         }
         rt.server.convStore.upsertUser(currentSenderInfo())
-        rt.server.localGguf.triggerBackgroundPrewarm()
         refreshModelsAsync()
         refreshTopNodePill()
         refreshConversationsDrawer()

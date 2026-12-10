@@ -191,26 +191,11 @@ class LocalGgufManager(
     }
 
     /**
-     * Best-effort silent background pre-warm of the most recently used GGUF model on app open
-     * (runs at most once per process when free RAM > 2 GB so Turn-1 prefill avoids cold mmap page faults).
+     * Disabled: local models must never auto-load on app startup.
+     * Models are loaded on demand when explicitly selected/loaded or when sending a local chat turn.
      */
     fun triggerBackgroundPrewarm() {
-        if (isRunning() || !prewarmAttempted.compareAndSet(false, true)) return
-        val lastPath = try {
-            if (lastGgufFile.exists()) lastGgufFile.readText(Charsets.UTF_8).trim() else ""
-        } catch (_: Exception) { "" }
-        if (lastPath.isBlank() || !File(lastPath).exists()) return
-        logExecutor.execute {
-            try {
-                Thread.sleep(750L)
-                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                val mem = ActivityManager.MemoryInfo()
-                am?.getMemoryInfo(mem)
-                if (mem.availMem <= 2_000_000_000L || isRunning()) return@execute
-                NodeLog.add("[agy-engine] Background pre-warm starting for ${File(lastPath).name} (availRam=${mem.availMem / (1024 * 1024)} MB)")
-                ensureModelLoaded(lastPath)
-            } catch (_: Exception) {}
-        }
+        // Intentionally no-op: no local model should automatically load on startup.
     }
 
     // Engine backend selector: "agy-engine" (custom zero-copy C++20) or "llama.cpp"

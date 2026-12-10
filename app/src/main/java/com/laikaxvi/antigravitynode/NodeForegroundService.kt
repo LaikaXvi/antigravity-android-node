@@ -55,6 +55,31 @@ class NodeForegroundService : Service() {
         @Volatile var currentTunnelUrl: String? = null
             private set
 
+        @Volatile var tunnelStatus: String = "stopped"
+            private set
+
+        private val tunnelListeners = java.util.concurrent.CopyOnWriteArraySet<(String?, String) -> Unit>()
+
+        fun addTunnelListener(listener: (String?, String) -> Unit) {
+            tunnelListeners.add(listener)
+        }
+
+        fun removeTunnelListener(listener: (String?, String) -> Unit) {
+            tunnelListeners.remove(listener)
+        }
+
+        fun isTunnelStarting(): Boolean =
+            isRunning && currentTunnelUrl.isNullOrBlank() &&
+                tunnelStatus in setOf("starting", "refreshing", "verifying")
+
+        private fun notifyTunnelChanged(url: String?, status: String) {
+            currentTunnelUrl = url
+            tunnelStatus = status
+            for (l in tunnelListeners) {
+                try { l(url, status) } catch (_: Exception) {}
+            }
+        }
+
         fun getUseNativeUi(context: Context): Boolean =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(KEY_USE_NATIVE_UI, true)
@@ -173,6 +198,7 @@ class NodeForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var server: BridgeHttpServer? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastNetworkHandle: Long? = null
     private lateinit var agyManager: AgyProcessManager
     private lateinit var tunnelManager: CloudflareTunnelManager
     private lateinit var hardwareManager: DeviceHardwareManager
@@ -192,7 +218,7 @@ class NodeForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RESTART_TUNNEL -> {
-                if (isRunning) startTunnel()
+                if (isRunning) startTunnel(refreshOnFirstStart = false)
                 return START_STICKY
             }
         }
@@ -212,7 +238,8 @@ class NodeForegroundService : Service() {
             liveRuntime = LiveRuntime(agyManager, hardwareManager, bridge)
             isRunning = true
             NodeLog.add("Local bridge listening on 127.0.0.1:$PORT")
-            startTunnel()
+            // Always refresh the tunnel on first start so the initial pairing endpoint is valid
+            startTunnel(refreshOnFirstStart = true)
         } else {
             server?.ensureListening()
         }
@@ -228,8 +255,13 @@ class NodeForegroundService : Service() {
         if (networkCallback != null) return
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            lastNetworkHandle = try { cm.activeNetwork?.networkHandle } catch (_: Exception) { null }
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    val handle = try { network.networkHandle } catch (_: Exception) { null }
+                    val prev = lastNetworkHandle
+                    lastNetworkHandle = handle
+                    if (prev != null && prev == handle) return
                     NodeLog.add("[net] Network available; verifying bridge & tunnel…")
                     acquireLocks()
                     server?.ensureListening()
@@ -239,11 +271,14 @@ class NodeForegroundService : Service() {
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                     server?.ensureListening()
-                    tunnelManager.onNetworkChanged()
+                    if (currentTunnelUrl != null) {
+                        tunnelManager.onNetworkChanged()
+                    }
                     refreshNotification()
                 }
 
                 override fun onLost(network: Network) {
+                    lastNetworkHandle = null
                     NodeLog.add("[net] Network connection lost; waiting for reconnect…")
                 }
             }
@@ -257,6 +292,7 @@ class NodeForegroundService : Service() {
     private fun unregisterNetworkMonitor() {
         val cb = networkCallback ?: return
         networkCallback = null
+        lastNetworkHandle = null
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             cm.unregisterNetworkCallback(cb)
@@ -270,11 +306,13 @@ class NodeForegroundService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun startTunnel() {
+    private fun startTunnel(refreshOnFirstStart: Boolean = false) {
         val cfToken = getCloudflareToken(this)
         val cfHost = getCloudflareHostname(this)
-        tunnelManager.start(PORT, cfToken, cfHost) { url ->
-            currentTunnelUrl = url
+        notifyTunnelChanged(null, if (refreshOnFirstStart) "refreshing" else "starting")
+        refreshNotification()
+        tunnelManager.start(PORT, cfToken, cfHost, refreshOnFirstStart = refreshOnFirstStart) { url, status ->
+            notifyTunnelChanged(url, status)
             refreshNotification()
         }
     }
@@ -282,7 +320,7 @@ class NodeForegroundService : Service() {
     override fun onDestroy() {
         isRunning = false
         liveRuntime = null
-        currentTunnelUrl = null
+        notifyTunnelChanged(null, "stopped")
         unregisterNetworkMonitor()
         tunnelManager.stop()
         server?.stop()

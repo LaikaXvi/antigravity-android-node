@@ -9,6 +9,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -25,12 +26,15 @@ class CloudflareTunnelManager(private val context: Context) {
     private val watchdogExec = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var watchdogTask: ScheduledFuture<*>? = null
     @Volatile private var networkCheckTask: ScheduledFuture<*>? = null
+    @Volatile private var verifyTask: ScheduledFuture<*>? = null
+    @Volatile private var warmupRefreshTask: ScheduledFuture<*>? = null
 
     @Volatile private var wantedRunning = false
     @Volatile private var proc: Process? = null
     @Volatile private var currentPort: Int = NodeForegroundService.PORT
     @Volatile private var procStartedAtMs: Long = 0L
 
+    private val sessionSeq = AtomicInteger(0)
     private val activeConnections = AtomicInteger(0)
     private val consecutiveHealthFailures = AtomicInteger(0)
 
@@ -40,6 +44,9 @@ class CloudflareTunnelManager(private val context: Context) {
     @Volatile var isConnected: Boolean = false
         private set
 
+    @Volatile var status: String = "stopped"
+        private set
+
     val binaryFile: File
         get() = File(context.applicationInfo.nativeLibraryDir, "libcloudflared.so")
 
@@ -47,17 +54,24 @@ class CloudflareTunnelManager(private val context: Context) {
         port: Int,
         namedToken: String = "",
         customHostname: String = "",
-        onStateChanged: (String?) -> Unit
+        refreshOnFirstStart: Boolean = false,
+        onStateChanged: (String?, String) -> Unit
     ) {
         stop()
         if (!binaryFile.exists()) {
+            status = "error"
             NodeLog.add("[tunnel] libcloudflared.so not found in APK.")
+            onStateChanged(null, "error")
             return
         }
 
+        val mySession = sessionSeq.incrementAndGet()
         currentPort = port
         wantedRunning = true
         consecutiveHealthFailures.set(0)
+        status = if (refreshOnFirstStart) "refreshing" else "starting"
+        onStateChanged(null, status)
+
         val useNamed = namedToken.isNotBlank()
         val normalizedHost = customHostname.trim().removeSuffix("/").let { h ->
             when {
@@ -71,7 +85,11 @@ class CloudflareTunnelManager(private val context: Context) {
 
         executor.submit {
             var backoffMs = 2000L
-            while (wantedRunning) {
+            var pendingInitialRefresh = refreshOnFirstStart
+
+            while (wantedRunning && sessionSeq.get() == mySession) {
+                val isWarmupPass = pendingInitialRefresh
+                val skipBackoff = AtomicBoolean(false)
                 try {
                     val cmd = if (useNamed) {
                         listOf(
@@ -98,64 +116,173 @@ class CloudflareTunnelManager(private val context: Context) {
                     pb.environment()["HOME"] = home.absolutePath
 
                     NodeLog.add(
-                        if (useNamed) "[tunnel] Starting persistent Cloudflare Named Tunnel…"
-                        else "[tunnel] Starting Cloudflare Quick Tunnel…"
+                        when {
+                            isWarmupPass -> "[tunnel] Initializing tunnel (will auto-refresh on first start)…"
+                            useNamed -> "[tunnel] Starting persistent Cloudflare Named Tunnel…"
+                            else -> "[tunnel] Starting Cloudflare Quick Tunnel…"
+                        }
                     )
 
-                    if (useNamed && normalizedHost.isNotBlank()) {
-                        publicUrl = normalizedHost
-                        onStateChanged(normalizedHost)
-                    }
+                    status = if (isWarmupPass) "refreshing" else "starting"
+                    onStateChanged(null, status)
 
                     activeConnections.set(0)
                     consecutiveHealthFailures.set(0)
+                    verifyTask?.cancel(false)
+                    verifyTask = null
+                    warmupRefreshTask?.cancel(false)
+                    warmupRefreshTask = null
+
                     procStartedAtMs = System.currentTimeMillis()
                     val started = pb.start()
                     proc = started
                     val urlRegex = Regex("https://[a-z0-9]+-[a-z0-9-]+\\.trycloudflare\\.com")
 
+                    var pendingUrl: String? = if (useNamed && normalizedHost.isNotBlank()) normalizedHost else null
+                    val verificationStarted = AtomicBoolean(false)
+                    val warmupTriggered = AtomicBoolean(false)
+
+                    fun triggerWarmupRecycle() {
+                        if (!isWarmupPass || !warmupTriggered.compareAndSet(false, true)) return
+                        pendingInitialRefresh = false
+                        skipBackoff.set(true)
+                        NodeLog.add("[tunnel] First start: refreshing tunnel for a clean endpoint…")
+                        status = "refreshing"
+                        onStateChanged(null, "refreshing")
+                        recycleProcess(started)
+                    }
+
+                    if (isWarmupPass) {
+                        // Safety cap so the initial warmup refresh never stalls longer than 5s
+                        warmupRefreshTask = watchdogExec.schedule({
+                            if (wantedRunning && sessionSeq.get() == mySession && proc === started) {
+                                triggerWarmupRecycle()
+                            }
+                        }, 5, TimeUnit.SECONDS)
+                    }
+
+                    fun maybeVerifyAndPublish() {
+                        if (isWarmupPass) return
+                        if (activeConnections.get() <= 0) return
+                        val candidate = pendingUrl
+                        if (candidate.isNullOrBlank()) {
+                            // Named tunnel with no custom hostname configured: mark connected directly
+                            if (useNamed && verificationStarted.compareAndSet(false, true)) {
+                                isConnected = true
+                                status = "live"
+                                onStateChanged(null, "live")
+                            }
+                            return
+                        }
+                        if (!verificationStarted.compareAndSet(false, true)) return
+                        status = "verifying"
+                        onStateChanged(null, "verifying")
+                        verifyTask?.cancel(false)
+                        verifyTask = watchdogExec.schedule({
+                            if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
+                            var verified = false
+                            for (attempt in 1..5) {
+                                if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
+                                if (probeHealth("$candidate/health", 7_000)) {
+                                    verified = true
+                                    break
+                                }
+                                if (attempt < 5) {
+                                    try { Thread.sleep(1500L) } catch (_: InterruptedException) { return@schedule }
+                                }
+                            }
+                            if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
+                            if (verified) {
+                                publicUrl = candidate
+                                isConnected = true
+                                consecutiveHealthFailures.set(0)
+                                status = "live"
+                                NodeLog.add("[tunnel] Live & verified: $candidate/chat")
+                                onStateChanged(candidate, "live")
+                            } else if (probeHealth("http://127.0.0.1:$currentPort/health", 4_000)) {
+                                NodeLog.add("[tunnel] Tunnel endpoint failed health verification; refreshing…")
+                                isConnected = false
+                                publicUrl = null
+                                status = "refreshing"
+                                onStateChanged(null, "refreshing")
+                                recycleProcess(started)
+                            } else {
+                                // Local bridge temporarily busy; publish candidate so watchdog monitors it
+                                publicUrl = candidate
+                                isConnected = true
+                                status = "live"
+                                NodeLog.add("[tunnel] Live: $candidate/chat")
+                                onStateChanged(candidate, "live")
+                            }
+                        }, 2000L, TimeUnit.MILLISECONDS)
+                    }
+
                     BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { r ->
-                        while (wantedRunning) {
+                        while (wantedRunning && sessionSeq.get() == mySession) {
                             val line = r.readLine() ?: break
                             if (!useNamed) {
                                 val match = urlRegex.find(line)?.value
-                                if (match != null && !match.contains("://api.") && publicUrl != match) {
-                                    publicUrl = match
-                                    backoffMs = 2000L
-                                    NodeLog.add("[tunnel] Live: $match/chat")
-                                    onStateChanged(match)
+                                if (match != null && !match.contains("://api.")) {
+                                    if (isWarmupPass) {
+                                        triggerWarmupRecycle()
+                                        break
+                                    } else if (pendingUrl != match) {
+                                        pendingUrl = match
+                                        backoffMs = 2000L
+                                        NodeLog.add("[tunnel] Endpoint assigned: $match (waiting for edge registration…)")
+                                        maybeVerifyAndPublish()
+                                    }
                                 }
                             }
                             if (line.contains("Registered tunnel connection")) {
                                 val count = activeConnections.incrementAndGet()
-                                isConnected = true
                                 consecutiveHealthFailures.set(0)
                                 backoffMs = 2000L
-                                if (count == 1) {
-                                    NodeLog.add("[tunnel] Connected to Cloudflare edge.")
+                                if (isWarmupPass) {
+                                    triggerWarmupRecycle()
+                                    break
                                 }
-                                onStateChanged(publicUrl)
+                                if (count == 1) {
+                                    NodeLog.add("[tunnel] Connected to Cloudflare edge; verifying endpoint…")
+                                }
+                                maybeVerifyAndPublish()
                             } else if (line.contains("Unregistered tunnel connection")) {
                                 val remaining = activeConnections.updateAndGet { (it - 1).coerceAtLeast(0) }
-                                if (remaining == 0) {
+                                if (remaining == 0 && !isWarmupPass) {
                                     isConnected = false
                                     NodeLog.add("[tunnel] All edge connections dropped; verifying tunnel…")
                                     onNetworkChanged()
                                 }
                             } else if (line.contains("ERR ") || line.contains("failed")) {
-                                NodeLog.add("[tunnel] $line")
+                                if (!isWarmupPass) NodeLog.add("[tunnel] $line")
                             }
                         }
                     }
 
+                    warmupRefreshTask?.cancel(false)
+                    warmupRefreshTask = null
+                    verifyTask?.cancel(false)
+                    verifyTask = null
+
                     val code = started.waitFor()
                     isConnected = false
                     activeConnections.set(0)
-                    if (wantedRunning) {
+                    if (isWarmupPass) {
+                        pendingInitialRefresh = false
+                        skipBackoff.set(true)
+                    }
+                    if (wantedRunning && sessionSeq.get() == mySession) {
+                        if (skipBackoff.get()) {
+                            publicUrl = null
+                            continue
+                        }
                         NodeLog.add("[tunnel] Disconnected (exit $code); reconnecting in ${backoffMs / 1000}s…")
+                        status = "reconnecting"
                         if (!useNamed) {
                             publicUrl = null
-                            onStateChanged(null)
+                            onStateChanged(null, "reconnecting")
+                        } else {
+                            onStateChanged(publicUrl, "reconnecting")
                         }
                         Thread.sleep(backoffMs)
                         backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
@@ -163,8 +290,11 @@ class CloudflareTunnelManager(private val context: Context) {
                 } catch (e: Exception) {
                     isConnected = false
                     activeConnections.set(0)
-                    if (wantedRunning) {
+                    if (isWarmupPass) pendingInitialRefresh = false
+                    if (wantedRunning && sessionSeq.get() == mySession) {
                         NodeLog.add("[tunnel] Error: ${e.message}; retrying in ${backoffMs / 1000}s…")
+                        status = "reconnecting"
+                        onStateChanged(null, "reconnecting")
                         try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { break }
                         backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                     }
@@ -249,8 +379,8 @@ class CloudflareTunnelManager(private val context: Context) {
         }
     }
 
-    private fun recycleCurrentProcess() {
-        proc?.let { p ->
+    private fun recycleProcess(target: Process?) {
+        target?.let { p ->
             try {
                 p.destroy()
                 if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
@@ -258,22 +388,27 @@ class CloudflareTunnelManager(private val context: Context) {
         }
     }
 
+    private fun recycleCurrentProcess() {
+        recycleProcess(proc)
+    }
+
     fun stop() {
+        sessionSeq.incrementAndGet()
         wantedRunning = false
         isConnected = false
         publicUrl = null
+        status = "stopped"
         activeConnections.set(0)
         consecutiveHealthFailures.set(0)
         watchdogTask?.cancel(false)
         watchdogTask = null
         networkCheckTask?.cancel(false)
         networkCheckTask = null
-        proc?.let { p ->
-            try {
-                p.destroy()
-                if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
-            } catch (_: Exception) {}
-        }
+        verifyTask?.cancel(false)
+        verifyTask = null
+        warmupRefreshTask?.cancel(false)
+        warmupRefreshTask = null
+        recycleProcess(proc)
         proc = null
     }
 }

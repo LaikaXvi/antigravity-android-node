@@ -297,9 +297,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val tunnelStateListener: (String?, String) -> Unit = { _, _ ->
+        shortPairCache.clear()
+        runOnUiThread {
+            if (webReady) pushNativeState()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NodeForegroundService.addTunnelListener(tunnelStateListener)
         DynamicColors.applyToActivityIfAvailable(this)
         @Suppress("DEPRECATION")
         window.statusBarColor = Color.parseColor("#0F1115")
@@ -442,6 +450,11 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(periodicRefresh)
         AgyConsoleHandler.unsubscribe(consoleListener)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        NodeForegroundService.removeTunnelListener(tunnelStateListener)
+        super.onDestroy()
     }
 
     private fun hexColor(resId: Int, fallback: String): String {
@@ -623,6 +636,7 @@ class MainActivity : AppCompatActivity() {
 
     internal fun saveCloudflareTunnelNative(token: String, hostname: String) {
         NodeForegroundService.saveCloudflareConfig(this, token, hostname)
+        shortPairCache.clear()
         NodeLog.add(
             if (token.isNotBlank()) "Saved persistent Cloudflare Named Tunnel — reconnecting…"
             else "Switched back to Cloudflare Quick Tunnel — reconnecting…"
@@ -634,6 +648,21 @@ class MainActivity : AppCompatActivity() {
                 })
             }
             Toast.makeText(this@MainActivity, "Tunnel config saved", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    internal fun refreshTunnelNative() {
+        shortPairCache.clear()
+        NodeLog.add("[tunnel] Manual tunnel refresh requested…")
+        runOnUiThread {
+            if (NodeForegroundService.isRunning) {
+                startService(Intent(this@MainActivity, NodeForegroundService::class.java).apply {
+                    action = NodeForegroundService.ACTION_RESTART_TUNNEL
+                })
+                Toast.makeText(this@MainActivity, "Refreshing Cloudflare tunnel…", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this@MainActivity, "Start Host Node first", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -686,25 +715,48 @@ class MainActivity : AppCompatActivity() {
     internal fun resolveNodeForScopeNative(scope: String): Triple<String, String, String> =
         resolveNodeForScope(scope)
 
+    private fun awaitVerifiedLocalTunnel(maxWaitMs: Long = 22_000L) {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline && NodeForegroundService.isTunnelStarting()) {
+            try { Thread.sleep(350L) } catch (_: InterruptedException) { break }
+        }
+    }
+
     internal fun requestShortPairNative(
         scope: String,
         forceRefresh: Boolean,
         onResult: (String, String, String?) -> Unit
     ) {
-        val (ep, tok, label) = resolveNodeForScope(scope)
         val isLocalTarget = scope == "local" || (scope == "active" && (NodeForegroundService.getTargetMode(this) != "remote" || NodeForegroundService.getRemoteEndpoint(this).isBlank()))
-        if (ep.isBlank() || tok.isBlank()) {
-            runOnUiThread { onResult("", "", "Node endpoint not ready yet") }
-            return
-        }
-        val cacheKey = "$ep|$tok"
-        val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
-        if (cached != null && System.currentTimeMillis() - cached.createdAtMs < 12 * 60_000L) {
-            runOnUiThread { onResult(cached.result.code, cached.result.shortUrl, null) }
-            return
+        if (!isLocalTarget || !NodeForegroundService.isTunnelStarting()) {
+            val (ep, tok, _) = resolveNodeForScope(scope)
+            if (ep.isBlank() || tok.isBlank()) {
+                runOnUiThread { onResult("", "", "Node endpoint not ready yet") }
+                return
+            }
+            val cacheKey = "$ep|$tok"
+            val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
+            if (cached != null && System.currentTimeMillis() - cached.createdAtMs < 12 * 60_000L) {
+                runOnUiThread { onResult(cached.result.code, cached.result.shortUrl, null) }
+                return
+            }
         }
         consoleExec.submit {
             try {
+                if (isLocalTarget && NodeForegroundService.isTunnelStarting()) {
+                    awaitVerifiedLocalTunnel()
+                }
+                val (ep, tok, label) = resolveNodeForScope(scope)
+                if (ep.isBlank() || tok.isBlank()) {
+                    runOnUiThread { onResult("", "", "Node endpoint not ready yet") }
+                    return@submit
+                }
+                val cacheKey = "$ep|$tok"
+                val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
+                if (cached != null && System.currentTimeMillis() - cached.createdAtMs < 12 * 60_000L) {
+                    runOnUiThread { onResult(cached.result.code, cached.result.shortUrl, null) }
+                    return@submit
+                }
                 val res = PairingHelper.createShortPairLink(ep, tok, label, isLocalNode = isLocalTarget)
                 shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
                 runOnUiThread { onResult(res.code, res.shortUrl, null) }
@@ -883,12 +935,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun requestShortPair(scope: String, forceRefresh: Boolean) {
-            val (ep, tok, label) = resolveNodeForScope(scope)
             val isRemoteActive = NodeForegroundService.getTargetMode(this@MainActivity) == "remote" &&
                 NodeForegroundService.getRemoteEndpoint(this@MainActivity).isNotBlank()
             val isLocalTarget = scope == "local" || (scope != "remote" && !isRemoteActive)
 
             if (isLocalTarget && !NodeForegroundService.isRunning) {
+                val (ep, _, _) = resolveNodeForScope(scope)
                 val payload = JSONObject().apply {
                     put("ok", false)
                     put("notRunning", true)
@@ -902,35 +954,49 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            val cacheKey = "$ep|$tok"
-            val now = System.currentTimeMillis()
-            val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
-            if (cached != null && now - cached.createdAtMs < 10 * 60_000L) {
-                val payload = JSONObject().apply {
-                    put("ok", true)
-                    put("scope", scope)
-                    put("endpoint", ep)
-                    put("code", cached.result.code)
-                    put("shortUrl", cached.result.shortUrl)
-                    put("provider", cached.result.provider)
-                }
-                runOnUiThread {
-                    if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
-                }
-                return
-            }
-
-            consoleExec.submit {
-                try {
-                    val res = PairingHelper.createShortPairLink(ep, tok, label, isLocalNode = isLocalTarget)
-                    shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
+            if (!isLocalTarget || !NodeForegroundService.isTunnelStarting()) {
+                val (ep, tok, _) = resolveNodeForScope(scope)
+                val cacheKey = "$ep|$tok"
+                val now = System.currentTimeMillis()
+                val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
+                if (cached != null && now - cached.createdAtMs < 10 * 60_000L) {
                     val payload = JSONObject().apply {
                         put("ok", true)
                         put("scope", scope)
                         put("endpoint", ep)
-                        put("code", res.code)
-                        put("shortUrl", res.shortUrl)
-                        put("provider", res.provider)
+                        put("code", cached.result.code)
+                        put("shortUrl", cached.result.shortUrl)
+                        put("provider", cached.result.provider)
+                    }
+                    runOnUiThread {
+                        if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
+                    }
+                    return
+                }
+            }
+
+            consoleExec.submit {
+                var epForErr = ""
+                try {
+                    if (isLocalTarget && NodeForegroundService.isTunnelStarting()) {
+                        awaitVerifiedLocalTunnel()
+                    }
+                    val (ep, tok, label) = resolveNodeForScope(scope)
+                    epForErr = ep
+                    val cacheKey = "$ep|$tok"
+                    val res = if (!forceRefresh) {
+                        shortPairCache[cacheKey]?.takeIf { System.currentTimeMillis() - it.createdAtMs < 10 * 60_000L }?.result
+                    } else null
+                    val finalRes = res ?: PairingHelper.createShortPairLink(ep, tok, label, isLocalNode = isLocalTarget).also {
+                        shortPairCache[cacheKey] = CachedShortPair(it, System.currentTimeMillis())
+                    }
+                    val payload = JSONObject().apply {
+                        put("ok", true)
+                        put("scope", scope)
+                        put("endpoint", ep)
+                        put("code", finalRes.code)
+                        put("shortUrl", finalRes.shortUrl)
+                        put("provider", finalRes.provider)
                     }
                     runOnUiThread {
                         if (webReady) webView?.evaluateJavascript("window.onShortPairState($payload);", null)
@@ -939,7 +1005,7 @@ class MainActivity : AppCompatActivity() {
                     val payload = JSONObject().apply {
                         put("ok", false)
                         put("scope", scope)
-                        put("endpoint", ep)
+                        put("endpoint", epForErr)
                         put("error", e.message ?: "Could not create short code")
                     }
                     runOnUiThread {
