@@ -591,20 +591,22 @@ class BridgeHttpServer(
                         val ok = hardware.setClipboard(body.optString("text", ""))
                         writeJson(out, 200, JSONObject().put("ok", ok))
                     }
-                    path == "/file" && method == "GET" -> {
+                    path == "/file" && (method == "GET" || method == "HEAD") -> {
                         val absPath = query["path"] ?: ""
-                        serveAbsoluteFile(out, absPath, headers["range"])
+                        serveAbsoluteFile(out, absPath, headers["range"], headOnly = method == "HEAD")
                     }
                     path == "/files" && method == "GET" -> {
                         val incHidden = query["includeHidden"] == "1" || query["includeHidden"] == "true"
                         writeJson(out, 200, listWorkspaceFiles(incHidden))
                     }
-                    path.startsWith("/files/") && method == "GET" -> {
-                        val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
-                        serveWorkspaceFile(out, rel, headers["range"])
+                    path.startsWith("/files/") && (method == "GET" || method == "HEAD") -> {
+                        val rawRel = path.removePrefix("/files/").replace("+", "%2B")
+                        val rel = URLDecoder.decode(rawRel, "UTF-8")
+                        serveWorkspaceFile(out, rel, headers["range"], headOnly = method == "HEAD")
                     }
                     path.startsWith("/files/") && method == "DELETE" -> {
-                        val rel = URLDecoder.decode(path.removePrefix("/files/"), "UTF-8")
+                        val rawRel = path.removePrefix("/files/").replace("+", "%2B")
+                        val rel = URLDecoder.decode(rawRel, "UTF-8")
                         val (code, resp) = deleteWorkspaceFile(rel)
                         writeJson(out, code, resp)
                     }
@@ -955,17 +957,27 @@ class BridgeHttpServer(
         }
     }
 
-    private fun serveWorkspaceFile(out: BufferedOutputStream, relPath: String, rangeHeader: String? = null) {
+    private fun serveWorkspaceFile(
+        out: BufferedOutputStream,
+        relPath: String,
+        rangeHeader: String? = null,
+        headOnly: Boolean = false
+    ) {
         val root = agy.workspaceDir.canonicalFile
         val target = File(root, relPath).canonicalFile
         if (!target.path.startsWith(root.path + File.separator) || !target.exists() || !target.isFile) {
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
-        streamFileWithRanges(out, target, rangeHeader)
+        streamFileWithRanges(out, target, rangeHeader, headOnly)
     }
 
-    private fun serveAbsoluteFile(out: BufferedOutputStream, rawPath: String, rangeHeader: String? = null) {
+    private fun serveAbsoluteFile(
+        out: BufferedOutputStream,
+        rawPath: String,
+        rangeHeader: String? = null,
+        headOnly: Boolean = false
+    ) {
         val clean = rawPath.trim().removePrefix("file://").substringBefore("#")
         if (clean.isBlank()) {
             writeJson(out, 400, JSONObject().put("ok", false).put("error", "Missing path"))
@@ -983,10 +995,15 @@ class BridgeHttpServer(
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
-        streamFileWithRanges(out, target, rangeHeader)
+        streamFileWithRanges(out, target, rangeHeader, headOnly)
     }
 
-    private fun streamFileWithRanges(out: BufferedOutputStream, target: File, rangeHeader: String? = null) {
+    private fun streamFileWithRanges(
+        out: BufferedOutputStream,
+        target: File,
+        rangeHeader: String? = null,
+        headOnly: Boolean = false
+    ) {
         val totalLen = target.length()
         val mime = guessMime(target.name)
         var start = 0L
@@ -1028,10 +1045,10 @@ class BridgeHttpServer(
             append("Access-Control-Allow-Origin: *\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Range, X-AG-Session\r\n")
             append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
+            append("Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
-        if (contentLen > 0L) {
+        if (!headOnly && contentLen > 0L) {
             java.io.RandomAccessFile(target, "r").use { raf ->
                 raf.seek(start)
                 val buf = ByteArray(16384)
