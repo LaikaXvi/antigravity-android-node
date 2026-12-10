@@ -375,11 +375,19 @@ class ExtensibleToolManager(
                     export PACMAN_DBPATH="${pacmanDbDir.absolutePath}"
                     export PACMAN_CACHEDIR="${pacmanCacheDir.absolutePath}"
                     export GNUPGHOME="${pacmanGnupgDir.absolutePath}"
-                    export LD_LIBRARY_PATH="${pkgLibDir.absolutePath}:${'$'}LD_LIBRARY_PATH"
                     export PATH="${agentBinDir.absolutePath}:${pkgBinDir.absolutePath}:${binDir.absolutePath}:${'$'}PATH"
                     """.trimIndent() + "\n",
                     Charsets.UTF_8
                 )
+            } else {
+                // Clean up legacy LD_LIBRARY_PATH export that mixed Arch glibc and Android Bionic ABIs
+                try {
+                    val lines = envFile.readLines(Charsets.UTF_8)
+                    val filtered = lines.filterNot { it.trim().startsWith("export LD_LIBRARY_PATH=") || it.trim().startsWith("LD_LIBRARY_PATH=") }
+                    if (filtered.size != lines.size) {
+                        envFile.writeText(filtered.joinToString("\n") + "\n", Charsets.UTF_8)
+                    }
+                } catch (_: Exception) {}
             }
             ensurePacmanFrameworkAndPubkeys()
             for (rcName in listOf(".profile", ".bashrc")) {
@@ -497,10 +505,13 @@ class ExtensibleToolManager(
             keyringFile.writeText(keyring.toString(2) + "\n", Charsets.UTF_8)
         }
 
-        // Expose standard `etc/` inside both workspaceDir and pkgRootDir (since Android forbids writing `/etc`)
+        // Expose standard `etc/` inside workspaceDir, and only seed pkgRootDir/etc when real Arch rootfs is not installed
+        val hasRealRoot = File(pkgRootDir, "usr/lib/ld-linux-aarch64.so.1").exists() &&
+            File(pkgRootDir, "usr/bin/pacman").exists() &&
+            File(pkgRootDir, "usr/bin/bash").exists()
         val wsEtc = File(workspaceDir, "etc").apply { mkdirs() }
-        val rootEtc = File(pkgRootDir, "etc").apply { mkdirs() }
-        for (etcDir in listOf(wsEtc, rootEtc)) {
+        val targets = if (hasRealRoot) listOf(wsEtc) else listOf(wsEtc, File(pkgRootDir, "etc").apply { mkdirs() })
+        for (etcDir in targets) {
             File(etcDir, "pacman.conf").writeText(confFile.readText(Charsets.UTF_8), Charsets.UTF_8)
             val wsMirror = File(etcDir, "pacman.d/mirrorlist")
             wsMirror.parentFile?.mkdirs()
@@ -523,7 +534,7 @@ class ExtensibleToolManager(
      * Parses `export KEY=VALUE` / `KEY=VALUE` lines from `.agents/env` and merges them into [env],
      * expanding `$VAR` and `${VAR}` references against the existing environment map.
      */
-    fun applyEnvFile(env: MutableMap<String, String>) {
+    fun applyEnvFile(env: MutableMap<String, String>, insideProot: Boolean = false) {
         if (!envFile.exists() || !envFile.isFile) return
         val varRx = Regex("\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}|\\$([A-Za-z_][A-Za-z0-9_]*)")
         try {
@@ -535,6 +546,10 @@ class ExtensibleToolManager(
                 if (eq <= 0) return@forEach
                 val key = clean.substring(0, eq).trim()
                 if (!Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(key)) return@forEach
+                // Inside proot, never let host .agents/env override container PATH, LD_LIBRARY_PATH, or PACMAN_CONF
+                if (insideProot && (key == "LD_LIBRARY_PATH" || key == "PATH" || key == "PACMAN_CONF" || key == "PACMAN_DBPATH" || key == "PACMAN_CACHEDIR" || key == "GNUPGHOME")) {
+                    return@forEach
+                }
                 var valStr = clean.substring(eq + 1).trim()
                 if ((valStr.startsWith("\"") && valStr.endsWith("\"")) || (valStr.startsWith("'") && valStr.endsWith("'"))) {
                     valStr = valStr.substring(1, valStr.length - 1)

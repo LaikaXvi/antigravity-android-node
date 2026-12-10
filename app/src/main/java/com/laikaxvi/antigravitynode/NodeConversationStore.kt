@@ -17,7 +17,17 @@ class NodeConversationStore(baseDir: File) {
         val id: String,
         val name: String,
         val color: String,
-        val tag: String
+        val tag: String,
+        val avatar: String = ""
+    )
+
+    private data class TypingEntry(
+        val conversationId: String,
+        val userId: String,
+        val name: String,
+        val color: String,
+        val avatar: String,
+        val expiresAt: Long
     )
 
     private data class LiveTurn(
@@ -39,6 +49,7 @@ class NodeConversationStore(baseDir: File) {
     private val maxConversations = 40
     private val maxMessagesPerConv = 80
     private var liveTurn: LiveTurn? = null
+    private val typingEntries = java.util.concurrent.ConcurrentHashMap<String, TypingEntry>()
 
     val nodeId: String = loadOrCreateNodeId()
     val nodeTag: String = tagForId(nodeId)
@@ -78,6 +89,15 @@ class NodeConversationStore(baseDir: File) {
         return "$base#$tag"
     }
 
+    private fun cleanAvatar(raw: String?): String {
+        val v = raw?.trim().orEmpty()
+        if (v.isEmpty() || v.length > 140_000) return ""
+        return if (v.startsWith("data:image/", ignoreCase = true) ||
+            v.startsWith("https://", ignoreCase = true) ||
+            v.startsWith("http://", ignoreCase = true)
+        ) v else ""
+    }
+
     fun parseSender(obj: JSONObject?): SenderInfo? {
         if (obj == null) return null
         val rawName = obj.optString("name").trim().take(36)
@@ -91,7 +111,71 @@ class NodeConversationStore(baseDir: File) {
         val finalName = formatTaggedName(rawName, tag)
         val rawColor = obj.optString("color").trim()
         val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(rawColor)) rawColor else colorForUser(finalId)
-        return SenderInfo(id = finalId, name = finalName, color = color, tag = tag)
+        val avatar = cleanAvatar(obj.optString("avatar").ifBlank { obj.optString("senderAvatar") })
+        return SenderInfo(id = finalId, name = finalName, color = color, tag = tag, avatar = avatar)
+    }
+
+    fun setTyping(conversationId: String, sender: SenderInfo, isTyping: Boolean, ttlMs: Long = 5_000L) {
+        val cid = conversationId.trim()
+        if (cid.isBlank() || sender.id.isBlank()) return
+        val key = "$cid::${sender.id}"
+        if (!isTyping) {
+            typingEntries.remove(key)
+            return
+        }
+        val storedAvatar = sender.avatar.ifBlank { lookupUserAvatar(sender.id) }
+        typingEntries[key] = TypingEntry(
+            conversationId = cid,
+            userId = sender.id,
+            name = sender.name,
+            color = sender.color,
+            avatar = storedAvatar,
+            expiresAt = System.currentTimeMillis() + ttlMs.coerceIn(1_500L, 15_000L)
+        )
+    }
+
+    fun clearTyping(conversationId: String?, userId: String?) {
+        val uid = userId?.trim().orEmpty()
+        if (uid.isBlank()) return
+        val cid = conversationId?.trim().orEmpty()
+        if (cid.isNotBlank()) {
+            typingEntries.remove("$cid::$uid")
+        } else {
+            typingEntries.entries.removeIf { it.value.userId == uid }
+        }
+    }
+
+    fun getTyping(conversationId: String, excludeUserId: String = ""): JSONArray {
+        val now = System.currentTimeMillis()
+        typingEntries.entries.removeIf { it.value.expiresAt <= now }
+        val cid = conversationId.trim()
+        val arr = JSONArray()
+        if (cid.isBlank()) return arr
+        for (entry in typingEntries.values) {
+            if (entry.conversationId == cid && entry.userId != excludeUserId && entry.expiresAt > now) {
+                arr.put(JSONObject().apply {
+                    put("id", entry.userId)
+                    put("name", entry.name)
+                    put("color", entry.color)
+                    if (entry.avatar.isNotBlank()) put("avatar", entry.avatar)
+                })
+            }
+        }
+        return arr
+    }
+
+    fun lookupUserAvatar(userId: String): String {
+        if (userId.isBlank()) return ""
+        synchronized(lock) {
+            return loadUsersLocked().firstOrNull { it.optString("id") == userId }?.optString("avatar").orEmpty()
+        }
+    }
+
+    fun enrichSender(sender: SenderInfo?): SenderInfo? {
+        if (sender == null) return null
+        if (sender.avatar.isNotBlank()) return sender
+        val savedAvatar = lookupUserAvatar(sender.id)
+        return if (savedAvatar.isNotBlank()) sender.copy(avatar = savedAvatar) else sender
     }
 
     private fun loadUsersLocked(): MutableList<JSONObject> {
@@ -118,7 +202,7 @@ class NodeConversationStore(baseDir: File) {
         }
     }
 
-    fun upsertUser(sender: SenderInfo): JSONObject {
+    fun upsertUser(sender: SenderInfo, overwriteAvatar: Boolean = false): JSONObject {
         val now = System.currentTimeMillis()
         synchronized(lock) {
             val list = loadUsersLocked()
@@ -127,6 +211,9 @@ class NodeConversationStore(baseDir: File) {
                 existing.put("name", sender.name)
                 existing.put("tag", sender.tag)
                 existing.put("color", sender.color)
+                if (overwriteAvatar || sender.avatar.isNotBlank()) {
+                    existing.put("avatar", sender.avatar)
+                }
                 existing.put("lastSeen", now)
                 existing
             } else {
@@ -135,6 +222,7 @@ class NodeConversationStore(baseDir: File) {
                     put("name", sender.name)
                     put("tag", sender.tag)
                     put("color", sender.color)
+                    put("avatar", sender.avatar)
                     put("joinedAt", now)
                     put("lastSeen", now)
                 }.also { list.add(0, it) }
@@ -205,6 +293,7 @@ class NodeConversationStore(baseDir: File) {
             if (p.optString("id") == sender.id) {
                 p.put("name", sender.name)
                 p.put("color", sender.color)
+                if (sender.avatar.isNotBlank()) p.put("avatar", sender.avatar)
                 return
             }
         }
@@ -212,6 +301,7 @@ class NodeConversationStore(baseDir: File) {
             put("id", sender.id)
             put("name", sender.name)
             put("color", sender.color)
+            if (sender.avatar.isNotBlank()) put("avatar", sender.avatar)
         })
         if (parts.length() > 1) conv.put("isGroup", true)
     }
@@ -222,7 +312,7 @@ class NodeConversationStore(baseDir: File) {
         userText: String,
         priorMessages: JSONArray?,
         now: Long,
-        isGroup: Boolean = false
+        isGroup: Boolean = true
     ): JSONObject {
         val existing = list.firstOrNull {
             it.optString("conversationId") == cid || it.optString("id") == cid
@@ -247,6 +337,7 @@ class NodeConversationStore(baseDir: File) {
                         pm.optString("senderId").takeIf { it.isNotBlank() }?.let { put("senderId", it) }
                         pm.optString("senderName").takeIf { it.isNotBlank() }?.let { put("senderName", it) }
                         pm.optString("senderColor").takeIf { it.isNotBlank() }?.let { put("senderColor", it) }
+                        pm.optString("senderAvatar").takeIf { it.isNotBlank() }?.let { put("senderAvatar", it) }
                     })
                 }
             }
@@ -270,6 +361,7 @@ class NodeConversationStore(baseDir: File) {
         msg.put("senderId", sender.id)
         msg.put("senderName", sender.name)
         msg.put("senderColor", sender.color)
+        if (sender.avatar.isNotBlank()) msg.put("senderAvatar", sender.avatar)
     }
 
     /**
@@ -283,18 +375,22 @@ class NodeConversationStore(baseDir: File) {
     ): String {
         val now = System.currentTimeMillis()
         val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: "grp-${UUID.randomUUID().toString().take(8)}"
-        if (sender != null) upsertUser(sender)
+        val enriched = enrichSender(sender)
+        if (enriched != null) {
+            upsertUser(enriched)
+            clearTyping(cid, enriched.id)
+        }
         synchronized(lock) {
             val list = loadLocked()
             val existing = findOrCreateLocked(list, cid, userText, priorMessages, now, isGroup = true)
-            addParticipantLocked(existing, sender)
+            addParticipantLocked(existing, enriched)
             val msgs = existing.optJSONArray("messages") ?: JSONArray().also { existing.put("messages", it) }
             if (userText.isNotBlank()) {
                 msgs.put(JSONObject().apply {
                     put("role", "user")
                     put("content", userText)
                     put("createdAt", now)
-                    attachSenderFields(this, sender)
+                    attachSenderFields(this, enriched)
                 })
             }
             if (msgs.length() > maxMessagesPerConv) {
@@ -314,15 +410,19 @@ class NodeConversationStore(baseDir: File) {
         userText: String,
         priorMessages: JSONArray?,
         sender: SenderInfo? = null,
-        isGroup: Boolean = false
+        isGroup: Boolean = true
     ): String {
         val now = System.currentTimeMillis()
         val key = requestedConversationId?.takeIf { it.isNotBlank() } ?: "pending-${UUID.randomUUID().toString().take(8)}"
-        if (sender != null) upsertUser(sender)
+        val enriched = enrichSender(sender)
+        if (enriched != null) {
+            upsertUser(enriched)
+            clearTyping(key, enriched.id)
+        }
         synchronized(lock) {
             val list = loadLocked()
             val conv = findOrCreateLocked(list, key, userText, priorMessages, now, isGroup = isGroup)
-            addParticipantLocked(conv, sender)
+            addParticipantLocked(conv, enriched)
             conv.put("updatedAt", now)
             list.sortByDescending { it.optLong("updatedAt", 0L) }
             saveLocked(list)
@@ -330,7 +430,7 @@ class NodeConversationStore(baseDir: File) {
                 conversationId = key,
                 userText = userText,
                 startedAt = now,
-                sender = sender
+                sender = enriched
             )
         }
         return key
@@ -401,7 +501,7 @@ class NodeConversationStore(baseDir: File) {
         tools: JSONArray?,
         priorMessages: JSONArray?,
         sender: SenderInfo? = null,
-        isGroup: Boolean = false,
+        isGroup: Boolean = true,
         phases: JSONArray? = null,
         steps: JSONArray? = null
     ) {
@@ -412,7 +512,7 @@ class NodeConversationStore(baseDir: File) {
                 ?: lt?.conversationId?.takeIf { it.isNotBlank() }
                 ?: turnKey
             val startedAt = lt?.startedAt ?: now
-            val resolvedSender = sender ?: lt?.sender
+            val resolvedSender = enrichSender(sender ?: lt?.sender)
             liveTurn = null
 
             val list = loadLocked()
@@ -510,10 +610,12 @@ class NodeConversationStore(baseDir: File) {
             val cid = copy.optString("conversationId", copy.optString("id"))
             val inProg = lt != null && (lt.conversationId == cid || copy.optString("id") == lt.conversationId)
             copy.put("inProgress", inProg)
+            copy.put("typing", getTyping(cid))
+            val usersById = loadUsersLocked().associateBy { it.optString("id") }
+            val msgsArr = copy.optJSONArray("messages") ?: JSONArray().also { copy.put("messages", it) }
             if (inProg && lt != null) {
-                val msgs = copy.optJSONArray("messages") ?: JSONArray().also { copy.put("messages", it) }
                 if (lt.userText.isNotBlank()) {
-                    msgs.put(JSONObject().apply {
+                    msgsArr.put(JSONObject().apply {
                         put("role", "user")
                         put("content", lt.userText)
                         put("createdAt", lt.startedAt)
@@ -524,7 +626,7 @@ class NodeConversationStore(baseDir: File) {
                 for (t in lt.tools) liveTools.put(t)
                 val livePhases = JSONArray()
                 for (p in lt.phases) livePhases.put(p)
-                msgs.put(JSONObject().apply {
+                msgsArr.put(JSONObject().apply {
                     put("role", "assistant")
                     put("content", lt.textBuf.toString().ifBlank { "…" })
                     put("status", lt.status)
@@ -533,6 +635,24 @@ class NodeConversationStore(baseDir: File) {
                     put("tools", liveTools)
                     if (livePhases.length() > 0) put("phases", livePhases)
                 })
+            }
+            // Refresh latest profile color and avatar onto messages from the node user roster
+            for (i in 0 until msgsArr.length()) {
+                val m = msgsArr.optJSONObject(i) ?: continue
+                val sid = m.optString("senderId").trim()
+                if (sid.isNotBlank()) {
+                    val u = usersById[sid]
+                    if (u != null) {
+                        val uColor = u.optString("color").trim()
+                        if (uColor.isNotBlank()) m.put("senderColor", uColor)
+                        val uAvatar = u.optString("avatar").trim()
+                        if (uAvatar.isNotBlank()) m.put("senderAvatar", uAvatar)
+                        if (m.optString("senderName").isBlank()) {
+                            val uName = u.optString("name").trim()
+                            if (uName.isNotBlank()) m.put("senderName", uName)
+                        }
+                    }
+                }
             }
             return copy
         }

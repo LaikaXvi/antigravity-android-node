@@ -169,6 +169,7 @@ class AgyProcessManager(val appContext: Context) {
             "python3" to "$nativeDir/libpy3.so",
             "python" to "$nativeDir/libpy3.so",
             "cloudflared" to "$nativeDir/libcloudflared.so",
+            "curl" to "$nativeDir/libcurl_cli.so",
             "sqlite3" to "$nativeDir/libsqlite3_cli.so",
             "jq" to "$nativeDir/libjq_cli.so",
             "zstd" to "$nativeDir/libzstd_cli.so",

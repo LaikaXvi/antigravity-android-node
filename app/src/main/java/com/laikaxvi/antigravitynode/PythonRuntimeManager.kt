@@ -109,10 +109,15 @@ class PythonRuntimeManager(private val context: Context) {
         env["PYTHON_SITE"] = sitePackages.absolutePath
         env["PIP_TARGET"] = sitePackages.absolutePath
         env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-        env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
+        val existingLd = env["LD_LIBRARY_PATH"]
+            ?.split(':')
+            ?.filter { it.isNotBlank() && it != "/system/lib64" && it != "/vendor/lib64" && it != "/usr/lib" }
+            .orEmpty()
+        env["LD_LIBRARY_PATH"] = (listOf(nativeDir) + existingLd).distinct().joinToString(":")
         if (caCertFile.exists()) {
             env["SSL_CERT_FILE"] = caCertFile.absolutePath
             env["REQUESTS_CA_BUNDLE"] = caCertFile.absolutePath
+            env["CURL_CA_BUNDLE"] = caCertFile.absolutePath
         }
     }
 }

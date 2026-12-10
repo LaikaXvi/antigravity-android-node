@@ -607,7 +607,9 @@ class BridgeHttpServer(
                         val (code, resp) = accountStore.register(
                             rawUsername = body.optString("username"),
                             password = body.optString("password"),
+                            email = body.optString("email"),
                             preferredColor = body.optString("color"),
+                            preferredAvatar = body.optString("avatar"),
                             preferredClientId = body.optString("clientId"),
                             preferredTag = body.optString("tag"),
                             initialSettings = body.optJSONObject("settings")
@@ -620,15 +622,19 @@ class BridgeHttpServer(
                                         .put("tag", acc.optString("tag"))
                                         .put("name", acc.optString("displayName"))
                                         .put("color", acc.optString("color"))
-                                )?.let { convStore.upsertUser(it) }
+                                        .put("avatar", acc.optString("avatar"))
+                                )?.let { convStore.upsertUser(it, overwriteAvatar = true) }
                             }
                         }
                         writeJson(out, code, resp)
                     }
                     path == "/auth/login" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val identifier = body.optString("email").ifBlank {
+                            body.optString("username").ifBlank { body.optString("identifier") }
+                        }
                         val (code, resp) = accountStore.login(
-                            rawUsername = body.optString("username"),
+                            rawIdentifier = identifier,
                             password = body.optString("password")
                         )
                         if (code == 200) {
@@ -639,7 +645,8 @@ class BridgeHttpServer(
                                         .put("tag", acc.optString("tag"))
                                         .put("name", acc.optString("displayName"))
                                         .put("color", acc.optString("color"))
-                                )?.let { convStore.upsertUser(it) }
+                                        .put("avatar", acc.optString("avatar"))
+                                )?.let { convStore.upsertUser(it, overwriteAvatar = true) }
                             }
                         }
                         writeJson(out, code, resp)
@@ -661,11 +668,12 @@ class BridgeHttpServer(
                     path == "/auth/settings" && method == "POST" -> {
                         val sessionTok = headers["x-ag-session"]
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val hasAvatarField = body.has("avatar")
                         val (code, resp) = accountStore.updateSettings(
                             sessionToken = sessionTok,
                             settingsPatch = body.optJSONObject("settings"),
                             newColor = body.optString("color"),
-                            newUsername = body.optString("username")
+                            newAvatar = if (hasAvatarField) body.optString("avatar", "") else null
                         )
                         if (code == 200) {
                             resp.optJSONObject("account")?.let { acc ->
@@ -675,7 +683,8 @@ class BridgeHttpServer(
                                         .put("tag", acc.optString("tag"))
                                         .put("name", acc.optString("displayName"))
                                         .put("color", acc.optString("color"))
-                                )?.let { convStore.upsertUser(it) }
+                                        .put("avatar", acc.optString("avatar"))
+                                )?.let { convStore.upsertUser(it, overwriteAvatar = hasAvatarField) }
                             }
                         }
                         writeJson(out, code, resp)
@@ -694,6 +703,36 @@ class BridgeHttpServer(
                         )
                         writeJson(out, code, resp)
                     }
+                    path == "/typing" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val cid = body.optString("conversationId", body.optString("id", "")).trim()
+                        val isTyping = body.optBoolean("isTyping", true)
+                        val sender = convStore.parseSender(body.optJSONObject("sender") ?: body)
+                        if (cid.isBlank() || sender == null) {
+                            writeJson(out, 400, JSONObject().put("ok", false).put("error", "Missing conversationId or sender"))
+                        } else {
+                            convStore.upsertUser(sender)
+                            convStore.setTyping(cid, sender, isTyping)
+                            writeJson(
+                                out,
+                                200,
+                                JSONObject()
+                                    .put("ok", true)
+                                    .put("typing", convStore.getTyping(cid, excludeUserId = sender.id))
+                            )
+                        }
+                    }
+                    path == "/typing" && method == "GET" -> {
+                        val cid = query["conversationId"].orEmpty().ifBlank { query["id"].orEmpty() }.trim()
+                        val excludeId = query["exclude"].orEmpty().trim()
+                        writeJson(
+                            out,
+                            200,
+                            JSONObject()
+                                .put("ok", true)
+                                .put("typing", convStore.getTyping(cid, excludeUserId = excludeId))
+                        )
+                    }
                     path == "/users" && method == "GET" -> {
                         writeJson(
                             out,
@@ -711,7 +750,7 @@ class BridgeHttpServer(
                         if (sender == null) {
                             writeJson(out, 400, JSONObject().put("ok", false).put("error", "Missing user name or id"))
                         } else {
-                            val saved = convStore.upsertUser(sender)
+                            val saved = convStore.upsertUser(sender, overwriteAvatar = body.has("avatar"))
                             writeJson(out, 200, JSONObject().put("ok", true).put("user", saved))
                         }
                     }
@@ -1096,8 +1135,9 @@ class BridgeHttpServer(
             }
             append(lastUser.ifBlank { "Please inspect the attached file(s)." })
         }
-        val sender = convStore.parseSender(body.optJSONObject("sender"))
-        val isGroup = body.optBoolean("isGroup", false)
+        val sender = convStore.enrichSender(convStore.parseSender(body.optJSONObject("sender")))
+        val explicitGroup = body.optBoolean("isGroup", false)
+        val isGroup = true
         val triggerAgent = body.optBoolean("triggerAgent", true)
         val model = body.optString("model").takeIf { it.isNotBlank() }
         val reqCid = body.optString("conversationId").takeIf { it.isNotBlank() }
@@ -1121,7 +1161,8 @@ class BridgeHttpServer(
             return
         }
 
-        val promptWithSender = if (isGroup && sender != null && sender.name.isNotBlank()) {
+        val existingParticipants = reqCid?.let { convStore.getConversation(it)?.optJSONArray("participants")?.length() } ?: 0
+        val promptWithSender = if ((explicitGroup || existingParticipants > 1) && sender != null && sender.name.isNotBlank()) {
             "[From ${sender.name}]: $prompt"
         } else {
             prompt

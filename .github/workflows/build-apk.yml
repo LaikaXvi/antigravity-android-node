@@ -192,8 +192,14 @@ jobs:
             -o /tmp/py-android/python.tar.gz
           tar -xzf /tmp/py-android/python.tar.gz -C /tmp/py-android
 
-          # Copy all native shared libraries (libpython3.14.so, openssl, ffi, sqlite) into jniLibs
+          # Copy all native shared libraries (libpython3.14.so, lib*_python.so) into jniLibs
           find /tmp/py-android/prefix/lib -maxdepth 1 -name "lib*.so" -type f -exec cp -L {} app/src/main/jniLibs/arm64-v8a/ \;
+          # Remove unprefixed duplicates that shadow Android's private system libs (all Python modules link lib*_python.so)
+          for base in libcrypto libssl libsqlite3; do
+            if [ -f "app/src/main/jniLibs/arm64-v8a/${base}_python.so" ] && [ -f "app/src/main/jniLibs/arm64-v8a/${base}.so" ]; then
+              rm -f "app/src/main/jniLibs/arm64-v8a/${base}.so"
+            fi
+          done
           # Android PackageManager only extracts jniLibs matching lib*.so; prefix dynload .so modules with libpymod_
           if [ -d /tmp/py-android/prefix/lib/python3.14/lib-dynload ]; then
             for f in /tmp/py-android/prefix/lib/python3.14/lib-dynload/*.so; do
@@ -222,38 +228,49 @@ jobs:
           (cd /tmp/py-stage && zip -qr "$GITHUB_WORKSPACE/app/src/main/assets/python-stdlib.zip" .)
           ls -lh app/src/main/assets/python-stdlib.zip
 
-      - name: Cache native ARM64 Arch C binaries (busybox, zstd, sqlite3, jq)
+      - name: Cache native ARM64 Arch C binaries (busybox, curl, zstd, sqlite3, jq)
         id: arch-bins-cache
         uses: actions/cache@v4
         with:
           path: |
             app/src/main/jniLibs/arm64-v8a/libbusybox.so
+            app/src/main/jniLibs/arm64-v8a/libcurl_cli.so
             app/src/main/jniLibs/arm64-v8a/libzstd_cli.so
             app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so
             app/src/main/jniLibs/arm64-v8a/libjq_cli.so
-          key: arch-c-binaries-arm64-v3
+          key: arch-c-binaries-arm64-v4
 
-      - name: Set up Zig (for musl-static aarch64 BusyBox)
+      - name: Set up Zig (for musl-static-pie aarch64 BusyBox)
         if: steps.arch-bins-cache.outputs.cache-hit != 'true'
         uses: mlugg/setup-zig@v1
         with:
           version: 0.13.0
 
-      - name: Build native ARM64 Arch C binaries (busybox, zstd, sqlite3, jq)
+      - name: Build native ARM64 Arch C binaries (busybox, curl, zstd, sqlite3, jq)
         if: steps.arch-bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bzip2 xz-utils
+          sudo apt-get install -y -qq bzip2 xz-utils perl
           mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/arch-bins
 
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
-          CC_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-          STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_BIN="$TOOLCHAIN/aarch64-linux-android26-clang"
+          AR_BIN="$TOOLCHAIN/llvm-ar"
+          RANLIB_BIN="$TOOLCHAIN/llvm-ranlib"
+          STRIP_BIN="$TOOLCHAIN/llvm-strip"
 
-          # 1. Upstream BusyBox 1_36_stable static via zig cc -target aarch64-linux-musl (zero glibc rseq SIGSYS)
+          # 1. Upstream BusyBox 1_36_stable static-PIE via zig cc -target aarch64-linux-musl
+          #    (-fno-sanitize=undefined prevents zig UBSan traps; -static-pie ensures Android PIE + proot compatibility)
           cat <<'EOF' > /tmp/arch-bins/musl-cc
           #!/bin/sh
+          is_compile=0
+          for arg in "$@"; do
+            case "$arg" in
+              -c|-E|-S|-M|-MM) is_compile=1 ;;
+            esac
+          done
           n=$#
           i=0
           while [ "$i" -lt "$n" ]; do
@@ -263,6 +280,11 @@ jobs:
               -Wp,-MD,*)
                 set -- "$@" -MD -MF "${a#-Wp,-MD,}"
                 ;;
+              -static)
+                if [ "$is_compile" -eq 0 ]; then
+                  set -- "$@" -static-pie
+                fi
+                ;;
               -Wl,--warn-common|-Wl,--sort-common|-Wl,--sort-section,alignment|-Wl,-Map,*|-Wl,--verbose)
                 ;;
               *)
@@ -271,11 +293,11 @@ jobs:
             esac
             i=$((i + 1))
           done
-          exec zig cc -target aarch64-linux-musl "$@"
+          exec zig cc -target aarch64-linux-musl -fno-sanitize=undefined -fPIE "$@"
           EOF
           printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/arch-bins/musl-ar
           chmod +x /tmp/arch-bins/musl-cc /tmp/arch-bins/musl-ar
-          echo ">>> [1/4] Cloning & building busybox 1_36_stable..."
+          echo ">>> [1/5] Cloning & building static-PIE busybox 1_36_stable..."
           GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch 1_36_stable https://github.com/mirror/busybox.git /tmp/arch-bins/busybox
           (
             cd /tmp/arch-bins/busybox
@@ -284,14 +306,64 @@ jobs:
             sed -i 's/CONFIG_TC=y/# CONFIG_TC is not set/' .config
             sed -i 's/CONFIG_FEATURE_UTMP=y/# CONFIG_FEATURE_UTMP is not set/' .config
             sed -i 's/CONFIG_FEATURE_WTMP=y/# CONFIG_FEATURE_WTMP is not set/' .config
+            sed -i 's/CONFIG_FEATURE_WGET_OPENSSL=y/# CONFIG_FEATURE_WGET_OPENSSL is not set/' .config
             make oldconfig </dev/null >/dev/null 2>&1 || true
             make -j"$(nproc)" HOSTCC=gcc CC="/tmp/arch-bins/musl-cc" AR="/tmp/arch-bins/musl-ar" STRIP="$STRIP_BIN" busybox
             "$STRIP_BIN" busybox
             cp busybox "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libbusybox.so"
           )
+          file app/src/main/jniLibs/arm64-v8a/libbusybox.so
+          readelf -h app/src/main/jniLibs/arm64-v8a/libbusybox.so | grep -q "DYN" || {
+            echo "ERROR: libbusybox.so must be PIE (ET_DYN) for Android/proot!" >&2
+            exit 1
+          }
 
-          # 2. Native Android Bionic ARM64 zstd CLI (for Arch .pkg.tar.zst packages)
-          echo ">>> [3/4] Building Bionic zstd..."
+          # 2. Native Android Bionic ARM64 curl (statically linked OpenSSL 3 + public libz.so -> zero namespace issues)
+          echo ">>> [2/5] Building static OpenSSL 3 + native Bionic curl..."
+          mkdir -p /tmp/openssl-stage
+          curl --connect-timeout 15 --max-time 180 -fsSL "https://github.com/openssl/openssl/releases/download/openssl-3.4.1/openssl-3.4.1.tar.gz" -o /tmp/arch-bins/openssl.tar.gz
+          tar -xzf /tmp/arch-bins/openssl.tar.gz -C /tmp/arch-bins
+          (
+            cd /tmp/arch-bins/openssl-3.4.1
+            export ANDROID_NDK_ROOT="$NDK_DIR"
+            export ANDROID_NDK_HOME="$NDK_DIR"
+            export PATH="$TOOLCHAIN:$PATH"
+            ./Configure android-arm64 -D__ANDROID_API__=26 \
+              no-shared no-tests no-docs no-ui-console no-legacy \
+              --prefix=/tmp/openssl-stage >/dev/null
+            make -j"$(nproc)" build_libs >/dev/null
+            make install_dev >/dev/null
+          )
+          curl --connect-timeout 15 --max-time 180 -fsSL "https://curl.se/download/curl-8.11.1.tar.gz" -o /tmp/arch-bins/curl.tar.gz
+          tar -xzf /tmp/arch-bins/curl.tar.gz -C /tmp/arch-bins
+          (
+            cd /tmp/arch-bins/curl-8.11.1
+            PKG_CONFIG_PATH="/tmp/openssl-stage/lib/pkgconfig:/tmp/openssl-stage/lib64/pkgconfig" \
+              CC="$CC_BIN" AR="$AR_BIN" RANLIB="$RANLIB_BIN" \
+              CPPFLAGS="-I/tmp/openssl-stage/include" \
+              CFLAGS="-O2 -fPIE" \
+              LDFLAGS="-pie -L/tmp/openssl-stage/lib -L/tmp/openssl-stage/lib64" \
+              LIBS="-ldl -lm" \
+              ./configure --host=aarch64-linux-android \
+                --with-openssl=/tmp/openssl-stage \
+                --with-zlib \
+                --disable-shared --enable-static \
+                --without-libpsl --without-libidn2 --without-brotli --without-zstd --without-nghttp2 \
+                --disable-ldap --disable-ldaps --disable-rtsp --disable-dict --disable-telnet \
+                --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp \
+                --disable-gopher --disable-mqtt --disable-manual >/dev/null
+            make -j"$(nproc)" >/dev/null
+            "$STRIP_BIN" src/curl
+            cp src/curl "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libcurl_cli.so"
+          )
+          readelf -d app/src/main/jniLibs/arm64-v8a/libcurl_cli.so | grep NEEDED
+          if readelf -d app/src/main/jniLibs/arm64-v8a/libcurl_cli.so | grep -qE "libcrypto\.so|libssl\.so"; then
+            echo "ERROR: libcurl_cli.so must link OpenSSL statically to avoid Android namespace errors!" >&2
+            exit 1
+          fi
+
+          # 3. Native Android Bionic ARM64 zstd CLI (for Arch .pkg.tar.zst packages)
+          echo ">>> [3/5] Building Bionic zstd..."
           curl --connect-timeout 15 --max-time 90 -fsSL "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz" -o /tmp/arch-bins/zstd.tar.gz
           tar -xzf /tmp/arch-bins/zstd.tar.gz -C /tmp/arch-bins
           (
@@ -301,8 +373,8 @@ jobs:
             cp programs/zstd "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libzstd_cli.so"
           )
 
-          # 3. Native Android Bionic ARM64 sqlite3 CLI
-          echo ">>> [4/4] Building Bionic sqlite3 + jq..."
+          # 4. Native Android Bionic ARM64 sqlite3 CLI
+          echo ">>> [4/5] Building Bionic sqlite3..."
           curl --connect-timeout 15 --max-time 90 -fsSL "https://www.sqlite.org/2024/sqlite-amalgamation-3470200.zip" -o /tmp/arch-bins/sqlite.zip
           unzip -q /tmp/arch-bins/sqlite.zip -d /tmp/arch-bins
           (
@@ -312,21 +384,21 @@ jobs:
             "$STRIP_BIN" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so"
           )
 
-          # 4. Native Android Bionic ARM64 jq
+          # 5. Native Android Bionic ARM64 jq
+          echo ">>> [5/5] Building Bionic jq..."
           curl --connect-timeout 15 --max-time 90 -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz" -o /tmp/arch-bins/jq.tar.gz
           tar -xzf /tmp/arch-bins/jq.tar.gz -C /tmp/arch-bins
           (
             cd /tmp/arch-bins/jq-1.7.1
-            CC="$CC_BIN" AR="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" \
-              RANLIB="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib" \
+            CC="$CC_BIN" AR="$AR_BIN" RANLIB="$RANLIB_BIN" \
               ./configure --host=aarch64-linux-android --with-oniguruma=builtin --disable-shared --enable-static >/dev/null
             make -j"$(nproc)" >/dev/null
             "$STRIP_BIN" jq
             cp jq "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libjq_cli.so"
           )
 
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libbusybox.so app/src/main/jniLibs/arm64-v8a/libzstd_cli.so app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so app/src/main/jniLibs/arm64-v8a/libjq_cli.so
-          file app/src/main/jniLibs/arm64-v8a/libbusybox.so app/src/main/jniLibs/arm64-v8a/libzstd_cli.so app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so app/src/main/jniLibs/arm64-v8a/libjq_cli.so
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libbusybox.so app/src/main/jniLibs/arm64-v8a/libcurl_cli.so app/src/main/jniLibs/arm64-v8a/libzstd_cli.so app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so app/src/main/jniLibs/arm64-v8a/libjq_cli.so
+          file app/src/main/jniLibs/arm64-v8a/libbusybox.so app/src/main/jniLibs/arm64-v8a/libcurl_cli.so app/src/main/jniLibs/arm64-v8a/libzstd_cli.so app/src/main/jniLibs/arm64-v8a/libsqlite3_cli.so app/src/main/jniLibs/arm64-v8a/libjq_cli.so
           ls -la app/src/main/jniLibs/arm64-v8a/ | head -n 30
 
       - name: Cache native Android ARM64 proot + loader

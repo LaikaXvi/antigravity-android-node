@@ -248,7 +248,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Paths outside /workspace/ and package-manager directories (.agents/pkg, .agents/bin, .agents/tools) are sensitive system paths and must only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
-            append("- PTY Shell (`run_command`): runs inside the `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `wget`, `base64`, `sha256sum`, `hexdump`, `strings`), `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (Arch Linux ARM `core`/`extra` + PyPI), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`).\n")
+            append("- PTY Shell (`run_command`): runs inside the `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `base64`, `sha256sum`, `hexdump`, `od`, `strings`), native TLS 1.3 `curl` & `wget`, `zstd`, `jq`, `sqlite3`, `pkg`/`pacman` (Arch Linux ARM `core`/`extra` + PyPI), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`).\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
@@ -1515,14 +1515,12 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                             if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
                         } else pyBin.absolutePath
                         val pyScriptArg = if (terminal.isProotAvailable()) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
-                        val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 25L, isCancelled = isCancelled)
+                        val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 60L, isCancelled = isCancelled)
                         val lowerOut = rawOut.lowercase()
                         val hadSubcmdError = ok && (
-                            lowerOut.contains("not found") ||
-                                lowerOut.contains("no such file or directory") ||
-                                lowerOut.contains("traceback (most recent call last)") ||
+                            lowerOut.contains("traceback (most recent call last)") ||
                                 lowerOut.contains("modulenotfounderror") ||
-                                lowerOut.contains("permission denied")
+                                lowerOut.contains("importerror:")
                             )
                         if (hadSubcmdError) {
                             false to "Python subprocess reported an error:\n$rawOut"
@@ -1546,7 +1544,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
                         return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
                     }
-                    val timeoutSec = if (Regex("\\b(?:pip3?\\s+install|pacman|pkg)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 120L else 25L
+                    val timeoutSec = if (Regex("\\b(?:pip3?\\s+install|pacman|pkg|curl|wget|python3?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 120L else 30L
                     terminal.execShellCommand(cmdStr, timeoutSec = timeoutSec, isCancelled = isCancelled)
                 }
                 "read_man" -> {

@@ -118,6 +118,16 @@ class NodeAccountStore(baseDir: File) {
         }
     }
 
+    private fun cleanAvatar(raw: String?): String {
+        val v = raw?.trim().orEmpty()
+        if (v.isEmpty()) return ""
+        if (v.length > 140_000) return ""
+        return if (v.startsWith("data:image/", ignoreCase = true) ||
+            v.startsWith("https://", ignoreCase = true) ||
+            v.startsWith("http://", ignoreCase = true)
+        ) v else ""
+    }
+
     private fun sanitizeAccount(acc: JSONObject): JSONObject {
         val role = acc.optString("role", "member").lowercase()
         val perms = JSONArray()
@@ -131,7 +141,9 @@ class NodeAccountStore(baseDir: File) {
             put("tag", tag)
             put("username", username)
             put("displayName", "$username#$tag")
+            put("email", acc.optString("email", ""))
             put("color", acc.optString("color", colorFor(acc.optString("id"))))
+            put("avatar", acc.optString("avatar", ""))
             put("role", role)
             put("groups", JSONArray(groups.toString()))
             put("permissions", perms)
@@ -159,14 +171,20 @@ class NodeAccountStore(baseDir: File) {
     fun register(
         rawUsername: String,
         password: String,
+        email: String = "",
         preferredColor: String = "",
+        preferredAvatar: String = "",
         preferredClientId: String = "",
         preferredTag: String = "",
         initialSettings: JSONObject? = null
     ): Pair<Int, JSONObject> {
         val username = cleanUsername(rawUsername)
+        val cleanEmail = email.trim().lowercase().take(120)
         if (username.length < 2) {
             return 400 to JSONObject().put("ok", false).put("error", "Username must be at least 2 characters.")
+        }
+        if (cleanEmail.isNotEmpty() && (!cleanEmail.contains("@") || !cleanEmail.contains("."))) {
+            return 400 to JSONObject().put("ok", false).put("error", "Enter a valid email address.")
         }
         if (password.length < 4) {
             return 400 to JSONObject().put("ok", false).put("error", "Password must be at least 4 characters.")
@@ -177,6 +195,9 @@ class NodeAccountStore(baseDir: File) {
             if (accounts.any { it.optString("username").equals(username, ignoreCase = true) }) {
                 return 409 to JSONObject().put("ok", false).put("error", "Username \"$username\" is already registered on this node.")
             }
+            if (cleanEmail.isNotEmpty() && accounts.any { it.optString("email").equals(cleanEmail, ignoreCase = true) }) {
+                return 409 to JSONObject().put("ok", false).put("error", "An account with email \"$cleanEmail\" already exists.")
+            }
             val isFirst = accounts.isEmpty()
             val role = if (isFirst) "developer" else "member"
             val groups = JSONArray().put(if (isFirst) "developers" else "members")
@@ -185,6 +206,7 @@ class NodeAccountStore(baseDir: File) {
             }
             val tag = if (Regex("^\\d{4}$").matches(preferredTag.trim())) preferredTag.trim() else tagFor(id)
             val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(preferredColor.trim())) preferredColor.trim() else colorFor(id)
+            val avatar = cleanAvatar(preferredAvatar)
             val salt = randomHex(16)
             val hash = sha256Hex("$salt:$password")
 
@@ -192,7 +214,9 @@ class NodeAccountStore(baseDir: File) {
                 put("id", id)
                 put("tag", tag)
                 put("username", username)
+                put("email", cleanEmail)
                 put("color", color)
+                put("avatar", avatar)
                 put("role", role)
                 put("groups", groups)
                 put("passwordSalt", salt)
@@ -213,24 +237,27 @@ class NodeAccountStore(baseDir: File) {
         }
     }
 
-    fun login(rawUsername: String, password: String): Pair<Int, JSONObject> {
-        val username = cleanUsername(rawUsername)
-        if (username.isBlank() || password.isBlank()) {
-            return 400 to JSONObject().put("ok", false).put("error", "Enter both username and password.")
+    fun login(rawIdentifier: String, password: String): Pair<Int, JSONObject> {
+        val trimmed = rawIdentifier.trim()
+        val username = cleanUsername(trimmed)
+        if (trimmed.isBlank() || password.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Enter both email/username and password.")
         }
         val now = System.currentTimeMillis()
         synchronized(lock) {
             val accounts = loadAccountsLocked()
             val acc = accounts.firstOrNull {
-                it.optString("username").equals(username, ignoreCase = true) ||
-                    "${it.optString("username")}#${it.optString("tag")}".equals(rawUsername.trim(), ignoreCase = true)
-            } ?: return 401 to JSONObject().put("ok", false).put("error", "Invalid username or password.")
+                val accEmail = it.optString("email").trim()
+                (accEmail.isNotBlank() && accEmail.equals(trimmed, ignoreCase = true)) ||
+                    it.optString("username").equals(username, ignoreCase = true) ||
+                    "${it.optString("username")}#${it.optString("tag")}".equals(trimmed, ignoreCase = true)
+            } ?: return 401 to JSONObject().put("ok", false).put("error", "Invalid credentials.")
 
             val salt = acc.optString("passwordSalt")
             val expected = acc.optString("passwordHash")
             val actual = sha256Hex("$salt:$password")
             if (!constantTimeEquals(expected, actual)) {
-                return 401 to JSONObject().put("ok", false).put("error", "Invalid username or password.")
+                return 401 to JSONObject().put("ok", false).put("error", "Invalid credentials.")
             }
             acc.put("lastLoginAt", now)
             saveAccountsLocked(accounts)
@@ -272,6 +299,7 @@ class NodeAccountStore(baseDir: File) {
             if (username.isBlank()) username = "Client"
             var tag = tagFor(uid)
             var color = colorFor(uid)
+            var avatar = ""
             var role = "member"
             var groups = JSONArray().put("members")
 
@@ -296,6 +324,8 @@ class NodeAccountStore(baseDir: File) {
                         if (Regex("^\\d{4}$").matches(fsTag)) tag = fsTag
                         val fsColor = fields.optJSONObject("color")?.optString("stringValue")?.trim().orEmpty()
                         if (Regex("^#[0-9a-fA-F]{6}$").matches(fsColor)) color = fsColor
+                        val fsAvatar = fields.optJSONObject("avatar")?.optString("stringValue")?.trim().orEmpty()
+                        if (fsAvatar.isNotBlank()) avatar = cleanAvatar(fsAvatar)
                         val fsGroups = fields.optJSONObject("groups")?.optJSONObject("arrayValue")?.optJSONArray("values")
                         if (fsGroups != null && fsGroups.length() > 0) {
                             val gArr = JSONArray()
@@ -320,6 +350,7 @@ class NodeAccountStore(baseDir: File) {
                 put("displayName", "$username#$tag")
                 put("email", email)
                 put("color", color)
+                put("avatar", avatar)
                 put("role", role)
                 put("groups", groups)
                 put("permissions", perms)
@@ -374,7 +405,7 @@ class NodeAccountStore(baseDir: File) {
         sessionToken: String?,
         settingsPatch: JSONObject?,
         newColor: String = "",
-        newUsername: String = ""
+        newAvatar: String? = null
     ): Pair<Int, JSONObject> {
         val tok = sessionToken?.trim().orEmpty()
         if (tok.isBlank()) return 401 to JSONObject().put("ok", false).put("error", "Sign in required.")
@@ -390,13 +421,10 @@ class NodeAccountStore(baseDir: File) {
             if (Regex("^#[0-9a-fA-F]{6}$").matches(newColor.trim())) {
                 acc.put("color", newColor.trim())
             }
-            val cleaned = cleanUsername(newUsername)
-            if (cleaned.length >= 2 && !cleaned.equals(acc.optString("username"), ignoreCase = true)) {
-                if (accounts.any { it.optString("id") != accountId && it.optString("username").equals(cleaned, ignoreCase = true) }) {
-                    return 409 to JSONObject().put("ok", false).put("error", "Username \"$cleaned\" is already taken.")
-                }
-                acc.put("username", cleaned)
+            if (newAvatar != null) {
+                acc.put("avatar", cleanAvatar(newAvatar))
             }
+            // Username is intentionally static once created and cannot be modified here.
             if (settingsPatch != null) {
                 val merged = acc.optJSONObject("settings") ?: JSONObject()
                 val keys = settingsPatch.keys()

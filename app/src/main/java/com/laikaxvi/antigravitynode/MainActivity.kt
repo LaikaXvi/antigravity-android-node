@@ -63,6 +63,47 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty()) loadChatAttachments(uris)
     }
 
+    private val avatarImagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) loadProfileAvatar(uri)
+    }
+
+    private fun loadProfileAvatar(uri: Uri) {
+        consoleExec.submit {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    throw IllegalStateException("Could not read image dimensions")
+                }
+                var sample = 1
+                val minDim = minOf(bounds.outWidth, bounds.outHeight)
+                while (minDim / (sample * 2) >= 240) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val decoded = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                    ?: throw IllegalStateException("Could not decode image")
+                val side = minOf(decoded.width, decoded.height)
+                val x = (decoded.width - side) / 2
+                val y = (decoded.height - side) / 2
+                val cropped = Bitmap.createBitmap(decoded, x, y, side, side)
+                if (cropped !== decoded) decoded.recycle()
+                val scaled = Bitmap.createScaledBitmap(cropped, 160, 160, true)
+                if (scaled !== cropped) cropped.recycle()
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                scaled.recycle()
+                val dataUrl = "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                runOnUiThread {
+                    nativeChat?.onAvatarPicked(dataUrl)
+                }
+            } catch (e: Exception) {
+                NodeLog.add("Avatar pick failed: ${e.message}")
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Failed to load profile picture: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun resolveDisplayName(uri: Uri): String {
         try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -290,6 +331,13 @@ class MainActivity : AppCompatActivity() {
                     chatFilePicker.launch(arrayOf("*/*"))
                 } catch (e: Exception) {
                     Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onPickAvatar = {
+                try {
+                    avatarImagePicker.launch("image/*")
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Image picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             },
             onRequestStorageAccess = { openStoragePermissionSettings() },

@@ -1,4 +1,4 @@
-﻿package com.laikaxvi.antigravitynode
+package com.laikaxvi.antigravitynode
 
 import android.animation.ValueAnimator
 import android.app.ActivityManager
@@ -93,6 +93,7 @@ class NativeChatController(
     private val activity: AppCompatActivity,
     private val hardware: DeviceHardwareManager,
     private val onPickAttachments: () -> Unit,
+    private val onPickAvatar: () -> Unit,
     private val onRequestStorageAccess: () -> Unit,
     private val onToggleNodeService: () -> Unit
 ) {
@@ -159,9 +160,20 @@ class NativeChatController(
         var durationMs: Long = 0L,
         var isError: Boolean = false,
         var workExpanded: Boolean? = null,
+        var senderId: String = "",
+        var senderName: String = "",
+        var senderColor: String = "",
+        var senderAvatar: String = "",
         val phases: MutableList<PhaseItem> = mutableListOf(),
         val tools: MutableList<ToolItem> = mutableListOf(),
         val steps: MutableList<StepItem> = mutableListOf()
+    )
+
+    data class TypingPeer(
+        val id: String,
+        val name: String,
+        val color: String,
+        val avatar: String
     )
 
     data class PendingAttachment(
@@ -203,13 +215,36 @@ class NativeChatController(
         get() = prefs.getString("account_session_token", "") ?: ""
         set(v) { prefs.edit().putString("account_session_token", v).apply() }
 
-    private var groupChatMode: Boolean
-        get() = prefs.getBoolean("group_chat_mode", false)
-        set(v) { prefs.edit().putBoolean("group_chat_mode", v).apply() }
-
     private var groupMentionOnly: Boolean
         get() = prefs.getBoolean("group_mention_only", false)
         set(v) { prefs.edit().putBoolean("group_mention_only", v).apply() }
+
+    private var profileAccentColor: String
+        get() = prefs.getString("profile_color", "#8AB4F8") ?: "#8AB4F8"
+        set(v) { prefs.edit().putString("profile_color", v).apply() }
+
+    private var profileAvatarDataUrl: String
+        get() = prefs.getString("profile_avatar", "") ?: ""
+        set(v) { prefs.edit().putString("profile_avatar", v).apply() }
+
+    private val localClientId: String by lazy {
+        val existing = prefs.getString("local_client_id", "")?.trim().orEmpty()
+        if (existing.isNotBlank()) existing else {
+            val created = "cli_" + UUID.randomUUID().toString().replace("-", "").take(10)
+            prefs.edit().putString("local_client_id", created).apply()
+            created
+        }
+    }
+
+    private val localClientTag: String by lazy {
+        (kotlin.math.abs(localClientId.hashCode()) % 10000).toString().padStart(4, '0')
+    }
+
+    private val avatarBitmapCache = android.util.LruCache<String, Bitmap>(32)
+    private var accountCreateMode: Boolean = false
+    private var lastTypingSentMs: Long = 0L
+    private var lastTypingState: Boolean = false
+    private var lastSyncedSignature: String = ""
 
     private val messages = mutableListOf<ChatMsg>()
     private val pendingAttachments = mutableListOf<PendingAttachment>()
@@ -237,6 +272,10 @@ class NativeChatController(
     private lateinit var modelSelectBtn: TextView
     private lateinit var inputEdit: EditText
     private lateinit var sendBtn: SendStopButtonView
+    private var typingIndicatorBar: LinearLayout? = null
+    private var typingAvatarView: AvatarRingView? = null
+    private var typingLabelTv: TextView? = null
+    private var typingDotsView: TypingDotsView? = null
 
     // Left drawer (Conversations only)
     private lateinit var drawerConvList: LinearLayout
@@ -264,12 +303,17 @@ class NativeChatController(
         }
     }
 
+    private val clearLocalTypingRunnable = Runnable {
+        reportLocalTyping(false)
+    }
+
     private val telemetryTicker = object : Runnable {
         override fun run() {
             refreshTopNodePill()
             if (turnInFlight && streamingMsgIndex in messages.indices) {
                 chatAdapter.notifyItemChanged(streamingMsgIndex, PAYLOAD_STATUS)
             }
+            pollLiveGroupChatAndTyping()
             mainHandler.postDelayed(this, 1500L)
         }
     }
@@ -808,6 +852,463 @@ class NativeChatController(
         }
     }
 
+    private fun decodeAvatarBitmap(dataUrl: String?): Bitmap? {
+        val raw = dataUrl?.trim().orEmpty()
+        if (raw.isBlank() || !raw.startsWith("data:image/", ignoreCase = true)) return null
+        val key = "${raw.length}:${raw.hashCode()}"
+        avatarBitmapCache.get(key)?.let { if (!it.isRecycled) return it }
+        val comma = raw.indexOf(',')
+        if (comma < 0) return null
+        return try {
+            val b64 = raw.substring(comma + 1)
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            avatarBitmapCache.put(key, bmp)
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun currentSenderInfo(): NodeConversationStore.SenderInfo {
+        val store = NodeForegroundService.liveRuntime?.server?.accountStore
+        val acc = store?.getSessionAccount(activeSessionToken)
+        if (acc != null) {
+            val id = acc.optString("id").ifBlank { localClientId }
+            val tag = acc.optString("tag").ifBlank { localClientTag }
+            val uName = acc.optString("username").ifBlank { "Client" }
+            val display = acc.optString("displayName").ifBlank { "$uName#$tag" }
+            val col = acc.optString("color").ifBlank { profileAccentColor }
+            val av = acc.optString("avatar").ifBlank { profileAvatarDataUrl }
+            return NodeConversationStore.SenderInfo(id = id, name = display, color = col, tag = tag, avatar = av)
+        }
+        return NodeConversationStore.SenderInfo(
+            id = localClientId,
+            name = "Client#$localClientTag",
+            color = profileAccentColor,
+            tag = localClientTag,
+            avatar = profileAvatarDataUrl
+        )
+    }
+
+    private fun syncProfileToNode(colorHex: String, avatarUrl: String, overwriteAvatar: Boolean = true) {
+        val rt = NodeForegroundService.liveRuntime ?: return
+        val acc = rt.server.accountStore.getSessionAccount(activeSessionToken)
+        if (acc != null) {
+            rt.server.accountStore.updateSettings(
+                sessionToken = activeSessionToken,
+                settingsPatch = null,
+                newColor = colorHex,
+                newAvatar = if (overwriteAvatar) avatarUrl else null
+            )
+        }
+        val sender = currentSenderInfo().copy(color = colorHex, avatar = avatarUrl)
+        rt.server.convStore.upsertUser(sender, overwriteAvatar = overwriteAvatar)
+        // Also push to remote node if paired in remote mode
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+        if (isRemote) {
+            bgExec.submit {
+                try {
+                    val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+                    val tok = NodeForegroundService.getRemoteToken(activity)
+                    val conn = (java.net.URL("$base/users/profile").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 5_000
+                        readTimeout = 5_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                    }
+                    val body = JSONObject()
+                        .put("id", sender.id)
+                        .put("tag", sender.tag)
+                        .put("name", sender.name)
+                        .put("color", sender.color)
+                        .put("avatar", sender.avatar)
+                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                    conn.disconnect()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun onAvatarPicked(dataUrl: String) {
+        profileAvatarDataUrl = dataUrl
+        syncProfileToNode(profileAccentColor, dataUrl, overwriteAvatar = true)
+        val me = currentSenderInfo()
+        var updated = false
+        for (m in messages) {
+            if (m.role == "user" && (m.senderId == me.id || m.senderId.isBlank())) {
+                m.senderAvatar = dataUrl
+                m.senderColor = me.color
+                updated = true
+            }
+        }
+        if (updated) chatAdapter.notifyDataSetChanged()
+        Toast.makeText(activity, "Profile picture updated", Toast.LENGTH_SHORT).show()
+        if (settingsDialog?.isShowing == true && settingsPage == "profile") {
+            navigateSettingsPage("profile")
+        }
+    }
+
+    private fun reportLocalTyping(isTyping: Boolean) {
+        val cid = activeConversationId?.takeIf { it.isNotBlank() } ?: return
+        val now = System.currentTimeMillis()
+        if (isTyping && lastTypingState && (now - lastTypingSentMs) < 1800L) return
+        if (!isTyping && !lastTypingState) return
+        lastTypingState = isTyping
+        lastTypingSentMs = now
+
+        val sender = currentSenderInfo()
+        NodeForegroundService.liveRuntime?.server?.convStore?.setTyping(cid, sender, isTyping)
+
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+        if (isRemote) {
+            bgExec.submit {
+                try {
+                    val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+                    val tok = NodeForegroundService.getRemoteToken(activity)
+                    val conn = (java.net.URL("$base/typing").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                    }
+                    val payload = JSONObject()
+                        .put("conversationId", cid)
+                        .put("isTyping", isTyping)
+                        .put(
+                            "sender",
+                            JSONObject()
+                                .put("id", sender.id)
+                                .put("tag", sender.tag)
+                                .put("name", sender.name)
+                                .put("color", sender.color)
+                                .put("avatar", sender.avatar)
+                        )
+                    conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                    conn.disconnect()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun updateTypingIndicator(peers: List<TypingPeer>) {
+        val bar = typingIndicatorBar ?: return
+        val av = typingAvatarView ?: return
+        val tv = typingLabelTv ?: return
+        val dots = typingDotsView ?: return
+
+        if (peers.isEmpty()) {
+            if (bar.visibility == View.VISIBLE) {
+                dots.setAnimating(false)
+                bar.animate().cancel()
+                bar.animate()
+                    .alpha(0f)
+                    .translationY(dp(10).toFloat())
+                    .setDuration(150L)
+                    .withEndAction {
+                        bar.visibility = View.GONE
+                    }
+                    .start()
+            }
+            return
+        }
+
+        val lead = peers[0]
+        val leadColor = parseHexOrNull(lead.color) ?: palette.accent
+        av.setAvatar(lead.name, lead.color, lead.avatar)
+        dots.setDotColor(leadColor)
+        bar.background = roundedBg(
+            glassFill(palette.surface, 0.90f),
+            999,
+            withAlpha(leadColor, 0.50f),
+            1
+        )
+
+        val sb = SpannableStringBuilder()
+        when (peers.size) {
+            1 -> {
+                sb.append(lead.name)
+                sb.setSpan(ForegroundColorSpan(leadColor), 0, lead.name.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), 0, lead.name.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append(" is typing")
+            }
+            2 -> {
+                val second = peers[1]
+                val secColor = parseHexOrNull(second.color) ?: palette.accent2
+                sb.append(lead.name)
+                sb.setSpan(ForegroundColorSpan(leadColor), 0, lead.name.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), 0, lead.name.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append(" and ")
+                val s2 = sb.length
+                sb.append(second.name)
+                sb.setSpan(ForegroundColorSpan(secColor), s2, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), s2, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append(" are typing")
+            }
+            else -> {
+                sb.append(lead.name)
+                sb.setSpan(ForegroundColorSpan(leadColor), 0, lead.name.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), 0, lead.name.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append(" and ${peers.size - 1} others are typing")
+            }
+        }
+        tv.text = sb
+
+        if (bar.visibility != View.VISIBLE) {
+            bar.animate().cancel()
+            bar.alpha = 0f
+            bar.translationY = dp(12).toFloat()
+            bar.visibility = View.VISIBLE
+            bar.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(180L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        }
+        dots.setAnimating(true)
+    }
+
+    private fun parseTypingArray(arr: JSONArray?, excludeId: String): List<TypingPeer> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = mutableListOf<TypingPeer>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val uid = o.optString("id").trim()
+            if (uid.isBlank() || uid == excludeId) continue
+            val name = o.optString("name").trim().ifBlank { "Client" }
+            val color = o.optString("color").trim().ifBlank { "#8AB4F8" }
+            val avatar = o.optString("avatar").trim()
+            out.add(TypingPeer(id = uid, name = name, color = color, avatar = avatar))
+        }
+        return out
+    }
+
+    private fun buildConversationSignature(arr: JSONArray?): String {
+        if (arr == null || arr.length() == 0) return "0"
+        val last = arr.optJSONObject(arr.length() - 1)
+        return "${arr.length()}:${last?.optString("role")}:${last?.optString("senderId")}:${last?.optString("content")?.length}:${last?.optString("status")}:${last?.optLong("createdAt", 0L)}"
+    }
+
+    private fun pollLiveGroupChatAndTyping() {
+        val cid = activeConversationId?.takeIf { it.isNotBlank() } ?: run {
+            updateTypingIndicator(emptyList())
+            return
+        }
+        val myId = currentSenderInfo().id
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+
+        if (!isRemote) {
+            val rt = NodeForegroundService.liveRuntime ?: return
+            val typingPeers = parseTypingArray(rt.server.convStore.getTyping(cid, excludeUserId = myId), myId)
+            updateTypingIndicator(typingPeers)
+            if (!turnInFlight) {
+                bgExec.submit {
+                    val conv = rt.server.convStore.getConversation(cid) ?: return@submit
+                    val arr = conv.optJSONArray("messages") ?: return@submit
+                    val sig = buildConversationSignature(arr)
+                    if (sig != lastSyncedSignature && arr.length() >= messages.size) {
+                        lastSyncedSignature = sig
+                        applyLoadedConversationJson(cid, conv, preserveScrollIfFar = true)
+                    }
+                }
+            }
+            return
+        }
+
+        // Remote node mode polling for group chat + typing indicator
+        bgExec.submit {
+            try {
+                val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+                val tok = NodeForegroundService.getRemoteToken(activity)
+                val encCid = java.net.URLEncoder.encode(cid, "UTF-8")
+                val encMe = java.net.URLEncoder.encode(myId, "UTF-8")
+                val tConn = (java.net.URL("$base/typing?conversationId=$encCid&exclude=$encMe").openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 3_000
+                    readTimeout = 3_000
+                    if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                }
+                if (tConn.responseCode in 200..299) {
+                    val j = JSONObject(tConn.inputStream.bufferedReader().readText())
+                    val peers = parseTypingArray(j.optJSONArray("typing"), myId)
+                    mainHandler.post { updateTypingIndicator(peers) }
+                }
+                tConn.disconnect()
+
+                if (!turnInFlight) {
+                    val cConn = (java.net.URL("$base/conversations/$encCid").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 3_500
+                        readTimeout = 3_500
+                        if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                    }
+                    if (cConn.responseCode in 200..299) {
+                        val resp = JSONObject(cConn.inputStream.bufferedReader().readText())
+                        val conv = resp.optJSONObject("conversation")
+                        val arr = conv?.optJSONArray("messages")
+                        val sig = buildConversationSignature(arr)
+                        if (conv != null && arr != null && sig != lastSyncedSignature && arr.length() >= messages.size) {
+                            lastSyncedSignature = sig
+                            applyLoadedConversationJson(cid, conv, preserveScrollIfFar = true)
+                        }
+                    }
+                    cConn.disconnect()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Circular avatar with a subtle ring rendered in the user's profile accent color.
+     */
+    private inner class AvatarRingView(private val sizeDp: Int) : View(activity) {
+        private var ringColor: Int = palette.accent
+        private var initials: String = "C"
+        private var bitmap: Bitmap? = null
+
+        private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(uiTypeface, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        private val clipPath = Path()
+        private val dstRect = RectF()
+
+        init {
+            val px = dp(sizeDp)
+            layoutParams = LinearLayout.LayoutParams(px, px)
+        }
+
+        fun setAvatar(displayName: String, colorHex: String, avatarDataUrl: String) {
+            ringColor = parseHexOrNull(colorHex) ?: palette.accent
+            val cleanBase = displayName.substringBefore('#').trim()
+            initials = cleanBase.firstOrNull()?.uppercaseChar()?.toString() ?: "C"
+            bitmap = decodeAvatarBitmap(avatarDataUrl)
+            invalidate()
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val px = dp(sizeDp)
+            setMeasuredDimension(px, px)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val cx = w / 2f
+            val cy = h / 2f
+            val maxR = minOf(w, h) / 2f
+
+            val ringStroke = (if (sizeDp >= 48) dp(2).toFloat() else (dp(1) * 1.6f)).coerceAtLeast(2f)
+            val gap = if (sizeDp >= 48) dp(2).toFloat() else (dp(1) * 1.4f)
+
+            // Subtle outer glow
+            haloPaint.color = withAlpha(ringColor, 0.16f)
+            haloPaint.strokeWidth = ringStroke * 1.9f
+            val ringR = (maxR - ringStroke * 1.1f).coerceAtLeast(1f)
+            canvas.drawCircle(cx, cy, ringR, haloPaint)
+
+            // Crisp profile accent ring
+            ringPaint.color = withAlpha(ringColor, 0.86f)
+            ringPaint.strokeWidth = ringStroke
+            canvas.drawCircle(cx, cy, ringR, ringPaint)
+
+            val innerR = (ringR - ringStroke / 2f - gap).coerceAtLeast(2f)
+            val bmp = bitmap
+            if (bmp != null && !bmp.isRecycled) {
+                canvas.save()
+                clipPath.reset()
+                clipPath.addCircle(cx, cy, innerR, Path.Direction.CW)
+                canvas.clipPath(clipPath)
+                dstRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
+                canvas.drawBitmap(bmp, null, dstRect, bmpPaint)
+                canvas.restore()
+            } else {
+                fillPaint.color = withAlpha(ringColor, 0.20f)
+                canvas.drawCircle(cx, cy, innerR, fillPaint)
+                textPaint.color = ringColor
+                textPaint.textSize = innerR * 1.05f
+                val fm = textPaint.fontMetrics
+                val textY = cy - (fm.ascent + fm.descent) / 2f
+                canvas.drawText(initials, cx, textY, textPaint)
+            }
+        }
+    }
+
+    /**
+     * Compact 3-dot pulsing typing indicator rendered in the typing user's profile accent color.
+     */
+    private inner class TypingDotsView : View(activity) {
+        private var dotColor: Int = palette.accent
+        private var phase: Float = 0f
+        private var animator: ValueAnimator? = null
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+        fun setDotColor(color: Int) {
+            dotColor = color
+            invalidate()
+        }
+
+        fun setAnimating(active: Boolean) {
+            if (active) {
+                if (animator == null) {
+                    animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = 950L
+                        repeatCount = ValueAnimator.INFINITE
+                        interpolator = LinearInterpolator()
+                        addUpdateListener {
+                            phase = it.animatedValue as Float
+                            invalidate()
+                        }
+                        start()
+                    }
+                }
+            } else {
+                animator?.cancel()
+                animator = null
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            setMeasuredDimension(dp(22), dp(12))
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val r = dp(2).toFloat().coerceAtLeast(2.2f)
+            val spacing = dp(6).toFloat()
+            val startX = dp(4).toFloat()
+            val baseY = height / 2f
+            for (i in 0 until 3) {
+                val t = ((phase + i * 0.22f) % 1f)
+                val wave = kotlin.math.sin(t * Math.PI * 2.0).toFloat()
+                val alphaFrac = (0.35f + 0.65f * ((wave + 1f) / 2f)).coerceIn(0.25f, 1f)
+                val dy = -wave * dp(2).toFloat() * 0.65f
+                paint.color = withAlpha(dotColor, alphaFrac)
+                canvas.drawCircle(startX + i * spacing, baseY + dy, r, paint)
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            setAnimating(false)
+            super.onDetachedFromWindow()
+        }
+    }
+
     private fun dividerView(): View = View(activity).apply {
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         setBackgroundColor(palette.border)
@@ -1176,6 +1677,48 @@ class NativeChatController(
         slashMenuCard.addView(slashScroll)
         overlayParent.addView(slashMenuCard)
 
+        // Slide-up "username is typing" indicator directly above the composer field
+        val typingAv = AvatarRingView(18).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
+        }
+        val typingTv = TextView(activity).apply {
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val typingDots = TypingDotsView().apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(12)).apply { marginStart = dp(4) }
+        }
+        val typingBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            alpha = 0f
+            translationY = dp(12).toFloat()
+            elevation = dp(6).toFloat()
+            setPadding(dp(8), dp(4), dp(10), dp(4))
+            background = roundedBg(glassFill(palette.surface, 0.90f), 999, withAlpha(palette.accent, 0.45f), 1)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            ).apply {
+                marginStart = dp(14)
+                marginEnd = dp(14)
+                bottomMargin = dp(4)
+            }
+            addView(typingAv)
+            addView(typingTv)
+            addView(typingDots)
+        }
+        typingIndicatorBar = typingBar
+        typingAvatarView = typingAv
+        typingLabelTv = typingTv
+        typingDotsView = typingDots
+        overlayParent.addView(typingBar)
+
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1285,6 +1828,13 @@ class NativeChatController(
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: android.text.Editable?) {
                     val txt = s?.toString() ?: ""
+                    mainHandler.removeCallbacks(clearLocalTypingRunnable)
+                    if (txt.isNotBlank() && !txt.startsWith("/")) {
+                        reportLocalTyping(true)
+                        mainHandler.postDelayed(clearLocalTypingRunnable, 4_000L)
+                    } else {
+                        reportLocalTyping(false)
+                    }
                     val show = txt.startsWith("/") && !txt.contains('\n') && !txt.contains(' ')
                     val matches = if (show) {
                         slashCommands.filter {
@@ -2500,16 +3050,55 @@ class NativeChatController(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(24))
         }
-        val store = NodeForegroundService.liveRuntime?.server?.accountStore
+        val rt = NodeForegroundService.liveRuntime
+        val store = rt?.server?.accountStore
+        val convStore = rt?.server?.convStore
         val acc = store?.getSessionAccount(activeSessionToken)
+        val me = currentSenderInfo()
 
         // 1. Account & Cross-Session Sync
-        val accCard = settingsCard("Account & Cross-Session Sync")
+        val accCard = settingsCard("Account")
         if (acc == null) {
-            val userInp = styledInput("Username (at least 2 chars)")
-            val passInp = styledInput("Password (at least 4 chars)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            val modeRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                }
+            }
+            modeRow.addView(uiBtn("Sign In", primary = !accountCreateMode) {
+                if (accountCreateMode) {
+                    accountCreateMode = false
+                    navigateSettingsPage("profile")
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+            modeRow.addView(uiBtn("Create Account", primary = accountCreateMode) {
+                if (!accountCreateMode) {
+                    accountCreateMode = true
+                    navigateSettingsPage("profile")
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            accCard.addView(modeRow)
+
+            val emailOrUserInp = styledInput(
+                if (accountCreateMode) "Email (e.g. you@example.com)" else "Email or Username",
+                "",
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            )
+            val passInp = styledInput(
+                "Password (at least 4 chars)",
+                "",
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            )
+            val staticUserInp = if (accountCreateMode) {
+                styledInput("Username (static — cannot be changed later)")
+            } else null
+
             val statusTv = TextView(activity).apply {
-                text = "Sign in or create a local node account for identity, #tag, and role permissions."
+                text = if (accountCreateMode) {
+                    "Choose a permanent username for your account. Your username remains static after creation."
+                } else {
+                    "Currently chatting as placeholder ${me.name}. Sign in or create an account to set a permanent username."
+                }
                 typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -2517,51 +3106,113 @@ class NativeChatController(
                     bottomMargin = dp(8)
                 }
             }
-            accCard.addView(userInp)
+
+            accCard.addView(emailOrUserInp)
             accCard.addView(passInp)
+            if (staticUserInp != null) {
+                accCard.addView(staticUserInp)
+            }
             accCard.addView(statusTv)
-            val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-            btnRow.addView(uiBtn("Sign In", primary = true) {
-                val u = userInp.text?.toString().orEmpty()
-                val p = passInp.text?.toString().orEmpty()
-                val res = store?.login(u, p)
-                if (res != null && res.first in 200..299) {
-                    activeSessionToken = res.second.optString("sessionToken")
-                    Toast.makeText(activity, "Signed in!", Toast.LENGTH_SHORT).show()
-                    navigateSettingsPage("profile")
-                } else {
-                    statusTv.text = res?.second?.optString("error") ?: "Node not ready"
-                    statusTv.setTextColor(palette.danger)
-                }
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
-            btnRow.addView(uiBtn("Create Account") {
-                val u = userInp.text?.toString().orEmpty()
-                val p = passInp.text?.toString().orEmpty()
-                val res = store?.register(u, p)
-                if (res != null && res.first in 200..299) {
-                    activeSessionToken = res.second.optString("sessionToken")
-                    Toast.makeText(activity, "Account created!", Toast.LENGTH_SHORT).show()
-                    navigateSettingsPage("profile")
-                } else {
-                    statusTv.text = res?.second?.optString("error") ?: "Node not ready"
-                    statusTv.setTextColor(palette.danger)
-                }
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-            accCard.addView(btnRow)
+
+            if (!accountCreateMode) {
+                accCard.addView(uiBtn("Sign In", primary = true) {
+                    val ident = emailOrUserInp.text?.toString().orEmpty().trim()
+                    val p = passInp.text?.toString().orEmpty()
+                    val res = store?.login(ident, p)
+                    if (res != null && res.first in 200..299) {
+                        activeSessionToken = res.second.optString("sessionToken")
+                        res.second.optJSONObject("account")?.let { a ->
+                            val c = a.optString("color").trim()
+                            val av = a.optString("avatar").trim()
+                            if (c.isNotBlank()) profileAccentColor = c
+                            if (av.isNotBlank()) profileAvatarDataUrl = av
+                            syncProfileToNode(profileAccentColor, profileAvatarDataUrl, overwriteAvatar = av.isNotBlank())
+                        }
+                        Toast.makeText(activity, "Signed in!", Toast.LENGTH_SHORT).show()
+                        navigateSettingsPage("profile")
+                    } else {
+                        statusTv.text = res?.second?.optString("error") ?: "Node not ready"
+                        statusTv.setTextColor(palette.danger)
+                    }
+                })
+            } else {
+                accCard.addView(uiBtn("Create Account", primary = true) {
+                    val emailVal = emailOrUserInp.text?.toString().orEmpty().trim()
+                    val p = passInp.text?.toString().orEmpty()
+                    val uname = staticUserInp?.text?.toString().orEmpty().trim()
+                    if (emailVal.isBlank() || !emailVal.contains("@")) {
+                        statusTv.text = "Please enter a valid email address."
+                        statusTv.setTextColor(palette.danger)
+                        return@uiBtn
+                    }
+                    if (uname.length < 2) {
+                        statusTv.text = "Username must be at least 2 characters."
+                        statusTv.setTextColor(palette.danger)
+                        return@uiBtn
+                    }
+                    val res = store?.register(
+                        rawUsername = uname,
+                        password = p,
+                        email = emailVal,
+                        preferredColor = profileAccentColor,
+                        preferredAvatar = profileAvatarDataUrl,
+                        preferredClientId = localClientId,
+                        preferredTag = localClientTag
+                    )
+                    if (res != null && res.first in 200..299) {
+                        activeSessionToken = res.second.optString("sessionToken")
+                        accountCreateMode = false
+                        syncProfileToNode(profileAccentColor, profileAvatarDataUrl, overwriteAvatar = true)
+                        Toast.makeText(activity, "Account created as $uname#$localClientTag!", Toast.LENGTH_SHORT).show()
+                        navigateSettingsPage("profile")
+                    } else {
+                        statusTv.text = res?.second?.optString("error") ?: "Node not ready"
+                        statusTv.setTextColor(palette.danger)
+                    }
+                })
+            }
         } else {
             val role = acc.optString("role", "member")
-            val uName = acc.optString("username", "user")
+            val uName = acc.optString("username", "Client")
             val tag = acc.optString("tag", "0000")
-            val accId = acc.optString("id", "—")
-            accCard.addView(TextView(activity).apply {
-                text = "Signed in as $uName#$tag (${role.uppercase(Locale.US)}) · ID: $accId"
-                typeface = uiTypeface
-                setTextColor(palette.ok)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            val emailStr = acc.optString("email", "")
+            val accColor = acc.optString("color").ifBlank { profileAccentColor }
+            val accAvatar = acc.optString("avatar").ifBlank { profileAvatarDataUrl }
+
+            val headRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(8)
+                    bottomMargin = dp(10)
                 }
+            }
+            val headAvatar = AvatarRingView(42).apply {
+                setAvatar("$uName#$tag", accColor, accAvatar)
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(10) }
+            }
+            val metaCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            metaCol.addView(TextView(activity).apply {
+                text = "$uName#$tag"
+                typeface = Typeface.create(uiTypeface, Typeface.BOLD)
+                setTextColor(parseHexOrNull(accColor) ?: palette.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             })
+            metaCol.addView(TextView(activity).apply {
+                text = buildString {
+                    if (emailStr.isNotBlank()) append(emailStr).append(" · ")
+                    append(role.uppercase(Locale.US))
+                }
+                typeface = uiTypeface
+                setTextColor(palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            })
+            headRow.addView(headAvatar)
+            headRow.addView(metaCol)
+            accCard.addView(headRow)
+
             accCard.addView(uiBtn("Sign Out", danger = true) {
                 store.logout(activeSessionToken)
                 activeSessionToken = ""
@@ -2570,21 +3221,113 @@ class NativeChatController(
         }
         col.addView(accCard)
 
-        // 2. Your Identity
-        val idCard = settingsCard("Your Identity")
-        val curName = acc?.optString("username")?.ifBlank { null } ?: prefs.getString("profile_name", "You") ?: "You"
-        val curColor = acc?.optString("color")?.ifBlank { null } ?: prefs.getString("profile_color", "#8AB4F8") ?: "#8AB4F8"
-        val nameInp = styledInput("Display username", curName)
-        idCard.addView(nameInp)
+        // 2. Profile Settings (Static Username, Profile Picture & Profile Accent Color)
+        val idCard = settingsCard("Profile Settings")
+        val curDisplayName = me.name
+        var selectedColor = acc?.optString("color")?.ifBlank { null } ?: profileAccentColor
+        var selectedAvatar = acc?.optString("avatar")?.ifBlank { null } ?: profileAvatarDataUrl
 
-        val swatches = listOf("#8AB4F8", "#C58AF9", "#81C995", "#FDD663", "#F28B82", "#4DD0E1", "#FF8A65")
-        var selectedColor = curColor
-        val swRow = LinearLayout(activity).apply {
+        // Static username readout (cannot be edited once set)
+        val staticRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        staticRow.addView(TextView(activity).apply {
+            text = "Username (static)"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        })
+        staticRow.addView(TextView(activity).apply {
+            text = curDisplayName
+            typeface = Typeface.create(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        })
+        staticRow.addView(TextView(activity).apply {
+            text = if (acc != null) {
+                "Your username is permanent and remains static across all group chats."
+            } else {
+                "Placeholder tag until you create an account above."
+            }
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(0, dp(2), 0, 0)
+        })
+        idCard.addView(staticRow)
+
+        // Profile Picture preview with subtle accent ring + Choose/Remove actions
+        val picRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        val previewAvatar = AvatarRingView(64).apply {
+            setAvatar(curDisplayName, selectedColor, selectedAvatar)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { marginEnd = dp(14) }
+        }
+        val picControls = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        picControls.addView(TextView(activity).apply {
+            text = "Profile Picture"
+            typeface = Typeface.create(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        })
+        val picBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        picBtns.addView(uiBtn("Choose Photo") {
+            onPickAvatar()
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) } })
+        if (selectedAvatar.isNotBlank()) {
+            picBtns.addView(uiBtn("Remove", danger = true) {
+                selectedAvatar = ""
+                profileAvatarDataUrl = ""
+                syncProfileToNode(selectedColor, "", overwriteAvatar = true)
+                previewAvatar.setAvatar(curDisplayName, selectedColor, "")
+                chatAdapter.notifyDataSetChanged()
+                navigateSettingsPage("profile")
+            })
+        }
+        picControls.addView(picBtns)
+        picRow.addView(previewAvatar)
+        picRow.addView(picControls)
+        idCard.addView(picRow)
+
+        // Profile Accent Color picker
+        idCard.addView(TextView(activity).apply {
+            text = "Profile Accent Color (avatar ring & typing indicator)"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        })
+
+        val swatches = listOf(
+            "#8AB4F8", "#C58AF9", "#81C995", "#FDD663", "#F28B82",
+            "#4DD0E1", "#FF8A65", "#F472B6", "#34D399", "#A78BFA"
+        )
+        val hexInp = styledInput("#RRGGBB", selectedColor)
+        val swScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
         }
+        val swRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         val swViews = mutableListOf<View>()
         fun renderSwatches() {
             swViews.forEachIndexed { i, v ->
@@ -2593,38 +3336,46 @@ class NativeChatController(
                 val stroke = if (selectedColor.equals(hex, true)) palette.text else Color.TRANSPARENT
                 v.background = roundedBg(colInt, 999, stroke, if (stroke == Color.TRANSPARENT) 0 else 2)
             }
+            previewAvatar.setAvatar(curDisplayName, selectedColor, selectedAvatar)
         }
         for (hex in swatches) {
             val dot = View(activity).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
-                setOnClickListener { selectedColor = hex; renderSwatches() }
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) }
+                setOnClickListener {
+                    selectedColor = hex
+                    hexInp.setText(hex)
+                    renderSwatches()
+                }
             }
             swViews.add(dot)
             swRow.addView(dot)
         }
         renderSwatches()
-        idCard.addView(swRow)
+        swScroll.addView(swRow)
+        idCard.addView(swScroll)
+        idCard.addView(hexInp)
+
         idCard.addView(uiBtn("Save Profile", primary = true) {
-            val newN = nameInp.text?.toString()?.trim().orEmpty().ifBlank { "You" }
-            prefs.edit().putString("profile_name", newN).putString("profile_color", selectedColor).apply()
-            if (acc != null) {
-                store.updateSettings(activeSessionToken, null, newColor = selectedColor, newUsername = newN)
+            val typedHex = hexInp.text?.toString()?.trim().orEmpty()
+            val finalColor = if (Regex("^#[0-9a-fA-F]{6}$").matches(typedHex)) typedHex else selectedColor
+            selectedColor = finalColor
+            profileAccentColor = finalColor
+            syncProfileToNode(finalColor, selectedAvatar, overwriteAvatar = true)
+            val myId = currentSenderInfo().id
+            for (m in messages) {
+                if (m.role == "user" && (m.senderId == myId || m.senderId.isBlank())) {
+                    m.senderColor = finalColor
+                    m.senderAvatar = selectedAvatar
+                }
             }
+            chatAdapter.notifyDataSetChanged()
             Toast.makeText(activity, "Profile saved", Toast.LENGTH_SHORT).show()
             navigateSettingsPage("profile")
         })
         col.addView(idCard)
 
-        // 3. Group Chat Behavior
-        val grpCard = settingsCard("Group Chat Behavior")
-        grpCard.addView(CheckBox(activity).apply {
-            text = "Enable Group Chat mode (show sender labels)"
-            typeface = uiTypeface
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isChecked = groupChatMode
-            setOnCheckedChangeListener { _, checked -> groupChatMode = checked }
-        })
+        // 3. AI Summon Behavior (Group chat itself is always baked in)
+        val grpCard = settingsCard("Group Chat AI Behavior")
         grpCard.addView(CheckBox(activity).apply {
             text = "Only summon Antigravity AI when @agy or @ai is mentioned"
             typeface = uiTypeface
@@ -2635,22 +3386,56 @@ class NativeChatController(
         })
         col.addView(grpCard)
 
-        // 4. Connected Users on Node
+        // 4. Connected Users on Node (live Slideout Client#XXXX peers + node accounts)
         val usersCard = settingsCard("Connected Users on Node")
+        val liveUsers = convStore?.listUsers() ?: JSONArray()
         val accounts = store?.listAccounts() ?: JSONArray()
-        if (accounts.length() == 0) {
+        val accountsById = mutableMapOf<String, JSONObject>()
+        for (i in 0 until accounts.length()) {
+            accounts.optJSONObject(i)?.let { accountsById[it.optString("id")] = it }
+        }
+        val mergedIds = LinkedHashSet<String>()
+        val mergedRows = mutableListOf<JSONObject>()
+        for (i in 0 until liveUsers.length()) {
+            val u = liveUsers.optJSONObject(i) ?: continue
+            val uid = u.optString("id")
+            if (uid.isNotBlank() && mergedIds.add(uid)) {
+                mergedRows.add(u)
+            }
+        }
+        for (i in 0 until accounts.length()) {
+            val a = accounts.optJSONObject(i) ?: continue
+            val uid = a.optString("id")
+            if (uid.isNotBlank() && mergedIds.add(uid)) {
+                mergedRows.add(
+                    JSONObject()
+                        .put("id", uid)
+                        .put("name", a.optString("displayName").ifBlank { "${a.optString("username")}#${a.optString("tag")}" })
+                        .put("color", a.optString("color"))
+                        .put("avatar", a.optString("avatar"))
+                        .put("online", uid == me.id)
+                )
+            }
+        }
+
+        if (mergedRows.isEmpty()) {
             usersCard.addView(TextView(activity).apply {
-                text = "No accounts registered on this node yet."
+                text = "No connected users yet. Slideout clients and accounts appear here automatically."
                 typeface = uiTypeface
                 setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             })
         } else {
             val canManageRoles = store?.hasPermission(activeSessionToken, "manage_roles") == true
-            for (i in 0 until accounts.length()) {
-                val u = accounts.optJSONObject(i) ?: continue
+            for (u in mergedRows) {
                 val uId = u.optString("id")
-                val uLabel = "${u.optString("username")}#${u.optString("tag")} (${u.optString("role", "member")})"
+                val uName = u.optString("name").ifBlank { "Client" }
+                val uColor = u.optString("color").ifBlank { "#8AB4F8" }
+                val uAvatar = u.optString("avatar")
+                val isOnline = u.optBoolean("online", false) || uId == me.id
+                val accEntry = accountsById[uId]
+                val roleLabel = accEntry?.optString("role", "")?.takeIf { it.isNotBlank() }
+
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -2660,15 +3445,30 @@ class NativeChatController(
                         bottomMargin = dp(5)
                     }
                 }
-                row.addView(TextView(activity).apply {
-                    text = uLabel
-                    typeface = uiTypeface
-                    setTextColor(palette.text)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                row.addView(AvatarRingView(28).apply {
+                    setAvatar(uName, uColor, uAvatar)
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(8) }
                 })
-                if (canManageRoles && u.optString("role") != "owner") {
-                    val nextRole = if (u.optString("role") == "developer") "member" else "developer"
+                val labelCol = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                labelCol.addView(TextView(activity).apply {
+                    text = uName + (if (uId == me.id) " (You)" else "")
+                    typeface = Typeface.create(uiTypeface, Typeface.BOLD)
+                    setTextColor(parseHexOrNull(uColor) ?: palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                })
+                labelCol.addView(TextView(activity).apply {
+                    val statusTxt = if (isOnline) "● Online" else "○ Offline"
+                    text = if (roleLabel != null) "$statusTxt · ${roleLabel.uppercase(Locale.US)}" else statusTxt
+                    typeface = uiTypeface
+                    setTextColor(if (isOnline) palette.ok else palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                })
+                row.addView(labelCol)
+                if (canManageRoles && accEntry != null && roleLabel != "owner") {
+                    val nextRole = if (roleLabel == "developer") "member" else "developer"
                     row.addView(uiBtn("Make $nextRole") {
                         store?.setAccountRole(activeSessionToken, uId, nextRole)
                         navigateSettingsPage("profile")
@@ -3243,6 +4043,8 @@ class NativeChatController(
 
     fun onStop() {
         mainHandler.removeCallbacks(telemetryTicker)
+        mainHandler.removeCallbacks(clearLocalTypingRunnable)
+        reportLocalTyping(false)
         AgyConsoleHandler.unsubscribe(consoleListener)
     }
 
@@ -3293,6 +4095,7 @@ class NativeChatController(
             if (attempt < 20) mainHandler.postDelayed({ waitForRuntimeAndInit(attempt + 1) }, 250L)
             return
         }
+        rt.server.convStore.upsertUser(currentSenderInfo())
         rt.server.localGguf.triggerBackgroundPrewarm()
         refreshModelsAsync()
         refreshTopNodePill()
@@ -3929,92 +4732,116 @@ class NativeChatController(
             activeConversationId = null
             topConvTitle.text = "Antigravity"
         }
+        lastSyncedSignature = ""
+        reportLocalTyping(false)
+        updateTypingIndicator(emptyList())
         syncEmptyState()
         chatAdapter.notifyDataSetChanged()
+    }
+
+    private fun applyLoadedConversationJson(cid: String, conv: JSONObject, preserveScrollIfFar: Boolean = false) {
+        val loaded = mutableListOf<ChatMsg>()
+        val arr = conv.optJSONArray("messages")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val msg = ChatMsg(
+                    role = m.optString("role", "user"),
+                    content = m.optString("content", ""),
+                    status = m.optString("status", ""),
+                    createdAt = m.optLong("createdAt", System.currentTimeMillis()),
+                    startedAt = m.optLong("startedAt", m.optLong("createdAt", System.currentTimeMillis())),
+                    completedAt = m.optLong("completedAt", 0L),
+                    durationMs = m.optLong("durationMs", 0L),
+                    senderId = m.optString("senderId", ""),
+                    senderName = m.optString("senderName", ""),
+                    senderColor = m.optString("senderColor", ""),
+                    senderAvatar = m.optString("senderAvatar", "")
+                )
+                val pArr = m.optJSONArray("phases")
+                if (pArr != null) {
+                    for (pi in 0 until pArr.length()) {
+                        val po = pArr.optJSONObject(pi) ?: continue
+                        msg.phases.add(
+                            PhaseItem(
+                                id = po.optString("id", "p_$pi"),
+                                status = po.optString("status", "done"),
+                                label = po.optString("label", ""),
+                                durationMs = if (po.has("durationMs")) po.optLong("durationMs") else null
+                            )
+                        )
+                    }
+                }
+                val tArr = m.optJSONArray("tools")
+                if (tArr != null) {
+                    for (ti in 0 until tArr.length()) {
+                        val to = tArr.optJSONObject(ti) ?: continue
+                        val tNameLoaded = to.optString("name", "tool")
+                        val tSt = to.optString("status", "done")
+                        msg.tools.add(
+                            ToolItem(
+                                id = to.optString("id", ""),
+                                name = tNameLoaded,
+                                status = tSt,
+                                label = to.optString("label", tNameLoaded),
+                                args = to.optJSONObject("args") ?: JSONObject(),
+                                output = to.optString("output", ""),
+                                durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null,
+                                detailOpen = false,
+                                isEdit = to.optBoolean("isEdit", false),
+                                added = to.optInt("added", 0),
+                                removed = to.optInt("removed", 0),
+                                diff = to.optString("diff", ""),
+                                relPath = to.optString("relPath", "")
+                            )
+                        )
+                    }
+                }
+                val sArr = m.optJSONArray("steps")
+                if (sArr != null) {
+                    for (si in 0 until sArr.length()) {
+                        val so = sArr.optJSONObject(si) ?: continue
+                        val sTitle = so.optString("title", "").trim()
+                        if (sTitle.isNotBlank()) {
+                            msg.steps.add(StepItem(sTitle, so.optString("status", "done")))
+                        }
+                    }
+                }
+                loaded.add(msg)
+            }
+        }
+        val title = conv.optString("title", "Antigravity").ifBlank { "Antigravity" }
+        val hasCustom = conv.optBoolean("customTitle", false) || (title != "Antigravity" && title != "Conversation")
+        val sig = buildConversationSignature(arr)
+        val myId = currentSenderInfo().id
+        val typingPeers = parseTypingArray(conv.optJSONArray("typing"), myId)
+        mainHandler.post {
+            if (preserveScrollIfFar && activeConversationId != cid) return@post
+            val lm = chatRecycler.layoutManager as? LinearLayoutManager
+            val wasNearBottom = !preserveScrollIfFar || messages.isEmpty() ||
+                (lm != null && lm.findLastVisibleItemPosition() >= messages.size - 2)
+            activeConversationId = cid
+            activeCustomTitle = if (hasCustom) title else null
+            topConvTitle.text = title
+            lastSyncedSignature = sig
+            messages.clear()
+            messages.addAll(loaded)
+            syncEmptyState()
+            chatAdapter.notifyDataSetChanged()
+            if (wasNearBottom && messages.isNotEmpty()) {
+                chatRecycler.scrollToPosition(messages.size - 1)
+            }
+            if (conv.has("typing")) {
+                updateTypingIndicator(typingPeers)
+            }
+        }
     }
 
     private fun loadConversation(cid: String) {
         val rt = NodeForegroundService.liveRuntime ?: return
         bgExec.submit {
             val conv = rt.server.convStore.getConversation(cid) ?: return@submit
-            val loaded = mutableListOf<ChatMsg>()
-            val arr = conv.optJSONArray("messages")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val m = arr.optJSONObject(i) ?: continue
-                    val msg = ChatMsg(
-                        role = m.optString("role", "user"),
-                        content = m.optString("content", ""),
-                        status = m.optString("status", ""),
-                        createdAt = m.optLong("createdAt", System.currentTimeMillis()),
-                        startedAt = m.optLong("startedAt", m.optLong("createdAt", System.currentTimeMillis())),
-                        completedAt = m.optLong("completedAt", 0L),
-                        durationMs = m.optLong("durationMs", 0L)
-                    )
-                    val pArr = m.optJSONArray("phases")
-                    if (pArr != null) {
-                        for (pi in 0 until pArr.length()) {
-                            val po = pArr.optJSONObject(pi) ?: continue
-                            msg.phases.add(
-                                PhaseItem(
-                                    id = po.optString("id", "p_$pi"),
-                                    status = po.optString("status", "done"),
-                                    label = po.optString("label", ""),
-                                    durationMs = if (po.has("durationMs")) po.optLong("durationMs") else null
-                                )
-                            )
-                        }
-                    }
-                    val tArr = m.optJSONArray("tools")
-                    if (tArr != null) {
-                        for (ti in 0 until tArr.length()) {
-                            val to = tArr.optJSONObject(ti) ?: continue
-                            val tNameLoaded = to.optString("name", "tool")
-                            val tSt = to.optString("status", "done")
-                            msg.tools.add(
-                                ToolItem(
-                                    id = to.optString("id", ""),
-                                    name = tNameLoaded,
-                                    status = tSt,
-                                    label = to.optString("label", tNameLoaded),
-                                    args = to.optJSONObject("args") ?: JSONObject(),
-                                    output = to.optString("output", ""),
-                                    durationMs = if (to.has("durationMs")) to.optLong("durationMs") else null,
-                                    detailOpen = false,
-                                    isEdit = to.optBoolean("isEdit", false),
-                                    added = to.optInt("added", 0),
-                                    removed = to.optInt("removed", 0),
-                                    diff = to.optString("diff", ""),
-                                    relPath = to.optString("relPath", "")
-                                )
-                            )
-                        }
-                    }
-                    val sArr = m.optJSONArray("steps")
-                    if (sArr != null) {
-                        for (si in 0 until sArr.length()) {
-                            val so = sArr.optJSONObject(si) ?: continue
-                            val sTitle = so.optString("title", "").trim()
-                            if (sTitle.isNotBlank()) {
-                                msg.steps.add(StepItem(sTitle, so.optString("status", "done")))
-                            }
-                        }
-                    }
-                    loaded.add(msg)
-                }
-            }
-            val title = conv.optString("title", "Antigravity").ifBlank { "Antigravity" }
-            val hasCustom = conv.optBoolean("customTitle", false) || (title != "Antigravity" && title != "Conversation")
-            mainHandler.post {
-                activeConversationId = cid
-                activeCustomTitle = if (hasCustom) title else null
-                topConvTitle.text = title
-                messages.clear()
-                messages.addAll(loaded)
-                syncEmptyState()
-                chatAdapter.notifyDataSetChanged()
-                if (messages.isNotEmpty()) chatRecycler.scrollToPosition(messages.size - 1)
-            }
+            applyLoadedConversationJson(cid, conv, preserveScrollIfFar = false)
         }
     }
 
@@ -4226,11 +5053,19 @@ class NativeChatController(
             }
         }
 
+        mainHandler.removeCallbacks(clearLocalTypingRunnable)
+        reportLocalTyping(false)
+
+        val mySender = currentSenderInfo()
         val priorJson = JSONArray()
         for (m in messages) {
             val obj = JSONObject()
                 .put("role", m.role)
                 .put("content", m.content)
+            if (m.senderId.isNotBlank()) obj.put("senderId", m.senderId)
+            if (m.senderName.isNotBlank()) obj.put("senderName", m.senderName)
+            if (m.senderColor.isNotBlank()) obj.put("senderColor", m.senderColor)
+            if (m.senderAvatar.isNotBlank()) obj.put("senderAvatar", m.senderAvatar)
             if (m.tools.isNotEmpty()) {
                 val tArr = JSONArray()
                 for (t in m.tools) {
@@ -4242,7 +5077,42 @@ class NativeChatController(
         }
 
         val now = System.currentTimeMillis()
-        val userMsg = ChatMsg(role = "user", content = displayUser, createdAt = now, startedAt = now)
+        val userMsg = ChatMsg(
+            role = "user",
+            content = displayUser,
+            createdAt = now,
+            startedAt = now,
+            senderId = mySender.id,
+            senderName = mySender.name,
+            senderColor = mySender.color,
+            senderAvatar = mySender.avatar
+        )
+
+        val cidSnapshot = activeConversationId
+        val mentionsAi = Regex("(?:^|\\s)@(?:agy|ai)\\b", RegexOption.IGNORE_CASE).containsMatchIn(displayUser)
+        val isSlashCli = displayUser.startsWith("/agy ") || displayUser == "/agy"
+        if (groupMentionOnly && !mentionsAi && !isSlashCli) {
+            messages.add(userMsg)
+            syncEmptyState()
+            chatAdapter.notifyItemInserted(messages.lastIndex)
+            chatRecycler.scrollToPosition(messages.lastIndex)
+            bgExec.submit {
+                val savedCid = rt.server.convStore.appendUserOnlyMessage(
+                    requestedConversationId = cidSnapshot,
+                    userText = displayUser,
+                    sender = mySender,
+                    priorMessages = priorJson
+                )
+                val updated = rt.server.convStore.getConversation(savedCid)
+                lastSyncedSignature = buildConversationSignature(updated?.optJSONArray("messages"))
+                mainHandler.post {
+                    if (activeConversationId.isNullOrBlank()) activeConversationId = savedCid
+                    refreshConversationsDrawer()
+                }
+            }
+            return
+        }
+
         val assistantMsg = ChatMsg(
             role = "assistant",
             content = "",
@@ -4263,20 +5133,36 @@ class NativeChatController(
         updateSendButtonUi()
 
         val chosenModel = activeModelId.takeIf { it.isNotBlank() }
-        val cidSnapshot = activeConversationId
 
         turnExec.submit {
-            val turnKey = rt.server.convStore.startTurn(cidSnapshot, displayUser, priorJson)
+            val turnKey = rt.server.convStore.startTurn(
+                requestedConversationId = cidSnapshot,
+                userText = displayUser,
+                priorMessages = priorJson,
+                sender = mySender,
+                isGroup = true
+            )
             val attPrefix = saveAttachmentsToWorkspace(rt, attsSnapshot)
-            val fullPrompt = attPrefix + displayUser
+            val hasOtherSenders = messages.any { it.role == "user" && it.senderId.isNotBlank() && it.senderId != mySender.id }
+            val promptBody = if (hasOtherSenders && mySender.name.isNotBlank()) "[From ${mySender.name}]: $displayUser" else displayUser
+            val fullPrompt = attPrefix + promptBody
 
             try {
-                if (displayUser.startsWith("/agy ") || displayUser == "/agy") {
+                if (isSlashCli) {
                     val rawArgs = displayUser.removePrefix("/agy").trim()
                     val argsList = if (rawArgs.isEmpty()) listOf("--help") else rawArgs.split(Regex("\\s+"))
                     val cliOut = rt.agy.runDirectCli(argsList)
                     val reply = "```\n$cliOut\n```"
-                    rt.server.convStore.finishTurn(turnKey, cidSnapshot, displayUser, reply, null, priorJson)
+                    rt.server.convStore.finishTurn(
+                        turnKey = turnKey,
+                        finalConversationId = cidSnapshot,
+                        userText = displayUser,
+                        reply = reply,
+                        tools = null,
+                        priorMessages = priorJson,
+                        sender = mySender,
+                        isGroup = true
+                    )
                     mainHandler.post { finishAssistantMessage(assistantMsg, reply, isErr = false) }
                     return@submit
                 }
@@ -4337,9 +5223,15 @@ class NativeChatController(
                     reply = finalReply,
                     tools = result.optJSONArray("tools"),
                     priorMessages = priorJson,
+                    sender = mySender,
+                    isGroup = true,
                     phases = result.optJSONArray("phases"),
                     steps = result.optJSONArray("steps")
                 )
+                if (!finalCid.isNullOrBlank()) {
+                    val saved = rt.server.convStore.getConversation(finalCid)
+                    lastSyncedSignature = buildConversationSignature(saved?.optJSONArray("messages"))
+                }
                 mainHandler.post {
                     if (!finalCid.isNullOrBlank()) activeConversationId = finalCid
                     val shown = if (cancelFlag.get() && assistantMsg.content.isBlank()) "(Stopped)" else finalReply.ifBlank { assistantMsg.content }
@@ -4629,12 +5521,43 @@ class NativeChatController(
 
         private fun buildUserItemView(): LinearLayout {
             val row = LinearLayout(activity).apply {
+                tag = "userRow"
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.END
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(densityGapDp())
                 }
             }
+            val senderRow = LinearLayout(activity).apply {
+                tag = "senderRow"
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(4)
+                }
+            }
+            val avatarStart = AvatarRingView(22).apply {
+                tag = "avatarStart"
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(6) }
+            }
+            val senderNameTv = TextView(activity).apply {
+                tag = "senderName"
+                typeface = Typeface.create(uiTypeface, Typeface.BOLD)
+                setTextColor(palette.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val avatarEnd = AvatarRingView(22).apply {
+                tag = "avatarEnd"
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginStart = dp(6) }
+            }
+            senderRow.addView(avatarStart)
+            senderRow.addView(senderNameTv)
+            senderRow.addView(avatarEnd)
+
             val bStyle = prefs.getString("theme_bubble_style", "gradient")
             val rDp = bubbleCornerDp()
             val bubbleBg: Drawable = when (bStyle) {
@@ -4662,6 +5585,7 @@ class NativeChatController(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setPadding(dp(2), dp(3), dp(2), 0)
             }
+            row.addView(senderRow)
             row.addView(bubble)
             row.addView(ts)
             return row
@@ -4823,6 +5747,60 @@ class NativeChatController(
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
             val msg = messages[position]
             if (holder is UserVH) {
+                val me = currentSenderInfo()
+                val isPeer = msg.senderId.isNotBlank() && msg.senderId != me.id
+                val displayLabel = when {
+                    msg.senderName.isNotBlank() -> msg.senderName
+                    isPeer -> {
+                        val t = (kotlin.math.abs(msg.senderId.hashCode()) % 10000).toString().padStart(4, '0')
+                        "Client#$t"
+                    }
+                    else -> me.name
+                }
+                val colorHex = when {
+                    msg.senderColor.isNotBlank() -> msg.senderColor
+                    !isPeer -> me.color
+                    else -> "#8AB4F8"
+                }
+                val avatarUrl = when {
+                    msg.senderAvatar.isNotBlank() -> msg.senderAvatar
+                    !isPeer -> me.avatar
+                    else -> ""
+                }
+                val accentInt = parseHexOrNull(colorHex) ?: palette.accent
+                val bStyle = prefs.getString("theme_bubble_style", "gradient")
+                val rDp = bubbleCornerDp()
+
+                holder.row.gravity = if (isPeer) Gravity.START else Gravity.END
+                holder.senderRow.visibility = View.VISIBLE
+                holder.senderName.text = displayLabel
+                holder.senderName.setTextColor(accentInt)
+                if (isPeer) {
+                    holder.avatarStart.visibility = View.VISIBLE
+                    holder.avatarEnd.visibility = View.GONE
+                    holder.avatarStart.setAvatar(displayLabel, colorHex, avatarUrl)
+                    holder.body.background = bubbleBg(
+                        mixColor(accentInt, glassFill(palette.surface, 0.90f), 0.14f),
+                        null,
+                        rDp,
+                        "bl",
+                        withAlpha(accentInt, 0.52f),
+                        1
+                    )
+                    holder.body.setTextColor(palette.text)
+                } else {
+                    holder.avatarStart.visibility = View.GONE
+                    holder.avatarEnd.visibility = View.VISIBLE
+                    holder.avatarEnd.setAvatar(displayLabel, colorHex, avatarUrl)
+                    holder.body.background = when (bStyle) {
+                        "solid" -> roundedBg(palette.userBg, rDp)
+                        "minimal" -> roundedBg(Color.TRANSPARENT, rDp, palette.borderStrong, 1)
+                        "glass" -> roundedBg(withAlpha(palette.userBg, 0.35f), rDp, withAlpha(palette.accent, 0.45f), 1)
+                        else -> bubbleBg(palette.userBg, palette.userBg2, rDp, "br")
+                    }
+                    holder.body.setTextColor(if (bStyle == "minimal") palette.text else palette.userFg)
+                }
+
                 holder.body.text = msg.content
                 holder.ts.text = formatRelativeAge(msg.createdAt)
                 return
@@ -5149,9 +6127,13 @@ class NativeChatController(
         }
     }
 
-    private class UserVH(root: LinearLayout) : RecyclerView.ViewHolder(root) {
-        val body: TextView = root.findViewWithTag("body")
-        val ts: TextView = root.findViewWithTag("ts")
+    private inner class UserVH(val row: LinearLayout) : RecyclerView.ViewHolder(row) {
+        val senderRow: LinearLayout = row.findViewWithTag("senderRow")
+        val avatarStart: AvatarRingView = row.findViewWithTag("avatarStart")
+        val senderName: TextView = row.findViewWithTag("senderName")
+        val avatarEnd: AvatarRingView = row.findViewWithTag("avatarEnd")
+        val body: TextView = row.findViewWithTag("body")
+        val ts: TextView = row.findViewWithTag("ts")
     }
 
     private inner class AssistantVH(root: LinearLayout) : RecyclerView.ViewHolder(root) {
