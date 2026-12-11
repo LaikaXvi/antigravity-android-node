@@ -258,6 +258,30 @@ class NativeChatController(
     private var fbCategory: String = "all"
     private var fbQuery: String = ""
     private var fbGridMode: Boolean = true
+
+    data class MusicPlaylist(
+        val id: String,
+        var name: String,
+        val tracks: MutableList<String> = mutableListOf()
+    )
+
+    private var mediaVolumePct: Int = prefs.getInt("media_volume_pct", 100).coerceIn(0, 100)
+    private var mediaMuted: Boolean = prefs.getBoolean("media_muted", false)
+    private var topVolumeBtn: TextView? = null
+
+    private val musicPlaylists = mutableListOf<MusicPlaylist>()
+    private var activePlaylistId: String? = null
+    private val musicQueue = mutableListOf<File>()
+    private var musicIndex: Int = -1
+    private var musicPlayer: MediaPlayer? = null
+    private var musicPlaying: Boolean = false
+    private var musicDurationMs: Int = 0
+    private var miniPlayerWrap: LinearLayout? = null
+    private var miniPlayerTitle: TextView? = null
+    private var miniPlayerTime: TextView? = null
+    private var miniPlayBtn: TextView? = null
+    private var miniProgressFill: View? = null
+    private var miniTicker: Runnable? = null
     private var activeModelId: String = prefs.getString("selected_model_id", "") ?: ""
     private var activeModelLabel: String = prefs.getString("selected_model_label", "Local GGUF") ?: "Local GGUF"
     private var activeCancelFlag: AtomicBoolean? = null
@@ -1353,6 +1377,7 @@ class NativeChatController(
 
         mainCol.addView(buildTopBar())
         mainCol.addView(dividerView())
+        mainCol.addView(buildMiniPlayerBar())
 
         // Main chat canvas (#chat)
         val chatFrame = FrameLayout(activity).apply {
@@ -1434,6 +1459,19 @@ class NativeChatController(
         }
         brandBtn.addView(topConvTitle)
         bar.addView(brandBtn)
+
+        val volBtn = TextView(activity).apply {
+            text = if (mediaMuted || mediaVolumePct == 0) "🔇" else "🔊"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.TRANSPARENT, 8)
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(4) }
+            setOnClickListener { showVolumeDialog() }
+        }
+        topVolumeBtn = volBtn
+        bar.addView(volBtn)
 
         val newChatBtn = TextView(activity).apply {
             text = "+"
@@ -3917,12 +3955,411 @@ class NativeChatController(
         return scroll
     }
 
+    private fun effectiveMediaVolume(): Float {
+        return if (mediaMuted) 0f else (mediaVolumePct.coerceIn(0, 100) / 100f)
+    }
+
+    private fun applyGlobalVolumeToActivePlayers() {
+        val v = effectiveMediaVolume()
+        try { musicPlayer?.setVolume(v, v) } catch (_: Exception) {}
+        try { activeAudioPlayer?.setVolume(v, v) } catch (_: Exception) {}
+        topVolumeBtn?.text = if (mediaMuted || mediaVolumePct == 0) "🔇" else "🔊"
+    }
+
+    private fun showVolumeDialog() {
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(10))
+        }
+        val pctLabel = TextView(activity).apply {
+            text = if (mediaMuted) "Muted ($mediaVolumePct%)" else "Output Level: $mediaVolumePct%"
+            typeface = firaTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val seek = android.widget.SeekBar(activity).apply {
+            max = 100
+            progress = mediaVolumePct
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    mediaVolumePct = p.coerceIn(0, 100)
+                    if (fromUser && mediaVolumePct > 0 && mediaMuted) mediaMuted = false
+                    pctLabel.text = if (mediaMuted) "Muted ($mediaVolumePct%)" else "Output Level: $mediaVolumePct%"
+                    applyGlobalVolumeToActivePlayers()
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    prefs.edit().putInt("media_volume_pct", mediaVolumePct).putBoolean("media_muted", mediaMuted).apply()
+                }
+            })
+        }
+        val muteBox = CheckBox(activity).apply {
+            text = "Mute media playback"
+            isChecked = mediaMuted
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setOnCheckedChangeListener { _, checked ->
+                mediaMuted = checked
+                pctLabel.text = if (mediaMuted) "Muted ($mediaVolumePct%)" else "Output Level: $mediaVolumePct%"
+                applyGlobalVolumeToActivePlayers()
+                prefs.edit().putBoolean("media_muted", mediaMuted).apply()
+            }
+        }
+        wrap.addView(pctLabel)
+        wrap.addView(seek)
+        wrap.addView(muteBox)
+        AlertDialog.Builder(activity)
+            .setTitle("Media Volume")
+            .setView(wrap)
+            .setPositiveButton("Done", null)
+            .show()
+    }
+
+    private fun ensurePlaylistsLoaded() {
+        if (musicPlaylists.isNotEmpty()) return
+        val raw = prefs.getString("ag_playlists", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id")
+                val name = obj.optString("name")
+                if (id.isBlank() || name.isBlank()) continue
+                val tracks = mutableListOf<String>()
+                val tArr = obj.optJSONArray("tracks")
+                if (tArr != null) {
+                    for (j in 0 until tArr.length()) {
+                        val p = tArr.optString(j)
+                        if (p.isNotBlank()) tracks.add(p)
+                    }
+                }
+                musicPlaylists.add(MusicPlaylist(id, name, tracks))
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun savePlaylists() {
+        val arr = JSONArray()
+        for (pl in musicPlaylists) {
+            arr.put(JSONObject().apply {
+                put("id", pl.id)
+                put("name", pl.name)
+                put("tracks", JSONArray(pl.tracks))
+            })
+        }
+        prefs.edit().putString("ag_playlists", arr.toString()).apply()
+    }
+
+    private fun fmtMsMusic(ms: Int): String {
+        val totalSec = (ms.coerceAtLeast(0)) / 1000
+        return "${totalSec / 60}:${String.format(Locale.US, "%02d", totalSec % 60)}"
+    }
+
+    private fun buildMiniPlayerBar(): View {
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(6), dp(12), dp(0))
+            setBackgroundColor(glassFill(palette.surface, 0.92f))
+        }
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(5))
+        }
+        val infoCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener {
+                fbCategory = "audio"
+                openSettingsSheet("files")
+            }
+        }
+        val titleTv = TextView(activity).apply {
+            text = "♪ No track"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val timeTv = TextView(activity).apply {
+            text = "0:00 / 0:00"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        }
+        infoCol.addView(titleTv)
+        infoCol.addView(timeTv)
+        row.addView(infoCol)
+
+        fun ctrlBtn(label: String, accent: Boolean = false, onClick: () -> Unit): TextView {
+            return TextView(activity).apply {
+                text = label
+                typeface = uiTypeface
+                setTextColor(if (accent) palette.accent else palette.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (accent) 14f else 12.5f)
+                gravity = Gravity.CENTER
+                setPadding(dp(7), dp(4), dp(7), dp(4))
+                background = roundedBg(withAlpha(if (accent) palette.accent else palette.muted, 0.14f), 8)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(4)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val prevBtn = ctrlBtn("⏮") { stepMusicTrack(-1) }
+        val back10Btn = ctrlBtn("-10") { seekMusicByMs(-10_000) }
+        val playBtn = ctrlBtn("▶", accent = true) { toggleMusicPlayPause() }
+        val fwd10Btn = ctrlBtn("+10") { seekMusicByMs(10_000) }
+        val nextBtn = ctrlBtn("⏭") { stepMusicTrack(1) }
+        val closeBtn = ctrlBtn("✕") { stopMusicPlayer() }
+
+        row.addView(prevBtn)
+        row.addView(back10Btn)
+        row.addView(playBtn)
+        row.addView(fwd10Btn)
+        row.addView(nextBtn)
+        row.addView(closeBtn)
+        wrap.addView(row)
+
+        val progBg = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
+            setBackgroundColor(withAlpha(palette.muted, 0.25f))
+        }
+        val progFill = View(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(palette.accent)
+        }
+        progBg.addView(progFill)
+        progBg.setOnTouchListener { v, ev ->
+            if (ev.action == MotionEvent.ACTION_DOWN || ev.action == MotionEvent.ACTION_UP) {
+                if (v.width > 0 && musicDurationMs > 0) {
+                    val frac = (ev.x / v.width.toFloat()).coerceIn(0f, 1f)
+                    try { musicPlayer?.seekTo((frac * musicDurationMs).toInt()) } catch (_: Exception) {}
+                    syncMiniPlayerProgress()
+                }
+            }
+            true
+        }
+        wrap.addView(progBg)
+
+        miniPlayerWrap = wrap
+        miniPlayerTitle = titleTv
+        miniPlayerTime = timeTv
+        miniPlayBtn = playBtn
+        miniProgressFill = progFill
+        return wrap
+    }
+
+    private fun syncMiniPlayerProgress() {
+        val mp = musicPlayer
+        val pos = try { if (mp != null) mp.currentPosition else 0 } catch (_: Exception) { 0 }
+        val dur = musicDurationMs.coerceAtLeast(0)
+        miniPlayerTime?.text = "${fmtMsMusic(pos)} / ${fmtMsMusic(dur)}"
+        val parentW = (miniProgressFill?.parent as? View)?.width ?: 0
+        if (parentW > 0 && dur > 0) {
+            val frac = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+            miniProgressFill?.layoutParams = FrameLayout.LayoutParams((parentW * frac).toInt(), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+    }
+
+    private fun startMiniTicker() {
+        miniTicker?.let { mainHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (musicPlaying && musicPlayer != null) {
+                    syncMiniPlayerProgress()
+                    mainHandler.postDelayed(this, 400L)
+                }
+            }
+        }
+        miniTicker = r
+        mainHandler.post(r)
+    }
+
+    private fun playMusicTrack(file: File, queue: List<File>? = null) {
+        if (queue != null && queue.isNotEmpty()) {
+            musicQueue.clear()
+            musicQueue.addAll(queue)
+            musicIndex = musicQueue.indexOfFirst { it.absolutePath == file.absolutePath }.let { if (it >= 0) it else 0 }
+        } else if (musicQueue.none { it.absolutePath == file.absolutePath }) {
+            musicQueue.clear()
+            musicQueue.add(file)
+            musicIndex = 0
+        } else {
+            musicIndex = musicQueue.indexOfFirst { it.absolutePath == file.absolutePath }.coerceAtLeast(0)
+        }
+
+        try { activeAudioPlayer?.pause() } catch (_: Exception) {}
+        activeAudioStopUi?.invoke()
+        try { musicPlayer?.release() } catch (_: Exception) {}
+        musicPlayer = null
+        musicPlaying = false
+        musicDurationMs = 0
+
+        miniPlayerWrap?.visibility = View.VISIBLE
+        miniPlayerTitle?.text = "♪ ${file.name}"
+        miniPlayerTime?.text = "Loading…"
+        miniPlayBtn?.text = "❚❚"
+
+        bgExec.submit {
+            try {
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .build()
+                    )
+                }
+                java.io.FileInputStream(file).use { fis -> mp.setDataSource(fis.fd) }
+                mp.prepare()
+                val v = effectiveMediaVolume()
+                mp.setVolume(v, v)
+                val dur = mp.duration.coerceAtLeast(0)
+                mp.setOnCompletionListener {
+                    mainHandler.post {
+                        musicPlaying = false
+                        if (!stepMusicTrack(1, auto = true)) {
+                            miniPlayBtn?.text = "▶"
+                            syncMiniPlayerProgress()
+                        }
+                    }
+                }
+                mainHandler.post {
+                    musicPlayer = mp
+                    musicDurationMs = dur
+                    mp.start()
+                    musicPlaying = true
+                    miniPlayBtn?.text = "❚❚"
+                    syncMiniPlayerProgress()
+                    startMiniTicker()
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    musicPlaying = false
+                    miniPlayBtn?.text = "▶"
+                    miniPlayerTime?.text = "Playback error"
+                    Toast.makeText(activity, "Audio error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun toggleMusicPlayPause() {
+        val mp = musicPlayer ?: run {
+            if (musicQueue.isNotEmpty()) {
+                val idx = musicIndex.coerceIn(0, musicQueue.lastIndex)
+                playMusicTrack(musicQueue[idx])
+            }
+            return
+        }
+        try {
+            if (mp.isPlaying) {
+                mp.pause()
+                musicPlaying = false
+                miniPlayBtn?.text = "▶"
+            } else {
+                val v = effectiveMediaVolume()
+                mp.setVolume(v, v)
+                mp.start()
+                musicPlaying = true
+                miniPlayBtn?.text = "❚❚"
+                startMiniTicker()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun stepMusicTrack(delta: Int, auto: Boolean = false): Boolean {
+        if (musicQueue.isEmpty()) return false
+        val nextIdx = musicIndex + delta
+        if (nextIdx < 0 || nextIdx >= musicQueue.size) {
+            if (!auto && musicQueue.size > 1) {
+                val wrapped = if (nextIdx < 0) musicQueue.lastIndex else 0
+                playMusicTrack(musicQueue[wrapped])
+                return true
+            }
+            return false
+        }
+        playMusicTrack(musicQueue[nextIdx])
+        return true
+    }
+
+    private fun seekMusicByMs(deltaMs: Int) {
+        val mp = musicPlayer ?: return
+        try {
+            val target = (mp.currentPosition + deltaMs).coerceIn(0, musicDurationMs.coerceAtLeast(0))
+            mp.seekTo(target)
+            syncMiniPlayerProgress()
+        } catch (_: Exception) {}
+    }
+
+    private fun stopMusicPlayer() {
+        miniTicker?.let { mainHandler.removeCallbacks(it) }
+        try { musicPlayer?.stop() } catch (_: Exception) {}
+        try { musicPlayer?.release() } catch (_: Exception) {}
+        musicPlayer = null
+        musicPlaying = false
+        musicDurationMs = 0
+        miniPlayerWrap?.visibility = View.GONE
+    }
+
+    private fun videoHasVisualTrack(f: File): Boolean {
+        val size = f.length()
+        if (size <= 0L) return false
+        val ext = f.extension.lowercase(Locale.US)
+        try {
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                val headLen = minOf(131072L, size).toInt()
+                val head = ByteArray(headLen)
+                raf.readFully(head)
+                val tail = if (size > 131072L) {
+                    val tailStart = maxOf(0L, size - 131072L)
+                    val tailLen = (size - tailStart).toInt()
+                    raf.seek(tailStart)
+                    ByteArray(tailLen).also { raf.readFully(it) }
+                } else {
+                    ByteArray(0)
+                }
+                fun containsBytes(hay: ByteArray, needle: ByteArray): Boolean {
+                    if (needle.isEmpty() || hay.size < needle.size) return false
+                    outer@ for (i in 0..(hay.size - needle.size)) {
+                        for (j in needle.indices) {
+                            if (hay[i + j] != needle[j]) continue@outer
+                        }
+                        return true
+                    }
+                    return false
+                }
+                fun anyContains(needle: ByteArray) = containsBytes(head, needle) || containsBytes(tail, needle)
+                if (ext == "mp4" || ext == "m4v" || ext == "mov") {
+                    val hasV = anyContains("vmhd".toByteArray(Charsets.US_ASCII)) || anyContains("vide".toByteArray(Charsets.US_ASCII))
+                    val hasA = anyContains("smhd".toByteArray(Charsets.US_ASCII)) || anyContains("soun".toByteArray(Charsets.US_ASCII))
+                    if (hasA && !hasV) return false
+                } else if (ext == "webm" || ext == "mkv") {
+                    val vTag = byteArrayOf(0x83.toByte(), 0x81.toByte(), 0x01.toByte())
+                    val aTag = byteArrayOf(0x83.toByte(), 0x81.toByte(), 0x02.toByte())
+                    if (anyContains(aTag) && !anyContains(vTag)) return false
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return true
+    }
+
     private fun fbCategoryOf(f: File): String {
         val ext = f.extension.lowercase(Locale.US)
         return when (ext) {
             "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "heic", "heif", "tiff", "tif" -> "images"
             "mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "amr", "aiff", "wma", "mid", "midi", "mka" -> "audio"
-            "mp4", "webm", "mov", "mkv", "avi", "3gp", "m4v" -> "video"
+            "mp4", "webm", "mov", "mkv", "avi", "3gp", "m4v" -> if (videoHasVisualTrack(f)) "video" else "audio"
             else -> "files"
         }
     }
@@ -4161,6 +4598,19 @@ class NativeChatController(
         val tabsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         tabsScroll.addView(tabsRow)
 
+        val playlistScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val playlistRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        playlistScroll.addView(playlistRow)
+
         val crumbsScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -4186,6 +4636,7 @@ class NativeChatController(
         outer.addView(permBanner)
         outer.addView(controlsRow)
         outer.addView(tabsScroll)
+        outer.addView(playlistScroll)
         outer.addView(crumbsScroll)
         outer.addView(listScroll)
 
@@ -4363,33 +4814,169 @@ class NativeChatController(
             }
 
             val dirs = filtered.filter { it.isDirectory }
-            val files = filtered.filter { it.isFile }
+            val allFiles = filtered.filter { it.isFile }
+            ensurePlaylistsLoaded()
+            val files = if (fbCategory == "audio" && activePlaylistId != null) {
+                val pl = musicPlaylists.firstOrNull { it.id == activePlaylistId }
+                if (pl == null) {
+                    activePlaylistId = null
+                    allFiles
+                } else {
+                    allFiles.filter { it.absolutePath in pl.tracks }
+                }
+            } else {
+                allFiles
+            }
+
+            if (fbCategory == "audio") {
+                playlistScroll.visibility = View.VISIBLE
+                playlistRow.removeAllViews()
+                if (files.isNotEmpty()) {
+                    playlistRow.addView(TextView(activity).apply {
+                        text = "▶ Play All (${files.size})"
+                        typeface = uiTypeface
+                        setTextColor(palette.bg)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(dp(10), dp(5), dp(10), dp(5))
+                        background = roundedBg(palette.accent, 8)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(6)
+                        }
+                        setOnClickListener {
+                            playMusicTrack(files.first(), files)
+                        }
+                    })
+                }
+                fun addPlChip(label: String, selected: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
+                    playlistRow.addView(TextView(activity).apply {
+                        text = label
+                        typeface = uiTypeface
+                        setTextColor(if (selected) palette.accent else palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(dp(9), dp(5), dp(9), dp(5))
+                        background = roundedBg(palette.bg, 8, if (selected) palette.accent else palette.border, if (selected) 2 else 1)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(6)
+                        }
+                        setOnClickListener { onClick() }
+                        if (onLongClick != null) setOnLongClickListener { onLongClick(); true }
+                    })
+                }
+                addPlChip("All Audio", activePlaylistId == null, {
+                    activePlaylistId = null
+                    renderBrowser()
+                })
+                for (pl in musicPlaylists) {
+                    addPlChip("♪ ${pl.name} (${pl.tracks.size})", activePlaylistId == pl.id, {
+                        activePlaylistId = pl.id
+                        renderBrowser()
+                    }, {
+                        AlertDialog.Builder(activity)
+                            .setTitle("Delete playlist \"${pl.name}\"?")
+                            .setPositiveButton("Delete") { _, _ ->
+                                musicPlaylists.removeAll { it.id == pl.id }
+                                if (activePlaylistId == pl.id) activePlaylistId = null
+                                savePlaylists()
+                                renderBrowser()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    })
+                }
+                addPlChip("+ Playlist", false, {
+                    val input = EditText(activity).apply {
+                        hint = "Playlist name"
+                        setSingleLine(true)
+                    }
+                    AlertDialog.Builder(activity)
+                        .setTitle("New Playlist")
+                        .setView(input)
+                        .setPositiveButton("Create") { _, _ ->
+                            val nm = input.text?.toString()?.trim().orEmpty()
+                            if (nm.isNotEmpty()) {
+                                val id = "pl_${System.currentTimeMillis()}"
+                                musicPlaylists.add(MusicPlaylist(id, nm))
+                                activePlaylistId = id
+                                savePlaylists()
+                                renderBrowser()
+                            }
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                })
+            } else {
+                playlistScroll.visibility = View.GONE
+            }
 
             fun bindItemActions(v: View, item: File) {
                 v.setOnClickListener {
                     if (item.isDirectory) {
                         fbRelPath = try { item.relativeTo(activeRoot).path.replace('\\', '/') } catch (_: Exception) { fbRelPath }
                         renderBrowser()
+                    } else if (fbCategory == "audio" && fbCategoryOf(item) == "audio") {
+                        playMusicTrack(item, files)
                     } else {
                         openFileBrowserItem(item, activeRoot) { renderBrowser() }
                     }
                 }
                 if (item.isFile) {
                     v.setOnLongClickListener {
+                        val isAud = fbCategoryOf(item) == "audio"
+                        val opts = if (isAud) {
+                            arrayOf("Play in Mini-Player", "Open / Preview", "Add to Playlist", "Attach to Chat", "Delete")
+                        } else {
+                            arrayOf("Open / Preview", "Attach to Chat", "Delete")
+                        }
                         AlertDialog.Builder(activity)
                             .setTitle(item.name)
-                            .setItems(arrayOf("Open / Preview", "Attach to Chat", "Delete")) { _, which ->
-                                when (which) {
-                                    0 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
-                                    1 -> attachFileFromBrowser(item)
-                                    2 -> AlertDialog.Builder(activity)
-                                        .setTitle("Delete ${item.name}?")
-                                        .setMessage("This cannot be undone.")
-                                        .setPositiveButton("Delete") { _, _ ->
-                                            if (item.delete()) renderBrowser()
+                            .setItems(opts) { _, which ->
+                                if (isAud) {
+                                    when (which) {
+                                        0 -> playMusicTrack(item, files)
+                                        1 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
+                                        2 -> {
+                                            ensurePlaylistsLoaded()
+                                            if (musicPlaylists.isEmpty()) {
+                                                Toast.makeText(activity, "Create a playlist first using + Playlist.", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val names = musicPlaylists.map { it.name }.toTypedArray()
+                                                AlertDialog.Builder(activity)
+                                                    .setTitle("Add to Playlist")
+                                                    .setItems(names) { _, pIdx ->
+                                                        val pl = musicPlaylists[pIdx]
+                                                        if (item.absolutePath !in pl.tracks) {
+                                                            pl.tracks.add(item.absolutePath)
+                                                            savePlaylists()
+                                                        }
+                                                        Toast.makeText(activity, "Added to ${pl.name}", Toast.LENGTH_SHORT).show()
+                                                        renderBrowser()
+                                                    }
+                                                    .show()
+                                            }
                                         }
-                                        .setNegativeButton("Cancel", null)
-                                        .show()
+                                        3 -> attachFileFromBrowser(item)
+                                        4 -> AlertDialog.Builder(activity)
+                                            .setTitle("Delete ${item.name}?")
+                                            .setMessage("This cannot be undone.")
+                                            .setPositiveButton("Delete") { _, _ ->
+                                                if (item.delete()) renderBrowser()
+                                            }
+                                            .setNegativeButton("Cancel", null)
+                                            .show()
+                                    }
+                                } else {
+                                    when (which) {
+                                        0 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
+                                        1 -> attachFileFromBrowser(item)
+                                        2 -> AlertDialog.Builder(activity)
+                                            .setTitle("Delete ${item.name}?")
+                                            .setMessage("This cannot be undone.")
+                                            .setPositiveButton("Delete") { _, _ ->
+                                                if (item.delete()) renderBrowser()
+                                            }
+                                            .setNegativeButton("Cancel", null)
+                                            .show()
+                                    }
                                 }
                             }
                             .show()
@@ -6883,7 +7470,11 @@ class NativeChatController(
             val (localFile, remoteUrl) = resolveWorkspaceOrRemoteMedia(vidPath)
             if (localFile == null && remoteUrl == null) continue
             val title = vidPath.substringAfterLast('/').substringBefore('?')
-            vh.mediaCol.addView(buildVideoPlayerCard(title, localFile, remoteUrl))
+            if (localFile != null && !videoHasVisualTrack(localFile)) {
+                vh.mediaCol.addView(buildAudioPlayerPill(title, localFile, remoteUrl))
+            } else {
+                vh.mediaCol.addView(buildVideoPlayerCard(title, localFile, remoteUrl))
+            }
         }
     }
 
@@ -6908,6 +7499,10 @@ class NativeChatController(
             setAnchorView(frame)
         }
         videoView.setMediaController(mc)
+        videoView.setOnPreparedListener { mp ->
+            val v = effectiveMediaVolume()
+            try { mp.setVolume(v, v) } catch (_: Exception) {}
+        }
         if (localFile != null) {
             videoView.setVideoPath(localFile.absolutePath)
         } else if (remoteUrl != null) {
@@ -7359,6 +7954,8 @@ class NativeChatController(
                         mp.setDataSource(activity, android.net.Uri.parse(remoteUrl), headers)
                     }
                     mp.prepare()
+                    val v = effectiveMediaVolume()
+                    mp.setVolume(v, v)
                     durationMs = mp.duration.coerceAtLeast(0)
                     mp.setOnCompletionListener {
                         mainHandler.post {
