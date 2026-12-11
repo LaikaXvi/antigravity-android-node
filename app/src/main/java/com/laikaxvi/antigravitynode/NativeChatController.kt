@@ -276,11 +276,17 @@ class NativeChatController(
     private var musicPlayer: MediaPlayer? = null
     private var musicPlaying: Boolean = false
     private var musicDurationMs: Int = 0
-    private var miniPlayerWrap: LinearLayout? = null
-    private var miniPlayerTitle: TextView? = null
-    private var miniPlayerTime: TextView? = null
-    private var miniPlayBtn: TextView? = null
-    private var miniProgressFill: View? = null
+    data class PlayerPillRefs(
+        val wrap: LinearLayout,
+        val titleTv: TextView,
+        val timeTv: TextView,
+        val playBtn: TextView,
+        val progFill: View
+    )
+
+    private var chatMiniPlayer: PlayerPillRefs? = null
+    private var browserMiniPlayer: PlayerPillRefs? = null
+    private var currentTrackTitle: String = ""
     private var miniTicker: Runnable? = null
     private var activeModelId: String = prefs.getString("selected_model_id", "") ?: ""
     private var activeModelLabel: String = prefs.getString("selected_model_label", "Local GGUF") ?: "Local GGUF"
@@ -4058,30 +4064,39 @@ class NativeChatController(
         return "${totalSec / 60}:${String.format(Locale.US, "%02d", totalSec % 60)}"
     }
 
-    private fun buildMiniPlayerBar(): View {
+    private fun createPlayerPillCard(inBrowser: Boolean): PlayerPillRefs {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(12), dp(6), dp(12), dp(0))
-            setBackgroundColor(glassFill(palette.surface, 0.92f))
+            visibility = if (currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
+            background = roundedBg(glassFill(palette.surface, 0.94f), 14, glassStroke(), 1)
+            setPadding(dp(12), dp(8), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (inBrowser) {
+                    bottomMargin = dp(8)
+                } else {
+                    setMargins(dp(10), dp(6), dp(10), dp(4))
+                }
+            }
         }
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(5))
+            setPadding(0, 0, 0, dp(6))
         }
         val infoCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(8)
             }
-            setOnClickListener {
-                fbCategory = "audio"
-                openSettingsSheet("files")
+            if (!inBrowser) {
+                setOnClickListener {
+                    fbCategory = "audio"
+                    openSettingsSheet("files")
+                }
             }
         }
         val titleTv = TextView(activity).apply {
-            text = "♪ No track"
+            text = if (currentTrackTitle.isNotEmpty()) "♪ $currentTrackTitle" else "♪ No track"
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -4116,7 +4131,7 @@ class NativeChatController(
 
         val prevBtn = ctrlBtn("⏮") { stepMusicTrack(-1) }
         val back10Btn = ctrlBtn("-10") { seekMusicByMs(-10_000) }
-        val playBtn = ctrlBtn("▶", accent = true) { toggleMusicPlayPause() }
+        val playBtn = ctrlBtn(if (musicPlaying) "❚❚" else "▶", accent = true) { toggleMusicPlayPause() }
         val fwd10Btn = ctrlBtn("+10") { seekMusicByMs(10_000) }
         val nextBtn = ctrlBtn("⏭") { stepMusicTrack(1) }
         val closeBtn = ctrlBtn("✕") { stopMusicPlayer() }
@@ -4150,23 +4165,40 @@ class NativeChatController(
         }
         wrap.addView(progBg)
 
-        miniPlayerWrap = wrap
-        miniPlayerTitle = titleTv
-        miniPlayerTime = timeTv
-        miniPlayBtn = playBtn
-        miniProgressFill = progFill
-        return wrap
+        return PlayerPillRefs(wrap, titleTv, timeTv, playBtn, progFill)
+    }
+
+    private fun buildMiniPlayerBar(): View {
+        val refs = createPlayerPillCard(inBrowser = false)
+        chatMiniPlayer = refs
+        return refs.wrap
+    }
+
+    private fun allPlayerPills(): List<PlayerPillRefs> = listOfNotNull(chatMiniPlayer, browserMiniPlayer)
+
+    private fun syncMiniPlayerState(loadingText: String? = null) {
+        val visible = currentTrackTitle.isNotEmpty()
+        for (p in allPlayerPills()) {
+            p.wrap.visibility = if (visible) View.VISIBLE else View.GONE
+            p.titleTv.text = if (visible) "♪ $currentTrackTitle" else "♪ No track"
+            p.playBtn.text = if (musicPlaying) "❚❚" else "▶"
+            if (loadingText != null) p.timeTv.text = loadingText
+        }
+        if (loadingText == null) syncMiniPlayerProgress()
     }
 
     private fun syncMiniPlayerProgress() {
         val mp = musicPlayer
         val pos = try { if (mp != null) mp.currentPosition else 0 } catch (_: Exception) { 0 }
         val dur = musicDurationMs.coerceAtLeast(0)
-        miniPlayerTime?.text = "${fmtMsMusic(pos)} / ${fmtMsMusic(dur)}"
-        val parentW = (miniProgressFill?.parent as? View)?.width ?: 0
-        if (parentW > 0 && dur > 0) {
-            val frac = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-            miniProgressFill?.layoutParams = FrameLayout.LayoutParams((parentW * frac).toInt(), ViewGroup.LayoutParams.MATCH_PARENT)
+        val txt = "${fmtMsMusic(pos)} / ${fmtMsMusic(dur)}"
+        val frac = if (dur > 0) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+        for (p in allPlayerPills()) {
+            p.timeTv.text = txt
+            val parentW = (p.progFill.parent as? View)?.width ?: 0
+            if (parentW > 0) {
+                p.progFill.layoutParams = FrameLayout.LayoutParams((parentW * frac).toInt(), ViewGroup.LayoutParams.MATCH_PARENT)
+            }
         }
     }
 
@@ -4204,10 +4236,8 @@ class NativeChatController(
         musicPlaying = false
         musicDurationMs = 0
 
-        miniPlayerWrap?.visibility = View.VISIBLE
-        miniPlayerTitle?.text = "♪ ${file.name}"
-        miniPlayerTime?.text = "Loading…"
-        miniPlayBtn?.text = "❚❚"
+        currentTrackTitle = file.name
+        syncMiniPlayerState("Loading…")
 
         bgExec.submit {
             try {
@@ -4228,8 +4258,7 @@ class NativeChatController(
                     mainHandler.post {
                         musicPlaying = false
                         if (!stepMusicTrack(1, auto = true)) {
-                            miniPlayBtn?.text = "▶"
-                            syncMiniPlayerProgress()
+                            syncMiniPlayerState()
                         }
                     }
                 }
@@ -4238,15 +4267,13 @@ class NativeChatController(
                     musicDurationMs = dur
                     mp.start()
                     musicPlaying = true
-                    miniPlayBtn?.text = "❚❚"
-                    syncMiniPlayerProgress()
+                    syncMiniPlayerState()
                     startMiniTicker()
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     musicPlaying = false
-                    miniPlayBtn?.text = "▶"
-                    miniPlayerTime?.text = "Playback error"
+                    syncMiniPlayerState("Playback error")
                     Toast.makeText(activity, "Audio error: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -4265,13 +4292,13 @@ class NativeChatController(
             if (mp.isPlaying) {
                 mp.pause()
                 musicPlaying = false
-                miniPlayBtn?.text = "▶"
+                syncMiniPlayerState()
             } else {
                 val v = effectiveMediaVolume()
                 mp.setVolume(v, v)
                 mp.start()
                 musicPlaying = true
-                miniPlayBtn?.text = "❚❚"
+                syncMiniPlayerState()
                 startMiniTicker()
             }
         } catch (_: Exception) {}
@@ -4308,7 +4335,8 @@ class NativeChatController(
         musicPlayer = null
         musicPlaying = false
         musicDurationMs = 0
-        miniPlayerWrap?.visibility = View.GONE
+        currentTrackTitle = ""
+        syncMiniPlayerState()
     }
 
     private fun videoHasVisualTrack(f: File): Boolean {
@@ -4632,10 +4660,15 @@ class NativeChatController(
         }
         listScroll.addView(listCol)
 
+        val browserCard = createPlayerPillCard(inBrowser = true)
+        browserMiniPlayer = browserCard
+        syncMiniPlayerState()
+
         outer.addView(rootBar)
         outer.addView(permBanner)
         outer.addView(controlsRow)
         outer.addView(tabsScroll)
+        outer.addView(browserCard.wrap)
         outer.addView(playlistScroll)
         outer.addView(crumbsScroll)
         outer.addView(listScroll)
