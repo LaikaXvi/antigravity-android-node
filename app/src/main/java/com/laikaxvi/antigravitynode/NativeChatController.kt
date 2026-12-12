@@ -284,9 +284,18 @@ class NativeChatController(
         val progFill: View
     )
 
+    data class AudioTrackMeta(
+        val title: String,
+        val artist: String,
+        val durationMs: Int,
+        val art: Bitmap?
+    )
+
     data class MusicDeckRefs(
         val wrap: LinearLayout,
-        val discBox: TextView,
+        val discBox: FrameLayout,
+        val discArtIv: ImageView,
+        val discNoteTv: TextView,
         val titleTv: TextView,
         val subTv: TextView,
         val addPlBtn: TextView,
@@ -301,6 +310,7 @@ class NativeChatController(
         val volPctTv: TextView
     )
 
+    private val audioMetaCache = java.util.concurrent.ConcurrentHashMap<String, AudioTrackMeta>()
     private var chatMiniPlayer: MiniPillRefs? = null
     private var browserMusicDeck: MusicDeckRefs? = null
     private var currentTrackTitle: String = ""
@@ -1404,7 +1414,6 @@ class NativeChatController(
 
         mainCol.addView(buildTopBar())
         mainCol.addView(dividerView())
-        mainCol.addView(buildMiniPlayerBar())
 
         // Main chat canvas (#chat)
         val chatFrame = FrameLayout(activity).apply {
@@ -1425,6 +1434,10 @@ class NativeChatController(
 
         emptyStateLayout = buildEmptyState()
         chatFrame.addView(emptyStateLayout)
+        chatFrame.addView(
+            buildMiniPlayerBar(),
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        )
         mainCol.addView(chatFrame)
 
         mainCol.addView(buildComposer(chatFrame))
@@ -4095,22 +4108,69 @@ class NativeChatController(
         return androidx.core.graphics.ColorUtils.blendARGB(base, tint, weight.coerceIn(0f, 1f))
     }
 
+    private fun loadAudioTrackMeta(file: File, onReady: (AudioTrackMeta) -> Unit) {
+        val key = file.absolutePath
+        audioMetaCache[key]?.let {
+            onReady(it)
+            return
+        }
+        bgExec.submit {
+            val fallbackTitle = file.nameWithoutExtension.ifBlank { file.name }
+            var title = fallbackTitle
+            var artist = "Unknown artist"
+            var durMs = 0
+            var artBmp: Bitmap? = null
+            val mmr = android.media.MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(key)
+                mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
+                    ?.trim()?.takeIf { it.isNotEmpty() }?.let { title = it }
+                val a1 = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()
+                val a2 = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()
+                val pickedArtist = when {
+                    !a1.isNullOrEmpty() -> a1
+                    !a2.isNullOrEmpty() -> a2
+                    else -> null
+                }
+                if (pickedArtist != null) artist = pickedArtist
+                mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toIntOrNull()?.let { durMs = it.coerceAtLeast(0) }
+                val pic = mmr.embeddedPicture
+                if (pic != null && pic.isNotEmpty()) {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(pic, 0, pic.size, opts)
+                    val maxDim = maxOf(opts.outWidth, opts.outHeight)
+                    val sample = if (maxDim > 180) (maxDim / 180).coerceAtLeast(1) else 1
+                    val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    artBmp = BitmapFactory.decodeByteArray(pic, 0, pic.size, decOpts)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+            val meta = AudioTrackMeta(title, artist, durMs, artBmp)
+            audioMetaCache[key] = meta
+            mainHandler.post { onReady(meta) }
+        }
+    }
+
     private fun buildMiniPlayerBar(): View {
-        val pillBg = mixArgb(palette.surface, palette.accent, 0.11f)
-        val pillBorder = mixArgb(palette.border, palette.accent, 0.36f)
+        val pillBg = glassFill(mixArgb(palette.surface, palette.accent, 0.14f), 0.86f)
+        val pillBorder = mixArgb(palette.border, palette.accent, 0.40f)
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
             background = roundedBg(pillBg, 999, pillBorder, 1)
-            setPadding(dp(10), dp(5), dp(8), dp(4))
+            elevation = dp(6).toFloat()
+            setPadding(dp(12), dp(7), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(dp(10), dp(6), dp(10), dp(4))
+                setMargins(dp(10), dp(8), dp(10), dp(4))
             }
         }
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(4))
+            setPadding(0, 0, 0, dp(5))
         }
         val infoRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -4127,17 +4187,17 @@ class NativeChatController(
             text = "♪"
             typeface = uiTypeface
             setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
             background = roundedBg(withAlpha(palette.accent, 0.22f), 999)
-            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(7) }
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
         }
         val titleTv = TextView(activity).apply {
             text = if (currentTrackTitle.isNotEmpty()) currentTrackTitle else "No track"
             typeface = uiTypeface
             setTypeface(uiTypeface, Typeface.BOLD)
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -4148,7 +4208,7 @@ class NativeChatController(
             text = "0:00/0:00"
             typeface = firaTypeface
             setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         }
         infoRow.addView(noteBadge)
         infoRow.addView(titleTv)
@@ -4156,12 +4216,12 @@ class NativeChatController(
         row.addView(infoRow)
 
         fun miniBtn(label: String, isPlay: Boolean = false, onClick: () -> Unit): TextView {
-            val size = if (isPlay) dp(26) else dp(24)
+            val size = if (isPlay) dp(36) else dp(32)
             return TextView(activity).apply {
                 text = label
                 typeface = uiTypeface
                 setTextColor(if (isPlay) Color.parseColor("#0F1115") else palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPlay) 11.5f else 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPlay) 15f else 13.5f)
                 gravity = Gravity.CENTER
                 background = if (isPlay) roundedBg(palette.accent, 999) else roundedBg(Color.TRANSPARENT, 999)
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
@@ -4188,7 +4248,7 @@ class NativeChatController(
 
         val progBg = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
-                setMargins(dp(8), 0, dp(8), 0)
+                setMargins(dp(10), 0, dp(10), 0)
             }
             background = roundedBg(withAlpha(palette.border, 0.75f), 999)
         }
@@ -4236,33 +4296,44 @@ class NativeChatController(
 
     private fun buildMusicDeckCard(onPlaylistAdded: () -> Unit): MusicDeckRefs {
         val deckBg = mixArgb(palette.surface, palette.accent, 0.12f)
-        val deckBorder = mixArgb(palette.border, palette.accent, 0.28f)
+        val deckBorder = mixArgb(palette.border, palette.accent, 0.30f)
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(deckBg, 13, deckBorder, 1)
-            setPadding(dp(12), dp(12), dp(12), dp(10))
+            background = roundedBg(deckBg, 14, deckBorder, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
+                topMargin = dp(8)
             }
         }
 
-        // 1. Header (.ag-music-now): disc + title/sub + (+ Playlist)
+        // 1. Header (.ag-music-now): album art / disc + title/artist + (+ Playlist)
         val nowRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(9)
+                bottomMargin = dp(8)
             }
         }
-        val discBox = TextView(activity).apply {
+        val discBox = FrameLayout(activity).apply {
+            background = roundedBg(withAlpha(palette.accent, 0.20f), 10, withAlpha(palette.accent, 0.42f), 1)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(10) }
+        }
+        val discNoteTv = TextView(activity).apply {
             text = "♪"
             typeface = uiTypeface
             setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             gravity = Gravity.CENTER
-            background = roundedBg(withAlpha(palette.accent, 0.20f), 10, withAlpha(palette.accent, 0.42f), 1)
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(9) }
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
+        val discArtIv = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        discBox.addView(discNoteTv)
+        discBox.addView(discArtIv)
         val textCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -4483,7 +4554,7 @@ class NativeChatController(
         wrap.addView(volRow)
 
         return MusicDeckRefs(
-            wrap, discBox, titleTv, subTv, addPlBtn,
+            wrap, discBox, discArtIv, discNoteTv, titleTv, subTv, addPlBtn,
             seekBar, curTimeTv, durTimeTv,
             shuffleBtn, playBtn, loopBtn,
             volMuteBtn, volSeek, volPctTv
@@ -4492,20 +4563,32 @@ class NativeChatController(
 
     private fun syncMiniPlayerState(loadingText: String? = null) {
         val visible = currentTrackTitle.isNotEmpty()
+        val curFile = currentTrackFile
+        val meta = curFile?.let { audioMetaCache[it.absolutePath] }
+        val shownTitle = meta?.title ?: currentTrackTitle
         chatMiniPlayer?.let { p ->
             p.wrap.visibility = if (visible) View.VISIBLE else View.GONE
-            p.titleTv.text = if (visible) currentTrackTitle else "No track"
+            p.titleTv.text = if (visible) shownTitle else "No track"
             p.playBtn.text = if (musicPlaying) "❚❚" else "▶"
             if (loadingText != null) p.timeTv.text = loadingText
         }
         browserMusicDeck?.let { d ->
             d.wrap.visibility = if (fbCategory == "audio" || visible) View.VISIBLE else View.GONE
-            d.titleTv.text = if (visible) currentTrackTitle else "Select a track to play"
+            d.titleTv.text = if (visible) shownTitle else "Select a track to play"
             d.subTv.text = when {
-                !visible -> "Tap any audio track below"
+                !visible -> "Tap any audio track above"
                 loadingText != null -> loadingText
+                meta != null -> "${meta.artist}${if (musicQueue.size > 1) " · ${musicIndex + 1}/${musicQueue.size}" else ""}"
                 musicQueue.size > 1 -> "Track ${musicIndex + 1}/${musicQueue.size} · ${if (musicPlaying) "Playing" else "Paused"}"
                 else -> if (musicPlaying) "Playing" else "Paused"
+            }
+            if (meta?.art != null) {
+                d.discArtIv.setImageBitmap(meta.art)
+                d.discArtIv.visibility = View.VISIBLE
+                d.discNoteTv.visibility = View.GONE
+            } else {
+                d.discArtIv.visibility = View.GONE
+                d.discNoteTv.visibility = View.VISIBLE
             }
             d.addPlBtn.visibility = if (currentTrackFile != null) View.VISIBLE else View.GONE
             d.playBtn.text = if (musicPlaying) "❚❚" else "▶"
@@ -4527,6 +4610,9 @@ class NativeChatController(
             } else {
                 roundedBg(Color.TRANSPARENT, 8)
             }
+        }
+        if (curFile != null && meta == null) {
+            loadAudioTrackMeta(curFile) { syncMiniPlayerState() }
         }
         if (loadingText == null) syncMiniPlayerProgress()
     }
@@ -5033,10 +5119,10 @@ class NativeChatController(
         outer.addView(permBanner)
         outer.addView(controlsRow)
         outer.addView(tabsScroll)
-        outer.addView(deckRefs.wrap)
         outer.addView(playlistScroll)
         outer.addView(crumbsScroll)
         outer.addView(listScroll)
+        outer.addView(deckRefs.wrap)
 
         fun renderBrowser() {
             deckRefs?.wrap?.visibility = if (fbCategory == "audio" || currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
@@ -5414,7 +5500,95 @@ class NativeChatController(
                 listCol.addView(row)
             }
 
-            if (fbGridMode && files.isNotEmpty()) {
+            if (fbCategory == "audio" && files.isNotEmpty()) {
+                for (file in files) {
+                    val isCurrent = currentTrackFile?.absolutePath == file.absolutePath
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBg(
+                            if (isCurrent) mixArgb(palette.bg, palette.accent, 0.12f) else palette.bg,
+                            10,
+                            if (isCurrent) palette.accent else palette.border,
+                            if (isCurrent) 2 else 1
+                        )
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(6)
+                        }
+                    }
+                    val artBox = FrameLayout(activity).apply {
+                        background = roundedBg(withAlpha(palette.accent, 0.16f), 8, withAlpha(palette.accent, 0.28f), 1)
+                        clipToOutline = true
+                        layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(10) }
+                    }
+                    val artNote = TextView(activity).apply {
+                        text = if (isCurrent && musicPlaying) "▶" else "♪"
+                        typeface = uiTypeface
+                        setTextColor(palette.accent)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                        gravity = Gravity.CENTER
+                        layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    }
+                    val artIv = ImageView(activity).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        visibility = View.GONE
+                        layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    }
+                    artBox.addView(artNote)
+                    artBox.addView(artIv)
+
+                    val textCol = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    val titleTv = TextView(activity).apply {
+                        text = file.nameWithoutExtension.ifBlank { file.name }
+                        typeface = uiTypeface
+                        setTypeface(uiTypeface, Typeface.BOLD)
+                        setTextColor(if (isCurrent) palette.accent else palette.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    val artistTv = TextView(activity).apply {
+                        text = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: "Audio track"
+                        typeface = uiTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    textCol.addView(titleTv)
+                    textCol.addView(artistTv)
+
+                    val durTv = TextView(activity).apply {
+                        text = fbFormatSize(file.length())
+                        typeface = firaTypeface
+                        setTextColor(palette.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    }
+
+                    row.addView(artBox)
+                    row.addView(textCol)
+                    row.addView(durTv)
+                    bindItemActions(row, file)
+                    listCol.addView(row)
+
+                    loadAudioTrackMeta(file) { meta ->
+                        titleTv.text = meta.title
+                        artistTv.text = meta.artist
+                        if (meta.durationMs > 0) durTv.text = fmtMsMusic(meta.durationMs)
+                        if (meta.art != null) {
+                            artIv.setImageBitmap(meta.art)
+                            artIv.visibility = View.VISIBLE
+                            artNote.visibility = View.GONE
+                        }
+                    }
+                }
+            } else if (fbGridMode && files.isNotEmpty()) {
                 for (pair in files.chunked(2)) {
                     val gridRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
