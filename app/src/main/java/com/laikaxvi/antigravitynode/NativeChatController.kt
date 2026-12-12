@@ -354,6 +354,7 @@ class NativeChatController(
     private var settingsBackBtn: TextView? = null
     private var settingsContentHost: FrameLayout? = null
     private var settingsPage: String = "home"
+    private var lastSettingsPage: String = prefs.getString("last_settings_page", "home") ?: "home"
 
     // Live console views inside Settings -> AGY Console
     private var consoleAdapter: ConsoleAdapter? = null
@@ -1395,6 +1396,7 @@ class NativeChatController(
         drawerLayout = DrawerLayout(activity).apply {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             setBackgroundColor(palette.bg)
+            setScrimColor(withAlpha(Color.BLACK, 0.36f))
         }
 
         val mainCol = LinearLayout(activity).apply {
@@ -1414,9 +1416,6 @@ class NativeChatController(
             insets
         }
 
-        mainCol.addView(buildTopBar())
-        mainCol.addView(dividerView())
-
         // Main chat canvas (#chat)
         val chatFrame = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -1430,13 +1429,34 @@ class NativeChatController(
             adapter = chatAdapter
             itemAnimator = null
             clipToPadding = false
-            setPadding(dp(14), dp(16), dp(14), dp(12))
+            setPadding(dp(14), dp(62), dp(14), dp(112))
         }
         chatFrame.addView(chatRecycler)
 
         emptyStateLayout = buildEmptyState()
         chatFrame.addView(emptyStateLayout)
-        val miniWrap = buildMiniPlayerBar()
+
+        val topBar = buildTopBar().apply {
+            elevation = dp(8).toFloat()
+        }
+        val topBarBlur = createFrostedBackdropView(
+            sourceView = chatRecycler,
+            anchorView = topBar,
+            radiusDp = 22
+        ) { refresh ->
+            chatRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { refresh() }
+            })
+        }
+        chatFrame.addView(topBarBlur)
+        chatFrame.addView(
+            topBar,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50), Gravity.TOP)
+        )
+
+        val miniWrap = buildMiniPlayerBar().apply {
+            elevation = dp(6).toFloat()
+        }
         val miniBlur = createFrostedBackdropView(
             sourceView = chatRecycler,
             anchorView = miniWrap,
@@ -1449,11 +1469,64 @@ class NativeChatController(
         chatFrame.addView(miniBlur)
         chatFrame.addView(
             miniWrap,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
+                topMargin = dp(50) + 2
+                leftMargin = dp(8)
+                rightMargin = dp(8)
+            }
         )
-        mainCol.addView(chatFrame)
 
-        mainCol.addView(buildComposer(chatFrame))
+        val composerWrap = buildComposer(chatFrame).apply {
+            elevation = dp(7).toFloat()
+        }
+        val composerBlur = createFrostedBackdropView(
+            sourceView = chatRecycler,
+            anchorView = composerWrap,
+            radiusDp = 16
+        ) { refresh ->
+            chatRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { refresh() }
+            })
+        }
+        chatFrame.addView(composerBlur)
+        chatFrame.addView(
+            composerWrap,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+                bottomMargin = dp(12)
+            }
+        )
+
+        val chatSwipeDetector = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (e1 == null) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                if (kotlin.math.abs(dx) > dp(64) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f && kotlin.math.abs(velocityX) > 220f) {
+                    if (dx < 0f) {
+                        openSettingsSheet(lastSettingsPage)
+                    } else {
+                        refreshConversationsDrawer()
+                        drawerLayout.openDrawer(GravityCompat.START)
+                    }
+                    return true
+                }
+                return false
+            }
+        })
+        chatRecycler.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+                chatSwipeDetector.onTouchEvent(e)
+                return false
+            }
+        })
+        emptyStateLayout.setOnTouchListener { _, e ->
+            chatSwipeDetector.onTouchEvent(e)
+            false
+        }
+
+        mainCol.addView(chatFrame)
 
         drawerLayout.addView(mainCol)
         drawerLayout.addView(buildConversationsDrawer())
@@ -1478,12 +1551,18 @@ class NativeChatController(
 
     /** Exact match to app.html `.topbar`: left `Λ <Title>` -> drawer, right `+` + `[● Local · XX%]` -> Settings sheet. */
     private fun buildTopBar(): View {
+        val curveR = dp(22).toFloat()
+        val topBarBg = GradientDrawable().apply {
+            setColor(withAlpha(mixArgb(palette.bg, Color.BLACK, 0.30f), 0.78f))
+            cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, curveR, curveR, curveR, curveR)
+            setStroke(dp(1), withAlpha(Color.WHITE, 0.14f))
+        }
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50), Gravity.TOP)
             setPadding(dp(10), 0, dp(12), 0)
-            setBackgroundColor(glassFill(palette.bg, 0.68f))
+            background = topBarBg
         }
 
         val brandBtn = LinearLayout(activity).apply {
@@ -1710,8 +1789,8 @@ class NativeChatController(
     private fun buildComposer(overlayParent: FrameLayout): View {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(dp(12), dp(8), dp(12), dp(12))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            setPadding(0, 0, 0, 0)
             setBackgroundColor(Color.TRANSPARENT)
         }
 
@@ -1753,7 +1832,7 @@ class NativeChatController(
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
                 marginStart = dp(12)
                 marginEnd = dp(12)
-                bottomMargin = dp(4)
+                bottomMargin = dp(98)
             }
         }
         val slashScroll = object : ScrollView(activity) {
@@ -1803,7 +1882,7 @@ class NativeChatController(
             ).apply {
                 marginStart = dp(14)
                 marginEnd = dp(14)
-                bottomMargin = dp(4)
+                bottomMargin = dp(98)
             }
             addView(typingAv)
             addView(typingTv)
@@ -2037,7 +2116,7 @@ class NativeChatController(
         val drawer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = DrawerLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.MATCH_PARENT, GravityCompat.START)
-            setBackgroundColor(palette.surface)
+            background = roundedBg(withAlpha(mixArgb(palette.surface, palette.accent, 0.08f), 0.78f), 0, withAlpha(palette.border, 0.55f), 1)
         }
         ViewCompat.setOnApplyWindowInsetsListener(drawer) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -2093,22 +2172,52 @@ class NativeChatController(
             navigateSettingsPage(initialPage)
             return
         }
-        val dlg = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        var swipeStartX = 0f
+        var swipeStartY = 0f
+        var trackingSwipe = false
+        val dlg = object : Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        swipeStartX = ev.rawX
+                        swipeStartY = ev.rawY
+                        trackingSwipe = true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (trackingSwipe) {
+                            val dx = ev.rawX - swipeStartX
+                            val dy = ev.rawY - swipeStartY
+                            if (dx > dp(88) && dx > kotlin.math.abs(dy) * 1.6f) {
+                                trackingSwipe = false
+                                dismiss()
+                                return true
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        trackingSwipe = false
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dlg.window?.let { w ->
+            w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             @Suppress("DEPRECATION")
-            w.statusBarColor = palette.bg
+            w.statusBarColor = withAlpha(palette.bg, 0.85f)
             @Suppress("DEPRECATION")
-            w.navigationBarColor = palette.bg
+            w.navigationBarColor = withAlpha(palette.bg, 0.85f)
             w.setWindowAnimations(R.style.SlideRightDialogAnim)
             if (Build.VERSION.SDK_INT >= 31) {
-                try { w.setBackgroundBlurRadius(dp(20)) } catch (_: Exception) {}
+                try { w.setBackgroundBlurRadius(dp(24)) } catch (_: Exception) {}
             }
         }
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = AmbientChatDrawable()
+            setBackgroundColor(withAlpha(mixArgb(palette.bg, palette.accent, 0.06f), 0.78f))
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -2183,6 +2292,8 @@ class NativeChatController(
     private fun navigateSettingsPage(page: String) {
         val prevPage = settingsPage
         settingsPage = page
+        lastSettingsPage = page
+        prefs.edit().putString("last_settings_page", page).apply()
         val host = settingsContentHost ?: return
         val hadChildren = host.childCount > 0
         host.removeAllViews()
@@ -4318,53 +4429,54 @@ class NativeChatController(
             visibility = if (currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
             background = glassCardBg(999, 0.14f, 0.40f)
             elevation = dp(6).toFloat()
-            setPadding(dp(12), dp(7), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(dp(10), dp(8), dp(10), dp(4))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
+                topMargin = dp(50) + 2
+                leftMargin = dp(8)
+                rightMargin = dp(8)
             }
         }
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(5))
+            setPadding(0, 0, 0, dp(4))
         }
         val infoRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener {
-                fbCategory = "audio"
-                openSettingsSheet("files")
+                marginEnd = dp(4)
             }
         }
         val noteBadge = TextView(activity).apply {
             text = "♪"
             typeface = uiTypeface
             setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.CENTER
-            background = roundedBg(withAlpha(palette.accent, 0.22f), 999)
-            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
+            background = roundedBg(withAlpha(palette.accent, 0.22f), 999, withAlpha(palette.accent, 0.40f), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(6) }
         }
         val titleTv = TextView(activity).apply {
             text = if (currentTrackTitle.isNotEmpty()) currentTrackTitle else "No track"
             typeface = uiTypeface
             setTypeface(uiTypeface, Typeface.BOLD)
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            isSelected = true
+            setHorizontallyScrolling(true)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(4)
             }
         }
         val timeTv = TextView(activity).apply {
             text = "0:00/0:00"
             typeface = firaTypeface
             setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
         }
         infoRow.addView(noteBadge)
         infoRow.addView(titleTv)
@@ -4372,16 +4484,20 @@ class NativeChatController(
         row.addView(infoRow)
 
         fun miniBtn(label: String, isPlay: Boolean = false, onClick: () -> Unit): TextView {
-            val size = if (isPlay) dp(36) else dp(32)
+            val size = dp(30)
             return TextView(activity).apply {
                 text = label
                 typeface = uiTypeface
                 setTextColor(if (isPlay) Color.parseColor("#0F1115") else palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPlay) 15f else 13.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                 gravity = Gravity.CENTER
-                background = if (isPlay) roundedBg(palette.accent, 999) else roundedBg(Color.TRANSPARENT, 999)
+                background = if (isPlay) {
+                    roundedBg(palette.accent, 999, withAlpha(Color.WHITE, 0.35f), 1)
+                } else {
+                    roundedBg(withAlpha(palette.surface2, 0.45f), 999, withAlpha(palette.border, 0.78f), 1)
+                }
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    marginStart = dp(2)
+                    marginStart = dp(3)
                 }
                 setOnClickListener { onClick() }
             }
@@ -4392,15 +4508,63 @@ class NativeChatController(
         val playBtn = miniBtn(if (musicPlaying) "❚❚" else "▶", isPlay = true) { toggleMusicPlayPause() }
         val fwd10Btn = miniBtn("↻") { seekMusicByMs(10_000) }
         val nextBtn = miniBtn("⏭") { stepMusicTrack(1) }
-        val closeBtn = miniBtn("×") { stopMusicPlayer() }
 
         row.addView(prevBtn)
         row.addView(back10Btn)
         row.addView(playBtn)
         row.addView(fwd10Btn)
         row.addView(nextBtn)
-        row.addView(closeBtn)
         wrap.addView(row)
+
+        // Swipe up on player pill to dismiss & stop audio; tap infoRow to open Music browser
+        var pillDownY = 0f
+        var pillDownX = 0f
+        var pillSwiped = false
+        val pillTouchListener = View.OnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pillDownY = ev.rawY
+                    pillDownX = ev.rawX
+                    pillSwiped = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = ev.rawY - pillDownY
+                    if (dy < -dp(8)) {
+                        wrap.translationY = dy.coerceAtLeast(-dp(48).toFloat())
+                        wrap.alpha = (1f + dy / dp(56).toFloat()).coerceIn(0.25f, 1f)
+                    }
+                    if (dy < -dp(26) && kotlin.math.abs(dy) > kotlin.math.abs(ev.rawX - pillDownX)) {
+                        pillSwiped = true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (pillSwiped || (ev.rawY - pillDownY) < -dp(26)) {
+                        wrap.animate()
+                            .translationY(-dp(48).toFloat())
+                            .alpha(0f)
+                            .setDuration(140L)
+                            .withEndAction {
+                                wrap.translationY = 0f
+                                wrap.alpha = 1f
+                                stopMusicPlayer()
+                            }
+                            .start()
+                        return@OnTouchListener true
+                    } else {
+                        wrap.animate().translationY(0f).alpha(1f).setDuration(120L).start()
+                    }
+                }
+            }
+            false
+        }
+        wrap.setOnTouchListener(pillTouchListener)
+        infoRow.setOnTouchListener(pillTouchListener)
+        infoRow.setOnClickListener {
+            if (!pillSwiped) {
+                fbCategory = "audio"
+                openSettingsSheet("files")
+            }
+        }
 
         val progBg = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
