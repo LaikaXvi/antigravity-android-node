@@ -276,7 +276,7 @@ class NativeChatController(
     private var musicPlayer: MediaPlayer? = null
     private var musicPlaying: Boolean = false
     private var musicDurationMs: Int = 0
-    data class PlayerPillRefs(
+    data class MiniPillRefs(
         val wrap: LinearLayout,
         val titleTv: TextView,
         val timeTv: TextView,
@@ -284,9 +284,30 @@ class NativeChatController(
         val progFill: View
     )
 
-    private var chatMiniPlayer: PlayerPillRefs? = null
-    private var browserMiniPlayer: PlayerPillRefs? = null
+    data class MusicDeckRefs(
+        val wrap: LinearLayout,
+        val discBox: TextView,
+        val titleTv: TextView,
+        val subTv: TextView,
+        val addPlBtn: TextView,
+        val seekBar: android.widget.SeekBar,
+        val curTimeTv: TextView,
+        val durTimeTv: TextView,
+        val shuffleBtn: TextView,
+        val playBtn: TextView,
+        val loopBtn: TextView,
+        val volMuteBtn: TextView,
+        val volSeek: android.widget.SeekBar,
+        val volPctTv: TextView
+    )
+
+    private var chatMiniPlayer: MiniPillRefs? = null
+    private var browserMusicDeck: MusicDeckRefs? = null
     private var currentTrackTitle: String = ""
+    private var currentTrackFile: File? = null
+    private var musicShuffle: Boolean = false
+    private var musicLoopMode: String = "off" // "off", "all", "one"
+    private var musicDeckScrubbing: Boolean = false
     private var miniTicker: Runnable? = null
     private var activeModelId: String = prefs.getString("selected_model_id", "") ?: ""
     private var activeModelLabel: String = prefs.getString("selected_model_label", "Local GGUF") ?: "Local GGUF"
@@ -3970,6 +3991,12 @@ class NativeChatController(
         try { musicPlayer?.setVolume(v, v) } catch (_: Exception) {}
         try { activeAudioPlayer?.setVolume(v, v) } catch (_: Exception) {}
         topVolumeBtn?.text = if (mediaMuted || mediaVolumePct == 0) "🔇" else "🔊"
+        browserMusicDeck?.let { d ->
+            d.volMuteBtn.text = if (mediaMuted || mediaVolumePct == 0) "🔇" else "🔊"
+            val shown = if (mediaMuted) 0 else mediaVolumePct
+            if (d.volSeek.progress != shown) d.volSeek.progress = shown
+            d.volPctTv.text = if (mediaMuted) "0%" else "$mediaVolumePct%"
+        }
     }
 
     private fun showVolumeDialog() {
@@ -4168,21 +4195,442 @@ class NativeChatController(
         return PlayerPillRefs(wrap, titleTv, timeTv, playBtn, progFill)
     }
 
-    private fun buildMiniPlayerBar(): View {
-        val refs = createPlayerPillCard(inBrowser = false)
-        chatMiniPlayer = refs
-        return refs.wrap
+    private fun mixArgb(base: Int, tint: Int, weight: Float): Int {
+        return androidx.core.graphics.ColorUtils.blendARGB(base, tint, weight.coerceIn(0f, 1f))
     }
 
-    private fun allPlayerPills(): List<PlayerPillRefs> = listOfNotNull(chatMiniPlayer, browserMiniPlayer)
+    private fun buildMiniPlayerBar(): View {
+        val pillBg = mixArgb(palette.surface, palette.accent, 0.11f)
+        val pillBorder = mixArgb(palette.border, palette.accent, 0.36f)
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
+            background = roundedBg(pillBg, 999, pillBorder, 1)
+            setPadding(dp(10), dp(5), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(10), dp(6), dp(10), dp(4))
+            }
+        }
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        val infoRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                fbCategory = "audio"
+                openSettingsSheet("files")
+            }
+        }
+        val noteBadge = TextView(activity).apply {
+            text = "♪"
+            typeface = uiTypeface
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            background = roundedBg(withAlpha(palette.accent, 0.22f), 999)
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(7) }
+        }
+        val titleTv = TextView(activity).apply {
+            text = if (currentTrackTitle.isNotEmpty()) currentTrackTitle else "No track"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val timeTv = TextView(activity).apply {
+            text = "0:00/0:00"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        }
+        infoRow.addView(noteBadge)
+        infoRow.addView(titleTv)
+        infoRow.addView(timeTv)
+        row.addView(infoRow)
+
+        fun miniBtn(label: String, isPlay: Boolean = false, onClick: () -> Unit): TextView {
+            val size = if (isPlay) dp(26) else dp(24)
+            return TextView(activity).apply {
+                text = label
+                typeface = uiTypeface
+                setTextColor(if (isPlay) Color.parseColor("#0F1115") else palette.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPlay) 11.5f else 10.5f)
+                gravity = Gravity.CENTER
+                background = if (isPlay) roundedBg(palette.accent, 999) else roundedBg(Color.TRANSPARENT, 999)
+                layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                    marginStart = dp(2)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val prevBtn = miniBtn("⏮") { stepMusicTrack(-1) }
+        val back10Btn = miniBtn("↺") { seekMusicByMs(-10_000) }
+        val playBtn = miniBtn(if (musicPlaying) "❚❚" else "▶", isPlay = true) { toggleMusicPlayPause() }
+        val fwd10Btn = miniBtn("↻") { seekMusicByMs(10_000) }
+        val nextBtn = miniBtn("⏭") { stepMusicTrack(1) }
+        val closeBtn = miniBtn("×") { stopMusicPlayer() }
+
+        row.addView(prevBtn)
+        row.addView(back10Btn)
+        row.addView(playBtn)
+        row.addView(fwd10Btn)
+        row.addView(nextBtn)
+        row.addView(closeBtn)
+        wrap.addView(row)
+
+        val progBg = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                setMargins(dp(8), 0, dp(8), 0)
+            }
+            background = roundedBg(withAlpha(palette.border, 0.75f), 999)
+        }
+        val progFill = View(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+            background = roundedBg(palette.accent, 999)
+        }
+        progBg.addView(progFill)
+        progBg.setOnTouchListener { v, ev ->
+            if (ev.action == MotionEvent.ACTION_DOWN || ev.action == MotionEvent.ACTION_UP) {
+                if (v.width > 0 && musicDurationMs > 0) {
+                    val frac = (ev.x / v.width.toFloat()).coerceIn(0f, 1f)
+                    try { musicPlayer?.seekTo((frac * musicDurationMs).toInt()) } catch (_: Exception) {}
+                    syncMiniPlayerProgress()
+                }
+            }
+            true
+        }
+        wrap.addView(progBg)
+
+        chatMiniPlayer = MiniPillRefs(wrap, titleTv, timeTv, playBtn, progFill)
+        return wrap
+    }
+
+    private fun openAddTrackToPlaylistDialog(file: File, onAdded: () -> Unit) {
+        ensurePlaylistsLoaded()
+        if (musicPlaylists.isEmpty()) {
+            Toast.makeText(activity, "Create a playlist first using + New Playlist.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val names = musicPlaylists.map { it.name }.toTypedArray()
+        AlertDialog.Builder(activity)
+            .setTitle("Add \"${file.name}\" to Playlist")
+            .setItems(names) { _, pIdx ->
+                val pl = musicPlaylists[pIdx]
+                if (file.absolutePath !in pl.tracks) {
+                    pl.tracks.add(file.absolutePath)
+                    savePlaylists()
+                }
+                Toast.makeText(activity, "Added to ${pl.name}", Toast.LENGTH_SHORT).show()
+                onAdded()
+            }
+            .show()
+    }
+
+    private fun buildMusicDeckCard(onPlaylistAdded: () -> Unit): MusicDeckRefs {
+        val deckBg = mixArgb(palette.surface, palette.accent, 0.12f)
+        val deckBorder = mixArgb(palette.border, palette.accent, 0.28f)
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(deckBg, 13, deckBorder, 1)
+            setPadding(dp(12), dp(12), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+
+        // 1. Header (.ag-music-now): disc + title/sub + (+ Playlist)
+        val nowRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(9)
+            }
+        }
+        val discBox = TextView(activity).apply {
+            text = "♪"
+            typeface = uiTypeface
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            gravity = Gravity.CENTER
+            background = roundedBg(withAlpha(palette.accent, 0.20f), 10, withAlpha(palette.accent, 0.42f), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(9) }
+        }
+        val textCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val titleTv = TextView(activity).apply {
+            text = if (currentTrackTitle.isNotEmpty()) currentTrackTitle else "Select a track to play"
+            typeface = uiTypeface
+            setTypeface(uiTypeface, Typeface.BOLD)
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val subTv = TextView(activity).apply {
+            text = "Tap any audio track below"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textCol.addView(titleTv)
+        textCol.addView(subTv)
+
+        val addPlBtn = TextView(activity).apply {
+            text = "+ Playlist"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            visibility = if (currentTrackFile != null) View.VISIBLE else View.GONE
+            setOnClickListener {
+                currentTrackFile?.let { f -> openAddTrackToPlaylistDialog(f, onPlaylistAdded) }
+            }
+        }
+        nowRow.addView(discBox)
+        nowRow.addView(textCol)
+        nowRow.addView(addPlBtn)
+        wrap.addView(nowRow)
+
+        // 2. Seek bar + time row (.ag-music-seek-wrap)
+        val accentCsl = android.content.res.ColorStateList.valueOf(palette.accent)
+        val seekBar = android.widget.SeekBar(activity).apply {
+            max = 1000
+            progress = 0
+            progressTintList = accentCsl
+            thumbTintList = accentCsl
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser && musicDurationMs > 0) {
+                        val target = ((progress / 1000f) * musicDurationMs).toInt()
+                        browserMusicDeck?.curTimeTv?.text = fmtMsMusic(target)
+                    }
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) { musicDeckScrubbing = true }
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    musicDeckScrubbing = false
+                    if (musicDurationMs > 0) {
+                        val target = (((sb?.progress ?: 0) / 1000f) * musicDurationMs).toInt()
+                        try { musicPlayer?.seekTo(target) } catch (_: Exception) {}
+                        syncMiniPlayerProgress()
+                    }
+                }
+            })
+        }
+        val timesRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val curTimeTv = TextView(activity).apply {
+            text = "0:00"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val durTimeTv = TextView(activity).apply {
+            text = "0:00"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        }
+        timesRow.addView(curTimeTv)
+        timesRow.addView(durTimeTv)
+        wrap.addView(seekBar)
+        wrap.addView(timesRow)
+
+        // 3. Controls row (.ag-music-controls)
+        val ctrlRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        fun deckCtrlBtn(label: String, isActive: Boolean = false, onClick: () -> Unit): TextView {
+            return TextView(activity).apply {
+                text = label
+                typeface = uiTypeface
+                setTypeface(uiTypeface, Typeface.BOLD)
+                setTextColor(if (isActive) palette.accent else palette.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                gravity = Gravity.CENTER
+                minWidth = dp(28)
+                setPadding(dp(7), dp(5), dp(7), dp(5))
+                background = if (isActive) {
+                    roundedBg(withAlpha(palette.accent, 0.16f), 8, withAlpha(palette.accent, 0.45f), 1)
+                } else {
+                    roundedBg(Color.TRANSPARENT, 8)
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val shuffleBtn = deckCtrlBtn("⇄", musicShuffle) {
+            musicShuffle = !musicShuffle
+            syncMiniPlayerState()
+        }
+        val prevBtn = deckCtrlBtn("⏮") { stepMusicTrack(-1) }
+        val back10Btn = deckCtrlBtn("-10s") { seekMusicByMs(-10_000) }
+        val playBtn = TextView(activity).apply {
+            text = if (musicPlaying) "❚❚" else "▶"
+            typeface = uiTypeface
+            setTextColor(Color.parseColor("#0F1115"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            background = roundedBg(palette.accent, 999)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                marginStart = dp(5)
+                marginEnd = dp(5)
+            }
+            setOnClickListener { toggleMusicPlayPause() }
+        }
+        val fwd10Btn = deckCtrlBtn("+10s") { seekMusicByMs(10_000) }
+        val nextBtn = deckCtrlBtn("⏭") { stepMusicTrack(1) }
+        val loopBtn = deckCtrlBtn(if (musicLoopMode == "one") "1↻" else "↻", musicLoopMode != "off") {
+            musicLoopMode = when (musicLoopMode) {
+                "off" -> "all"
+                "all" -> "one"
+                else -> "off"
+            }
+            syncMiniPlayerState()
+        }
+
+        ctrlRow.addView(shuffleBtn)
+        ctrlRow.addView(prevBtn)
+        ctrlRow.addView(back10Btn)
+        ctrlRow.addView(playBtn)
+        ctrlRow.addView(fwd10Btn)
+        ctrlRow.addView(nextBtn)
+        ctrlRow.addView(loopBtn)
+        wrap.addView(ctrlRow)
+
+        // 4. Bottom volume row (.ag-music-deck-bottom)
+        val volDivider = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                bottomMargin = dp(6)
+            }
+            setBackgroundColor(withAlpha(palette.border, 0.65f))
+        }
+        val volRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val volMuteBtn = TextView(activity).apply {
+            text = if (mediaMuted || mediaVolumePct == 0) "🔇" else "🔊"
+            typeface = uiTypeface
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(4) }
+            setOnClickListener {
+                mediaMuted = !mediaMuted
+                prefs.edit().putBoolean("media_muted", mediaMuted).apply()
+                applyGlobalVolumeToActivePlayers()
+            }
+        }
+        val volSeek = android.widget.SeekBar(activity).apply {
+            max = 100
+            progress = if (mediaMuted) 0 else mediaVolumePct
+            progressTintList = accentCsl
+            thumbTintList = accentCsl
+            layoutParams = LinearLayout.LayoutParams(dp(120), ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        mediaVolumePct = p.coerceIn(0, 100)
+                        if (mediaVolumePct > 0 && mediaMuted) mediaMuted = false
+                        applyGlobalVolumeToActivePlayers()
+                    }
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    prefs.edit().putInt("media_volume_pct", mediaVolumePct).putBoolean("media_muted", mediaMuted).apply()
+                }
+            })
+        }
+        val volPctTv = TextView(activity).apply {
+            text = if (mediaMuted) "0%" else "$mediaVolumePct%"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(6), 0, 0, 0)
+        }
+        volRow.addView(volMuteBtn)
+        volRow.addView(volSeek)
+        volRow.addView(volPctTv)
+        wrap.addView(volDivider)
+        wrap.addView(volRow)
+
+        return MusicDeckRefs(
+            wrap, discBox, titleTv, subTv, addPlBtn,
+            seekBar, curTimeTv, durTimeTv,
+            shuffleBtn, playBtn, loopBtn,
+            volMuteBtn, volSeek, volPctTv
+        )
+    }
 
     private fun syncMiniPlayerState(loadingText: String? = null) {
         val visible = currentTrackTitle.isNotEmpty()
-        for (p in allPlayerPills()) {
+        chatMiniPlayer?.let { p ->
             p.wrap.visibility = if (visible) View.VISIBLE else View.GONE
-            p.titleTv.text = if (visible) "♪ $currentTrackTitle" else "♪ No track"
+            p.titleTv.text = if (visible) currentTrackTitle else "No track"
             p.playBtn.text = if (musicPlaying) "❚❚" else "▶"
             if (loadingText != null) p.timeTv.text = loadingText
+        }
+        browserMusicDeck?.let { d ->
+            d.wrap.visibility = if (fbCategory == "audio" || visible) View.VISIBLE else View.GONE
+            d.titleTv.text = if (visible) currentTrackTitle else "Select a track to play"
+            d.subTv.text = when {
+                !visible -> "Tap any audio track below"
+                loadingText != null -> loadingText
+                musicQueue.size > 1 -> "Track ${musicIndex + 1}/${musicQueue.size} · ${if (musicPlaying) "Playing" else "Paused"}"
+                else -> if (musicPlaying) "Playing" else "Paused"
+            }
+            d.addPlBtn.visibility = if (currentTrackFile != null) View.VISIBLE else View.GONE
+            d.playBtn.text = if (musicPlaying) "❚❚" else "▶"
+            d.discBox.background = if (musicPlaying) {
+                roundedBg(withAlpha(palette.accent, 0.26f), 10, palette.accent, 2)
+            } else {
+                roundedBg(withAlpha(palette.accent, 0.20f), 10, withAlpha(palette.accent, 0.42f), 1)
+            }
+            d.shuffleBtn.setTextColor(if (musicShuffle) palette.accent else palette.muted)
+            d.shuffleBtn.background = if (musicShuffle) {
+                roundedBg(withAlpha(palette.accent, 0.16f), 8, withAlpha(palette.accent, 0.45f), 1)
+            } else {
+                roundedBg(Color.TRANSPARENT, 8)
+            }
+            d.loopBtn.text = if (musicLoopMode == "one") "1↻" else "↻"
+            d.loopBtn.setTextColor(if (musicLoopMode != "off") palette.accent else palette.muted)
+            d.loopBtn.background = if (musicLoopMode != "off") {
+                roundedBg(withAlpha(palette.accent, 0.16f), 8, withAlpha(palette.accent, 0.45f), 1)
+            } else {
+                roundedBg(Color.TRANSPARENT, 8)
+            }
         }
         if (loadingText == null) syncMiniPlayerProgress()
     }
@@ -4191,14 +4639,20 @@ class NativeChatController(
         val mp = musicPlayer
         val pos = try { if (mp != null) mp.currentPosition else 0 } catch (_: Exception) { 0 }
         val dur = musicDurationMs.coerceAtLeast(0)
-        val txt = "${fmtMsMusic(pos)} / ${fmtMsMusic(dur)}"
         val frac = if (dur > 0) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
-        for (p in allPlayerPills()) {
-            p.timeTv.text = txt
+        chatMiniPlayer?.let { p ->
+            p.timeTv.text = if (dur > 0) "${fmtMsMusic(pos)}/${fmtMsMusic(dur)}" else fmtMsMusic(pos)
             val parentW = (p.progFill.parent as? View)?.width ?: 0
             if (parentW > 0) {
                 p.progFill.layoutParams = FrameLayout.LayoutParams((parentW * frac).toInt(), ViewGroup.LayoutParams.MATCH_PARENT)
             }
+        }
+        browserMusicDeck?.let { d ->
+            if (!musicDeckScrubbing) {
+                d.seekBar.progress = (frac * 1000f).toInt().coerceIn(0, 1000)
+                d.curTimeTv.text = fmtMsMusic(pos)
+            }
+            d.durTimeTv.text = fmtMsMusic(dur)
         }
     }
 
@@ -4236,6 +4690,7 @@ class NativeChatController(
         musicPlaying = false
         musicDurationMs = 0
 
+        currentTrackFile = file
         currentTrackTitle = file.name
         syncMiniPlayerState("Loading…")
 
@@ -4257,7 +4712,9 @@ class NativeChatController(
                 mp.setOnCompletionListener {
                     mainHandler.post {
                         musicPlaying = false
-                        if (!stepMusicTrack(1, auto = true)) {
+                        if (musicLoopMode == "one" && currentTrackFile != null) {
+                            playMusicTrack(currentTrackFile!!)
+                        } else if (!stepMusicTrack(1, auto = true)) {
                             syncMiniPlayerState()
                         }
                     }
@@ -4306,9 +4763,15 @@ class NativeChatController(
 
     private fun stepMusicTrack(delta: Int, auto: Boolean = false): Boolean {
         if (musicQueue.isEmpty()) return false
+        if (musicShuffle && musicQueue.size > 1) {
+            val candidates = musicQueue.indices.filter { it != musicIndex }
+            val pick = candidates[(Math.random() * candidates.size).toInt().coerceIn(0, candidates.lastIndex)]
+            playMusicTrack(musicQueue[pick])
+            return true
+        }
         val nextIdx = musicIndex + delta
         if (nextIdx < 0 || nextIdx >= musicQueue.size) {
-            if (!auto && musicQueue.size > 1) {
+            if ((!auto || musicLoopMode == "all") && musicQueue.size > 1) {
                 val wrapped = if (nextIdx < 0) musicQueue.lastIndex else 0
                 playMusicTrack(musicQueue[wrapped])
                 return true
@@ -4336,6 +4799,7 @@ class NativeChatController(
         musicPlaying = false
         musicDurationMs = 0
         currentTrackTitle = ""
+        currentTrackFile = null
         syncMiniPlayerState()
     }
 
@@ -4660,20 +5124,26 @@ class NativeChatController(
         }
         listScroll.addView(listCol)
 
-        val browserCard = createPlayerPillCard(inBrowser = true)
-        browserMiniPlayer = browserCard
+        var deckRefs: MusicDeckRefs? = null
+        deckRefs = buildMusicDeckCard {
+            // refresh playlist chips after + Playlist
+            navigateSettingsPage("files")
+        }
+        browserMusicDeck = deckRefs
+        deckRefs.wrap.visibility = if (fbCategory == "audio" || currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
         syncMiniPlayerState()
 
         outer.addView(rootBar)
         outer.addView(permBanner)
         outer.addView(controlsRow)
         outer.addView(tabsScroll)
-        outer.addView(browserCard.wrap)
+        outer.addView(deckRefs.wrap)
         outer.addView(playlistScroll)
         outer.addView(crumbsScroll)
         outer.addView(listScroll)
 
         fun renderBrowser() {
+            deckRefs?.wrap?.visibility = if (fbCategory == "audio" || currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
             val activeRoot = if (fbRootMode == "shared" && sharedRoot != null) sharedRoot else (ws ?: sharedRoot!!)
             val needsStoragePerm = fbRootMode == "shared" &&
                 Build.VERSION.SDK_INT >= 30 &&
