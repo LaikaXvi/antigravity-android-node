@@ -1492,7 +1492,7 @@ class NativeChatController(
         chatFrame.addView(
             miniWrap,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
-                topMargin = dp(50) + 4
+                topMargin = dp(50) + 9
                 leftMargin = (dp(8) - 3).coerceAtLeast(0)
                 rightMargin = (dp(8) - 3).coerceAtLeast(0)
             }
@@ -4600,7 +4600,7 @@ class NativeChatController(
             elevation = dp(6).toFloat()
             setPadding(dp(8), dp(5), dp(8), dp(5))
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
-                topMargin = dp(50) + 4
+                topMargin = dp(50) + 9
                 leftMargin = (dp(8) - 3).coerceAtLeast(0)
                 rightMargin = (dp(8) - 3).coerceAtLeast(0)
             }
