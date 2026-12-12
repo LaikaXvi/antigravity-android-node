@@ -355,6 +355,12 @@ class NativeChatController(
     private var settingsContentHost: FrameLayout? = null
     private var settingsPage: String = "home"
     private var lastSettingsPage: String = prefs.getString("last_settings_page", "home") ?: "home"
+    private var fbHeaderCollapsed: Boolean = false
+    private var rootMainCol: View? = null
+    private var activeDiscordChannelId: String? = null
+    private var activeDiscordChannelName: String? = null
+    private val discordDms = mutableListOf<JSONObject>()
+    @Volatile private var discordSyncInFlight: Boolean = false
 
     // Live console views inside Settings -> AGY Console
     private var consoleAdapter: ConsoleAdapter? = null
@@ -1408,6 +1414,7 @@ class NativeChatController(
                 setBackgroundColor(palette.bg)
             }
         }
+        rootMainCol = mainCol
 
         ViewCompat.setOnApplyWindowInsetsListener(mainCol) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -1436,13 +1443,27 @@ class NativeChatController(
         emptyStateLayout = buildEmptyState()
         chatFrame.addView(emptyStateLayout)
 
+        val earR = dp(18)
         val topBar = buildTopBar().apply {
             elevation = dp(8).toFloat()
         }
         val topBarBlur = createFrostedBackdropView(
             sourceView = chatRecycler,
             anchorView = topBar,
-            radiusDp = 22
+            radiusDp = 0,
+            clipPathProvider = { w, h ->
+                val r = dp(18).toFloat().coerceAtMost(h * 0.45f).coerceAtMost(w * 0.25f)
+                val baseY = (h - r).coerceAtLeast(0f)
+                Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(w.toFloat(), 0f)
+                    lineTo(w.toFloat(), h.toFloat())
+                    quadTo(w.toFloat(), baseY, w - r, baseY)
+                    lineTo(r, baseY)
+                    quadTo(0f, baseY, 0f, h.toFloat())
+                    close()
+                }
+            }
         ) { refresh ->
             chatRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { refresh() }
@@ -1451,7 +1472,7 @@ class NativeChatController(
         chatFrame.addView(topBarBlur)
         chatFrame.addView(
             topBar,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50), Gravity.TOP)
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50) + earR, Gravity.TOP)
         )
 
         val miniWrap = buildMiniPlayerBar().apply {
@@ -1551,17 +1572,47 @@ class NativeChatController(
 
     /** Exact match to app.html `.topbar`: left `Λ <Title>` -> drawer, right `+` + `[● Local · XX%]` -> Settings sheet. */
     private fun buildTopBar(): View {
-        val curveR = dp(22).toFloat()
-        val topBarBg = GradientDrawable().apply {
-            setColor(withAlpha(mixArgb(palette.bg, Color.BLACK, 0.30f), 0.78f))
-            cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, curveR, curveR, curveR, curveR)
-            setStroke(dp(1), withAlpha(Color.WHITE, 0.14f))
+        val earR = dp(18).toFloat()
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = withAlpha(mixArgb(palette.bg, Color.BLACK, 0.34f), 0.78f)
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = withAlpha(Color.WHITE, 0.16f)
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat()
+        }
+        val topBarBg = object : Drawable() {
+            private fun buildPath(b: android.graphics.Rect): Path {
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                val r = earR.coerceAtMost(h * 0.45f).coerceAtMost(w * 0.25f)
+                val baseY = (h - r).coerceAtLeast(0f)
+                return Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(w, 0f)
+                    lineTo(w, h)
+                    quadTo(w, baseY, w - r, baseY)
+                    lineTo(r, baseY)
+                    quadTo(0f, baseY, 0f, h)
+                    close()
+                }
+            }
+            override fun draw(canvas: Canvas) {
+                val p = buildPath(bounds)
+                canvas.drawPath(p, fillPaint)
+                canvas.drawPath(p, strokePaint)
+            }
+            override fun setAlpha(alpha: Int) {}
+            override fun setColorFilter(cf: ColorFilter?) {}
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50), Gravity.TOP)
-            setPadding(dp(10), 0, dp(12), 0)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50) + dp(18), Gravity.TOP)
+            setPadding(dp(10), 0, dp(12), dp(18))
             background = topBarBg
         }
 
@@ -2113,11 +2164,30 @@ class NativeChatController(
 
     /** Exact match to app.html `#convDrawer`: left 280dp drawer with ONLY Conversations + `+ New`. */
     private fun buildConversationsDrawer(): View {
+        val drawerFrame = FrameLayout(activity).apply {
+            layoutParams = DrawerLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.MATCH_PARENT, GravityCompat.START)
+            setBackgroundColor(Color.TRANSPARENT)
+        }
         val drawer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = DrawerLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.MATCH_PARENT, GravityCompat.START)
-            background = roundedBg(withAlpha(mixArgb(palette.surface, palette.accent, 0.08f), 0.78f), 0, withAlpha(palette.border, 0.55f), 1)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            background = roundedBg(withAlpha(mixArgb(palette.surface, palette.accent, 0.08f), 0.76f), 0, withAlpha(palette.border, 0.55f), 1)
+            elevation = dp(4).toFloat()
         }
+        val drawerBlur = createFrostedBackdropView(
+            sourceView = rootMainCol ?: drawerLayout,
+            anchorView = drawerFrame,
+            radiusDp = 0
+        ) { refresh ->
+            drawerLayout.addDrawerListener(object : DrawerLayout.SimpleDrawerListener() {
+                override fun onDrawerSlide(drawerView: View, slideOffset: Float) {
+                    if (slideOffset > 0.02f) refresh()
+                }
+                override fun onDrawerOpened(drawerView: View) { refresh() }
+            })
+        }
+        drawerFrame.addView(drawerBlur)
+        drawerFrame.addView(drawer)
         ViewCompat.setOnApplyWindowInsetsListener(drawer) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             v.setPadding(0, sys.top, 0, sys.bottom)
@@ -2163,7 +2233,7 @@ class NativeChatController(
         }
         scroll.addView(drawerConvList)
         drawer.addView(scroll)
-        return drawer
+        return drawerFrame
     }
 
     /** Exact match to app.html `#setupSheet`: full-screen modal with `< Title` + `Done` header and category navigation. */
@@ -2276,7 +2346,42 @@ class NativeChatController(
         settingsTitle = title
         settingsContentHost = host
         settingsDialog = dlg
-        dlg.setContentView(root)
+        val settingsHostFrame = FrameLayout(activity)
+        val src = rootMainCol
+        if (src != null && src.width > 0 && src.height > 0) {
+            val scale = 8
+            val bw = (src.width / scale).coerceAtLeast(2)
+            val bh = (src.height / scale).coerceAtLeast(2)
+            val bgBmp = try {
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { bmp ->
+                    val c = Canvas(bmp)
+                    c.drawColor(palette.bg)
+                    c.scale(1f / scale, 1f / scale)
+                    src.draw(c)
+                    if (Build.VERSION.SDK_INT < 31) boxBlurSmallBitmap(bmp)
+                }
+            } catch (_: Exception) { null }
+            if (bgBmp != null) {
+                settingsHostFrame.addView(ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.FIT_XY
+                    setImageBitmap(bgBmp)
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        try {
+                            setRenderEffect(
+                                android.graphics.RenderEffect.createBlurEffect(
+                                    dp(22).toFloat(),
+                                    dp(22).toFloat(),
+                                    Shader.TileMode.CLAMP
+                                )
+                            )
+                        } catch (_: Exception) {}
+                    }
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                })
+            }
+        }
+        settingsHostFrame.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        dlg.setContentView(settingsHostFrame)
         dlg.setOnDismissListener {
             settingsDialog = null
             settingsBackBtn = null
@@ -3682,6 +3787,60 @@ class NativeChatController(
         })
         col.addView(grpCard)
 
+        // 3.5. Discord DM Sync
+        val discordCard = settingsCard("Discord DM Sync")
+        val savedDiscordToken = prefs.getString("discord_token", "") ?: ""
+        val discordTokInp = styledInput(
+            "Discord Token (Bot or User token)",
+            savedDiscordToken,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        val discordStatusTv = TextView(activity).apply {
+            text = if (savedDiscordToken.isNotBlank()) {
+                "Connected (${discordDms.size} DMs cached). Open Conversations drawer to view & reply."
+            } else {
+                "Connect a Discord token to view and reply to Discord Direct Messages in your Conversations menu."
+            }
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val discordBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        discordBtnRow.addView(uiBtn("Save & Sync DMs", primary = true) {
+            val tok = discordTokInp.text?.toString()?.trim().orEmpty()
+            if (tok.isEmpty()) {
+                Toast.makeText(activity, "Enter a Discord token first.", Toast.LENGTH_SHORT).show()
+                return@uiBtn
+            }
+            prefs.edit().putString("discord_token", tok).apply()
+            discordStatusTv.text = "Syncing Discord DMs…"
+            syncDiscordDmsAsync(force = true) { ok, msg ->
+                discordStatusTv.text = msg
+                if (ok) refreshConversationsDrawer()
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        discordBtnRow.addView(uiBtn("Disconnect", danger = true) {
+            prefs.edit().remove("discord_token").apply()
+            discordTokInp.setText("")
+            discordDms.clear()
+            if (activeDiscordChannelId != null) {
+                activeDiscordChannelId = null
+                activeDiscordChannelName = null
+            }
+            discordStatusTv.text = "Disconnected."
+            refreshConversationsDrawer()
+        })
+        discordCard.addView(discordTokInp)
+        discordCard.addView(discordStatusTv)
+        discordCard.addView(discordBtnRow)
+        col.addView(discordCard)
+
         // 4. Connected Users on Node (live Slideout Client#XXXX peers + node accounts)
         val usersCard = settingsCard("Connected Users on Node")
         val liveUsers = convStore?.listUsers() ?: JSONArray()
@@ -4334,20 +4493,34 @@ class NativeChatController(
         sourceView: View,
         anchorView: View,
         radiusDp: Int,
+        clipPathProvider: ((Int, Int) -> Path)? = null,
         wireScroll: ((() -> Unit) -> Unit)? = null
     ): ImageView {
         var blurBmp: Bitmap? = null
         var capturing = false
         var pending = false
 
-        val iv = ImageView(activity).apply {
+        val iv = object : ImageView(activity) {
+            override fun draw(canvas: Canvas) {
+                if (clipPathProvider != null && width > 0 && height > 0) {
+                    val save = canvas.save()
+                    canvas.clipPath(clipPathProvider(width, height))
+                    super.draw(canvas)
+                    canvas.restoreToCount(save)
+                } else {
+                    super.draw(canvas)
+                }
+            }
+        }.apply {
             scaleType = ImageView.ScaleType.FIT_XY
             visibility = anchorView.visibility
-            clipToOutline = true
-            outlineProvider = object : android.view.ViewOutlineProvider() {
-                override fun getOutline(v: View, outline: android.graphics.Outline) {
-                    val rad = if (radiusDp >= 999) (minOf(v.width, v.height) / 2f) else dp(radiusDp).toFloat()
-                    outline.setRoundRect(0, 0, v.width, v.height, rad)
+            if (clipPathProvider == null && radiusDp > 0) {
+                clipToOutline = true
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: android.graphics.Outline) {
+                        val rad = if (radiusDp >= 999) (minOf(v.width, v.height) / 2f) else dp(radiusDp).toFloat()
+                        outline.setRoundRect(0, 0, v.width, v.height, rad)
+                    }
                 }
             }
             if (Build.VERSION.SDK_INT >= 31) {
@@ -4477,6 +4650,8 @@ class NativeChatController(
             typeface = firaTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         infoRow.addView(noteBadge)
         infoRow.addView(titleTv)
@@ -4962,7 +5137,11 @@ class NativeChatController(
         val shownTitle = meta?.title ?: currentTrackTitle
         chatMiniPlayer?.let { p ->
             p.wrap.visibility = if (visible) View.VISIBLE else View.GONE
-            p.titleTv.text = if (visible) shownTitle else "No track"
+            val targetTitle = if (visible) shownTitle else "No track"
+            if (p.titleTv.text?.toString() != targetTitle) {
+                p.titleTv.text = targetTitle
+                p.titleTv.isSelected = true
+            }
             p.playBtn.text = if (musicPlaying) "❚❚" else "▶"
             if (loadingText != null) p.timeTv.text = loadingText
         }
@@ -5543,7 +5722,7 @@ class NativeChatController(
     private fun buildWorkspaceFilesTab(): View {
         val outer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(12))
+            setPadding(dp(14), dp(10), dp(14), dp(2))
         }
         val ws = NodeForegroundService.liveRuntime?.agy?.workspaceDir
         @Suppress("DEPRECATION")
@@ -5655,6 +5834,7 @@ class NativeChatController(
 
         val headerWrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
+            visibility = if (fbHeaderCollapsed) View.GONE else View.VISIBLE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         headerWrap.addView(permBanner)
@@ -5714,10 +5894,11 @@ class NativeChatController(
         fadeWrap.addView(listScroll)
         fadeWrap.addView(audioRecycler)
 
-        var headerCollapsed = false
+        var headerCollapsed = fbHeaderCollapsed
         fun setHeaderCollapsed(collapsed: Boolean) {
             if (headerCollapsed == collapsed) return
             headerCollapsed = collapsed
+            fbHeaderCollapsed = collapsed
             try { android.transition.TransitionManager.beginDelayedTransition(outer) } catch (_: Exception) {}
             headerWrap.visibility = if (collapsed) View.GONE else View.VISIBLE
         }
@@ -5780,7 +5961,7 @@ class NativeChatController(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
         ).apply {
-            bottomMargin = dp(4)
+            bottomMargin = 0
         }
         syncMiniPlayerState()
 
@@ -6928,6 +7109,263 @@ class NativeChatController(
                     drawerConvList.addView(buildConvRow(c))
                 }
             }
+
+            val discToken = prefs.getString("discord_token", "")?.trim().orEmpty()
+            if (discToken.isNotEmpty()) {
+                if (discordDms.isEmpty() && !discordSyncInFlight) {
+                    syncDiscordDmsAsync(force = false) { ok, _ ->
+                        if (ok) refreshConversationsDrawer()
+                    }
+                }
+                val discCollapsed = "Discord DMs" in collapsedFolders
+                val dHead = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(7), dp(8), dp(7))
+                    background = roundedBg(glassFill(palette.surface2, 0.55f), 8, glassStroke(), 1)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(8)
+                        bottomMargin = dp(4)
+                    }
+                    setOnClickListener {
+                        if (discCollapsed) collapsedFolders.remove("Discord DMs") else collapsedFolders.add("Discord DMs")
+                        refreshConversationsDrawer()
+                    }
+                }
+                dHead.addView(TextView(activity).apply {
+                    text = if (discCollapsed) "▸" else "▾"
+                    typeface = firaTypeface
+                    setTextColor(palette.accent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(0, 0, dp(6), 0)
+                })
+                dHead.addView(TextView(activity).apply {
+                    text = "Discord DMs"
+                    typeface = uiTypeface
+                    setTypeface(uiTypeface, Typeface.BOLD)
+                    setTextColor(palette.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                dHead.addView(TextView(activity).apply {
+                    text = "${discordDms.size}"
+                    typeface = firaTypeface
+                    setTextColor(palette.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                })
+                drawerConvList.addView(dHead)
+
+                if (!discCollapsed) {
+                    if (discordDms.isEmpty()) {
+                        drawerConvList.addView(TextView(activity).apply {
+                            text = if (discordSyncInFlight) "Syncing Discord DMs…" else "No DMs found (tap Settings → Profile to resync)"
+                            typeface = uiTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setPadding(dp(12), dp(4), dp(8), dp(6))
+                        })
+                    } else {
+                        for (dm in discordDms) {
+                            val chId = dm.optString("id")
+                            val label = dm.optString("label", "Discord DM")
+                            val isActive = activeDiscordChannelId == chId
+                            val row = LinearLayout(activity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dp(10), dp(8), dp(10), dp(8))
+                                background = roundedBg(
+                                    if (isActive) withAlpha(palette.accent, 0.14f) else Color.TRANSPARENT,
+                                    8,
+                                    if (isActive) palette.accent else Color.TRANSPARENT,
+                                    if (isActive) 1 else 0
+                                )
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                    marginStart = dp(10)
+                                    bottomMargin = dp(4)
+                                }
+                                setOnClickListener {
+                                    drawerLayout.closeDrawer(GravityCompat.START)
+                                    openDiscordDm(chId, label)
+                                }
+                            }
+                            row.addView(TextView(activity).apply {
+                                text = label
+                                typeface = firaTypeface
+                                setTextColor(palette.text)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            row.addView(TextView(activity).apply {
+                                text = "Discord DM"
+                                typeface = firaTypeface
+                                setTextColor(palette.muted)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            })
+                            drawerConvList.addView(row)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun discordHttpRequest(method: String, path: String, token: String, bodyJson: JSONObject? = null): Pair<Int, String> {
+        val url = java.net.URL("https://discord.com/api/v10$path")
+        val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 10_000
+            readTimeout = 12_000
+            setRequestProperty("Authorization", token)
+            setRequestProperty("User-Agent", "AntigravityNode/1.0")
+            setRequestProperty("Content-Type", "application/json")
+            if (bodyJson != null) {
+                doOutput = true
+            }
+        }
+        if (bodyJson != null) {
+            conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+        val txt = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        return code to txt
+    }
+
+    private fun syncDiscordDmsAsync(force: Boolean = false, onDone: ((Boolean, String) -> Unit)? = null) {
+        val tok = prefs.getString("discord_token", "")?.trim().orEmpty()
+        if (tok.isEmpty()) {
+            onDone?.invoke(false, "No Discord token configured.")
+            return
+        }
+        if (discordSyncInFlight && !force) return
+        discordSyncInFlight = true
+        bgExec.submit {
+            try {
+                val (code, body) = discordHttpRequest("GET", "/users/@me/channels", tok)
+                if (code !in 200..299) {
+                    discordSyncInFlight = false
+                    mainHandler.post { onDone?.invoke(false, "Discord API HTTP $code") }
+                    return@submit
+                }
+                val arr = JSONArray(body)
+                val parsed = mutableListOf<JSONObject>()
+                for (i in 0 until arr.length()) {
+                    val ch = arr.optJSONObject(i) ?: continue
+                    val type = ch.optInt("type", -1)
+                    if (type != 1 && type != 3) continue
+                    val recips = ch.optJSONArray("recipients")
+                    val names = mutableListOf<String>()
+                    if (recips != null) {
+                        for (j in 0 until recips.length()) {
+                            val u = recips.optJSONObject(j) ?: continue
+                            val n = u.optString("global_name").ifBlank { u.optString("username") }
+                            if (n.isNotBlank()) names.add("@$n")
+                        }
+                    }
+                    val chName = ch.optString("name").ifBlank { names.joinToString(", ").ifBlank { "Discord DM" } }
+                    parsed.add(JSONObject().apply {
+                        put("id", ch.optString("id"))
+                        put("label", chName)
+                        put("lastMsgId", ch.optString("last_message_id"))
+                    })
+                }
+                parsed.sortByDescending { it.optString("lastMsgId") }
+                mainHandler.post {
+                    discordDms.clear()
+                    discordDms.addAll(parsed)
+                    discordSyncInFlight = false
+                    onDone?.invoke(true, "Synced ${parsed.size} Discord DM(s).")
+                }
+            } catch (e: Exception) {
+                discordSyncInFlight = false
+                mainHandler.post { onDone?.invoke(false, "Sync error: ${e.message}") }
+            }
+        }
+    }
+
+    private fun openDiscordDm(channelId: String, label: String) {
+        val tok = prefs.getString("discord_token", "")?.trim().orEmpty()
+        if (tok.isEmpty()) return
+        activeDiscordChannelId = channelId
+        activeDiscordChannelName = label
+        activeConversationId = null
+        activeCustomTitle = label
+        topConvTitle.text = label
+        messages.clear()
+        syncEmptyState()
+        chatAdapter.notifyDataSetChanged()
+        bgExec.submit {
+            try {
+                val (_, meBody) = discordHttpRequest("GET", "/users/@me", tok)
+                val myId = try { JSONObject(meBody).optString("id") } catch (_: Exception) { "" }
+                val (code, body) = discordHttpRequest("GET", "/channels/$channelId/messages?limit=35", tok)
+                if (code !in 200..299) {
+                    mainHandler.post {
+                        Toast.makeText(activity, "Failed loading DM (HTTP $code)", Toast.LENGTH_SHORT).show()
+                    }
+                    return@submit
+                }
+                val arr = JSONArray(body)
+                val loaded = mutableListOf<ChatMsg>()
+                for (i in arr.length() - 1 downTo 0) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val author = m.optJSONObject("author")
+                    val authorId = author?.optString("id").orEmpty()
+                    val authorName = author?.optString("global_name").orEmpty().ifBlank { author?.optString("username").orEmpty() }
+                    val content = m.optString("content")
+                    if (content.isBlank()) continue
+                    val isMe = myId.isNotEmpty() && authorId == myId
+                    loaded.add(
+                        ChatMsg(
+                            id = "disc_${m.optString("id")}",
+                            role = if (isMe) "user" else "assistant",
+                            text = content,
+                            senderName = if (isMe) currentSenderInfo().name else authorName.ifBlank { "Discord" }
+                        )
+                    )
+                }
+                mainHandler.post {
+                    if (activeDiscordChannelId != channelId) return@post
+                    messages.clear()
+                    messages.addAll(loaded)
+                    syncEmptyState()
+                    chatAdapter.notifyDataSetChanged()
+                    if (messages.isNotEmpty()) chatRecycler.scrollToPosition(messages.size - 1)
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(activity, "Discord DM error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun sendDiscordDmMessage(channelId: String, text: String) {
+        val tok = prefs.getString("discord_token", "")?.trim().orEmpty()
+        if (tok.isEmpty()) return
+        val localMsg = ChatMsg(
+            id = "disc_local_${System.currentTimeMillis()}",
+            role = "user",
+            text = text,
+            senderName = currentSenderInfo().name
+        )
+        messages.add(localMsg)
+        syncEmptyState()
+        chatAdapter.notifyItemInserted(messages.size - 1)
+        chatRecycler.scrollToPosition(messages.size - 1)
+        bgExec.submit {
+            try {
+                val (code, _) = discordHttpRequest("POST", "/channels/$channelId/messages", tok, JSONObject().put("content", text))
+                if (code !in 200..299) {
+                    mainHandler.post {
+                        Toast.makeText(activity, "Discord send failed (HTTP $code)", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(activity, "Discord send error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -7302,6 +7740,8 @@ class NativeChatController(
     }
 
     private fun startNewChat(customTitle: String? = null, folder: String = "") {
+        activeDiscordChannelId = null
+        activeDiscordChannelName = null
         if (turnInFlight) activeCancelFlag?.set(true)
         messages.clear()
         val cleanTitle = customTitle?.trim()?.takeIf { it.isNotBlank() }
@@ -7427,6 +7867,8 @@ class NativeChatController(
     }
 
     private fun loadConversation(cid: String) {
+        activeDiscordChannelId = null
+        activeDiscordChannelName = null
         val rt = NodeForegroundService.liveRuntime ?: return
         bgExec.submit {
             val conv = rt.server.convStore.getConversation(cid) ?: return@submit
@@ -7497,6 +7939,11 @@ class NativeChatController(
         } else rawText
 
         val displayUser = effectiveText.ifBlank { "Please inspect the attached file(s)." }
+        val discChId = activeDiscordChannelId
+        if (discChId != null) {
+            sendDiscordDmMessage(discChId, displayUser)
+            return
+        }
         if (messages.isEmpty() && activeCustomTitle.isNullOrBlank()) {
             topConvTitle.text = displayUser.replace(Regex("\\s+"), " ").take(40)
         }
@@ -8294,6 +8741,12 @@ class NativeChatController(
                 isNestedScrollingEnabled = true
                 isVerticalScrollBarEnabled = true
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnTouchListener { v, _ ->
+                    if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    false
+                }
             }
             val stepsCol = LinearLayout(activity).apply {
                 tag = "stepsCol"
@@ -9088,7 +9541,42 @@ class NativeChatController(
         topBar.addView(closeBtn)
         root.addView(topBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
 
-        dlg.setContentView(root)
+        val settingsHostFrame = FrameLayout(activity)
+        val src = rootMainCol
+        if (src != null && src.width > 0 && src.height > 0) {
+            val scale = 8
+            val bw = (src.width / scale).coerceAtLeast(2)
+            val bh = (src.height / scale).coerceAtLeast(2)
+            val bgBmp = try {
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { bmp ->
+                    val c = Canvas(bmp)
+                    c.drawColor(palette.bg)
+                    c.scale(1f / scale, 1f / scale)
+                    src.draw(c)
+                    if (Build.VERSION.SDK_INT < 31) boxBlurSmallBitmap(bmp)
+                }
+            } catch (_: Exception) { null }
+            if (bgBmp != null) {
+                settingsHostFrame.addView(ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.FIT_XY
+                    setImageBitmap(bgBmp)
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        try {
+                            setRenderEffect(
+                                android.graphics.RenderEffect.createBlurEffect(
+                                    dp(22).toFloat(),
+                                    dp(22).toFloat(),
+                                    Shader.TileMode.CLAMP
+                                )
+                            )
+                        } catch (_: Exception) {}
+                    }
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                })
+            }
+        }
+        settingsHostFrame.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        dlg.setContentView(settingsHostFrame)
         dlg.show()
     }
 
