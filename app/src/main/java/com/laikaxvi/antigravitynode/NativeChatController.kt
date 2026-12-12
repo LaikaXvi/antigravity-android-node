@@ -1436,8 +1436,19 @@ class NativeChatController(
 
         emptyStateLayout = buildEmptyState()
         chatFrame.addView(emptyStateLayout)
+        val miniWrap = buildMiniPlayerBar()
+        val miniBlur = createFrostedBackdropView(
+            sourceView = chatRecycler,
+            anchorView = miniWrap,
+            radiusDp = 999
+        ) { refresh ->
+            chatRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { refresh() }
+            })
+        }
+        chatFrame.addView(miniBlur)
         chatFrame.addView(
-            buildMiniPlayerBar(),
+            miniWrap,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
         )
         mainCol.addView(chatFrame)
@@ -4179,6 +4190,128 @@ class NativeChatController(
         return roundedBg(fill, radiusDp, stroke, 1)
     }
 
+    private fun boxBlurSmallBitmap(bmp: Bitmap): Bitmap {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 3 || h < 3) return bmp
+        val pixels = IntArray(w * h)
+        val out = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var r = 0; var g = 0; var b = 0; var a = 0; var c = 0
+                for (dy in -1..1) {
+                    val ny = (y + dy).coerceIn(0, h - 1)
+                    for (dx in -1..1) {
+                        val nx = (x + dx).coerceIn(0, w - 1)
+                        val p = pixels[ny * w + nx]
+                        a += (p ushr 24) and 0xFF
+                        r += (p ushr 16) and 0xFF
+                        g += (p ushr 8) and 0xFF
+                        b += p and 0xFF
+                        c++
+                    }
+                }
+                out[y * w + x] = ((a / c) shl 24) or ((r / c) shl 16) or ((g / c) shl 8) or (b / c)
+            }
+        }
+        bmp.setPixels(out, 0, w, 0, 0, w, h)
+        return bmp
+    }
+
+    private fun createFrostedBackdropView(
+        sourceView: View,
+        anchorView: View,
+        radiusDp: Int,
+        wireScroll: ((() -> Unit) -> Unit)? = null
+    ): ImageView {
+        var blurBmp: Bitmap? = null
+        var capturing = false
+        var pending = false
+
+        val iv = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.FIT_XY
+            visibility = anchorView.visibility
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(v: View, outline: android.graphics.Outline) {
+                    val rad = if (radiusDp >= 999) (minOf(v.width, v.height) / 2f) else dp(radiusDp).toFloat()
+                    outline.setRoundRect(0, 0, v.width, v.height, rad)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    setRenderEffect(
+                        android.graphics.RenderEffect.createBlurEffect(
+                            dp(16).toFloat(),
+                            dp(16).toFloat(),
+                            Shader.TileMode.CLAMP
+                        )
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+
+        fun syncBoundsAndCapture() {
+            if (capturing) return
+            if (anchorView.visibility != View.VISIBLE || anchorView.width <= 0 || anchorView.height <= 0) {
+                iv.visibility = View.GONE
+                return
+            }
+            val lp = anchorView.layoutParams as? FrameLayout.LayoutParams
+            val targetLp = FrameLayout.LayoutParams(anchorView.width, anchorView.height, lp?.gravity ?: Gravity.TOP).apply {
+                if (lp != null) {
+                    setMargins(lp.leftMargin, lp.topMargin, lp.rightMargin, lp.bottomMargin)
+                }
+            }
+            val curLp = iv.layoutParams as? FrameLayout.LayoutParams
+            if (curLp == null || curLp.width != targetLp.width || curLp.height != targetLp.height ||
+                curLp.topMargin != targetLp.topMargin || curLp.bottomMargin != targetLp.bottomMargin) {
+                iv.layoutParams = targetLp
+            }
+            iv.elevation = (anchorView.elevation - 1f).coerceAtLeast(0f)
+            iv.visibility = View.VISIBLE
+
+            val scale = 8
+            val bw = (anchorView.width / scale).coerceAtLeast(2)
+            val bh = (anchorView.height / scale).coerceAtLeast(2)
+            val bmp = blurBmp?.takeIf { it.width == bw && it.height == bh }
+                ?: Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { blurBmp = it }
+
+            capturing = true
+            try {
+                val c = Canvas(bmp)
+                c.drawColor(palette.bg)
+                c.save()
+                c.scale(1f / scale, 1f / scale)
+                c.translate(-anchorView.left.toFloat(), -anchorView.top.toFloat())
+                sourceView.draw(c)
+                c.restore()
+                if (Build.VERSION.SDK_INT < 31) {
+                    boxBlurSmallBitmap(bmp)
+                }
+                iv.setImageBitmap(bmp)
+                iv.invalidate()
+            } catch (_: Exception) {
+            } finally {
+                capturing = false
+            }
+        }
+
+        fun scheduleCapture() {
+            if (pending) return
+            pending = true
+            iv.post {
+                pending = false
+                syncBoundsAndCapture()
+            }
+        }
+
+        anchorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scheduleCapture() }
+        wireScroll?.invoke { scheduleCapture() }
+        return iv
+    }
+
     private fun buildMiniPlayerBar(): View {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -5487,7 +5620,19 @@ class NativeChatController(
         }
         syncMiniPlayerState()
 
+        val deckBlur = createFrostedBackdropView(
+            sourceView = fadeWrap,
+            anchorView = deckRefs.wrap,
+            radiusDp = 14
+        ) { refresh ->
+            listScroll.viewTreeObserver.addOnScrollChangedListener { refresh() }
+            audioRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { refresh() }
+            })
+        }
+
         contentFrame.addView(fadeWrap)
+        contentFrame.addView(deckBlur)
         contentFrame.addView(deckRefs.wrap)
 
         outer.addView(headerWrap)
@@ -5496,6 +5641,7 @@ class NativeChatController(
         fun renderBrowser() {
             val deckShown = fbCategory == "audio" || currentTrackTitle.isNotEmpty()
             deckRefs?.wrap?.visibility = if (deckShown) View.VISIBLE else View.GONE
+            deckBlur.visibility = if (deckShown) View.VISIBLE else View.GONE
             val botPad = if (deckShown) dp(200) else dp(24)
             listCol.setPadding(0, dp(4), 0, botPad)
             audioRecycler.setPadding(0, dp(4), 0, botPad)
