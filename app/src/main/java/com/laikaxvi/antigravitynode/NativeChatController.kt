@@ -1808,7 +1808,7 @@ class NativeChatController(
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setPadding(dp(12), dp(10), dp(10), dp(8))
-            background = roundedBg(glassFill(palette.composer), 16, glassStroke(), 1)
+            background = glassCardBg(16, 0.10f, 0.28f)
         }
 
         // Row 0: Pending attachments strip
@@ -2089,6 +2089,10 @@ class NativeChatController(
             w.statusBarColor = palette.bg
             @Suppress("DEPRECATION")
             w.navigationBarColor = palette.bg
+            w.setWindowAnimations(R.style.SlideRightDialogAnim)
+            if (Build.VERSION.SDK_INT >= 31) {
+                try { w.setBackgroundBlurRadius(dp(20)) } catch (_: Exception) {}
+            }
         }
 
         val root = LinearLayout(activity).apply {
@@ -2166,8 +2170,10 @@ class NativeChatController(
     }
 
     private fun navigateSettingsPage(page: String) {
+        val prevPage = settingsPage
         settingsPage = page
         val host = settingsContentHost ?: return
+        val hadChildren = host.childCount > 0
         host.removeAllViews()
         consoleAdapter = null
         consoleRecycler = null
@@ -2197,6 +2203,17 @@ class NativeChatController(
             else -> buildSettingsHomeTab()
         }
         host.addView(view)
+        if (hadChildren && prevPage != page) {
+            val goingBack = page == "home"
+            view.alpha = 0f
+            view.translationX = dp(if (goingBack) -28 else 28).toFloat()
+            view.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(200L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        }
     }
 
     private fun buildSettingsHomeTab(): View {
@@ -4156,13 +4173,17 @@ class NativeChatController(
         }
     }
 
+    private fun glassCardBg(radiusDp: Int, tintWeight: Float = 0.12f, strokeWeight: Float = 0.32f): Drawable {
+        val fill = withAlpha(mixArgb(palette.surface, palette.accent, tintWeight), 0.75f)
+        val stroke = withAlpha(mixArgb(palette.border, palette.accent, strokeWeight), 0.75f)
+        return roundedBg(fill, radiusDp, stroke, 1)
+    }
+
     private fun buildMiniPlayerBar(): View {
-        val pillBg = glassFill(mixArgb(palette.surface, palette.accent, 0.14f), 0.86f)
-        val pillBorder = mixArgb(palette.border, palette.accent, 0.40f)
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
-            background = roundedBg(pillBg, 999, pillBorder, 1)
+            background = glassCardBg(999, 0.14f, 0.40f)
             elevation = dp(6).toFloat()
             setPadding(dp(12), dp(7), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -4275,6 +4296,76 @@ class NativeChatController(
         return wrap
     }
 
+    private fun loadAudioOrder(): List<String> {
+        val raw = prefs.getString("ag_audio_order", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveAudioOrder(paths: List<String>) {
+        prefs.edit().putString("ag_audio_order", JSONArray(paths).toString()).apply()
+    }
+
+    private fun renameFileFromBrowser(file: File, onRenamed: () -> Unit) {
+        val parent = file.parentFile ?: return
+        val input = EditText(activity).apply {
+            setText(file.name)
+            setSingleLine(true)
+            setSelection(0, file.nameWithoutExtension.length.coerceAtLeast(0))
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("Rename")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val newName = input.text?.toString()?.trim().orEmpty()
+                if (newName.isEmpty() || newName.contains('/') || newName.contains('\\')) {
+                    Toast.makeText(activity, "Invalid file name.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val target = File(parent, newName)
+                if (target.exists() && target.absolutePath != file.absolutePath) {
+                    Toast.makeText(activity, "A file with that name already exists.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val oldPath = file.absolutePath
+                if (file.renameTo(target)) {
+                    audioMetaCache.remove(oldPath)
+                    ensurePlaylistsLoaded()
+                    var plChanged = false
+                    for (pl in musicPlaylists) {
+                        val idx = pl.tracks.indexOf(oldPath)
+                        if (idx >= 0) {
+                            pl.tracks[idx] = target.absolutePath
+                            plChanged = true
+                        }
+                    }
+                    if (plChanged) savePlaylists()
+                    val order = loadAudioOrder().toMutableList()
+                    val oIdx = order.indexOf(oldPath)
+                    if (oIdx >= 0) {
+                        order[oIdx] = target.absolutePath
+                        saveAudioOrder(order)
+                    }
+                    val qIdx = musicQueue.indexOfFirst { it.absolutePath == oldPath }
+                    if (qIdx >= 0) musicQueue[qIdx] = target
+                    if (currentTrackFile?.absolutePath == oldPath) {
+                        currentTrackFile = target
+                        currentTrackTitle = target.name
+                        syncMiniPlayerState()
+                    }
+                    onRenamed()
+                } else {
+                    Toast.makeText(activity, "Rename failed.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun openAddTrackToPlaylistDialog(file: File, onAdded: () -> Unit) {
         ensurePlaylistsLoaded()
         if (musicPlaylists.isEmpty()) {
@@ -4297,11 +4388,9 @@ class NativeChatController(
     }
 
     private fun buildMusicDeckCard(onPlaylistAdded: () -> Unit): MusicDeckRefs {
-        val deckBg = mixArgb(palette.surface, palette.accent, 0.12f)
-        val deckBorder = mixArgb(palette.border, palette.accent, 0.30f)
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(deckBg, 14, deckBorder, 1)
+            background = glassCardBg(14, 0.12f, 0.30f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
@@ -5199,7 +5288,7 @@ class NativeChatController(
             }
         }
         val searchBox = EditText(activity).apply {
-            hint = "Filter files & media…"
+            hint = "Search files and media"
             setText(fbQuery)
             setHintTextColor(palette.muted)
             setTextColor(palette.text)
@@ -5210,7 +5299,8 @@ class NativeChatController(
             background = roundedBg(palette.bg, 9, palette.border, 1)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val viewModeBtn = TextView(activity).apply {
+        val filtersBtn = TextView(activity).apply {
+            text = "Filters"
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -5232,17 +5322,8 @@ class NativeChatController(
             }
         }
         controlsRow.addView(searchBox)
-        controlsRow.addView(viewModeBtn)
+        controlsRow.addView(filtersBtn)
         controlsRow.addView(refreshBtn)
-
-        val tabsScroll = HorizontalScrollView(activity).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
-            }
-        }
-        val tabsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        tabsScroll.addView(tabsRow)
 
         val playlistScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
@@ -5269,7 +5350,34 @@ class NativeChatController(
         }
         crumbsScroll.addView(crumbsRow)
 
+        val headerWrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        headerWrap.addView(rootBar)
+        headerWrap.addView(permBanner)
+        headerWrap.addView(controlsRow)
+        headerWrap.addView(playlistScroll)
+        headerWrap.addView(crumbsScroll)
+
+        val expandPill = TextView(activity).apply {
+            text = "▾ Show controls"
+            typeface = uiTypeface
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = roundedBg(withAlpha(palette.surface, 0.75f), 999, withAlpha(palette.accent, 0.35f), 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(4)
+            }
+        }
+
         val listScroll = ScrollView(activity).apply {
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(28))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val listCol = LinearLayout(activity).apply {
@@ -5278,22 +5386,60 @@ class NativeChatController(
         }
         listScroll.addView(listCol)
 
+        val audioRecycler = RecyclerView(activity).apply {
+            visibility = View.GONE
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(28))
+            layoutManager = LinearLayoutManager(activity)
+            clipToPadding = false
+            setPadding(0, dp(4), 0, dp(16))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        var headerCollapsed = false
+        fun setHeaderCollapsed(collapsed: Boolean) {
+            if (headerCollapsed == collapsed) return
+            headerCollapsed = collapsed
+            try { android.transition.TransitionManager.beginDelayedTransition(outer) } catch (_: Exception) {}
+            headerWrap.visibility = if (collapsed) View.GONE else View.VISIBLE
+            expandPill.visibility = if (collapsed) View.VISIBLE else View.GONE
+        }
+        expandPill.setOnClickListener { setHeaderCollapsed(false) }
+
+        listScroll.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            val dy = scrollY - oldScrollY
+            if (scrollY <= dp(8)) {
+                setHeaderCollapsed(false)
+            } else if (dy > dp(10) && scrollY > dp(36)) {
+                setHeaderCollapsed(true)
+            } else if (dy < -dp(12)) {
+                setHeaderCollapsed(false)
+            }
+        }
+        audioRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                if (!rv.canScrollVertically(-1)) {
+                    setHeaderCollapsed(false)
+                } else if (dy > dp(10)) {
+                    setHeaderCollapsed(true)
+                } else if (dy < -dp(12)) {
+                    setHeaderCollapsed(false)
+                }
+            }
+        })
+
         var deckRefs: MusicDeckRefs? = null
         deckRefs = buildMusicDeckCard {
-            // refresh playlist chips after + Playlist
             navigateSettingsPage("files")
         }
         browserMusicDeck = deckRefs
         deckRefs.wrap.visibility = if (fbCategory == "audio" || currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
         syncMiniPlayerState()
 
-        outer.addView(rootBar)
-        outer.addView(permBanner)
-        outer.addView(controlsRow)
-        outer.addView(tabsScroll)
-        outer.addView(playlistScroll)
-        outer.addView(crumbsScroll)
+        outer.addView(headerWrap)
+        outer.addView(expandPill)
         outer.addView(listScroll)
+        outer.addView(audioRecycler)
         outer.addView(deckRefs.wrap)
 
         fun renderBrowser() {
@@ -5332,10 +5478,7 @@ class NativeChatController(
                 })
             }
 
-            viewModeBtn.text = if (fbGridMode) "⊞ Grid" else "☰ List"
-
-            tabsRow.removeAllViews()
-            val cats = listOf(
+            val catLabels = mapOf(
                 "all" to "All",
                 "media" to "Media",
                 "images" to "Images",
@@ -5343,23 +5486,43 @@ class NativeChatController(
                 "video" to "Video",
                 "files" to "Files"
             )
-            cats.forEachIndexed { idx, (catKey, catLabel) ->
-                val active = fbCategory == catKey
-                tabsRow.addView(TextView(activity).apply {
-                    text = catLabel
-                    typeface = uiTypeface
-                    setTextColor(if (active) palette.accent else palette.muted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
-                    background = roundedBg(palette.bg, 8, if (active) palette.accent else palette.border, if (active) 2 else 1)
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        if (idx > 0) marginStart = dp(6)
-                    }
-                    setOnClickListener {
-                        fbCategory = catKey
+            filtersBtn.text = if (fbCategory == "all") {
+                "Filters"
+            } else {
+                "Filters · ${catLabels[fbCategory] ?: fbCategory}"
+            }
+            filtersBtn.setTextColor(if (fbCategory != "all") palette.accent else palette.text)
+            filtersBtn.background = roundedBg(
+                palette.bg,
+                9,
+                if (fbCategory != "all") palette.accent else palette.border,
+                if (fbCategory != "all") 2 else 1
+            )
+            filtersBtn.setOnClickListener {
+                val cats = listOf(
+                    "all" to "Category: All",
+                    "media" to "Category: Media",
+                    "images" to "Category: Images",
+                    "audio" to "Category: Audio",
+                    "video" to "Category: Video",
+                    "files" to "Category: Files",
+                    "__toggle_view__" to if (fbGridMode) "View: Switch to List" else "View: Switch to Grid"
+                )
+                val labels = cats.map { (k, label) ->
+                    if (k == fbCategory) "✓ $label" else label
+                }.toTypedArray()
+                AlertDialog.Builder(activity)
+                    .setTitle("Filters & View")
+                    .setItems(labels) { _, idx ->
+                        val picked = cats[idx].first
+                        if (picked == "__toggle_view__") {
+                            fbGridMode = !fbGridMode
+                        } else {
+                            fbCategory = picked
+                        }
                         renderBrowser()
                     }
-                })
+                    .show()
             }
 
             val currentDir = if (fbRelPath.isEmpty()) activeRoot else File(activeRoot, fbRelPath)
@@ -5473,13 +5636,23 @@ class NativeChatController(
             val dirs = filtered.filter { it.isDirectory }
             val allFiles = filtered.filter { it.isFile }
             ensurePlaylistsLoaded()
-            val files = if (fbCategory == "audio" && activePlaylistId != null) {
-                val pl = musicPlaylists.firstOrNull { it.id == activePlaylistId }
-                if (pl == null) {
-                    activePlaylistId = null
-                    allFiles
+            val files = if (fbCategory == "audio") {
+                if (activePlaylistId != null) {
+                    val pl = musicPlaylists.firstOrNull { it.id == activePlaylistId }
+                    if (pl == null) {
+                        activePlaylistId = null
+                        val order = loadAudioOrder()
+                        val orderMap = order.withIndex().associate { it.value to it.index }
+                        allFiles.sortedBy { orderMap[it.absolutePath] ?: Int.MAX_VALUE }
+                    } else {
+                        val orderMap = pl.tracks.withIndex().associate { it.value to it.index }
+                        allFiles.filter { it.absolutePath in pl.tracks }
+                            .sortedBy { orderMap[it.absolutePath] ?: Int.MAX_VALUE }
+                    }
                 } else {
-                    allFiles.filter { it.absolutePath in pl.tracks }
+                    val order = loadAudioOrder()
+                    val orderMap = order.withIndex().associate { it.value to it.index }
+                    allFiles.sortedBy { orderMap[it.absolutePath] ?: Int.MAX_VALUE }
                 }
             } else {
                 allFiles
@@ -5580,9 +5753,9 @@ class NativeChatController(
                     v.setOnLongClickListener {
                         val isAud = fbCategoryOf(item) == "audio"
                         val opts = if (isAud) {
-                            arrayOf("Play in Mini-Player", "Open / Preview", "Add to Playlist", "Attach to Chat", "Delete")
+                            arrayOf("Play in Mini-Player", "Open / Preview", "Rename", "Add to Playlist", "Attach to Chat", "Delete")
                         } else {
-                            arrayOf("Open / Preview", "Attach to Chat", "Delete")
+                            arrayOf("Open / Preview", "Rename", "Attach to Chat", "Delete")
                         }
                         AlertDialog.Builder(activity)
                             .setTitle(item.name)
@@ -5591,7 +5764,8 @@ class NativeChatController(
                                     when (which) {
                                         0 -> playMusicTrack(item, files)
                                         1 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
-                                        2 -> {
+                                        2 -> renameFileFromBrowser(item) { renderBrowser() }
+                                        3 -> {
                                             ensurePlaylistsLoaded()
                                             if (musicPlaylists.isEmpty()) {
                                                 Toast.makeText(activity, "Create a playlist first using + Playlist.", Toast.LENGTH_SHORT).show()
@@ -5611,8 +5785,8 @@ class NativeChatController(
                                                     .show()
                                             }
                                         }
-                                        3 -> attachFileFromBrowser(item)
-                                        4 -> AlertDialog.Builder(activity)
+                                        4 -> attachFileFromBrowser(item)
+                                        5 -> AlertDialog.Builder(activity)
                                             .setTitle("Delete ${item.name}?")
                                             .setMessage("This cannot be undone.")
                                             .setPositiveButton("Delete") { _, _ ->
@@ -5624,8 +5798,9 @@ class NativeChatController(
                                 } else {
                                     when (which) {
                                         0 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
-                                        1 -> attachFileFromBrowser(item)
-                                        2 -> AlertDialog.Builder(activity)
+                                        1 -> renameFileFromBrowser(item) { renderBrowser() }
+                                        2 -> attachFileFromBrowser(item)
+                                        3 -> AlertDialog.Builder(activity)
                                             .setTitle("Delete ${item.name}?")
                                             .setMessage("This cannot be undone.")
                                             .setPositiveButton("Delete") { _, _ ->
@@ -5673,94 +5848,214 @@ class NativeChatController(
             }
 
             if (fbCategory == "audio" && files.isNotEmpty()) {
-                for (file in files) {
-                    val isCurrent = currentTrackFile?.absolutePath == file.absolutePath
-                    val row = LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        background = roundedBg(
+                listScroll.visibility = View.GONE
+                audioRecycler.visibility = View.VISIBLE
+                val ordered = files.toMutableList()
+                var helperRef: androidx.recyclerview.widget.ItemTouchHelper? = null
+
+                class AudioRowVH(
+                    val row: LinearLayout,
+                    val artNote: TextView,
+                    val artIv: ImageView,
+                    val titleTv: TextView,
+                    val artistTv: TextView,
+                    val durTv: TextView,
+                    val dragHandle: TextView
+                ) : RecyclerView.ViewHolder(row)
+
+                val adapter = object : RecyclerView.Adapter<AudioRowVH>() {
+                    override fun getItemCount() = ordered.size
+
+                    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): AudioRowVH {
+                        val row = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                            layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = dp(6)
+                            }
+                        }
+                        val artBox = FrameLayout(activity).apply {
+                            background = roundedBg(withAlpha(palette.accent, 0.16f), 8, withAlpha(palette.accent, 0.28f), 1)
+                            clipToOutline = true
+                            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(10) }
+                        }
+                        val artNote = TextView(activity).apply {
+                            text = "♪"
+                            typeface = uiTypeface
+                            setTextColor(palette.accent)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                            gravity = Gravity.CENTER
+                            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        }
+                        val artIv = ImageView(activity).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            visibility = View.GONE
+                            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        }
+                        artBox.addView(artNote)
+                        artBox.addView(artIv)
+
+                        val textCol = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                marginEnd = dp(8)
+                            }
+                        }
+                        val titleTv = TextView(activity).apply {
+                            typeface = uiTypeface
+                            setTypeface(uiTypeface, Typeface.BOLD)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                        val artistTv = TextView(activity).apply {
+                            typeface = uiTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                        textCol.addView(titleTv)
+                        textCol.addView(artistTv)
+
+                        val durTv = TextView(activity).apply {
+                            typeface = firaTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setPadding(0, 0, dp(6), 0)
+                        }
+                        val dragHandle = TextView(activity).apply {
+                            text = "⠿"
+                            typeface = uiTypeface
+                            setTextColor(palette.muted)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                            gravity = Gravity.CENTER
+                            setPadding(dp(6), dp(6), dp(4), dp(6))
+                        }
+
+                        row.addView(artBox)
+                        row.addView(textCol)
+                        row.addView(durTv)
+                        row.addView(dragHandle)
+                        return AudioRowVH(row, artNote, artIv, titleTv, artistTv, durTv, dragHandle)
+                    }
+
+                    override fun onBindViewHolder(vh: AudioRowVH, pos: Int) {
+                        val file = ordered[pos]
+                        val isCurrent = currentTrackFile?.absolutePath == file.absolutePath
+                        vh.row.background = roundedBg(
                             if (isCurrent) mixArgb(palette.bg, palette.accent, 0.12f) else palette.bg,
                             10,
                             if (isCurrent) palette.accent else palette.border,
                             if (isCurrent) 2 else 1
                         )
-                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            bottomMargin = dp(6)
+                        vh.artNote.text = if (isCurrent && musicPlaying) "▶" else "♪"
+                        vh.artNote.visibility = View.VISIBLE
+                        vh.artIv.visibility = View.GONE
+                        vh.titleTv.text = file.nameWithoutExtension.ifBlank { file.name }
+                        vh.titleTv.setTextColor(if (isCurrent) palette.accent else palette.text)
+                        vh.artistTv.text = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: "Audio track"
+                        vh.durTv.text = fbFormatSize(file.length())
+
+                        vh.row.setOnClickListener {
+                            playMusicTrack(file, ordered)
                         }
-                    }
-                    val artBox = FrameLayout(activity).apply {
-                        background = roundedBg(withAlpha(palette.accent, 0.16f), 8, withAlpha(palette.accent, 0.28f), 1)
-                        clipToOutline = true
-                        layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(10) }
-                    }
-                    val artNote = TextView(activity).apply {
-                        text = if (isCurrent && musicPlaying) "▶" else "♪"
-                        typeface = uiTypeface
-                        setTextColor(palette.accent)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                        gravity = Gravity.CENTER
-                        layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                    }
-                    val artIv = ImageView(activity).apply {
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        visibility = View.GONE
-                        layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                    }
-                    artBox.addView(artNote)
-                    artBox.addView(artIv)
-
-                    val textCol = LinearLayout(activity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginEnd = dp(8)
+                        vh.row.setOnLongClickListener {
+                            val opts = arrayOf("Play in Mini-Player", "Open / Preview", "Rename", "Add to Playlist", "Attach to Chat", "Delete")
+                            AlertDialog.Builder(activity)
+                                .setTitle(file.name)
+                                .setItems(opts) { _, which ->
+                                    when (which) {
+                                        0 -> playMusicTrack(file, ordered)
+                                        1 -> openFileBrowserItem(file, activeRoot) { renderBrowser() }
+                                        2 -> renameFileFromBrowser(file) { renderBrowser() }
+                                        3 -> openAddTrackToPlaylistDialog(file) { renderBrowser() }
+                                        4 -> attachFileFromBrowser(file)
+                                        5 -> AlertDialog.Builder(activity)
+                                            .setTitle("Delete ${file.name}?")
+                                            .setMessage("This cannot be undone.")
+                                            .setPositiveButton("Delete") { _, _ ->
+                                                if (file.delete()) renderBrowser()
+                                            }
+                                            .setNegativeButton("Cancel", null)
+                                            .show()
+                                    }
+                                }
+                                .show()
+                            true
                         }
-                    }
-                    val titleTv = TextView(activity).apply {
-                        text = file.nameWithoutExtension.ifBlank { file.name }
-                        typeface = uiTypeface
-                        setTypeface(uiTypeface, Typeface.BOLD)
-                        setTextColor(if (isCurrent) palette.accent else palette.text)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    }
-                    val artistTv = TextView(activity).apply {
-                        text = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: "Audio track"
-                        typeface = uiTypeface
-                        setTextColor(palette.muted)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    }
-                    textCol.addView(titleTv)
-                    textCol.addView(artistTv)
-
-                    val durTv = TextView(activity).apply {
-                        text = fbFormatSize(file.length())
-                        typeface = firaTypeface
-                        setTextColor(palette.muted)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    }
-
-                    row.addView(artBox)
-                    row.addView(textCol)
-                    row.addView(durTv)
-                    bindItemActions(row, file)
-                    listCol.addView(row)
-
-                    loadAudioTrackMeta(file) { meta ->
-                        titleTv.text = meta.title
-                        artistTv.text = meta.artist
-                        if (meta.durationMs > 0) durTv.text = fmtMsMusic(meta.durationMs)
-                        if (meta.art != null) {
-                            artIv.setImageBitmap(meta.art)
-                            artIv.visibility = View.VISIBLE
-                            artNote.visibility = View.GONE
+                        vh.dragHandle.setOnTouchListener { _, ev ->
+                            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                                helperRef?.startDrag(vh)
+                            }
+                            false
+                        }
+                        loadAudioTrackMeta(file) { meta ->
+                            val curPos = vh.bindingAdapterPosition
+                            if (curPos != RecyclerView.NO_POSITION && ordered.getOrNull(curPos)?.absolutePath == file.absolutePath) {
+                                vh.titleTv.text = meta.title
+                                vh.artistTv.text = meta.artist
+                                if (meta.durationMs > 0) vh.durTv.text = fmtMsMusic(meta.durationMs)
+                                if (meta.art != null) {
+                                    vh.artIv.setImageBitmap(meta.art)
+                                    vh.artIv.visibility = View.VISIBLE
+                                    vh.artNote.visibility = View.GONE
+                                }
+                            }
                         }
                     }
                 }
+
+                val touchCb = object : androidx.recyclerview.widget.ItemTouchHelper.SimpleCallback(
+                    androidx.recyclerview.widget.ItemTouchHelper.UP or androidx.recyclerview.widget.ItemTouchHelper.DOWN,
+                    0
+                ) {
+                    override fun isLongPressDragEnabled() = false
+
+                    override fun onMove(
+                        rv: RecyclerView,
+                        source: RecyclerView.ViewHolder,
+                        target: RecyclerView.ViewHolder
+                    ): Boolean {
+                        val from = source.bindingAdapterPosition
+                        val to = target.bindingAdapterPosition
+                        if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) return false
+                        java.util.Collections.swap(ordered, from, to)
+                        adapter.notifyItemMoved(from, to)
+                        return true
+                    }
+
+                    override fun clearView(rv: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                        super.clearView(rv, viewHolder)
+                        val newPaths = ordered.map { it.absolutePath }
+                        val plId = activePlaylistId
+                        if (plId != null) {
+                            val pl = musicPlaylists.firstOrNull { it.id == plId }
+                            if (pl != null) {
+                                pl.tracks.clear()
+                                pl.tracks.addAll(newPaths)
+                                savePlaylists()
+                            }
+                        } else {
+                            saveAudioOrder(newPaths)
+                        }
+                        if (currentTrackFile != null && musicQueue.isNotEmpty()) {
+                            musicQueue.clear()
+                            musicQueue.addAll(ordered)
+                            musicIndex = musicQueue.indexOfFirst { it.absolutePath == currentTrackFile?.absolutePath }.coerceAtLeast(0)
+                        }
+                    }
+
+                    override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
+                }
+                val ith = androidx.recyclerview.widget.ItemTouchHelper(touchCb)
+                helperRef = ith
+                audioRecycler.adapter = adapter
+                ith.attachToRecyclerView(audioRecycler)
             } else if (fbGridMode && files.isNotEmpty()) {
+                audioRecycler.visibility = View.GONE
+                listScroll.visibility = View.VISIBLE
                 for (pair in files.chunked(2)) {
                     val gridRow = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -5841,6 +6136,8 @@ class NativeChatController(
                     listCol.addView(gridRow)
                 }
             } else {
+                audioRecycler.visibility = View.GONE
+                listScroll.visibility = View.VISIBLE
                 for (file in files) {
                     val cat = fbCategoryOf(file)
                     val icon = when (cat) {
@@ -5889,10 +6186,6 @@ class NativeChatController(
                 renderBrowser()
             }
         })
-        viewModeBtn.setOnClickListener {
-            fbGridMode = !fbGridMode
-            renderBrowser()
-        }
         refreshBtn.setOnClickListener { renderBrowser() }
 
         renderBrowser()
