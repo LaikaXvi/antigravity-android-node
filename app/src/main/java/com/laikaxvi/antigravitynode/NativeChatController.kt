@@ -311,6 +311,7 @@ class NativeChatController(
     )
 
     private val audioMetaCache = java.util.concurrent.ConcurrentHashMap<String, AudioTrackMeta>()
+    private var browserAudioAdapter: RecyclerView.Adapter<*>? = null
     private var mediaSession: android.media.session.MediaSession? = null
     private var mediaActionReceiver: android.content.BroadcastReceiver? = null
     private var chatMiniPlayer: MiniPillRefs? = null
@@ -1491,9 +1492,9 @@ class NativeChatController(
         chatFrame.addView(
             miniWrap,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
-                topMargin = dp(50) + 2
-                leftMargin = dp(8)
-                rightMargin = dp(8)
+                topMargin = dp(50) + 4
+                leftMargin = (dp(8) - 3).coerceAtLeast(0)
+                rightMargin = (dp(8) - 3).coerceAtLeast(0)
             }
         )
 
@@ -1642,19 +1643,6 @@ class NativeChatController(
         }
         brandBtn.addView(topConvTitle)
         bar.addView(brandBtn)
-
-        val volBtn = TextView(activity).apply {
-            text = if (mediaMuted || mediaVolumePct == 0) "🔇" else "🔊"
-            typeface = uiTypeface
-            setTextColor(palette.muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            gravity = Gravity.CENTER
-            background = roundedBg(Color.TRANSPARENT, 8)
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(4) }
-            setOnClickListener { showVolumeDialog() }
-        }
-        topVolumeBtn = volBtn
-        bar.addView(volBtn)
 
         val newChatBtn = TextView(activity).apply {
             text = "+"
@@ -4425,14 +4413,22 @@ class NativeChatController(
                 mmr.setDataSource(key)
                 mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
                     ?.trim()?.takeIf { it.isNotEmpty() }?.let { title = it }
-                val a1 = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()
-                val a2 = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()
-                val pickedArtist = when {
-                    !a1.isNullOrEmpty() -> a1
-                    !a2.isNullOrEmpty() -> a2
-                    else -> null
+                val customArtists = try {
+                    JSONObject(prefs.getString("ag_track_artists", "{}") ?: "{}")
+                } catch (_: Exception) { JSONObject() }
+                val customArtist = customArtists.optString(key).trim()
+                if (customArtist.isNotEmpty()) {
+                    artist = customArtist
+                } else {
+                    val a1 = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()
+                    val a2 = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()
+                    val pickedArtist = when {
+                        !a1.isNullOrEmpty() -> a1
+                        !a2.isNullOrEmpty() -> a2
+                        else -> null
+                    }
+                    if (pickedArtist != null) artist = pickedArtist
                 }
-                if (pickedArtist != null) artist = pickedArtist
                 mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toIntOrNull()?.let { durMs = it.coerceAtLeast(0) }
                 val pic = mmr.embeddedPicture
@@ -4604,9 +4600,9 @@ class NativeChatController(
             elevation = dp(6).toFloat()
             setPadding(dp(8), dp(5), dp(8), dp(5))
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
-                topMargin = dp(50) + 2
-                leftMargin = dp(8)
-                rightMargin = dp(8)
+                topMargin = dp(50) + 4
+                leftMargin = (dp(8) - 3).coerceAtLeast(0)
+                rightMargin = (dp(8) - 3).coerceAtLeast(0)
             }
         }
         val row = LinearLayout(activity).apply {
@@ -4659,20 +4655,20 @@ class NativeChatController(
         row.addView(infoRow)
 
         fun miniBtn(label: String, isPlay: Boolean = false, onClick: () -> Unit): TextView {
-            val size = dp(30)
+            val size = if (isPlay) dp(30) else dp(28)
             return TextView(activity).apply {
                 text = label
                 typeface = uiTypeface
                 setTextColor(if (isPlay) Color.parseColor("#0F1115") else palette.text)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPlay) 14.5f else 13.5f)
                 gravity = Gravity.CENTER
                 background = if (isPlay) {
                     roundedBg(palette.accent, 999, withAlpha(Color.WHITE, 0.35f), 1)
                 } else {
-                    roundedBg(withAlpha(palette.surface2, 0.45f), 999, withAlpha(palette.border, 0.78f), 1)
+                    roundedBg(withAlpha(palette.surface2, 0.45f), 7, withAlpha(palette.border, 0.78f), 1)
                 }
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    marginStart = dp(3)
+                    marginStart = dp(2)
                 }
                 setOnClickListener { onClick() }
             }
@@ -4835,10 +4831,48 @@ class NativeChatController(
                         currentTrackTitle = target.name
                         syncMiniPlayerState()
                     }
+                    try {
+                        val artMap = JSONObject(prefs.getString("ag_track_artists", "{}") ?: "{}")
+                        if (artMap.has(oldPath)) {
+                            val valArtist = artMap.optString(oldPath)
+                            artMap.remove(oldPath)
+                            artMap.put(target.absolutePath, valArtist)
+                            prefs.edit().putString("ag_track_artists", artMap.toString()).apply()
+                        }
+                    } catch (_: Exception) {}
                     onRenamed()
                 } else {
                     Toast.makeText(activity, "Rename failed.", Toast.LENGTH_SHORT).show()
                 }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun setTrackArtistFromBrowser(file: File, onUpdated: () -> Unit) {
+        val key = file.absolutePath
+        val cur = audioMetaCache[key]?.artist?.takeIf { it != "Unknown artist" } ?: ""
+        val input = EditText(activity).apply {
+            hint = "Artist name"
+            setText(cur)
+            setSingleLine(true)
+            setSelection(text?.length ?: 0)
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("Set Artist")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val newArtist = input.text?.toString()?.trim().orEmpty()
+                try {
+                    val artMap = JSONObject(prefs.getString("ag_track_artists", "{}") ?: "{}")
+                    if (newArtist.isEmpty()) artMap.remove(key) else artMap.put(key, newArtist)
+                    prefs.edit().putString("ag_track_artists", artMap.toString()).apply()
+                } catch (_: Exception) {}
+                audioMetaCache.remove(key)
+                if (currentTrackFile?.absolutePath == key) {
+                    syncMiniPlayerState()
+                }
+                onUpdated()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -5187,6 +5221,7 @@ class NativeChatController(
         if (curFile != null && meta == null) {
             loadAudioTrackMeta(curFile) { syncMiniPlayerState() }
         }
+        try { browserAudioAdapter?.notifyDataSetChanged() } catch (_: Exception) {}
         if (loadingText == null) syncMiniPlayerProgress()
         updateSystemMediaSession()
     }
@@ -6502,7 +6537,7 @@ class NativeChatController(
                             playMusicTrack(file, ordered)
                         }
                         vh.row.setOnLongClickListener {
-                            val opts = arrayOf("Play in Mini-Player", "Open / Preview", "Rename", "Add to Playlist", "Attach to Chat", "Delete")
+                            val opts = arrayOf("Play in Mini-Player", "Open / Preview", "Rename", "Set Artist", "Add to Playlist", "Attach to Chat", "Delete")
                             AlertDialog.Builder(activity)
                                 .setTitle(file.name)
                                 .setItems(opts) { _, which ->
@@ -6510,9 +6545,10 @@ class NativeChatController(
                                         0 -> playMusicTrack(file, ordered)
                                         1 -> openFileBrowserItem(file, activeRoot) { renderBrowser() }
                                         2 -> renameFileFromBrowser(file) { renderBrowser() }
-                                        3 -> openAddTrackToPlaylistDialog(file) { renderBrowser() }
-                                        4 -> attachFileFromBrowser(file)
-                                        5 -> AlertDialog.Builder(activity)
+                                        3 -> setTrackArtistFromBrowser(file) { renderBrowser() }
+                                        4 -> openAddTrackToPlaylistDialog(file) { renderBrowser() }
+                                        5 -> attachFileFromBrowser(file)
+                                        6 -> AlertDialog.Builder(activity)
                                             .setTitle("Delete ${file.name}?")
                                             .setMessage("This cannot be undone.")
                                             .setPositiveButton("Delete") { _, _ ->
@@ -6591,6 +6627,7 @@ class NativeChatController(
                 }
                 val ith = androidx.recyclerview.widget.ItemTouchHelper(touchCb)
                 helperRef = ith
+                browserAudioAdapter = adapter
                 audioRecycler.adapter = adapter
                 ith.attachToRecyclerView(audioRecycler)
             } else if (fbGridMode && files.isNotEmpty()) {
