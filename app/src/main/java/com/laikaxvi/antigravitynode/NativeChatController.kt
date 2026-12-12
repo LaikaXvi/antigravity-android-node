@@ -311,6 +311,8 @@ class NativeChatController(
     )
 
     private val audioMetaCache = java.util.concurrent.ConcurrentHashMap<String, AudioTrackMeta>()
+    private var mediaSession: android.media.session.MediaSession? = null
+    private var mediaActionReceiver: android.content.BroadcastReceiver? = null
     private var chatMiniPlayer: MiniPillRefs? = null
     private var browserMusicDeck: MusicDeckRefs? = null
     private var currentTrackTitle: String = ""
@@ -4615,6 +4617,7 @@ class NativeChatController(
             loadAudioTrackMeta(curFile) { syncMiniPlayerState() }
         }
         if (loadingText == null) syncMiniPlayerProgress()
+        updateSystemMediaSession()
     }
 
     private fun syncMiniPlayerProgress() {
@@ -4770,7 +4773,176 @@ class NativeChatController(
             val target = (mp.currentPosition + deltaMs).coerceIn(0, musicDurationMs.coerceAtLeast(0))
             mp.seekTo(target)
             syncMiniPlayerProgress()
+            updateSystemMediaSession()
         } catch (_: Exception) {}
+    }
+
+    private fun ensureMediaSession(): android.media.session.MediaSession {
+        mediaSession?.let { return it }
+        val appCtx = activity.applicationContext
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val ch = android.app.NotificationChannel(
+            "antigravity_media",
+            "Media Playback",
+            android.app.NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Playback controls for workspace audio"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(ch)
+
+        if (mediaActionReceiver == null) {
+            val rx = object : android.content.BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
+                    when (intent?.action) {
+                        "com.laikaxvi.antigravitynode.MEDIA_PREV" -> mainHandler.post { stepMusicTrack(-1) }
+                        "com.laikaxvi.antigravitynode.MEDIA_PLAY_PAUSE" -> mainHandler.post { toggleMusicPlayPause() }
+                        "com.laikaxvi.antigravitynode.MEDIA_NEXT" -> mainHandler.post { stepMusicTrack(1) }
+                        "com.laikaxvi.antigravitynode.MEDIA_STOP" -> mainHandler.post { stopMusicPlayer() }
+                    }
+                }
+            }
+            val filter = android.content.IntentFilter().apply {
+                addAction("com.laikaxvi.antigravitynode.MEDIA_PREV")
+                addAction("com.laikaxvi.antigravitynode.MEDIA_PLAY_PAUSE")
+                addAction("com.laikaxvi.antigravitynode.MEDIA_NEXT")
+                addAction("com.laikaxvi.antigravitynode.MEDIA_STOP")
+            }
+            ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            mediaActionReceiver = rx
+        }
+
+        val session = android.media.session.MediaSession(appCtx, "AntigravityMedia").apply {
+            setCallback(object : android.media.session.MediaSession.Callback() {
+                override fun onPlay() {
+                    mainHandler.post { if (!musicPlaying) toggleMusicPlayPause() }
+                }
+                override fun onPause() {
+                    mainHandler.post { if (musicPlaying) toggleMusicPlayPause() }
+                }
+                override fun onSkipToPrevious() {
+                    mainHandler.post { stepMusicTrack(-1) }
+                }
+                override fun onSkipToNext() {
+                    mainHandler.post { stepMusicTrack(1) }
+                }
+                override fun onSeekTo(pos: Long) {
+                    mainHandler.post {
+                        try {
+                            musicPlayer?.seekTo(pos.toInt().coerceIn(0, musicDurationMs.coerceAtLeast(0)))
+                            syncMiniPlayerProgress()
+                            updateSystemMediaSession()
+                        } catch (_: Exception) {}
+                    }
+                }
+                override fun onStop() {
+                    mainHandler.post { stopMusicPlayer() }
+                }
+            })
+        }
+        mediaSession = session
+        return session
+    }
+
+    private fun updateSystemMediaSession() {
+        val appCtx = activity.applicationContext
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        if (currentTrackTitle.isEmpty()) {
+            mediaSession?.let { s ->
+                try {
+                    s.setPlaybackState(
+                        android.media.session.PlaybackState.Builder()
+                            .setState(android.media.session.PlaybackState.STATE_STOPPED, 0L, 0f)
+                            .build()
+                    )
+                    s.isActive = false
+                } catch (_: Exception) {}
+            }
+            nm.cancel(4102)
+            return
+        }
+
+        val session = ensureMediaSession()
+        val metaObj = currentTrackFile?.let { audioMetaCache[it.absolutePath] }
+        val shownTitle = metaObj?.title ?: currentTrackTitle
+        val shownArtist = metaObj?.artist ?: "Antigravity Node"
+        val dur = musicDurationMs.toLong().coerceAtLeast(0L)
+        val pos = try { (musicPlayer?.currentPosition ?: 0).toLong().coerceAtLeast(0L) } catch (_: Exception) { 0L }
+
+        val mdBuilder = android.media.MediaMetadata.Builder()
+            .putString(android.media.MediaMetadata.METADATA_KEY_TITLE, shownTitle)
+            .putString(android.media.MediaMetadata.METADATA_KEY_ARTIST, shownArtist)
+            .putLong(android.media.MediaMetadata.METADATA_KEY_DURATION, dur)
+        metaObj?.art?.let { art ->
+            mdBuilder.putBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART, art)
+            mdBuilder.putBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON, art)
+        }
+        session.setMetadata(mdBuilder.build())
+
+        val actions = android.media.session.PlaybackState.ACTION_PLAY or
+            android.media.session.PlaybackState.ACTION_PAUSE or
+            android.media.session.PlaybackState.ACTION_PLAY_PAUSE or
+            android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT or
+            android.media.session.PlaybackState.ACTION_SEEK_TO or
+            android.media.session.PlaybackState.ACTION_STOP
+
+        val stateCode = if (musicPlaying) {
+            android.media.session.PlaybackState.STATE_PLAYING
+        } else {
+            android.media.session.PlaybackState.STATE_PAUSED
+        }
+        session.setPlaybackState(
+            android.media.session.PlaybackState.Builder()
+                .setActions(actions)
+                .setState(stateCode, pos, if (musicPlaying) 1.0f else 0f)
+                .build()
+        )
+        session.isActive = true
+
+        fun actionPi(action: String, reqCode: Int): android.app.PendingIntent {
+            val intent = android.content.Intent(action).setPackage(appCtx.packageName)
+            return android.app.PendingIntent.getBroadcast(
+                appCtx,
+                reqCode,
+                intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        val openPi = android.app.PendingIntent.getActivity(
+            appCtx,
+            4100,
+            android.content.Intent(appCtx, MainActivity::class.java).apply {
+                flags = android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val playPauseIcon = if (musicPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val playPauseLabel = if (musicPlaying) "Pause" else "Play"
+
+        @Suppress("DEPRECATION")
+        val notif = android.app.Notification.Builder(appCtx, "antigravity_media")
+            .setSmallIcon(playPauseIcon)
+            .setContentTitle(shownTitle)
+            .setContentText(shownArtist)
+            .setContentIntent(openPi)
+            .setOnlyAlertOnce(true)
+            .setOngoing(musicPlaying)
+            .setVisibility(android.app.Notification.VISIBILITY_PUBLIC)
+            .apply { metaObj?.art?.let { setLargeIcon(it) } }
+            .addAction(android.R.drawable.ic_media_previous, "Previous", actionPi("com.laikaxvi.antigravitynode.MEDIA_PREV", 4101))
+            .addAction(playPauseIcon, playPauseLabel, actionPi("com.laikaxvi.antigravitynode.MEDIA_PLAY_PAUSE", 4102))
+            .addAction(android.R.drawable.ic_media_next, "Next", actionPi("com.laikaxvi.antigravitynode.MEDIA_NEXT", 4103))
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", actionPi("com.laikaxvi.antigravitynode.MEDIA_STOP", 4104))
+            .setStyle(
+                android.app.Notification.MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+            .build()
+        try { nm.notify(4102, notif) } catch (_: Exception) {}
     }
 
     private fun stopMusicPlayer() {
