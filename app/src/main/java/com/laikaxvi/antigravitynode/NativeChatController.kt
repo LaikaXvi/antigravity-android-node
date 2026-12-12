@@ -5360,41 +5360,57 @@ class NativeChatController(
         headerWrap.addView(playlistScroll)
         headerWrap.addView(crumbsScroll)
 
-        val expandPill = TextView(activity).apply {
-            text = "▾ Show controls"
-            typeface = uiTypeface
-            setTextColor(palette.accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = roundedBg(withAlpha(palette.surface, 0.75f), 999, withAlpha(palette.accent, 0.35f), 1)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(4)
+        val contentFrame = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+
+        val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        }
+        val fadeWrap = object : FrameLayout(activity) {
+            override fun dispatchDraw(canvas: Canvas) {
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) {
+                    super.dispatchDraw(canvas)
+                    return
+                }
+                val fadePx = dp(24).toFloat().coerceAtMost(h * 0.18f)
+                val save = canvas.saveLayer(0f, 0f, w, h, null)
+                super.dispatchDraw(canvas)
+                fadePaint.shader = LinearGradient(0f, 0f, 0f, fadePx, 0x00000000, 0xFF000000.toInt(), Shader.TileMode.CLAMP)
+                canvas.drawRect(0f, 0f, w, fadePx, fadePaint)
+                fadePaint.shader = LinearGradient(0f, h - fadePx, 0f, h, 0xFF000000.toInt(), 0x00000000, Shader.TileMode.CLAMP)
+                canvas.drawRect(0f, h - fadePx, w, h, fadePaint)
+                canvas.restoreToCount(save)
             }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(Color.TRANSPARENT)
         }
 
         val listScroll = ScrollView(activity).apply {
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(28))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            isVerticalFadingEdgeEnabled = false
+            clipToPadding = false
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         val listCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(2), 0, dp(24))
+            setPadding(0, dp(4), 0, dp(200))
         }
         listScroll.addView(listCol)
 
         val audioRecycler = RecyclerView(activity).apply {
             visibility = View.GONE
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(28))
+            isVerticalFadingEdgeEnabled = false
             layoutManager = LinearLayoutManager(activity)
             clipToPadding = false
-            setPadding(0, dp(4), 0, dp(16))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setPadding(0, dp(4), 0, dp(200))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
+        fadeWrap.addView(listScroll)
+        fadeWrap.addView(audioRecycler)
 
         var headerCollapsed = false
         fun setHeaderCollapsed(collapsed: Boolean) {
@@ -5402,28 +5418,49 @@ class NativeChatController(
             headerCollapsed = collapsed
             try { android.transition.TransitionManager.beginDelayedTransition(outer) } catch (_: Exception) {}
             headerWrap.visibility = if (collapsed) View.GONE else View.VISIBLE
-            expandPill.visibility = if (collapsed) View.VISIBLE else View.GONE
         }
-        expandPill.setOnClickListener { setHeaderCollapsed(false) }
+
+        var pullStartY = 0f
+        var trackingPull = false
+        fun attachOverscrollReveal(target: View) {
+            target.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pullStartY = ev.y
+                        trackingPull = !v.canScrollVertically(-1)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!v.canScrollVertically(-1)) {
+                            if (!trackingPull) {
+                                pullStartY = ev.y
+                                trackingPull = true
+                            } else if (headerCollapsed && (ev.y - pullStartY) > dp(22)) {
+                                setHeaderCollapsed(false)
+                            }
+                        } else {
+                            trackingPull = false
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        trackingPull = false
+                    }
+                }
+                false
+            }
+        }
+        attachOverscrollReveal(listScroll)
+        attachOverscrollReveal(audioRecycler)
 
         listScroll.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
             val dy = scrollY - oldScrollY
-            if (scrollY <= dp(8)) {
-                setHeaderCollapsed(false)
-            } else if (dy > dp(10) && scrollY > dp(36)) {
+            if (dy > dp(10) && scrollY > dp(36)) {
                 setHeaderCollapsed(true)
-            } else if (dy < -dp(12)) {
-                setHeaderCollapsed(false)
             }
         }
         audioRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                if (!rv.canScrollVertically(-1)) {
-                    setHeaderCollapsed(false)
-                } else if (dy > dp(10)) {
+                if (dy > dp(10) && rv.canScrollVertically(-1)) {
                     setHeaderCollapsed(true)
-                } else if (dy < -dp(12)) {
-                    setHeaderCollapsed(false)
                 }
             }
         })
@@ -5433,17 +5470,30 @@ class NativeChatController(
             navigateSettingsPage("files")
         }
         browserMusicDeck = deckRefs
-        deckRefs.wrap.visibility = if (fbCategory == "audio" || currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
+        val deckVisible = fbCategory == "audio" || currentTrackTitle.isNotEmpty()
+        deckRefs.wrap.visibility = if (deckVisible) View.VISIBLE else View.GONE
+        deckRefs.wrap.elevation = dp(8).toFloat()
+        deckRefs.wrap.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ).apply {
+            bottomMargin = dp(4)
+        }
         syncMiniPlayerState()
 
+        contentFrame.addView(fadeWrap)
+        contentFrame.addView(deckRefs.wrap)
+
         outer.addView(headerWrap)
-        outer.addView(expandPill)
-        outer.addView(listScroll)
-        outer.addView(audioRecycler)
-        outer.addView(deckRefs.wrap)
+        outer.addView(contentFrame)
 
         fun renderBrowser() {
-            deckRefs?.wrap?.visibility = if (fbCategory == "audio" || currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
+            val deckShown = fbCategory == "audio" || currentTrackTitle.isNotEmpty()
+            deckRefs?.wrap?.visibility = if (deckShown) View.VISIBLE else View.GONE
+            val botPad = if (deckShown) dp(200) else dp(24)
+            listCol.setPadding(0, dp(4), 0, botPad)
+            audioRecycler.setPadding(0, dp(4), 0, botPad)
             val activeRoot = if (fbRootMode == "shared" && sharedRoot != null) sharedRoot else (ws ?: sharedRoot!!)
             val needsStoragePerm = fbRootMode == "shared" &&
                 Build.VERSION.SDK_INT >= 30 &&
