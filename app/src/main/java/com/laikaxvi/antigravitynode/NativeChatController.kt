@@ -4321,10 +4321,16 @@ class NativeChatController(
             .setTitle("Rename")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
-                val newName = input.text?.toString()?.trim().orEmpty()
-                if (newName.isEmpty() || newName.contains('/') || newName.contains('\\')) {
+                val rawName = input.text?.toString()?.trim().orEmpty()
+                if (rawName.isEmpty() || rawName.contains('/') || rawName.contains('\\')) {
                     Toast.makeText(activity, "Invalid file name.", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
+                }
+                val origExt = file.extension
+                val newName = if (origExt.isNotEmpty() && !rawName.contains('.')) {
+                    "$rawName.$origExt"
+                } else {
+                    rawName
                 }
                 val target = File(parent, newName)
                 if (target.exists() && target.absolutePath != file.absolutePath) {
@@ -5354,7 +5360,6 @@ class NativeChatController(
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        headerWrap.addView(rootBar)
         headerWrap.addView(permBanner)
         headerWrap.addView(controlsRow)
         headerWrap.addView(playlistScroll)
@@ -5528,28 +5533,17 @@ class NativeChatController(
                 })
             }
 
-            val catLabels = mapOf(
-                "all" to "All",
-                "media" to "Media",
-                "images" to "Images",
-                "audio" to "Audio",
-                "video" to "Video",
-                "files" to "Files"
-            )
-            filtersBtn.text = if (fbCategory == "all") {
-                "Filters"
-            } else {
-                "Filters · ${catLabels[fbCategory] ?: fbCategory}"
-            }
-            filtersBtn.setTextColor(if (fbCategory != "all") palette.accent else palette.text)
+            val activeFilterCount = (if (fbCategory != "all") 1 else 0) + (if (fbRootMode == "shared") 1 else 0)
+            filtersBtn.text = if (activeFilterCount > 0) "Filters ($activeFilterCount)" else "Filters"
+            filtersBtn.setTextColor(if (activeFilterCount > 0) palette.accent else palette.text)
             filtersBtn.background = roundedBg(
                 palette.bg,
                 9,
-                if (fbCategory != "all") palette.accent else palette.border,
-                if (fbCategory != "all") 2 else 1
+                if (activeFilterCount > 0) palette.accent else palette.border,
+                if (activeFilterCount > 0) 2 else 1
             )
             filtersBtn.setOnClickListener {
-                val cats = listOf(
+                val opts = mutableListOf(
                     "all" to "Category: All",
                     "media" to "Category: Media",
                     "images" to "Category: Images",
@@ -5558,17 +5552,22 @@ class NativeChatController(
                     "files" to "Category: Files",
                     "__toggle_view__" to if (fbGridMode) "View: Switch to List" else "View: Switch to Grid"
                 )
-                val labels = cats.map { (k, label) ->
+                if (ws != null && sharedRoot != null) {
+                    opts.add("__toggle_root__" to if (fbRootMode == "shared") "Location: Switch to Workspace" else "Location: Switch to Shared Storage")
+                }
+                val labels = opts.map { (k, label) ->
                     if (k == fbCategory) "✓ $label" else label
                 }.toTypedArray()
                 AlertDialog.Builder(activity)
-                    .setTitle("Filters & View")
+                    .setTitle("Filters")
                     .setItems(labels) { _, idx ->
-                        val picked = cats[idx].first
-                        if (picked == "__toggle_view__") {
-                            fbGridMode = !fbGridMode
-                        } else {
-                            fbCategory = picked
+                        when (val picked = opts[idx].first) {
+                            "__toggle_view__" -> fbGridMode = !fbGridMode
+                            "__toggle_root__" -> {
+                                fbRootMode = if (fbRootMode == "shared") "workspace" else "shared"
+                                fbRelPath = ""
+                            }
+                            else -> fbCategory = picked
                         }
                         renderBrowser()
                     }
