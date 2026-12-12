@@ -7319,7 +7319,7 @@ class NativeChatController(
                         ChatMsg(
                             id = "disc_${m.optString("id")}",
                             role = if (isMe) "user" else "assistant",
-                            text = content,
+                            content = content,
                             senderName = if (isMe) currentSenderInfo().name else authorName.ifBlank { "Discord" }
                         )
                     )
@@ -7346,7 +7346,7 @@ class NativeChatController(
         val localMsg = ChatMsg(
             id = "disc_local_${System.currentTimeMillis()}",
             role = "user",
-            text = text,
+            content = text,
             senderName = currentSenderInfo().name
         )
         messages.add(localMsg)
