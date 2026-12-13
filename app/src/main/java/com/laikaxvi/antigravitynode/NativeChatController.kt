@@ -8615,7 +8615,36 @@ class NativeChatController(
             override fun updateMeasureState(tp: android.text.TextPaint) { tp.typeface = firaTypeface }
         }
 
-        fun appendInline(seg: String) {
+        fun cleanProseSegment(seg: String): String {
+            val out = mutableListOf<String>()
+            for (line in seg.lines()) {
+                val t = line.trim()
+                if (t.startsWith("|") && t.endsWith("|")) {
+                    val inner = t.trim('|').trim()
+                    if (inner.isEmpty() || inner.all { it == '-' || it == ':' || it == '|' || it.isWhitespace() }) {
+                        continue
+                    }
+                    val cells = t.trim('|').split('|').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (cells.isEmpty()) continue
+                    if (cells.size >= 2) {
+                        out.add("• **${cells[0]}:** ${cells.drop(1).joinToString(" · ")}")
+                    } else {
+                        out.add("• ${cells[0]}")
+                    }
+                    continue
+                }
+                val hMatch = Regex("^#{1,4}\\s+(.+)$").matchEntire(t)
+                if (hMatch != null) {
+                    out.add("**${hMatch.groupValues[1].trim()}**")
+                    continue
+                }
+                out.add(line)
+            }
+            return out.joinToString("\n")
+        }
+
+        fun appendInline(rawSeg: String) {
+            val seg = cleanProseSegment(rawSeg)
             val inlineRegex = Regex("(`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*)")
             var pos = 0
             for (m in inlineRegex.findAll(seg)) {
