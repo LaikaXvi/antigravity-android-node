@@ -4445,6 +4445,35 @@ class NativeChatController(
             } finally {
                 try { mmr.release() } catch (_: Exception) {}
             }
+            if (artBmp == null) {
+                val parent = file.parentFile
+                if (parent != null && parent.isDirectory) {
+                    val thumbDirs = listOf("thumbnails", ".thumbnails", "thumbs", "artwork", "covers")
+                        .map { File(parent, it) }
+                        .filter { it.exists() && it.isDirectory }
+                    val base = file.nameWithoutExtension
+                    val exts = listOf("jpg", "jpeg", "png", "webp")
+                    var foundImg: File? = null
+                    outer@ for (td in thumbDirs) {
+                        for (ext in exts) {
+                            val cand1 = File(td, "$base.$ext")
+                            if (cand1.exists() && cand1.isFile) { foundImg = cand1; break@outer }
+                            val cand2 = File(td, "${file.name}.$ext")
+                            if (cand2.exists() && cand2.isFile) { foundImg = cand2; break@outer }
+                        }
+                    }
+                    if (foundImg != null) {
+                        try {
+                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(foundImg.absolutePath, opts)
+                            val maxDim = maxOf(opts.outWidth, opts.outHeight)
+                            val sample = if (maxDim > 180) (maxDim / 180).coerceAtLeast(1) else 1
+                            val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                            artBmp = BitmapFactory.decodeFile(foundImg.absolutePath, decOpts)
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
             val meta = AudioTrackMeta(title, artist, durMs, artBmp)
             audioMetaCache[key] = meta
             mainHandler.post { onReady(meta) }
