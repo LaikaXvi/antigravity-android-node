@@ -8168,7 +8168,7 @@ class NativeChatController(
             messages.add(ChatMsg(role = "user", content = displayUser, createdAt = nowSp, startedAt = nowSp))
             val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
                 NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
-            if (!isRemote) {
+            if (!isRemote && rt != null) {
                 val replyText = when {
                     spArg.isEmpty() -> "Current system prompt:\n\n${rt.server.ggufAgent.getSystemPrompt()}"
                     spArg.equals("reset", ignoreCase = true) || spArg.equals("default", ignoreCase = true) -> {
@@ -8314,14 +8314,69 @@ class NativeChatController(
         val chosenModel = activeModelId.takeIf { it.isNotBlank() }
 
         turnExec.submit {
-            val turnKey = rt.server.convStore.startTurn(
+            if (isRemoteMode) {
+                try {
+                    val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+                    val tok = NodeForegroundService.getRemoteToken(activity)
+                    val hasOtherSenders = messages.any { it.role == "user" && it.senderId.isNotBlank() && it.senderId != mySender.id }
+                    val promptBody = if (hasOtherSenders && mySender.name.isNotBlank()) "[From ${mySender.name}]: $displayUser" else displayUser
+                    val payload = JSONObject().apply {
+                        put("prompt", promptBody)
+                        if (!cidSnapshot.isNullOrBlank()) put("conversationId", cidSnapshot)
+                        if (!chosenModel.isNullOrBlank()) put("model", chosenModel)
+                        put("priorMessages", priorJson)
+                        put("sender", JSONObject().apply {
+                            put("id", mySender.id)
+                            put("name", mySender.name)
+                            put("color", mySender.color)
+                            put("avatar", mySender.avatar)
+                        })
+                    }
+                    val conn = (java.net.URL("$base/chat").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 10000
+                        readTimeout = 180000
+                        setRequestProperty("Content-Type", "application/json")
+                        if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                    }
+                    conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val raw = (if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream))
+                        .bufferedReader().readText()
+                    val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                    if (code !in 200..299 || obj.optBoolean("ok", true) == false) {
+                        val err = obj.optString("error").ifBlank { "HTTP $code: ${raw.take(200)}" }
+                        mainHandler.post { finishAssistantMessage(assistantMsg, "Error: $err", isErr = true) }
+                        return@submit
+                    }
+                    val finalCid = obj.optString("conversationId").ifBlank { cidSnapshot }
+                    val finalReply = obj.optString("reply")
+                        .ifBlank { obj.optString("text") }
+                        .ifBlank { obj.optString("content") }
+                    mainHandler.post {
+                        if (!finalCid.isNullOrBlank()) activeConversationId = finalCid
+                        finishAssistantMessage(assistantMsg, finalReply.ifBlank { "(No response)" }, isErr = false)
+                        refreshConversationsDrawer()
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post { finishAssistantMessage(assistantMsg, "Error: ${e.message}", isErr = true) }
+                }
+                return@submit
+            }
+
+            val localRt = rt ?: run {
+                mainHandler.post { finishAssistantMessage(assistantMsg, "Error: Node runtime not started.", isErr = true) }
+                return@submit
+            }
+            val turnKey = localRt.server.convStore.startTurn(
                 requestedConversationId = cidSnapshot,
                 userText = displayUser,
                 priorMessages = priorJson,
                 sender = mySender,
                 isGroup = true
             )
-            val attPrefix = if (rt != null) saveAttachmentsToWorkspace(rt, attsSnapshot) else ""
+            val attPrefix = saveAttachmentsToWorkspace(localRt, attsSnapshot)
             val hasOtherSenders = messages.any { it.role == "user" && it.senderId.isNotBlank() && it.senderId != mySender.id }
             val promptBody = if (hasOtherSenders && mySender.name.isNotBlank()) "[From ${mySender.name}]: $displayUser" else displayUser
             val fullPrompt = attPrefix + promptBody
@@ -8330,9 +8385,9 @@ class NativeChatController(
                 if (isSlashCli) {
                     val rawArgs = displayUser.removePrefix("/agy").trim()
                     val argsList = if (rawArgs.isEmpty()) listOf("--help") else rawArgs.split(Regex("\\s+"))
-                    val cliOut = rt.agy.runDirectCli(argsList)
+                    val cliOut = localRt.agy.runDirectCli(argsList)
                     val reply = "```\n$cliOut\n```"
-                    rt.server.convStore.finishTurn(
+                    localRt.server.convStore.finishTurn(
                         turnKey = turnKey,
                         finalConversationId = cidSnapshot,
                         userText = displayUser,
@@ -8347,7 +8402,7 @@ class NativeChatController(
                 }
 
                 val onEventDirect: (JSONObject) -> Unit = { ev ->
-                    rt.server.convStore.updateLiveTurn(turnKey, ev)
+                    localRt.server.convStore.updateLiveTurn(turnKey, ev)
                     handleDirectAgentEvent(assistantMsg, ev)
                 }
 
@@ -8355,7 +8410,7 @@ class NativeChatController(
                 val useLocalGguf = chosenModel != null && chosenModel.startsWith("gguf:")
                 val result = when {
                     isAblModel -> {
-                        rt.server.ablAgent.runTurn(
+                        localRt.server.ablAgent.runTurn(
                             prompt = fullPrompt,
                             modelSpec = chosenModel!!,
                             requestedConversationId = cidSnapshot,
@@ -8367,7 +8422,7 @@ class NativeChatController(
                     }
                     useLocalGguf -> {
                         val tel = hardware.getTelemetry()
-                        rt.server.ggufAgent.runTurn(
+                        localRt.server.ggufAgent.runTurn(
                             prompt = fullPrompt,
                             modelSpec = chosenModel!!,
                             requestedConversationId = cidSnapshot,
@@ -8381,7 +8436,7 @@ class NativeChatController(
                         )
                     }
                     else -> {
-                        rt.agy.runTurn(
+                        localRt.agy.runTurn(
                             prompt = fullPrompt,
                             model = chosenModel,
                             requestedConversationId = cidSnapshot,
@@ -8395,7 +8450,7 @@ class NativeChatController(
 
                 val finalCid = result.optString("conversationId").ifBlank { cidSnapshot }
                 val finalReply = result.optString("reply")
-                rt.server.convStore.finishTurn(
+                localRt.server.convStore.finishTurn(
                     turnKey = turnKey,
                     finalConversationId = finalCid,
                     userText = displayUser,
@@ -8408,7 +8463,7 @@ class NativeChatController(
                     steps = result.optJSONArray("steps")
                 )
                 if (!finalCid.isNullOrBlank()) {
-                    val saved = rt.server.convStore.getConversation(finalCid)
+                    val saved = localRt.server.convStore.getConversation(finalCid)
                     lastSyncedSignature = buildConversationSignature(saved?.optJSONArray("messages"))
                 }
                 mainHandler.post {
