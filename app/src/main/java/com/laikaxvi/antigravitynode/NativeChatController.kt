@@ -357,6 +357,7 @@ class NativeChatController(
     private var settingsPage: String = "home"
     private var lastSettingsPage: String = prefs.getString("last_settings_page", "home") ?: "home"
     private var fbHeaderCollapsed: Boolean = false
+    private var fbSortMode: String = prefs.getString("fb_sort_mode", "custom") ?: "custom"
     private var rootMainCol: View? = null
     private var activeDiscordChannelId: String? = null
     private var activeDiscordChannelName: String? = null
@@ -6059,7 +6060,9 @@ class NativeChatController(
                 })
             }
 
-            val activeFilterCount = (if (fbCategory != "all") 1 else 0) + (if (fbRootMode == "shared") 1 else 0)
+            val activeFilterCount = (if (fbCategory != "all") 1 else 0) +
+                (if (fbRootMode == "shared") 1 else 0) +
+                (if (fbSortMode != "custom") 1 else 0)
             filtersBtn.text = if (activeFilterCount > 0) "Filters ($activeFilterCount)" else "Filters"
             filtersBtn.setTextColor(if (activeFilterCount > 0) palette.accent else palette.text)
             filtersBtn.background = roundedBg(
@@ -6069,6 +6072,12 @@ class NativeChatController(
                 if (activeFilterCount > 0) 2 else 1
             )
             filtersBtn.setOnClickListener {
+                val sortLabel = when (fbSortMode) {
+                    "alpha" -> "Alphabetical"
+                    "date" -> "Addition Date"
+                    "artist" -> "Artist"
+                    else -> "Custom Order"
+                }
                 val opts = mutableListOf(
                     "all" to "Category: All",
                     "media" to "Category: Media",
@@ -6076,6 +6085,7 @@ class NativeChatController(
                     "audio" to "Category: Audio",
                     "video" to "Category: Video",
                     "files" to "Category: Files",
+                    "__sort_by__" to "Sort by: $sortLabel",
                     "__toggle_view__" to if (fbGridMode) "View: Switch to List" else "View: Switch to Grid"
                 )
                 if (ws != null && sharedRoot != null) {
@@ -6088,14 +6098,39 @@ class NativeChatController(
                     .setTitle("Filters")
                     .setItems(labels) { _, idx ->
                         when (val picked = opts[idx].first) {
-                            "__toggle_view__" -> fbGridMode = !fbGridMode
+                            "__toggle_view__" -> {
+                                fbGridMode = !fbGridMode
+                                renderBrowser()
+                            }
                             "__toggle_root__" -> {
                                 fbRootMode = if (fbRootMode == "shared") "workspace" else "shared"
                                 fbRelPath = ""
+                                renderBrowser()
                             }
-                            else -> fbCategory = picked
+                            "__sort_by__" -> {
+                                val sortOpts = listOf(
+                                    "alpha" to "Alphabetically (A–Z)",
+                                    "date" to "Addition Date (Newest)",
+                                    "artist" to "Artist (A–Z)",
+                                    "custom" to "Custom / Drag Order"
+                                )
+                                val sortLabels = sortOpts.map { (k, l) ->
+                                    if (k == fbSortMode) "✓ $l" else l
+                                }.toTypedArray()
+                                AlertDialog.Builder(activity)
+                                    .setTitle("Sort by:")
+                                    .setItems(sortLabels) { _, sIdx ->
+                                        fbSortMode = sortOpts[sIdx].first
+                                        prefs.edit().putString("fb_sort_mode", fbSortMode).apply()
+                                        renderBrowser()
+                                    }
+                                    .show()
+                            }
+                            else -> {
+                                fbCategory = picked
+                                renderBrowser()
+                            }
                         }
-                        renderBrowser()
                     }
                     .show()
             }
@@ -6211,26 +6246,43 @@ class NativeChatController(
             val dirs = filtered.filter { it.isDirectory }
             val allFiles = filtered.filter { it.isFile }
             ensurePlaylistsLoaded()
+            val customArtistsJson = try {
+                JSONObject(prefs.getString("ag_track_artists", "{}") ?: "{}")
+            } catch (_: Exception) { JSONObject() }
+            fun applyFileSort(list: List<File>, customOrderMap: Map<String, Int>?): List<File> {
+                return when (fbSortMode) {
+                    "alpha" -> list.sortedBy {
+                        (audioMetaCache[it.absolutePath]?.title ?: it.nameWithoutExtension.ifBlank { it.name }).lowercase(Locale.US)
+                    }
+                    "date" -> list.sortedByDescending { it.lastModified() }
+                    "artist" -> list.sortedBy { f ->
+                        val cArt = customArtistsJson.optString(f.absolutePath).trim()
+                        val mArt = audioMetaCache[f.absolutePath]?.artist?.trim().orEmpty()
+                        val chosen = cArt.ifEmpty { mArt.ifEmpty { "zzz_unknown" } }
+                        chosen.lowercase(Locale.US)
+                    }
+                    else -> if (customOrderMap != null) {
+                        list.sortedBy { customOrderMap[it.absolutePath] ?: Int.MAX_VALUE }
+                    } else list
+                }
+            }
             val files = if (fbCategory == "audio") {
                 if (activePlaylistId != null) {
                     val pl = musicPlaylists.firstOrNull { it.id == activePlaylistId }
                     if (pl == null) {
                         activePlaylistId = null
-                        val order = loadAudioOrder()
-                        val orderMap = order.withIndex().associate { it.value to it.index }
-                        allFiles.sortedBy { orderMap[it.absolutePath] ?: Int.MAX_VALUE }
+                        val orderMap = loadAudioOrder().withIndex().associate { it.value to it.index }
+                        applyFileSort(allFiles, orderMap)
                     } else {
                         val orderMap = pl.tracks.withIndex().associate { it.value to it.index }
-                        allFiles.filter { it.absolutePath in pl.tracks }
-                            .sortedBy { orderMap[it.absolutePath] ?: Int.MAX_VALUE }
+                        applyFileSort(allFiles.filter { it.absolutePath in pl.tracks }, orderMap)
                     }
                 } else {
-                    val order = loadAudioOrder()
-                    val orderMap = order.withIndex().associate { it.value to it.index }
-                    allFiles.sortedBy { orderMap[it.absolutePath] ?: Int.MAX_VALUE }
+                    val orderMap = loadAudioOrder().withIndex().associate { it.value to it.index }
+                    applyFileSort(allFiles, orderMap)
                 }
             } else {
-                allFiles
+                applyFileSort(allFiles, null)
             }
 
             if (fbCategory == "audio") {
