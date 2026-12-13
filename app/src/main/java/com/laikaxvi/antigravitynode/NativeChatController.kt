@@ -7989,6 +7989,27 @@ class NativeChatController(
     private fun loadConversation(cid: String) {
         activeDiscordChannelId = null
         activeDiscordChannelName = null
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+        if (isRemote) {
+            bgExec.submit {
+                try {
+                    val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+                    val tok = NodeForegroundService.getRemoteToken(activity)
+                    val enc = java.net.URLEncoder.encode(cid, "UTF-8")
+                    val conn = (java.net.URL("$base/conversations/$enc").openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = 5_000; readTimeout = 8_000
+                        if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                    }
+                    if (conn.responseCode in 200..299) {
+                        val conv = JSONObject(conn.inputStream.bufferedReader().readText())
+                        applyLoadedConversationJson(cid, conv, preserveScrollIfFar = false)
+                    }
+                    conn.disconnect()
+                } catch (_: Exception) { }
+            }
+            return
+        }
         val rt = NodeForegroundService.liveRuntime ?: return
         bgExec.submit {
             val conv = rt.server.convStore.getConversation(cid) ?: return@submit
@@ -8033,8 +8054,10 @@ class NativeChatController(
         if (rawText.isEmpty() && pendingAttachments.isEmpty()) return
         if (turnInFlight) return
 
+        val isRemoteMode = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
         val rt = NodeForegroundService.liveRuntime
-        if (rt == null) {
+        if (rt == null && !isRemoteMode) {
             Toast.makeText(activity, "Node service is still starting…", Toast.LENGTH_SHORT).show()
             return
         }
@@ -8247,7 +8270,7 @@ class NativeChatController(
         val cidSnapshot = activeConversationId
         val mentionsAi = Regex("(?:^|\\s)@(?:agy|ai)\\b", RegexOption.IGNORE_CASE).containsMatchIn(displayUser)
         val isSlashCli = displayUser.startsWith("/agy ") || displayUser == "/agy"
-        if (groupMentionOnly && !mentionsAi && !isSlashCli) {
+        if (rt != null && groupMentionOnly && !mentionsAi && !isSlashCli) {
             messages.add(userMsg)
             syncEmptyState()
             chatAdapter.notifyItemInserted(messages.lastIndex)
@@ -8298,7 +8321,7 @@ class NativeChatController(
                 sender = mySender,
                 isGroup = true
             )
-            val attPrefix = saveAttachmentsToWorkspace(rt, attsSnapshot)
+            val attPrefix = if (rt != null) saveAttachmentsToWorkspace(rt, attsSnapshot) else ""
             val hasOtherSenders = messages.any { it.role == "user" && it.senderId.isNotBlank() && it.senderId != mySender.id }
             val promptBody = if (hasOtherSenders && mySender.name.isNotBlank()) "[From ${mySender.name}]: $displayUser" else displayUser
             val fullPrompt = attPrefix + promptBody
