@@ -620,16 +620,16 @@ class NativeChatController(
         fill1: Int,
         fill2: Int?,
         radiusDp: Int,
-        smallCorner: String, // "br" | "bl"
+        smallCorner: String, // "br" | "bl" | "none"
         strokeColor: Int = Color.TRANSPARENT,
         strokeDp: Int = 0
     ): GradientDrawable {
         val r = dp(radiusDp).toFloat()
         val s = dp(5).toFloat()
-        val radii = if (smallCorner == "br") {
-            floatArrayOf(r, r, r, r, s, s, r, r)
-        } else {
-            floatArrayOf(r, r, r, r, r, r, s, s)
+        val radii = when (smallCorner) {
+            "br" -> floatArrayOf(r, r, r, r, s, s, r, r)
+            "bl" -> floatArrayOf(r, r, r, r, r, r, s, s)
+            else -> floatArrayOf(r, r, r, r, r, r, r, r)
         }
         return (if (fill2 != null) {
             GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(fill1, fill2))
@@ -1483,7 +1483,7 @@ class NativeChatController(
         val miniBlur = createFrostedBackdropView(
             sourceView = chatRecycler,
             anchorView = miniWrap,
-            radiusDp = 999
+            radiusDp = 18
         ) { refresh ->
             chatRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) { refresh() }
@@ -4623,10 +4623,12 @@ class NativeChatController(
     }
 
     private fun buildMiniPlayerBar(): View {
+        val pillBg = withAlpha(mixArgb(palette.bg, Color.BLACK, 0.34f), 0.78f)
+        val pillStroke = withAlpha(Color.WHITE, 0.16f)
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (currentTrackTitle.isNotEmpty()) View.VISIBLE else View.GONE
-            background = glassCardBg(999, 0.14f, 0.40f)
+            background = roundedBg(pillBg, 18, pillStroke, 1)
             elevation = dp(6).toFloat()
             setPadding(dp(8), dp(5), dp(8), dp(5))
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
@@ -8714,11 +8716,12 @@ class NativeChatController(
 
             val bStyle = prefs.getString("theme_bubble_style", "gradient")
             val rDp = bubbleCornerDp()
+            val userCorner = if (prefs.getString("theme_shape", "pill") == "rounded") "none" else "br"
             val bubbleBg: Drawable = when (bStyle) {
                 "solid" -> roundedBg(palette.userBg, rDp)
                 "minimal" -> roundedBg(Color.TRANSPARENT, rDp, palette.borderStrong, 1)
                 "glass" -> roundedBg(withAlpha(palette.userBg, 0.35f), rDp, withAlpha(palette.accent, 0.45f), 1)
-                else -> bubbleBg(palette.userBg, palette.userBg2, rDp, "br")
+                else -> bubbleBg(palette.userBg, palette.userBg2, rDp, userCorner)
             }
             val bubbleFg = if (bStyle == "minimal") palette.text else palette.userFg
             val bubble = TextView(activity).apply {
@@ -8755,10 +8758,11 @@ class NativeChatController(
             }
             val bStyle = prefs.getString("theme_bubble_style", "gradient")
             val rDp = bubbleCornerDp()
+            val asstCorner = if (prefs.getString("theme_shape", "pill") == "rounded") "none" else "bl"
             val cardBg: Drawable = when (bStyle) {
-                "solid" -> bubbleBg(palette.surface, null, rDp, "bl", palette.border, 1)
-                "minimal" -> bubbleBg(Color.TRANSPARENT, null, rDp, "bl", glassStroke(), 1)
-                else -> bubbleBg(glassFill(palette.surface), null, rDp, "bl", glassStroke(), 1)
+                "solid" -> bubbleBg(palette.surface, null, rDp, asstCorner, palette.border, 1)
+                "minimal" -> bubbleBg(Color.TRANSPARENT, null, rDp, asstCorner, glassStroke(), 1)
+                else -> bubbleBg(glassFill(palette.surface), null, rDp, asstCorner, glassStroke(), 1)
             }
             val maxW = (activity.resources.displayMetrics.widthPixels * 0.94f).toInt()
             val card = LinearLayout(activity).apply {

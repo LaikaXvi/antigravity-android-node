@@ -235,6 +235,17 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return if (entries.isEmpty()) "(empty workspace)" else entries.joinToString("\n")
     }
 
+    fun listMcpServersBrief(): String {
+        val found = mutableListOf<String>()
+        val mcpRoot = File(agy.workspaceDir, "tools/mcp")
+        if (mcpRoot.exists() && mcpRoot.isDirectory) {
+            mcpRoot.listFiles()?.filter { it.isDirectory && File(it, "server.py").exists() }
+                ?.sortedBy { it.name }
+                ?.forEach { found.add("${it.name} (/workspace/tools/mcp/${it.name}/server.py)") }
+        }
+        return if (found.isEmpty()) "android_device" else found.joinToString(", ")
+    }
+
     fun buildSystemPrompt(includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt()
         val rules = loadRulesSummary()
@@ -255,6 +266,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Registered tools: ").append(extBrief).append("\n")
             append("- Browser & DOM Tools (via Slideout Extension, also available in shell via `ag-browser <tool> '<json>'`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate` — use these whenever the user asks about the webpage they are viewing or requests live DOM/CSS edits.\n")
             append("- Multimodal Generation Tools: `generate_image(prompt, output_path, width, height)`, `generate_audio(text, mode, output_path, duration_sec)`, and `generate_video(prompt, output_path, duration_sec)` — save generated PNG/WAV/MP4 files directly into `/workspace/` so chat UIs display or play them inline.\n")
+            append("- MCP Servers & ADB Tools: Discovered MCP servers: ").append(listMcpServersBrief()).append(". Call stdio MCP servers via `run_command` (e.g. `python3 /workspace/tools/mcp/android_device/server.py` JSON-RPC `tools/list` / `tools/call`) or register new MCP servers with `install_tool(name, kind=\"mcp\", source=...)` and invoke them with `run_tool`. For ADB tasks (`adb devices`, `adb connect <ip:port>`, `adb shell`, `adb install`, `adb logcat`), run `adb` directly via `run_command` (if `adb` is missing, install it first with `pkg -Sy --noconfirm android-tools`). Use `android_device` MCP and `device_info` for local phone telemetry, clipboard, and notifications.\n")
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
