@@ -2783,7 +2783,12 @@ class NativeChatController(
                 agy.triggerAuthFlow(
                     onUrl = { url ->
                         mainHandler.post {
-                            try { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } catch (_: Exception) {}
+                            try {
+                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                activity.startActivity(intent)
+                            } catch (_: Exception) {}
                         }
                     },
                     onDone = { msg -> mainHandler.post { Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show() } }
@@ -6871,6 +6876,98 @@ class NativeChatController(
         consoleRecycler = rv
         root.addView(rv)
 
+        val consoleInputRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setBackgroundColor(Color.parseColor("#073642"))
+        }
+        consoleInputRow.addView(TextView(activity).apply {
+            text = "▸ "
+            typeface = firaTypeface
+            setTextColor(Color.parseColor("#2AA198"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        })
+        val consoleInput = EditText(activity).apply {
+            hint = "Type input or auth code…"
+            typeface = firaTypeface
+            setTextColor(Color.parseColor("#EEE8D5"))
+            setHintTextColor(Color.parseColor("#586E75"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setBackgroundColor(Color.parseColor("#002B36"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            isSingleLine = true
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            isFocusableInTouchMode = true
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        }
+        fun submitConsoleInput() {
+            val raw = consoleInput.text?.toString() ?: ""
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return
+            consoleInput.setText("")
+            val rt = NodeForegroundService.liveRuntime
+            if (rt != null && rt.agy.hasActiveAuthPty()) {
+                rt.agy.sendAuthInput(trimmed)
+                return
+            }
+            AgyConsoleHandler.emitRaw("▸ $trimmed")
+            when (trimmed.lowercase()) {
+                "clear" -> {
+                    consoleLines.clear()
+                    adapter.notifyDataSetChanged()
+                }
+                "/reload" -> {
+                    rt?.let { r ->
+                        bgExec.submit {
+                            r.agy.closeProcess()
+                            AgyConsoleHandler.emitRaw("Reloaded warm agy session.", "line-ok")
+                        }
+                    }
+                }
+                "/models" -> {
+                    rt?.let { r ->
+                        bgExec.submit {
+                            val models = r.server.localGguf.discoverModels()
+                            AgyConsoleHandler.emitRaw("Local GGUF models: ${models.size}", "line-ok")
+                            models.forEach { AgyConsoleHandler.emitRaw("  • ${it.name} (${r.server.localGguf.formatSize(it.sizeBytes)})") }
+                        }
+                    }
+                }
+                else -> {
+                    if (rt == null) {
+                        AgyConsoleHandler.emitRaw("Start Host World first to run commands.", "line-err")
+                    } else {
+                        bgExec.submit {
+                            val argsList = trimmed.removePrefix("/agy").trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                            val out = rt.agy.runDirectCli(if (argsList.isEmpty()) listOf("--help") else argsList)
+                            out.lines().forEach { l -> if (l.isNotBlank()) AgyConsoleHandler.emitRaw(l) }
+                        }
+                    }
+                }
+            }
+        }
+        consoleInput.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
+                (event != null && event.keyCode == android.view.KeyEvent.KEYCODE_ENTER && event.action == android.view.KeyEvent.ACTION_DOWN)
+            ) {
+                submitConsoleInput()
+                true
+            } else false
+        }
+        consoleInputRow.addView(consoleInput)
+        consoleInputRow.addView(TextView(activity).apply {
+            text = "Send"
+            typeface = firaTypeface
+            setTextColor(Color.parseColor("#FDF6E3"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedBg(Color.parseColor("#268BD2"), 7)
+            setOnClickListener { submitConsoleInput() }
+        })
+        root.addView(consoleInputRow)
+
         val footer = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(8), dp(8), dp(8), dp(10))
@@ -6922,6 +7019,13 @@ class NativeChatController(
         root.addView(footer)
 
         if (consoleLines.isNotEmpty()) rv.scrollToPosition(consoleLines.size - 1)
+        mainHandler.postDelayed({
+            try {
+                consoleInput.requestFocus()
+                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                imm?.showSoftInput(consoleInput, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            } catch (_: Exception) {}
+        }, 140)
         return root
     }
 

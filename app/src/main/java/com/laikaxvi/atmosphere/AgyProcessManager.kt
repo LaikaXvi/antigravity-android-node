@@ -686,8 +686,32 @@ class AgyProcessManager(val appContext: Context) {
                 val ansiRegex = Regex("\u001B\\[[;\\d?]*[ -/]*[@-~]|\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)|\u001B[@-Z\\\\-_]")
                 val urlRegex = Regex("https://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+")
                 var openedUrl = false
+                var autoSentChoice1 = false
                 var autoAcceptedTheme = false
                 var lastLoggedLine = ""
+
+                fun sendChoice1IfNeeded() {
+                    if (autoSentChoice1 || openedUrl) return
+                    autoSentChoice1 = true
+                    stderrExecutor.submit {
+                        try {
+                            Thread.sleep(350)
+                            authWriter?.let { w ->
+                                w.write("1\r")
+                                w.flush()
+                                NodeLog.add("[auth] Auto-selected option 1 (Google Sign-In)…")
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+
+                // Fallback timer: if CLI waits on menu prompt without newline, auto-send "1"
+                stderrExecutor.submit {
+                    try {
+                        Thread.sleep(900)
+                        sendChoice1IfNeeded()
+                    } catch (_: Exception) {}
+                }
 
                 fun emitAuthLine(rawLine: String) {
                     if (!openedUrl) {
@@ -706,9 +730,12 @@ class AgyProcessManager(val appContext: Context) {
                     if (line.isEmpty()) return
 
                     val lower = line.lowercase()
+                    if (!autoSentChoice1 && (lower.contains("login with google") || lower.contains("choose an auth") || lower.contains("1."))) {
+                        sendChoice1IfNeeded()
+                    }
                     if (!autoAcceptedTheme && (
                         lower.contains("choose your color scheme") ||
-                        lower.contains("welcome to Atmosphere") ||
+                        lower.contains("welcome to antigravity") ||
                         lower == "[next]" ||
                         lower.contains("> terminal")
                     )) {
@@ -777,6 +804,19 @@ class AgyProcessManager(val appContext: Context) {
                             pending.delete(0, nl + 1)
                             emitAuthLine(rawLine)
                             nl = pending.indexOf('\n')
+                        }
+                        if (!openedUrl) {
+                            urlRegex.find(pending.toString())?.value?.let { url ->
+                                if (url.contains("accounts.google.com") && url.contains("client_id=")) {
+                                    openedUrl = true
+                                    NodeLog.add("[auth] Opening Google Sign-In in browser…")
+                                    AgyConsoleHandler.emitLink("[auth] Tap here if browser didn't open: Google Sign-In ↗", url)
+                                    onUrl(url)
+                                }
+                            }
+                        }
+                        if (!autoSentChoice1 && pending.toString().lowercase().let { it.contains("login with google") || it.contains("1.") }) {
+                            sendChoice1IfNeeded()
                         }
                         if (pending.length > 8192) {
                             emitAuthLine(pending.toString())
