@@ -395,6 +395,23 @@ class BridgeHttpServer(
                                 .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
                         )
                     }
+                    path == "/proot/status" && method == "GET" -> {
+                        val term = agy.toolkit.terminal
+                        writeJson(
+                            out,
+                            200,
+                            JSONObject()
+                                .put("ok", true)
+                                .put("prootAvailable", term.isProotAvailable())
+                                .put("realRootfsInstalled", term.isRealRootfsInstalled())
+                        )
+                    }
+                    path == "/proot/bootstrap" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val force = body.optBoolean("force", false)
+                        val res = agy.toolkit.terminal.repairContainer(forceRebootstrap = force)
+                        writeJson(out, if (res.optBoolean("ok")) 200 else 500, res)
+                    }
                     path == "/system-prompt" && method == "GET" -> {
                         writeJson(
                             out,

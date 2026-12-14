@@ -840,4 +840,65 @@ print("hi")
         assertFalse(ProotTerminalEmulator.isIncompatibleElfBinary(aarch64Bin))
         assertNull(ProotTerminalEmulator.inspectExecutableFile(aarch64Bin))
     }
+
+    @Test
+    fun patchesPacmanForProotAndQuarantinesIncompatibleBins() {
+        val root = File(tmpDir.root, "rootfs").apply { mkdirs() }
+        val etc = File(root, "etc").apply { mkdirs() }
+        val pacConf = File(etc, "pacman.conf")
+        pacConf.writeText(
+            """
+            [options]
+            Architecture = auto
+            CheckSpace
+            DownloadUser = alpm
+            SigLevel = Required DatabaseOptional
+            LocalFileSigLevel = Optional
+
+            [core]
+            Include = /etc/pacman.d/mirrorlist
+            """.trimIndent() + "\n"
+        )
+
+        assertTrue(ProotTerminalEmulator.patchPacmanForProot(root))
+        val patched = pacConf.readText()
+        assertTrue(patched.contains("DisableSandbox"))
+        assertTrue(patched.contains("#CheckSpace"))
+        assertTrue(patched.contains("#DownloadUser = alpm"))
+        assertTrue(patched.contains("Architecture = aarch64"))
+        assertTrue(patched.contains("SigLevel = Never"))
+
+        val mirrorlist = File(root, "etc/pacman.d/mirrorlist")
+        assertTrue(mirrorlist.exists())
+        assertTrue(mirrorlist.readText().lines().count { it.startsWith("Server =") } >= 3)
+
+        // Second pass is idempotent
+        assertFalse(ProotTerminalEmulator.patchPacmanForProot(root))
+
+        // Quarantine moves 32-bit armhf ELFs while keeping valid scripts and 64-bit aarch64 ELFs
+        val agentBin = File(tmpDir.root, "agent_bin").apply { mkdirs() }
+        val badArmhf = File(agentBin, "ffmpeg")
+        val armhfHdr = ByteArray(64).apply {
+            this[0] = 0x7F; this[1] = 'E'.code.toByte(); this[2] = 'L'.code.toByte(); this[3] = 'F'.code.toByte()
+            this[4] = 1; this[5] = 1; this[18] = 40
+        }
+        badArmhf.writeBytes(armhfHdr)
+
+        val goodScript = File(agentBin, "mytool")
+        goodScript.writeText("#!/bin/sh\necho ok\n")
+
+        val goodAarch64 = File(agentBin, "goodbin")
+        val aarch64Hdr = ByteArray(64).apply {
+            this[0] = 0x7F; this[1] = 'E'.code.toByte(); this[2] = 'L'.code.toByte(); this[3] = 'F'.code.toByte()
+            this[4] = 2; this[5] = 1; this[18] = 183.toByte()
+        }
+        goodAarch64.writeBytes(aarch64Hdr)
+
+        val quarantined = ProotTerminalEmulator.quarantineIncompatibleAgentBins(agentBin)
+        assertEquals(listOf("ffmpeg"), quarantined)
+        assertFalse(badArmhf.exists())
+        assertTrue(File(agentBin, ".quarantine/ffmpeg").exists())
+        assertTrue(goodScript.exists())
+        assertTrue(goodAarch64.exists())
+    }
 }

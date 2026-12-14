@@ -674,27 +674,25 @@ class ExtensibleToolManager(
                 code.isNotBlank() -> "script"
                 source.startsWith("http://", true) || source.startsWith("https://", true) -> "url"
                 source.contains("mcp", ignoreCase = true) || source.startsWith("npx ") -> "mcp"
-                else -> "pip"
+                else -> "pkg"
             }
         }
 
         return when (kind) {
-            "pkg" -> {
+            "pkg", "pacman" -> {
                 val pkgName = source.ifBlank { rawName }
-                val pacmanBin = File(pkgRootDir, "usr/bin/pacman")
-                if (!pacmanBin.exists()) {
-                    return false to "Arch Linux ARM rootfs is still bootstrapping; use kind=\"pip\" for Python packages or wait for pacman."
-                }
-                val (ok, out) = runPty(listOf("/usr/bin/pacman", "-Sy", "--noconfirm", pkgName), 180L)
+                val (ok, out) = runPty(listOf("/usr/local/bin/pkg", "install", pkgName), 240L)
                 if (!ok) return false to out
-                true to out
+                saveToolManifest(safeName, "pkg", desc, "/usr/bin/$pkgName", interpreter = "arch-aarch64", installedVia = "pkg")
+                val (_, manBody) = readOrGenerateManPage(rawName, runPty)
+                true to "Installed \"$rawName\" (`$pkgName`) via unified self-healing `pkg`.\n\n$out\n\nManual preview:\n${manBody.take(600)}"
             }
             "pip", "python" -> {
-                if (!pythonBin.exists()) return false to "Bundled Python binary not found."
                 val pkg = source.ifBlank { rawName }
+                val pyExec = if (File(pkgRootDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
                 val (ok, out) = runPty(
-                    listOf(pythonBin.absolutePath, "-m", "pip", "install", "--prefer-binary", "--no-input", pkg),
-                    90L
+                    listOf(pyExec, "-m", "pip", "install", "--prefer-binary", "--no-input", pkg),
+                    120L
                 )
                 if (!ok) return false to out
                 val pyScript = File(sitePackagesDir, "bin/$rawName")
@@ -710,7 +708,7 @@ class ExtensibleToolManager(
                 val toolFolder = File(toolsDir, safeName).apply { mkdirs() }
                 val isPy = code.contains("python") || code.trimStart().startsWith("import ") || code.trimStart().startsWith("def ")
                 val ext = if (isPy) "py" else "sh"
-                val scriptBody = if (code.isNotBlank()) code else "#!/system/bin/sh\n$source \"\$@\"\n"
+                val scriptBody = if (code.isNotBlank()) code else "#!/bin/sh\n$source \"\$@\"\n"
                 val entryFile = File(toolFolder, "$safeName.$ext")
                 entryFile.writeText(scriptBody.trimEnd() + "\n", Charsets.UTF_8)
                 try { entryFile.setExecutable(true, false) } catch (_: Exception) {}
@@ -742,47 +740,26 @@ class ExtensibleToolManager(
                 if (!source.startsWith("http://", true) && !source.startsWith("https://", true)) {
                     return false to "Invalid URL source: $source"
                 }
-                val toolFolder = File(toolsDir, safeName).apply { mkdirs() }
-                val fileName = source.substringBefore('?').substringAfterLast('/').ifBlank { "$safeName.sh" }
-                val dest = File(toolFolder, fileName)
-                val conn = (URL(source).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 12_000
-                    readTimeout = 20_000
-                    instanceFollowRedirects = true
-                }
-                val rc = conn.responseCode
-                if (rc !in 200..299) {
-                    conn.disconnect()
-                    return false to "HTTP $rc downloading $source"
-                }
-                conn.inputStream.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
-                conn.disconnect()
-                try { dest.setExecutable(true, false) } catch (_: Exception) {}
-                val isPy = dest.name.endsWith(".py", true)
-                val shim = File(agentBinDir, safeName)
-                val shimText = if (isPy) dest.readText(Charsets.UTF_8) else "#!/system/bin/sh\n/system/bin/sh \"${dest.absolutePath}\" \"\$@\"\n"
-                shim.writeText(shimText, Charsets.UTF_8)
-                try { shim.setExecutable(true, false) } catch (_: Exception) {}
-                saveToolManifest(safeName, "url", desc, dest.absolutePath, interpreter = if (isPy) "python3" else "sh", installedVia = source)
-                writeManPage(safeName, "# $safeName(1)\n\n## DESCRIPTION\n$desc\n\nDownloaded from: $source\nEntrypoint: `${dest.absolutePath}`")
-                true to "Downloaded & registered tool \"$safeName\" from $source. Man page created at `.agents/man/$safeName.md`."
+                val (ok, out) = runPty(listOf("/usr/local/bin/pkg", "install-url", safeName, source), 180L)
+                if (!ok) return false to out
+                writeManPage(safeName, "# $safeName(1)\n\n## DESCRIPTION\n$desc\n\nDownloaded from: $source\nInstalled via `pkg install-url` (aarch64 ELF validated).")
+                true to "Downloaded, validated (aarch64), & registered tool \"$safeName\" from $source.\n\n$out"
             }
             "mcp" -> {
                 if (source.isBlank()) return false to "Provide `source` command/URL for MCP server."
                 val parts = source.split(Regex("\\s+")).filter { it.isNotBlank() }
-                val cmd = listOf(agyBinary.absolutePath, "mcp", "add", safeName) + parts
+                val cmd = listOf("/usr/local/bin/agy", "mcp", "add", safeName) + parts
                 val (ok, out) = runPty(cmd, 25L)
                 if (!ok) return false to out
                 saveToolManifest(safeName, "mcp", desc, source, interpreter = "agy-mcp", installedVia = "agy-mcp")
                 writeManPage(safeName, "# $safeName(7) — MCP Server\n\n## DESCRIPTION\n$desc\n\nCommand: `$source`\nRegistered via `agy mcp add $safeName`.")
                 true to "Registered MCP tool \"$safeName\" via agy and created man page `.agents/man/$safeName.md`.\n$out"
             }
-            else -> false to "Unsupported tool kind \"$kind\". Use pip, script, cli, url, or mcp."
+            else -> false to "Unsupported tool kind \"$kind\". Use auto, pkg, pip, script, cli, url, or mcp."
         }
     }
 
-    /** Runs any registered extensible tool or PTY binary via the unified framework. */
+    /** Runs any registered extensible tool or PTY binary via the unified framework inside proot. */
     fun runRegisteredTool(
         rawName: String,
         rawArgs: String,
@@ -795,17 +772,18 @@ class ExtensibleToolManager(
             val obj = JSONObject(mf.readText(Charsets.UTF_8))
             val interp = obj.optString("interpreter", "sh")
             val entry = obj.optString("entrypoint", "")
+            val pyExec = if (File(pkgRootDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
             if (interp == "python3" && entry.endsWith(".py", true) && File(entry).exists()) {
                 val argList = splitShellArgs(rawArgs)
-                return runPty(listOf(pythonBin.absolutePath, entry) + argList, 30L)
+                return runPty(listOf(pyExec, entry) + argList, 60L)
             }
             if (File(entry).exists()) {
                 val cmdLine = "\"$entry\" $rawArgs".trim()
-                return runPty(listOf("/system/bin/sh", "-c", "${buildPtyShellPrefix()} $cmdLine"), 30L)
+                return runPty(listOf("/bin/sh", "-c", cmdLine), 60L)
             }
         }
-        val cmdLine = "${buildPtyShellPrefix()} $rawName $rawArgs".trim()
-        return runPty(listOf("/system/bin/sh", "-c", cmdLine), 30L)
+        val cmdLine = "$rawName $rawArgs".trim()
+        return runPty(listOf("/bin/sh", "-c", cmdLine), 60L)
     }
 
     private fun splitShellArgs(raw: String): List<String> {

@@ -51,6 +51,8 @@ class ProotTerminalEmulator(
             isElfBinary(File(rootfsDir, "usr/bin/pacman")) &&
             File(rootfsDir, "usr/bin/bash").exists()
 
+    private val bootstrapLock = Any()
+
     /** Starts background Arch Linux ARM rootfs bootstrap if not yet installed. */
     fun ensureArchRootfsAsync() {
         if (!isProotAvailable() || isRealRootfsInstalled()) return
@@ -64,10 +66,37 @@ class ProotTerminalEmulator(
         }
     }
 
+    /**
+     * Synchronously bootstraps and self-heals the official Arch Linux ARM `aarch64` rootfs,
+     * patches `/etc/pacman.conf` for `proot` (`DisableSandbox`, `#DownloadUser`, `#CheckSpace`,
+     * `SigLevel = Never`), cleans stale lockfiles, and quarantines incompatible `.agents/bin` ELFs.
+     */
+    fun repairContainer(forceRebootstrap: Boolean = false): org.json.JSONObject {
+        if (forceRebootstrap && rootfsDir.exists()) {
+            try { rootfsDir.deleteRecursively() } catch (_: Exception) {}
+        }
+        val ready = ensureArchRootfs()
+        val patched = patchPacmanForProot(rootfsDir)
+        val lockFile = File(rootfsDir, "var/lib/pacman/db.lck")
+        val removedLock = if (lockFile.exists()) {
+            try { lockFile.delete() } catch (_: Exception) { false }
+        } else false
+        val quarantined = quarantineIncompatibleAgentBins(extTools.agentBinDir)
+        bootstrapRootfs()
+        return org.json.JSONObject()
+            .put("ok", ready)
+            .put("prootAvailable", isProotAvailable())
+            .put("realRootfsInstalled", isRealRootfsInstalled())
+            .put("repairedPacmanConf", patched)
+            .put("removedStaleLock", removedLock)
+            .put("quarantinedBins", org.json.JSONArray(quarantined))
+    }
+
     /** Downloads and extracts the official Arch Linux ARM aarch64 rootfs into [rootfsDir] for full proot use. */
-    fun ensureArchRootfs(): Boolean {
+    fun ensureArchRootfs(): Boolean = synchronized(bootstrapLock) {
         if (!isProotAvailable()) return false
         if (isRealRootfsInstalled()) {
+            patchPacmanForProot(rootfsDir)
             bootstrapRootfs()
             return true
         }
@@ -77,41 +106,63 @@ class ProotTerminalEmulator(
 
         val tarFile = File(agy.tmpDir, "ArchLinuxARM-aarch64-latest.tar.gz")
         val stageDir = File(rootfsDir.parentFile, "root_stage")
+        val mirrors = listOf(
+            "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+            "http://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+            "http://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+            "http://de3.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
+        )
         try {
             NodeLog.add("[proot] Bootstrapping official Arch Linux ARM (aarch64) rootfs…")
             agy.tmpDir.mkdirs()
-            var nextUrl = "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
-            var conn: HttpURLConnection? = null
-            var hops = 0
-            while (hops < 6) {
-                val c = (URL(nextUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20_000
-                    readTimeout = 90_000
-                    instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "Atmosphere-Android-Node/2.0")
+            var downloaded = false
+            for (mirrorUrl in mirrors) {
+                var nextUrl = mirrorUrl
+                var conn: HttpURLConnection? = null
+                try {
+                    var hops = 0
+                    while (hops < 6) {
+                        val c = (URL(nextUrl).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 20_000
+                            readTimeout = 90_000
+                            instanceFollowRedirects = false
+                            setRequestProperty("User-Agent", "Atmosphere-Android-Node/2.0")
+                        }
+                        val rc = c.responseCode
+                        if (rc in 300..399) {
+                            val loc = c.getHeaderField("Location")?.trim().orEmpty()
+                            c.disconnect()
+                            if (loc.isBlank()) break
+                            nextUrl = URL(URL(nextUrl), loc).toString()
+                            hops++
+                            continue
+                        }
+                        conn = c
+                        break
+                    }
+                    val finalConn = conn
+                    if (finalConn != null && finalConn.responseCode in 200..299) {
+                        finalConn.inputStream.use { inp ->
+                            tarFile.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+                        }
+                        finalConn.disconnect()
+                        if (tarFile.exists() && tarFile.length() > 10_000_000L) {
+                            downloaded = true
+                            break
+                        }
+                    } else {
+                        NodeLog.add("[proot] Mirror $mirrorUrl failed: HTTP ${finalConn?.responseCode ?: -1}")
+                        try { finalConn?.disconnect() } catch (_: Exception) {}
+                    }
+                } catch (e: Exception) {
+                    NodeLog.add("[proot] Mirror $mirrorUrl error: ${e.message}")
+                    try { conn?.disconnect() } catch (_: Exception) {}
                 }
-                val rc = c.responseCode
-                if (rc in 300..399) {
-                    val loc = c.getHeaderField("Location")?.trim().orEmpty()
-                    c.disconnect()
-                    if (loc.isBlank()) break
-                    nextUrl = URL(URL(nextUrl), loc).toString()
-                    hops++
-                    continue
-                }
-                conn = c
-                break
             }
-            val finalConn = conn
-            if (finalConn == null || finalConn.responseCode !in 200..299) {
-                NodeLog.add("[proot] Arch rootfs download failed: HTTP ${finalConn?.responseCode ?: -1}")
-                try { finalConn?.disconnect() } catch (_: Exception) {}
+            if (!downloaded) {
+                NodeLog.add("[proot] All Arch Linux ARM mirrors failed.")
                 return false
             }
-            finalConn.inputStream.use { inp ->
-                tarFile.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
-            }
-            finalConn.disconnect()
 
             if (stageDir.exists()) stageDir.deleteRecursively()
             stageDir.mkdirs()
@@ -200,14 +251,9 @@ class ProotTerminalEmulator(
                 if (f.exists()) f.delete()
             }
 
+            patchPacmanForProot(rootfsDir)
             bootstrapRootfs()
-            execCommand(
-                listOf("/usr/bin/bash", "-c", "pacman-key --init && pacman-key --populate archlinuxarm"),
-                timeoutSec = 180,
-                isCancelled = { false },
-                usePty = false
-            )
-            NodeLog.add("[proot] Arch Linux ARM rootfs ready (real bash, glibc, pacman).")
+            NodeLog.add("[proot] Arch Linux ARM rootfs ready (real bash, glibc, proot-patched pacman).")
             return true
         } catch (e: Exception) {
             NodeLog.add("[proot] Arch rootfs bootstrap error: ${e.message}")
@@ -499,17 +545,26 @@ class ProotTerminalEmulator(
                 Os.symlink("/usr/local/bin/pip", localPip3.absolutePath)
             } catch (_: Exception) {}
         }
+        // Always install the unified, self-healing `pkg` CLI in /usr/local/bin/ (works before AND after Arch rootfs)
+        val pkgPyFile = File(localBin, "pkg_manager.py")
+        try {
+            pkgPyFile.writeText(UNIFIED_PKG_PY, Charsets.UTF_8)
+            pkgPyFile.setExecutable(true, false)
+        } catch (_: Exception) {}
+        writeExecWrapper(
+            File(localBin, "pkg"),
+            "#!/bin/sh\n" +
+                "PY=\"/usr/local/bin/python3\"\n" +
+                "[ -x \"/usr/bin/python3\" ] && PY=\"/usr/bin/python3\"\n" +
+                "exec \"\$PY\" /usr/local/bin/pkg_manager.py \"\$@\"\n"
+        )
+        val localPacman = File(localBin, "pacman")
         if (realRoot) {
-            val pacConf = File(rootfsDir, "etc/pacman.conf")
-            if (pacConf.exists()) {
-                try {
-                    val txt = pacConf.readText(Charsets.UTF_8)
-                    if (Regex("^CheckSpace", RegexOption.MULTILINE).containsMatchIn(txt)) {
-                        pacConf.writeText(txt.replace(Regex("^CheckSpace", RegexOption.MULTILINE), "#CheckSpace"), Charsets.UTF_8)
-                    }
-                } catch (_: Exception) {}
-            }
+            try { localPacman.delete() } catch (_: Exception) {}
+            patchPacmanForProot(rootfsDir)
             return
+        } else {
+            writeExecWrapper(localPacman, "#!/bin/sh\nexec /usr/local/bin/pkg \"\$@\"\n")
         }
 
         val dirs = listOf(
@@ -1155,5 +1210,463 @@ class ProotTerminalEmulator(
             }
             return notes.joinToString("\n")
         }
+
+        /**
+         * Patches `/etc/pacman.conf` and `/etc/pacman.d/mirrorlist` inside [rootfsDir] so pacman 7+
+         * works reliably inside Android `proot` without Landlock sandbox crashes, `DownloadUser`
+         * permission errors, `CheckSpace` false positives, or broken `gpg-agent` signature loops.
+         */
+        fun patchPacmanForProot(rootfsDir: File): Boolean {
+            var changed = false
+            val pacConf = File(rootfsDir, "etc/pacman.conf")
+            if (pacConf.exists()) {
+                try {
+                    val orig = pacConf.readText(Charsets.UTF_8)
+                    var txt = orig
+                    txt = txt.replace(Regex("(?m)^\\s*CheckSpace\\b.*$"), "#CheckSpace")
+                    txt = txt.replace(Regex("(?m)^\\s*DownloadUser\\s*=.*$"), "#DownloadUser = alpm")
+                    txt = txt.replace(Regex("(?m)^\\s*Architecture\\s*=.*$"), "Architecture = aarch64")
+                    txt = txt.replace(Regex("(?m)^\\s*SigLevel\\s*=.*$"), "SigLevel = Never")
+                    txt = txt.replace(Regex("(?m)^\\s*LocalFileSigLevel\\s*=.*$"), "LocalFileSigLevel = Optional")
+                    if (!Regex("(?m)^\\s*DisableSandbox\\b").containsMatchIn(txt)) {
+                        txt = if (Regex("(?m)^\\[options\\]").containsMatchIn(txt)) {
+                            txt.replaceFirst(Regex("(?m)^(\\[options\\].*)$"), "$1\nDisableSandbox")
+                        } else {
+                            "[options]\nDisableSandbox\n$txt"
+                        }
+                    }
+                    if (!Regex("(?m)^\\s*SigLevel\\s*=").containsMatchIn(txt)) {
+                        txt = txt.replaceFirst(Regex("(?m)^(\\[options\\].*)$"), "$1\nSigLevel = Never")
+                    }
+                    if (txt != orig) {
+                        pacConf.writeText(txt, Charsets.UTF_8)
+                        changed = true
+                    }
+                } catch (_: Exception) {}
+            }
+
+            val mirrorlist = File(rootfsDir, "etc/pacman.d/mirrorlist")
+            if (mirrorlist.parentFile?.exists() == true || File(rootfsDir, "etc/pacman.conf").exists()) {
+                try {
+                    mirrorlist.parentFile?.mkdirs()
+                    val existing = if (mirrorlist.exists()) mirrorlist.readText(Charsets.UTF_8) else ""
+                    val activeServers = existing.lines().count { it.trimStart().startsWith("Server =") }
+                    if (activeServers < 2) {
+                        mirrorlist.writeText(
+                            "# Auto-configured multi-mirror Arch Linux ARM (aarch64) list\n" +
+                                "Server = http://mirror.archlinuxarm.org/\$arch/\$repo\n" +
+                                "Server = http://fl.us.mirror.archlinuxarm.org/\$arch/\$repo\n" +
+                                "Server = http://ca.us.mirror.archlinuxarm.org/\$arch/\$repo\n" +
+                                "Server = http://de3.mirror.archlinuxarm.org/\$arch/\$repo\n",
+                            Charsets.UTF_8
+                        )
+                        changed = true
+                    }
+                } catch (_: Exception) {}
+            }
+            return changed
+        }
+
+        /**
+         * Scans [agentBinDir] (`.agents/bin/`) and moves any broken symlinks or non-`aarch64`
+         * ELF binaries (e.g. stale 32-bit `armhf` or `x86_64` executables) into `.quarantine/`
+         * so they never shadow valid Arch/native ARM64 binaries on `PATH`.
+         */
+        fun quarantineIncompatibleAgentBins(agentBinDir: File): List<String> {
+            val quarantined = mutableListOf<String>()
+            if (!agentBinDir.exists() || !agentBinDir.isDirectory) return quarantined
+            val qDir = File(agentBinDir, ".quarantine")
+            val children = agentBinDir.listFiles() ?: return quarantined
+            for (f in children) {
+                if (f.name.startsWith(".")) continue
+                if (isIncompatibleElfBinary(f)) {
+                    try {
+                        qDir.mkdirs()
+                        val dst = File(qDir, f.name)
+                        if (dst.exists()) dst.delete()
+                        if (!f.renameTo(dst)) {
+                            f.delete()
+                        }
+                        quarantined.add(f.name)
+                    } catch (_: Exception) {}
+                }
+            }
+            return quarantined
+        }
+
+        internal val UNIFIED_PKG_PY = """
+            #!/usr/bin/env python3
+            import io, json, lzma, os, re, shutil, ssl, struct, subprocess, sys, tarfile, urllib.request, urllib.error, zipfile
+
+            WS = os.environ.get("AGY_WORKSPACE", "/workspace")
+            AGENT_BIN = os.path.join(WS, ".agents", "bin")
+            TOOLS_DIR = os.path.join(WS, ".agents", "tools")
+            MAN_DIR = os.path.join(WS, ".agents", "man")
+            BRIDGE_URL = os.environ.get("AGY_BRIDGE_URL", "http://127.0.0.1:8766").rstrip("/")
+            BRIDGE_TOKEN = os.environ.get("AGY_BRIDGE_TOKEN", "")
+            PACMAN_BIN = "/usr/bin/pacman"
+            LD_AARCH64 = "/usr/lib/ld-linux-aarch64.so.1"
+            LOCK_FILE = "/var/lib/pacman/db.lck"
+
+            def log(msg):
+                print(f"[pkg] {msg}", flush=True)
+
+            def is_real_arch_ready():
+                return os.path.isfile(PACMAN_BIN) and os.path.exists(LD_AARCH64)
+
+            def trigger_bridge_bootstrap(force=False):
+                if not BRIDGE_URL:
+                    return False, "AGY_BRIDGE_URL not set"
+                try:
+                    req = urllib.request.Request(
+                        f"{BRIDGE_URL}/proot/bootstrap",
+                        data=json.dumps({"force": bool(force)}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {BRIDGE_TOKEN}",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=240) as resp:
+                        body = json.loads(resp.read().decode("utf-8", "replace"))
+                        return bool(body.get("ok")), json.dumps(body)
+                except Exception as e:
+                    return False, str(e)
+
+            def patch_pacman_conf():
+                conf = "/etc/pacman.conf"
+                if os.path.isfile(conf):
+                    try:
+                        txt = open(conf, "r", encoding="utf-8", errors="replace").read()
+                        orig = txt
+                        txt = re.sub(r"(?m)^\s*CheckSpace\b.*$", "#CheckSpace", txt)
+                        txt = re.sub(r"(?m)^\s*DownloadUser\s*=.*$", "#DownloadUser = alpm", txt)
+                        txt = re.sub(r"(?m)^\s*Architecture\s*=.*$", "Architecture = aarch64", txt)
+                        txt = re.sub(r"(?m)^\s*SigLevel\s*=.*$", "SigLevel = Never", txt)
+                        txt = re.sub(r"(?m)^\s*LocalFileSigLevel\s*=.*$", "LocalFileSigLevel = Optional", txt)
+                        if not re.search(r"(?m)^\s*DisableSandbox\b", txt):
+                            txt = re.sub(r"(?m)^(\[options\].*)$", r"\1\nDisableSandbox", txt, count=1)
+                        if txt != orig:
+                            open(conf, "w", encoding="utf-8").write(txt)
+                    except Exception:
+                        pass
+                ml = "/etc/pacman.d/mirrorlist"
+                if os.path.isdir("/etc/pacman.d"):
+                    try:
+                        cur = open(ml, "r", encoding="utf-8", errors="replace").read() if os.path.isfile(ml) else ""
+                        if sum(1 for ln in cur.splitlines() if ln.lstrip().startswith("Server =")) < 2:
+                            open(ml, "w", encoding="utf-8").write(
+                                "Server = http://mirror.archlinuxarm.org/${'$'}arch/${'$'}repo\n"
+                                "Server = http://fl.us.mirror.archlinuxarm.org/${'$'}arch/${'$'}repo\n"
+                                "Server = http://ca.us.mirror.archlinuxarm.org/${'$'}arch/${'$'}repo\n"
+                                "Server = http://de3.mirror.archlinuxarm.org/${'$'}arch/${'$'}repo\n"
+                            )
+                    except Exception:
+                        pass
+                resolv = "/etc/resolv.conf"
+                if not os.path.isfile(resolv) or os.path.getsize(resolv) == 0:
+                    try:
+                        open(resolv, "w", encoding="utf-8").write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+                    except Exception:
+                        pass
+                if os.path.exists(LOCK_FILE):
+                    try:
+                        os.remove(LOCK_FILE)
+                    except Exception:
+                        pass
+
+            def inspect_elf(path):
+                if os.path.islink(path) and not os.path.exists(path):
+                    return False, f"broken symlink -> {os.readlink(path)}"
+                if not os.path.isfile(path):
+                    return False, "not a file"
+                with open(path, "rb") as f:
+                    b = f.read(64)
+                if b.startswith(b"#!"):
+                    return True, "script"
+                if len(b) >= 20 and b.startswith(b"\x7fELF"):
+                    cls = b[4]
+                    end = "<" if b[5] == 1 else ">"
+                    mach = struct.unpack(end + "H", b[18:20])[0]
+                    names = {3: "x86 (32-bit)", 40: "ARM (32-bit armhf/armv7)", 62: "x86_64", 183: "ARM aarch64 (64-bit)"}
+                    label = names.get(mach, f"machine={mach}")
+                    if cls != 2 or mach != 183:
+                        return False, f"incompatible ELF {('64-bit' if cls == 2 else '32-bit')} {label} (requires 64-bit aarch64)"
+                    return True, f"ELF 64-bit {label}"
+                return True, "file"
+
+            def quarantine_bad_agent_bins():
+                if not os.path.isdir(AGENT_BIN):
+                    return []
+                qdir = os.path.join(AGENT_BIN, ".quarantine")
+                moved = []
+                for name in sorted(os.listdir(AGENT_BIN)):
+                    if name.startswith("."):
+                        continue
+                    p = os.path.join(AGENT_BIN, name)
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        continue
+                    ok, reason = inspect_elf(p)
+                    if not ok:
+                        os.makedirs(qdir, exist_ok=True)
+                        dst = os.path.join(qdir, name)
+                        try:
+                            if os.path.lexists(dst):
+                                os.unlink(dst)
+                            os.replace(p, dst)
+                            moved.append((name, reason))
+                        except Exception:
+                            try:
+                                os.unlink(p)
+                                moved.append((name, reason))
+                            except Exception:
+                                pass
+                return moved
+
+            def ensure_arch_ready(force=False):
+                if not force and is_real_arch_ready():
+                    patch_pacman_conf()
+                    return True
+                log("Bootstrapping / repairing Arch Linux ARM (aarch64) container on demand…")
+                ok, info = trigger_bridge_bootstrap(force=force)
+                if ok and is_real_arch_ready():
+                    patch_pacman_conf()
+                    log("Arch Linux ARM (aarch64) container is ready.")
+                    return True
+                log(f"Bootstrap warning: {info}")
+                return is_real_arch_ready()
+
+            def run_pacman(pac_args):
+                patch_pacman_conf()
+                cmd = [PACMAN_BIN] + pac_args
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                out = p.stdout or ""
+                if p.returncode != 0 and any(k in out.lower() for k in ("sandbox", "signature", "corrupted", "unable to lock", "failed retrieving file", "invalid or corrupted database")):
+                    log("Pacman hit a transient container/mirror issue; self-healing and retrying with fresh sync…")
+                    patch_pacman_conf()
+                    sync_dir = "/var/lib/pacman/sync"
+                    if os.path.isdir(sync_dir):
+                        for fn in os.listdir(sync_dir):
+                            try:
+                                os.remove(os.path.join(sync_dir, fn))
+                            except Exception:
+                                pass
+                    retry_args = [("-Syy" if a == "-Sy" else a) for a in pac_args]
+                    p = subprocess.run([PACMAN_BIN] + retry_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    out = p.stdout or ""
+                return p.returncode, out
+
+            def pip_fallback(pkgs):
+                py = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else "/usr/local/bin/python3"
+                cmd = [py, "-m", "pip", "install", "--prefer-binary", "--no-input"] + pkgs
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                return p.returncode, p.stdout or ""
+
+            def cmd_install(pkgs):
+                if not pkgs:
+                    print("Usage: pkg install <package...>", file=sys.stderr)
+                    return 1
+                moved = quarantine_bad_agent_bins()
+                for nm, rsn in moved:
+                    log(f"Quarantined incompatible .agents/bin/{nm}: {rsn}")
+                if not ensure_arch_ready():
+                    log("Arch rootfs unavailable; trying PyPI pip fallback…")
+                    rc, out = pip_fallback(pkgs)
+                    print(out.strip())
+                    return rc
+                rc, out = run_pacman(["-Sy", "--noconfirm", "--needed"] + pkgs)
+                if rc == 0:
+                    print(out.strip())
+                    # Report installed executables on PATH
+                    found_bins = []
+                    for pkg in pkgs:
+                        if shutil.which(pkg):
+                            found_bins.append(f"{pkg} -> {shutil.which(pkg)}")
+                    if found_bins:
+                        log("Ready on PATH: " + ", ".join(found_bins))
+                    return 0
+                if "target not found" in out.lower():
+                    missing = re.findall(r"target not found:\s*([^\s]+)", out, flags=re.I) or pkgs
+                    log(f"Not in Arch repos ({', '.join(missing)}); falling back to PyPI pip…")
+                    prc, pout = pip_fallback(missing)
+                    print(pout.strip())
+                    return prc
+                print(out.strip(), file=sys.stderr)
+                return rc
+
+            def cmd_install_url(name, url):
+                safe = re.sub(r"[^a-zA-Z0-9._-]", "_", name).strip("._-") or "tool"
+                tdir = os.path.join(TOOLS_DIR, safe)
+                os.makedirs(tdir, exist_ok=True)
+                os.makedirs(AGENT_BIN, exist_ok=True)
+                os.makedirs(MAN_DIR, exist_ok=True)
+                ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE")) if os.environ.get("SSL_CERT_FILE") and os.path.isfile(os.environ.get("SSL_CERT_FILE")) else ssl.create_default_context()
+                req = urllib.request.Request(url, headers={"User-Agent": "Atmosphere-pkg/2.0"})
+                with urllib.request.urlopen(req, timeout=120, context=ctx) as resp:
+                    raw = resp.read()
+                fname = url.split("?", 1)[0].rstrip("/").split("/")[-1] or safe
+                low = fname.lower()
+                dest_bin = None
+                if low.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar.zst", ".zip")):
+                    stage = os.path.join(tdir, "extracted")
+                    if os.path.isdir(stage):
+                        shutil.rmtree(stage, ignore_errors=True)
+                    os.makedirs(stage, exist_ok=True)
+                    if low.endswith(".zip"):
+                        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                            zf.extractall(stage)
+                    elif low.endswith(".tar.zst"):
+                        zbin = shutil.which("zstd") or "/usr/bin/zstd"
+                        p = subprocess.run([zbin, "-dc"], input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        if p.returncode != 0:
+                            print(f"zstd decompression failed: {p.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
+                            return 1
+                        with tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:") as tf:
+                            tf.extractall(stage)
+                    elif low.endswith((".tar.xz", ".txz")):
+                        with tarfile.open(fileobj=io.BytesIO(lzma.decompress(raw)), mode="r:") as tf:
+                            tf.extractall(stage)
+                    else:
+                        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+                            tf.extractall(stage)
+                    candidates = []
+                    for r, _, files in os.walk(stage):
+                        for fn in files:
+                            fp = os.path.join(r, fn)
+                            if os.path.islink(fp):
+                                continue
+                            with open(fp, "rb") as fh:
+                                head = fh.read(4)
+                            if head == b"\x7fELF" or head.startswith(b"#!"):
+                                score = 0 if fn == name or fn == safe else (1 if safe in fn.lower() else 2)
+                                candidates.append((score, -os.path.getsize(fp), fp))
+                    if not candidates:
+                        print(f"No executable binary or script found inside archive {fname}.", file=sys.stderr)
+                        return 1
+                    candidates.sort()
+                    dest_bin = candidates[0][2]
+                else:
+                    dest_bin = os.path.join(tdir, fname)
+                    with open(dest_bin, "wb") as fh:
+                        fh.write(raw)
+                os.chmod(dest_bin, 0o755)
+                ok, desc = inspect_elf(dest_bin)
+                if not ok:
+                    try:
+                        os.remove(dest_bin)
+                    except Exception:
+                        pass
+                    print(f"Rejected binary for '{safe}' from {url}: {desc}", file=sys.stderr)
+                    return 1
+                shim = os.path.join(AGENT_BIN, safe)
+                with open(shim, "w", encoding="utf-8") as sf:
+                    sf.write(f"#!/bin/sh\nexec \"{dest_bin}\" \"${'$'}@\"\n")
+                os.chmod(shim, 0o755)
+                with open(os.path.join(tdir, "tool.json"), "w", encoding="utf-8") as mf:
+                    json.dump({"name": safe, "kind": "url", "entrypoint": dest_bin, "description": f"{safe} ({desc})", "installedVia": url}, mf, indent=2)
+                log(f"Installed '{safe}' ({desc}) -> {shim}")
+                return 0
+
+            def cmd_doctor(repair=False):
+                if repair or not is_real_arch_ready():
+                    ensure_arch_ready(force=False)
+                patch_pacman_conf()
+                moved = quarantine_bad_agent_bins()
+                print(f"Arch Linux ARM rootfs: {'READY (bash + glibc + pacman)' if is_real_arch_ready() else 'NOT INSTALLED'}")
+                print(f"Dynamic linker (aarch64): {'OK' if os.path.exists(LD_AARCH64) else 'MISSING'}")
+                print(f"pacman.conf DisableSandbox: {'OK' if os.path.isfile('/etc/pacman.conf') and 'DisableSandbox' in open('/etc/pacman.conf').read() else 'MISSING'}")
+                print(f"Stale pacman lock: {'REMOVED/NONE' if not os.path.exists(LOCK_FILE) else 'PRESENT'}")
+                print(f"Quarantined incompatible .agents/bin entries: {len(moved)}")
+                for nm, rsn in moved:
+                    print(f"  - {nm}: {rsn}")
+                for tool in ("bash", "pacman", "python3", "pip", "curl", "ffmpeg", "ffprobe", "file"):
+                    p = shutil.which(tool)
+                    print(f"  tool {tool}: {p or 'missing'}")
+                return 0 if is_real_arch_ready() else 1
+
+            def main(argv):
+                if not argv or argv[0] in ("-h", "--help", "help"):
+                    print("Unified self-healing package manager (Arch Linux ARM aarch64 + PyPI + URL):")
+                    print("  pkg install <pkg...>       Install Arch aarch64 packages (auto-bootstraps & falls back to pip)")
+                    print("  pkg search <query>         Search Arch Linux ARM aarch64 packages")
+                    print("  pkg remove <pkg...>        Remove installed packages")
+                    print("  pkg info <pkg>             Show package metadata")
+                    print("  pkg list                   List installed packages")
+                    print("  pkg update | upgrade       Sync repos / upgrade system")
+                    print("  pkg install-url <n> <url>  Install archive/binary from URL with aarch64 ELF validation")
+                    print("  pkg doctor | repair        Self-diagnose and repair proot, pacman, and .agents/bin")
+                    return 0
+                cmd = argv[0]
+                rest = argv[1:]
+                # Support pacman-style flags directly (`pkg -Sy --noconfirm ffmpeg`)
+                if cmd.startswith("-"):
+                    flags = [a for a in argv if a.startswith("-")]
+                    pkgs = [a for a in argv if not a.startswith("-")]
+                    joined = "".join(f.lstrip("-") for f in flags if not f.startswith("--"))
+                    if "S" in joined and "s" in joined:
+                        return main(["search"] + pkgs)
+                    if "S" in joined and "i" in joined:
+                        return main(["info"] + pkgs)
+                    if "R" in joined:
+                        return main(["remove"] + pkgs)
+                    if "Q" in joined:
+                        return main(["list"] + pkgs)
+                    if "S" in joined and pkgs:
+                        return cmd_install(pkgs)
+                    if "S" in joined and "y" in joined:
+                        return main(["update"])
+                if cmd in ("install", "add", "i"):
+                    return cmd_install([a for a in rest if not a.startswith("-")])
+                if cmd in ("search", "s"):
+                    if not ensure_arch_ready():
+                        return 1
+                    rc, out = run_pacman(["-Ss"] + rest)
+                    print(out.strip())
+                    return rc
+                if cmd in ("info", "show"):
+                    if not ensure_arch_ready():
+                        return 1
+                    rc, out = run_pacman(["-Si"] + rest)
+                    print(out.strip())
+                    return rc
+                if cmd in ("remove", "uninstall", "rm"):
+                    if not ensure_arch_ready():
+                        return 1
+                    rc, out = run_pacman(["-Rns", "--noconfirm"] + rest)
+                    print(out.strip())
+                    return rc
+                if cmd in ("list", "ls"):
+                    if not ensure_arch_ready():
+                        return 1
+                    rc, out = run_pacman(["-Q"])
+                    print(out.strip())
+                    return rc
+                if cmd in ("update", "sync"):
+                    if not ensure_arch_ready():
+                        return 1
+                    rc, out = run_pacman(["-Syy"])
+                    print(out.strip())
+                    return rc
+                if cmd == "upgrade":
+                    if not ensure_arch_ready():
+                        return 1
+                    rc, out = run_pacman(["-Syu", "--noconfirm"])
+                    print(out.strip())
+                    return rc
+                if cmd == "install-url":
+                    if len(rest) < 2:
+                        print("Usage: pkg install-url <name> <url>", file=sys.stderr)
+                        return 1
+                    return cmd_install_url(rest[0], rest[1])
+                if cmd in ("doctor", "check"):
+                    return cmd_doctor(repair=False)
+                if cmd in ("repair", "heal", "fix"):
+                    return cmd_doctor(repair=True)
+                # Default: treat unknown bare arg as package name to install
+                return cmd_install(argv)
+
+            if __name__ == "__main__":
+                sys.exit(main(sys.argv[1:]))
+        """.trimIndent() + "\n"
     }
 }
