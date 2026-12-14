@@ -501,26 +501,26 @@ class ProotTerminalEmulator(
             )
         }
 
-        // Expose bundled Python 3.14 in /usr/local/bin when real Arch /usr/bin/python3 is not installed
+        // Always expose ABI-isolated bundled Android Python 3.14 as /usr/local/bin/agy-python3
+        // so `pkg` and fallback `pip` NEVER break even if Arch's /usr/bin/python3 hits an OpenSSL ABI mismatch.
         val archPy = File(rootfsDir, "usr/bin/python3")
         val archPyLink = try { Os.readlink(archPy.absolutePath) } catch (_: Exception) { "" }
         if (archPyLink.contains("libpy3.so")) {
             try { archPy.delete() } catch (_: Exception) {}
             try { File(rootfsDir, "usr/bin/python").delete() } catch (_: Exception) {}
         }
-        val hasRealArchPy = realRoot && isElfBinary(archPy) && !archPyLink.contains("libpy3.so")
+        val localAgyPy3 = File(localBin, "agy-python3")
         val localPy3 = File(localBin, "python3")
         val localPy = File(localBin, "python")
         val localPip3 = File(localBin, "pip3")
         val localPip = File(localBin, "pip")
-        if (hasRealArchPy) {
-            listOf(localPy3, localPy, localPip3, localPip).forEach { try { it.delete() } catch (_: Exception) {} }
-        } else if (File(nativeDirQuick, "libpy3.so").exists()) {
+        val hasBundledPy = File(nativeDirQuick, "libpy3.so").exists()
+        val pySiteAbs = agy.pythonRuntime.sitePackages.absolutePath
+        if (hasBundledPy) {
             val pyHomeAbs = agy.pythonRuntime.pythonHome.absolutePath
             val pyLibAbs = File(agy.pythonRuntime.pythonHome, "lib/python3.14").absolutePath
             val pyDynAbs = agy.pythonRuntime.dynloadDir.absolutePath
-            val pySiteAbs = agy.pythonRuntime.sitePackages.absolutePath
-            val pyWrapper = buildString {
+            val agyPyWrapper = buildString {
                 append("#!/bin/sh\n")
                 append("export PYTHONHOME=\"$pyHomeAbs\"\n")
                 append("export PYTHONPATH=\"$pyLibAbs:$pyDynAbs:$pySiteAbs\"\n")
@@ -536,16 +536,58 @@ class ProotTerminalEmulator(
                 append("export LD_LIBRARY_PATH=\"$nativeAbs:/opt/agy-native\"\n")
                 append("exec \"$nativeAbs/libpy3.so\" \"\$@\"\n")
             }
+            // Smart python3 launcher: prefers healthy Arch /usr/bin/python3 (with clean glibc env),
+            // and transparently falls back to bundled agy-python3 if Arch Python is absent or has broken _ssl.
+            val smartPyWrapper = buildString {
+                append("#!/bin/sh\n")
+                append("if [ -x /usr/bin/python3 ]; then\n")
+                append("  unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH\n")
+                append("  if /usr/bin/python3 -c \"import ssl\" >/dev/null 2>&1; then\n")
+                append("    exec /usr/bin/python3 \"\$@\"\n")
+                append("  fi\n")
+                append("fi\n")
+                append("exec /usr/local/bin/agy-python3 \"\$@\"\n")
+            }
+            // Smart pip launcher: uses healthy Arch pip (with PEP 668 override) when available,
+            // otherwise installs via bundled agy-python3 and auto-shims console scripts into /workspace/.agents/bin.
+            val smartPipWrapper = buildString {
+                append("#!/bin/sh\n")
+                append("if [ -x /usr/bin/python3 ]; then\n")
+                append("  unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH\n")
+                append("  if /usr/bin/python3 -c \"import ssl, pip\" >/dev/null 2>&1; then\n")
+                append("    export PIP_BREAK_SYSTEM_PACKAGES=1\n")
+                append("    exec /usr/bin/python3 -m pip \"\$@\"\n")
+                append("  fi\n")
+                append("fi\n")
+                append("/usr/local/bin/agy-python3 -m pip \"\$@\"\n")
+                append("RC=\$?\n")
+                append("if [ \"\$RC\" -eq 0 ] && [ -d \"$pySiteAbs/bin\" ]; then\n")
+                append("  mkdir -p /workspace/.agents/bin\n")
+                append("  for f in \"$pySiteAbs/bin\"/*; do\n")
+                append("    [ -f \"\$f\" ] || continue\n")
+                append("    bn=\$(basename \"\$f\")\n")
+                append("    case \"\$bn\" in pip|pip3|pip3.*|python|python3|__pycache__) continue ;; esac\n")
+                append("    printf '#!/bin/sh\\nexec /usr/local/bin/agy-python3 \"%s\" \"\$@\"\\n' \"\$f\" > \"/workspace/.agents/bin/\$bn\"\n")
+                append("    chmod 755 \"/workspace/.agents/bin/\$bn\" 2>/dev/null || true\n")
+                append("    if [ -e \"/usr/bin/\$bn\" ]; then\n")
+                append("      printf '#!/bin/sh\\nexec /usr/local/bin/agy-python3 \"%s\" \"\$@\"\\n' \"\$f\" > \"/usr/local/bin/\$bn\"\n")
+                append("      chmod 755 \"/usr/local/bin/\$bn\" 2>/dev/null || true\n")
+                append("    fi\n")
+                append("  done\n")
+                append("fi\n")
+                append("exit \$RC\n")
+            }
             try {
-                writeExecWrapper(localPy3, pyWrapper)
+                writeExecWrapper(localAgyPy3, agyPyWrapper)
+                writeExecWrapper(localPy3, smartPyWrapper)
                 localPy.delete()
                 Os.symlink("/usr/local/bin/python3", localPy.absolutePath)
-                writeExecWrapper(localPip, "#!/bin/sh\nexec /usr/local/bin/python3 -m pip \"\$@\"\n")
+                writeExecWrapper(localPip, smartPipWrapper)
                 localPip3.delete()
                 Os.symlink("/usr/local/bin/pip", localPip3.absolutePath)
             } catch (_: Exception) {}
         }
-        // Always install the unified, self-healing `pkg` CLI in /usr/local/bin/ (works before AND after Arch rootfs)
+        // Always install the unified, self-healing `pkg` CLI in /usr/local/bin/ running on isolated agy-python3
         val pkgPyFile = File(localBin, "pkg_manager.py")
         try {
             pkgPyFile.writeText(UNIFIED_PKG_PY, Charsets.UTF_8)
@@ -554,8 +596,8 @@ class ProotTerminalEmulator(
         writeExecWrapper(
             File(localBin, "pkg"),
             "#!/bin/sh\n" +
-                "PY=\"/usr/local/bin/python3\"\n" +
-                "[ -x \"/usr/bin/python3\" ] && PY=\"/usr/bin/python3\"\n" +
+                "PY=\"/usr/local/bin/agy-python3\"\n" +
+                "[ ! -x \"\$PY\" ] && PY=\"/usr/bin/python3\"\n" +
                 "exec \"\$PY\" /usr/local/bin/pkg_manager.py \"\$@\"\n"
         )
         val localPacman = File(localBin, "pacman")
@@ -703,17 +745,22 @@ class ProotTerminalEmulator(
             env["CURL_CA_BUNDLE"] = caPath
         }
 
-        val hasArchPy = realRoot && isElfBinary(File(rootfsDir, "usr/bin/python3"))
-        if (!hasArchPy) {
+        // Never leak Android Bionic PYTHONHOME/PYTHONPATH/PIP_TARGET into the Arch glibc shell;
+        // /usr/local/bin/agy-python3 sets those cleanly inside its own isolated wrapper.
+        env["PYTHON_SITE"] = agy.pythonRuntime.sitePackages.absolutePath
+        env["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
+        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        if (!realRoot) {
             agy.pythonRuntime.applyEnv(env)
-            // Keep LD_LIBRARY_PATH isolated inside /usr/local/bin/python3 wrapper so global shell
-            // never leaks Bionic libs into Arch glibc binaries or /system/lib64 into Bionic binaries.
             env.remove("LD_LIBRARY_PATH")
         }
         if (realRoot) {
-            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin:/workspace/.agents/bin:/opt/agy-native"
+            env.remove("PYTHONHOME")
+            env.remove("PYTHONPATH")
+            env.remove("PIP_TARGET")
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin:/workspace/.agents/bin:${agy.pythonRuntime.sitePackages.absolutePath}/bin:/opt/agy-native"
             env["MANPATH"] = "/usr/share/man:/workspace/.agents/man"
-            env["PYTHON_BIN"] = if (hasArchPy) "/usr/bin/python3" else "/usr/local/bin/python3"
+            env["PYTHON_BIN"] = "/usr/local/bin/python3"
             if (caPath.isNotBlank()) {
                 env["SSL_CERT_FILE"] = caPath
                 env["REQUESTS_CA_BUNDLE"] = caPath
@@ -721,6 +768,9 @@ class ProotTerminalEmulator(
             }
             extTools.applyEnvFile(env, insideProot = true)
             env.remove("LD_LIBRARY_PATH")
+            env.remove("PYTHONHOME")
+            env.remove("PYTHONPATH")
+            env.remove("PIP_TARGET")
             return env
         }
 
@@ -1436,13 +1486,34 @@ class ProotTerminalEmulator(
                 log(f"Bootstrap warning: {info}")
                 return is_real_arch_ready()
 
+            def clean_arch_env():
+                env = os.environ.copy()
+                for k in ("PYTHONHOME", "PYTHONPATH", "PIP_TARGET", "LD_LIBRARY_PATH"):
+                    env.pop(k, None)
+                return env
+
+            def check_arch_python_ssl():
+                if not os.path.isfile("/usr/bin/python3"):
+                    return True, "not installed"
+                p = subprocess.run(
+                    ["/usr/bin/python3", "-c", "import ssl, urllib.request; print(ssl.OPENSSL_VERSION)"],
+                    env=clean_arch_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=15,
+                )
+                return p.returncode == 0, (p.stdout or "").strip()
+
             def run_pacman(pac_args):
                 patch_pacman_conf()
+                env = clean_arch_env()
                 cmd = [PACMAN_BIN] + pac_args
-                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 out = p.stdout or ""
-                if p.returncode != 0 and any(k in out.lower() for k in ("sandbox", "signature", "corrupted", "unable to lock", "failed retrieving file", "invalid or corrupted database")):
-                    log("Pacman hit a transient container/mirror issue; self-healing and retrying with fresh sync…")
+                low = out.lower()
+                if p.returncode != 0 and any(k in low for k in ("sandbox", "signature", "corrupted", "unable to lock", "failed retrieving file", "invalid or corrupted database", "exists in filesystem")):
+                    log("Pacman hit a container/mirror/conflict issue; self-healing and retrying with fresh sync…")
                     patch_pacman_conf()
                     sync_dir = "/var/lib/pacman/sync"
                     if os.path.isdir(sync_dir):
@@ -1451,16 +1522,98 @@ class ProotTerminalEmulator(
                                 os.remove(os.path.join(sync_dir, fn))
                             except Exception:
                                 pass
-                    retry_args = [("-Syy" if a == "-Sy" else a) for a in pac_args]
-                    p = subprocess.run([PACMAN_BIN] + retry_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    retry_args = []
+                    for a in pac_args:
+                        if a == "-Sy":
+                            retry_args.append("-Syyu")
+                        elif a == "-Syu":
+                            retry_args.append("-Syyu")
+                        else:
+                            retry_args.append(a)
+                    if "exists in filesystem" in low and "--overwrite" not in retry_args:
+                        retry_args = [retry_args[0], "--overwrite", "*"] + retry_args[1:]
+                    p = subprocess.run([PACMAN_BIN] + retry_args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                     out = p.stdout or ""
                 return p.returncode, out
 
-            def pip_fallback(pkgs):
-                py = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else "/usr/local/bin/python3"
-                cmd = [py, "-m", "pip", "install", "--prefer-binary", "--no-input"] + pkgs
+            def heal_arch_python_ssl():
+                if not is_real_arch_ready():
+                    return False, "Arch rootfs not installed"
+                log("Detected Arch Python/OpenSSL library mismatch; running full -Syu ABI sync (openssl + python + ca-certificates)…")
+                rc, out = run_pacman(["-Syu", "--noconfirm", "--overwrite", "*", "openssl", "ca-certificates", "python"])
+                if os.path.isfile("/usr/bin/update-ca-trust"):
+                    try:
+                        subprocess.run(["/usr/bin/update-ca-trust"], env=clean_arch_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                    except Exception:
+                        pass
+                ok, info = check_arch_python_ssl()
+                if ok:
+                    log(f"Arch Python SSL healed: {info}")
+                else:
+                    log(f"Arch Python SSL still degraded after sync: {info}")
+                return ok, out
+
+            def expose_agy_pip_scripts(prefer_local_bin=False):
+                py_site = os.environ.get("PYTHON_SITE", "")
+                if not py_site:
+                    return []
+                s_bin = os.path.join(py_site, "bin")
+                if not os.path.isdir(s_bin):
+                    return []
+                os.makedirs(AGENT_BIN, exist_ok=True)
+                exposed = []
+                skip = {"pip", "pip3", "python", "python3", "__pycache__"}
+                for fn in sorted(os.listdir(s_bin)):
+                    if fn in skip or fn.startswith("pip3."):
+                        continue
+                    fp = os.path.join(s_bin, fn)
+                    if not os.path.isfile(fp):
+                        continue
+                    wrapper = f"#!/bin/sh\nexec /usr/local/bin/agy-python3 \"{fp}\" \"${'$'}@\"\n"
+                    targets = [os.path.join(AGENT_BIN, fn)]
+                    if prefer_local_bin or os.path.exists(os.path.join("/usr/bin", fn)):
+                        targets.append(os.path.join("/usr/local/bin", fn))
+                    for dst in targets:
+                        try:
+                            with open(dst, "w", encoding="utf-8") as wf:
+                                wf.write(wrapper)
+                            os.chmod(dst, 0o755)
+                        except Exception:
+                            pass
+                    exposed.append(fn)
+                return exposed
+
+            def pip_fallback(pkgs, prefer_local_bin=True):
+                py = "/usr/local/bin/agy-python3" if os.path.isfile("/usr/local/bin/agy-python3") else "/usr/local/bin/python3"
+                cmd = [py, "-m", "pip", "install", "--prefer-binary", "--no-input", "--upgrade"] + pkgs
                 p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if p.returncode == 0:
+                    exposed = expose_agy_pip_scripts(prefer_local_bin=prefer_local_bin)
+                    if exposed:
+                        log("Exposed pip CLI shims: " + ", ".join(exposed))
                 return p.returncode, p.stdout or ""
+
+            def smoke_test_installed_clis(pkgs):
+                bad = []
+                for pkg in pkgs:
+                    bin_path = shutil.which(pkg)
+                    if not bin_path:
+                        continue
+                    try:
+                        p = subprocess.run(
+                            [bin_path, "--version"],
+                            env=clean_arch_env(),
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            timeout=12,
+                        )
+                        out = (p.stdout or "").lower()
+                        if p.returncode != 0 and any(k in out for k in ("libssl", "libcrypto", "openssl", "_ssl", "importerror", "modulenotfounderror", "symbol", "version `")):
+                            bad.append((pkg, (p.stdout or "").strip()[:240]))
+                    except Exception:
+                        pass
+                return bad
 
             def cmd_install(pkgs):
                 if not pkgs:
@@ -1470,14 +1623,36 @@ class ProotTerminalEmulator(
                 for nm, rsn in moved:
                     log(f"Quarantined incompatible .agents/bin/{nm}: {rsn}")
                 if not ensure_arch_ready():
-                    log("Arch rootfs unavailable; trying PyPI pip fallback…")
-                    rc, out = pip_fallback(pkgs)
+                    log("Arch rootfs unavailable; trying bundled Python 3.14 pip…")
+                    rc, out = pip_fallback(pkgs, prefer_local_bin=True)
                     print(out.strip())
                     return rc
-                rc, out = run_pacman(["-Sy", "--noconfirm", "--needed"] + pkgs)
+                # Pre-check: if Arch Python/OpenSSL is already mismatched from an earlier partial upgrade, heal it first.
+                py_ok, py_info = check_arch_python_ssl()
+                if not py_ok:
+                    log(f"Pre-install check caught Arch Python SSL mismatch: {py_info}")
+                    heal_arch_python_ssl()
+                # Always use full -Syu (NEVER partial -Sy) so core libs like openssl/glibc/python stay ABI-compatible.
+                rc, out = run_pacman(["-Syu", "--noconfirm", "--needed"] + pkgs)
                 if rc == 0:
+                    # Post-install ABI verification: verify Arch python _ssl + installed CLI binaries
+                    post_ok, post_info = check_arch_python_ssl()
+                    if not post_ok:
+                        log(f"Post-install check caught Arch Python SSL mismatch: {post_info}")
+                        heal_arch_python_ssl()
+                    bad_clis = smoke_test_installed_clis(pkgs)
+                    if bad_clis:
+                        log("Post-install CLI check failed; healing Arch SSL/OpenSSL ABI…")
+                        heal_arch_python_ssl()
+                        bad_clis = smoke_test_installed_clis(pkgs)
+                        if bad_clis:
+                            failed_names = [b[0] for b in bad_clis]
+                            log(f"Arch package still hit SSL/Python error for {', '.join(failed_names)}; installing via isolated bundled Python 3.14 pip…")
+                            prc, pout = pip_fallback(failed_names, prefer_local_bin=True)
+                            if prc == 0:
+                                print(pout.strip())
+                                return 0
                     print(out.strip())
-                    # Report installed executables on PATH
                     found_bins = []
                     for pkg in pkgs:
                         if shutil.which(pkg):
@@ -1487,10 +1662,16 @@ class ProotTerminalEmulator(
                     return 0
                 if "target not found" in out.lower():
                     missing = re.findall(r"target not found:\s*([^\s]+)", out, flags=re.I) or pkgs
-                    log(f"Not in Arch repos ({', '.join(missing)}); falling back to PyPI pip…")
-                    prc, pout = pip_fallback(missing)
+                    log(f"Not in Arch repos ({', '.join(missing)}); installing via bundled Python 3.14 pip…")
+                    prc, pout = pip_fallback(missing, prefer_local_bin=True)
                     print(pout.strip())
                     return prc
+                # If Arch pacman failed (e.g. mirror outage or broken lib), try bundled pip fallback before giving up
+                log("Pacman install failed; attempting isolated bundled Python 3.14 pip fallback…")
+                prc, pout = pip_fallback(pkgs, prefer_local_bin=True)
+                if prc == 0:
+                    print(pout.strip())
+                    return 0
                 print(out.strip(), file=sys.stderr)
                 return rc
 
@@ -1572,17 +1753,22 @@ class ProotTerminalEmulator(
                     ensure_arch_ready(force=False)
                 patch_pacman_conf()
                 moved = quarantine_bad_agent_bins()
+                py_ok, py_info = check_arch_python_ssl()
+                if not py_ok and is_real_arch_ready():
+                    heal_arch_python_ssl()
+                    py_ok, py_info = check_arch_python_ssl()
                 print(f"Arch Linux ARM rootfs: {'READY (bash + glibc + pacman)' if is_real_arch_ready() else 'NOT INSTALLED'}")
                 print(f"Dynamic linker (aarch64): {'OK' if os.path.exists(LD_AARCH64) else 'MISSING'}")
+                print(f"Arch Python SSL: {'OK (' + py_info + ')' if py_ok else 'MISMATCH (' + py_info + ')'}")
                 print(f"pacman.conf DisableSandbox: {'OK' if os.path.isfile('/etc/pacman.conf') and 'DisableSandbox' in open('/etc/pacman.conf').read() else 'MISSING'}")
                 print(f"Stale pacman lock: {'REMOVED/NONE' if not os.path.exists(LOCK_FILE) else 'PRESENT'}")
                 print(f"Quarantined incompatible .agents/bin entries: {len(moved)}")
                 for nm, rsn in moved:
                     print(f"  - {nm}: {rsn}")
-                for tool in ("bash", "pacman", "python3", "pip", "curl", "ffmpeg", "ffprobe", "file"):
+                for tool in ("bash", "pacman", "python3", "agy-python3", "pip", "curl", "ffmpeg", "ffprobe", "file"):
                     p = shutil.which(tool)
                     print(f"  tool {tool}: {p or 'missing'}")
-                return 0 if is_real_arch_ready() else 1
+                return 0 if (is_real_arch_ready() and py_ok) else 1
 
             def main(argv):
                 if not argv or argv[0] in ("-h", "--help", "help"):

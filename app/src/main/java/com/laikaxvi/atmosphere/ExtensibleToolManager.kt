@@ -546,8 +546,8 @@ class ExtensibleToolManager(
                 if (eq <= 0) return@forEach
                 val key = clean.substring(0, eq).trim()
                 if (!Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(key)) return@forEach
-                // Inside proot, never let host .agents/env override container PATH, LD_LIBRARY_PATH, or PACMAN_CONF
-                if (insideProot && (key == "LD_LIBRARY_PATH" || key == "PATH" || key == "PACMAN_CONF" || key == "PACMAN_DBPATH" || key == "PACMAN_CACHEDIR" || key == "GNUPGHOME")) {
+                // Inside proot, never let host .agents/env override container PATH, LD_LIBRARY_PATH, Python paths, or PACMAN_CONF
+                if (insideProot && (key == "LD_LIBRARY_PATH" || key == "PATH" || key == "PYTHONHOME" || key == "PYTHONPATH" || key == "PIP_TARGET" || key == "PACMAN_CONF" || key == "PACMAN_DBPATH" || key == "PACMAN_CACHEDIR" || key == "GNUPGHOME")) {
                     return@forEach
                 }
                 var valStr = clean.substring(eq + 1).trim()

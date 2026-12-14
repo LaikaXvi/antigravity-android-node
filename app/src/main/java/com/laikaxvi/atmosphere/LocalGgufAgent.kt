@@ -1539,7 +1539,11 @@ class LocalGgufAgent(
                     if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
                         return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
                     }
-                    val timeoutSec = if (Regex("\\b(?:pip3?\\s+install|pacman|pkg)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr)) 120L else 25L
+                    val timeoutSec = when {
+                        Regex("\\b(?:pip3?\\s+install|pacman|pkg)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr) -> 240L
+                        Regex("\\b(?:yt-dlp|yt_dlp|ffmpeg|ffprobe|curl|wget|spotdl)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr) -> 180L
+                        else -> 35L
+                    }
                     agy.toolkit.terminal.execShellCommand(cmdStr, timeoutSec = timeoutSec, isCancelled = isCancelled)
                 }
                 "read_man" -> {
