@@ -274,7 +274,7 @@ class LocalGgufAgent(
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
             append("- Workspace tree:\n").append(wsTree).append("\n")
-            append("- PTY Shell (`run_command`): runs inside a real PTY with `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`.\n")
+            append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` container with `bash`, `sh`, `file`, native `ffmpeg` & `ffprobe`, `curl`, `wget`, `pip`, `pkg`/`pacman`, `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`. **ABI rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute—NEVER download or run 32-bit `armhf`/`armv7` or `x86_64` binaries; call `ffmpeg`/`ffprobe` directly from `PATH`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Browser & DOM Tools (via Slideout Extension / `ag-browser`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate`.\n")

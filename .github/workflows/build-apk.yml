@@ -485,6 +485,72 @@ jobs:
           chmod 755 app/src/main/jniLibs/arm64-v8a/libproot.so app/src/main/jniLibs/arm64-v8a/libproot_loader.so
           file app/src/main/jniLibs/arm64-v8a/libproot.so app/src/main/jniLibs/arm64-v8a/libproot_loader.so
 
+      - name: Cache native Android ARM64 ffmpeg + ffprobe
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+            app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          key: ffmpeg-arm64-bionic-v1
+
+      - name: Build native Android ARM64 Bionic ffmpeg + ffprobe
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xz-utils make
+          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/ffmpeg-build
+
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SYSROOT="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          CC_BIN="$TOOLCHAIN/aarch64-linux-android26-clang"
+          CXX_BIN="$TOOLCHAIN/aarch64-linux-android26-clang++"
+          AR_BIN="$TOOLCHAIN/llvm-ar"
+          RANLIB_BIN="$TOOLCHAIN/llvm-ranlib"
+          STRIP_BIN="$TOOLCHAIN/llvm-strip"
+          NM_BIN="$TOOLCHAIN/llvm-nm"
+
+          echo ">>> Downloading FFmpeg 7.1..."
+          curl --connect-timeout 15 --max-time 240 -fsSL "https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz" -o /tmp/ffmpeg-build/ffmpeg.tar.xz
+          tar -xJf /tmp/ffmpeg-build/ffmpeg.tar.xz -C /tmp/ffmpeg-build
+          (
+            cd /tmp/ffmpeg-build/ffmpeg-7.1
+            ./configure \
+              --target-os=android \
+              --arch=aarch64 \
+              --enable-cross-compile \
+              --cc="$CC_BIN" \
+              --cxx="$CXX_BIN" \
+              --as="$CC_BIN" \
+              --ar="$AR_BIN" \
+              --ranlib="$RANLIB_BIN" \
+              --strip="$STRIP_BIN" \
+              --nm="$NM_BIN" \
+              --sysroot="$SYSROOT" \
+              --extra-cflags="-O2 -fPIE" \
+              --extra-ldflags="-pie" \
+              --enable-static --disable-shared \
+              --enable-small --enable-pic \
+              --enable-ffmpeg --enable-ffprobe \
+              --disable-ffplay --disable-doc --disable-debug \
+              --disable-autodetect --enable-zlib \
+              --disable-vulkan >/dev/null
+            make -j"$(nproc)" ffmpeg ffprobe >/dev/null
+            "$STRIP_BIN" ffmpeg ffprobe
+            cp ffmpeg "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
+            cp ffprobe "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffprobe.so"
+          )
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libffmpeg.so app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          file app/src/main/jniLibs/arm64-v8a/libffmpeg.so app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libffmpeg.so app/src/main/jniLibs/arm64-v8a/libffprobe.so
+          readelf -h app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep -q "DYN" || {
+            echo "ERROR: libffmpeg.so must be PIE (ET_DYN) for Android!" >&2
+            exit 1
+          }
+          readelf -d app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep NEEDED || true
+
       - name: Restore persistent debug keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}

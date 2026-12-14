@@ -122,7 +122,67 @@ class ProotTerminalEmulator(
             val tarOut = extractProc.inputStream.bufferedReader().readText()
             val finishedTar = extractProc.waitFor(180, TimeUnit.SECONDS)
             if (!finishedTar || extractProc.exitValue() != 0) {
-                NodeLog.add("[proot] Arch rootfs tar failed (finished=$finishedTar): ${tarOut.take(300)}")
+                NodeLog.add("[proot] BusyBox tar returned non-zero (finished=$finishedTar): ${tarOut.take(240)}")
+            }
+
+            if (!File(stageDir, "usr/bin/pacman").exists() || !File(stageDir, "usr/lib/ld-linux-aarch64.so.1").exists()) {
+                // Fallback: extract via bundled Python 3.14 tarfile, safely skipping device nodes
+                val pyBin = agy.pythonRuntime.pythonBin
+                if (pyBin.exists()) {
+                    NodeLog.add("[proot] Retrying Arch rootfs extraction via Python tarfile…")
+                    if (stageDir.exists()) stageDir.deleteRecursively()
+                    stageDir.mkdirs()
+                    val pyScript = """
+                        import os, sys, tarfile
+                        tar_path, dst = sys.argv[1], sys.argv[2]
+                        with tarfile.open(tar_path, "r:gz") as tf:
+                            for m in tf.getmembers():
+                                norm = os.path.normpath(m.name).lstrip("/")
+                                if not norm or norm.startswith("..") or norm == "dev" or norm.startswith("dev/") or m.isdev() or m.isfifo():
+                                    continue
+                                target = os.path.join(dst, norm)
+                                if m.isdir():
+                                    os.makedirs(target, exist_ok=True)
+                                elif m.issym():
+                                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                                    try:
+                                        if os.path.lexists(target): os.unlink(target)
+                                        os.symlink(m.linkname, target)
+                                    except Exception: pass
+                                elif m.islnk():
+                                    link_src = os.path.join(dst, os.path.normpath(m.linkname).lstrip("/"))
+                                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                                    try:
+                                        if os.path.lexists(target): os.unlink(target)
+                                        if os.path.exists(link_src): os.link(link_src, target)
+                                    except Exception:
+                                        try:
+                                            if os.path.exists(link_src):
+                                                with open(link_src, "rb") as s, open(target, "wb") as d: d.write(s.read())
+                                        except Exception: pass
+                                elif m.isfile():
+                                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                                    try:
+                                        src = tf.extractfile(m)
+                                        if src is not None:
+                                            with src, open(target, "wb") as d:
+                                                while True:
+                                                    chunk = src.read(65536)
+                                                    if not chunk: break
+                                                    d.write(chunk)
+                                            os.chmod(target, m.mode or 0o644)
+                                    except Exception: pass
+                    """.trimIndent()
+                    val pyPb = ProcessBuilder(pyBin.absolutePath, "-c", pyScript, tarFile.absolutePath, stageDir.absolutePath)
+                        .redirectErrorStream(true)
+                    agy.pythonRuntime.applyEnv(pyPb.environment())
+                    val pyProc = pyPb.start()
+                    val pyOut = pyProc.inputStream.bufferedReader().readText()
+                    val pyDone = pyProc.waitFor(240, TimeUnit.SECONDS)
+                    if (!pyDone || pyProc.exitValue() != 0) {
+                        NodeLog.add("[proot] Python tarfile fallback failed (done=$pyDone): ${pyOut.take(240)}")
+                    }
+                }
             }
 
             if (!File(stageDir, "usr/bin/pacman").exists() || !File(stageDir, "usr/lib/ld-linux-aarch64.so.1").exists()) {
@@ -239,13 +299,68 @@ class ProotTerminalEmulator(
         }
 
         // Clean ABI-isolated wrappers for bundled Android Bionic binaries (never inherit Arch /usr/lib or /system/lib64 LD_LIBRARY_PATH)
-        for ((cmdName, soName) in mapOf("agy" to "libagy.so", "cloudflared" to "libcloudflared.so")) {
+        for ((cmdName, soName) in mapOf(
+            "agy" to "libagy.so",
+            "cloudflared" to "libcloudflared.so",
+            "ffmpeg" to "libffmpeg.so",
+            "ffprobe" to "libffprobe.so"
+        )) {
             if (File(nativeDirQuick, soName).exists()) {
                 writeExecWrapper(
                     File(localBin, cmdName),
                     "#!/bin/sh\nunset LD_LIBRARY_PATH\nexec \"$nativeAbs/$soName\" \"\$@\"\n"
                 )
+                // Auto-heal stale/wrong-arch (e.g. 32-bit armhf) copies sitting in /workspace/.agents/bin/
+                val agentBinFile = File(extTools.agentBinDir, cmdName)
+                if (cmdName in setOf("ffmpeg", "ffprobe") && isIncompatibleElfBinary(agentBinFile)) {
+                    writeExecWrapper(
+                        agentBinFile,
+                        "#!/bin/sh\nexec /usr/local/bin/$cmdName \"\$@\"\n"
+                    )
+                    NodeLog.add("[proot] Replaced incompatible /workspace/.agents/bin/$cmdName with native ARM64 wrapper.")
+                }
             }
+        }
+
+        // Provide a lightweight ELF/script `file` command when real Arch /usr/bin/file is not installed
+        val hasArchFile = realRoot && isElfBinary(File(rootfsDir, "usr/bin/file"))
+        val localFileCmd = File(localBin, "file")
+        if (hasArchFile) {
+            try { localFileCmd.delete() } catch (_: Exception) {}
+        } else {
+            writeExecWrapper(
+                localFileCmd,
+                buildString {
+                    append("#!/bin/sh\n")
+                    append("exec /usr/local/bin/python3 -c '")
+                    append("import os,struct,sys\n")
+                    append("M={3:\"x86\",40:\"ARM (32-bit armhf/armv7)\",62:\"x86-64\",183:\"ARM aarch64 (64-bit)\"}\n")
+                    append("for p in sys.argv[1:]:\n")
+                    append("  if p.startswith(\"-\"): continue\n")
+                    append("  if os.path.islink(p) and not os.path.exists(p): print(f\"{p}: broken symbolic link to {os.readlink(p)}\"); continue\n")
+                    append("  if not os.path.exists(p): print(f\"{p}: cannot open (No such file or directory)\"); continue\n")
+                    append("  if os.path.isdir(p): print(f\"{p}: directory\"); continue\n")
+                    append("  with open(p,\"rb\") as f: b=f.read(4096)\n")
+                    append("  if b.startswith(b\"\\x7fELF\") and len(b)>=20:\n")
+                    append("    cls=\"64-bit\" if b[4]==2 else \"32-bit\"\n")
+                    append("    end=\"<\" if b[5]==1 else \">\"\n")
+                    append("    mach=struct.unpack(end+\"H\",b[18:20])[0]\n")
+                    append("    interp=\"\"\n")
+                    append("    if b[4]==2 and len(b)>=64:\n")
+                    append("      phoff=struct.unpack(end+\"Q\",b[32:40])[0]; phent,phnum=struct.unpack(end+\"HH\",b[54:58])\n")
+                    append("      for i in range(phnum):\n")
+                    append("        off=phoff+i*phent\n")
+                    append("        if off+56<=len(b) and struct.unpack(end+\"I\",b[off:off+4])[0]==3:\n")
+                    append("          ioff,isz=struct.unpack(end+\"QQ\",b[off+8:off+24])\n")
+                    append("          if ioff+isz<=len(b): interp=\", interpreter \"+b[ioff:ioff+isz].split(b\"\\x00\",1)[0].decode(\"utf-8\",\"replace\")\n")
+                    append("    print(f\"{p}: ELF {cls} {M.get(mach, f\\\"machine={mach}\\\")}{interp}\")\n")
+                    append("  elif b.startswith(b\"#!\"):\n")
+                    append("    print(f\"{p}: script ({b.splitlines()[0].decode(\\\"utf-8\\\",\\\"replace\\\")})\")\n")
+                    append("  else:\n")
+                    append("    print(f\"{p}: data ({os.path.getsize(p)} bytes)\")\n")
+                    append("' \"\$@\"\n")
+                }
+            )
         }
 
         // Expose bundled native Android Bionic curl + curl-backed wget when real Arch binaries are not installed
@@ -637,7 +752,12 @@ class ProotTerminalEmulator(
         } else {
             "/system/bin/sh"
         }
-        return execCommand(listOf(shellBin, "-c", wrapped), timeoutSec, isCancelled, usePty = false)
+        val (ok, output) = execCommand(listOf(shellBin, "-c", wrapped), timeoutSec, isCancelled, usePty = false)
+        if (!ok) {
+            val diag = diagnoseShellFailure(shellCmd, output, agy.workspaceDir, rootfsDir)
+            if (diag.isNotBlank()) return false to "$output\n$diag"
+        }
+        return ok to output
     }
 
     /**
@@ -845,6 +965,195 @@ class ProotTerminalEmulator(
         fun render(): String {
             return if (curLine.isEmpty()) scrollback.toString()
             else scrollback.toString() + curLine.toString()
+        }
+    }
+
+    companion object {
+        private fun readU16(b: ByteArray, off: Int, le: Boolean): Int {
+            val b0 = b[off].toInt() and 0xFF
+            val b1 = b[off + 1].toInt() and 0xFF
+            return if (le) (b0 or (b1 shl 8)) else ((b0 shl 8) or b1)
+        }
+
+        private fun readU32(b: ByteArray, off: Int, le: Boolean): Long {
+            var v = 0L
+            for (i in 0 until 4) {
+                val shift = if (le) i * 8 else (3 - i) * 8
+                v = v or ((b[off + i].toLong() and 0xFFL) shl shift)
+            }
+            return v
+        }
+
+        private fun readU64(b: ByteArray, off: Int, le: Boolean): Long {
+            var v = 0L
+            for (i in 0 until 8) {
+                val shift = if (le) i * 8 else (7 - i) * 8
+                v = v or ((b[off + i].toLong() and 0xFFL) shl shift)
+            }
+            return v
+        }
+
+        /**
+         * Returns true if [file] is a broken symlink or an ELF binary targeting an architecture
+         * incompatible with this 64-bit `aarch64` (`arm64-v8a`) container (such as 32-bit `armhf` or `x86_64`).
+         */
+        fun isIncompatibleElfBinary(file: File): Boolean {
+            return try {
+                val path = file.toPath()
+                if (java.nio.file.Files.isSymbolicLink(path) && !file.exists()) return true
+                if (!file.exists() || !file.isFile || file.length() < 20L) return false
+                val hdr = ByteArray(20)
+                val n = file.inputStream().use { it.read(hdr) }
+                if (n < 20) return false
+                if (hdr[0] != 0x7F.toByte() || hdr[1] != 'E'.code.toByte() || hdr[2] != 'L'.code.toByte() || hdr[3] != 'F'.code.toByte()) {
+                    return false
+                }
+                val eiClass = hdr[4].toInt() and 0xFF
+                val le = (hdr[5].toInt() and 0xFF) == 1
+                val eMachine = readU16(hdr, 18, le)
+                eiClass != 2 || eMachine != 183 // EM_AARCH64 = 183
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /**
+         * Inspects an existing file (or broken symlink) to explain why executing it failed in the
+         * `aarch64` proot container (wrong ELF architecture, missing `PT_INTERP` dynamic linker,
+         * broken symlink, or bad script shebang). Returns `null` if no defect is detected.
+         */
+        fun inspectExecutableFile(file: File, rootfsDir: File? = null): String? {
+            return try {
+                val path = file.toPath()
+                if (java.nio.file.Files.isSymbolicLink(path) && !file.exists()) {
+                    val target = try { java.nio.file.Files.readSymbolicLink(path).toString() } catch (_: Exception) { "?" }
+                    return "broken symlink -> '$target'."
+                }
+                if (!file.exists() || !file.isFile) return null
+                val buf = ByteArray(minOf(file.length(), 4096L).toInt().coerceAtLeast(1))
+                val n = file.inputStream().use { it.read(buf) }
+                if (n < 2) return null
+
+                // Check shebang script
+                if (buf[0] == '#'.code.toByte() && buf[1] == '!'.code.toByte()) {
+                    val firstLine = String(buf, 0, n, Charsets.UTF_8).substringBefore('\n')
+                    if (firstLine.endsWith("\r")) {
+                        return "script has Windows CRLF line endings in its shebang (fix with: sed -i 's/\\r\$//' \"${file.name}\")."
+                    }
+                    val interp = firstLine.removePrefix("#!").trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                    if (interp.startsWith("/") && rootfsDir != null) {
+                        val inRoot = File(rootfsDir, interp.removePrefix("/"))
+                        val onHost = if (interp.startsWith("/system/")) File(interp) else null
+                        if (!inRoot.exists() && (onHost == null || !onHost.exists())) {
+                            return "script shebang interpreter '$interp' does not exist in this container."
+                        }
+                    }
+                    return null
+                }
+
+                // Check ELF header
+                if (n >= 20 && buf[0] == 0x7F.toByte() && buf[1] == 'E'.code.toByte() && buf[2] == 'L'.code.toByte() && buf[3] == 'F'.code.toByte()) {
+                    val eiClass = buf[4].toInt() and 0xFF
+                    val le = (buf[5].toInt() and 0xFF) == 1
+                    val eMachine = readU16(buf, 18, le)
+                    val archLabel = when (eMachine) {
+                        40 -> "32-bit ARM (armhf/armv7)"
+                        183 -> "64-bit ARM (aarch64)"
+                        62 -> "64-bit x86_64"
+                        3 -> "32-bit x86"
+                        else -> "ELF machine=$eMachine"
+                    }
+                    if (eiClass != 2 || eMachine != 183) {
+                        return "is an $archLabel ELF binary, which CANNOT run in this 64-bit aarch64 Android container. Remove it and use a native aarch64/arm64 binary, preinstalled tools on PATH (e.g. `ffmpeg`, `ffprobe`), or `pkg -Sy --noconfirm <package>`."
+                    }
+
+                    // 64-bit aarch64 ELF: inspect PT_INTERP dynamic linker if present
+                    if (n >= 64) {
+                        val phoff = readU64(buf, 32, le)
+                        val phentsize = readU16(buf, 54, le)
+                        val phnum = readU16(buf, 56, le)
+                        if (phoff > 0 && phentsize >= 56 && phnum in 1..64) {
+                            for (i in 0 until phnum) {
+                                val off = (phoff + i.toLong() * phentsize).toInt()
+                                if (off < 0 || off + 56 > n) break
+                                val pType = readU32(buf, off, le)
+                                if (pType == 3L) { // PT_INTERP
+                                    val pOff = readU64(buf, off + 8, le).toInt()
+                                    val pSize = readU64(buf, off + 32, le).toInt()
+                                    if (pOff in 0 until n && pSize in 1..256 && pOff + pSize <= n) {
+                                        val rawInterp = String(buf, pOff, pSize, Charsets.UTF_8).substringBefore('\u0000').trim()
+                                        if (rawInterp.startsWith("/") && rootfsDir != null) {
+                                            val direct = File(rootfsDir, rawInterp.removePrefix("/"))
+                                            val mergedUsr = if (rawInterp.startsWith("/lib/")) File(rootfsDir, "usr$rawInterp") else null
+                                            val hostSys = if (rawInterp.startsWith("/system/")) File(rawInterp) else null
+                                            val exists = direct.exists() || (mergedUsr?.exists() == true) || (hostSys?.exists() == true)
+                                            if (!exists) {
+                                                return "is a 64-bit aarch64 ELF binary requiring missing dynamic linker '$rawInterp' (use a native/bundled binary on PATH or wait for Arch glibc rootfs / install via `pkg`)."
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
+         * Scans failed shell output for `: <path>: not found` / `Exec format error` / `Permission denied`
+         * and returns actionable `[Binary Diagnostic]` lines when the referenced binary actually exists
+         * but is incompatible with this `aarch64` container.
+         */
+        fun diagnoseShellFailure(
+            shellCmd: String,
+            output: String,
+            workspaceDir: File,
+            rootfsDir: File? = null
+        ): String {
+            val errRegex = Regex(
+                "(?:sh|bash):\\s*(?:line\\s+\\d+:\\s*)?([^:\\s'\"]+):\\s*(?:not found|No such file or directory|Exec format error|Permission denied|cannot execute)",
+                RegexOption.IGNORE_CASE
+            )
+            val matches = errRegex.findAll(output).map { it.groupValues[1].trim() }.distinct().toList()
+            if (matches.isEmpty()) return ""
+
+            // Detect leading `cd <dir>` so relative `./ffmpeg` paths resolve accurately
+            val cdDir = Regex("^\\s*cd\\s+(?:\"([^\"]+)\"|'([^']+)'|([^\\s;&|]+))")
+                .find(shellCmd)
+                ?.let { m -> (m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] }).trim() }
+                .orEmpty()
+
+            fun resolveCandidate(rawPath: String): File {
+                val effective = if (rawPath.startsWith("/")) {
+                    rawPath
+                } else if (cdDir.isNotBlank()) {
+                    "${cdDir.trimEnd('/')}/${rawPath.removePrefix("./")}"
+                } else {
+                    "/workspace/${rawPath.removePrefix("./")}"
+                }
+                return when {
+                    effective == "/workspace" -> workspaceDir
+                    effective.startsWith("/workspace/") -> File(workspaceDir, effective.removePrefix("/workspace/"))
+                    effective.startsWith(workspaceDir.absolutePath) -> File(effective)
+                    rootfsDir != null && effective.startsWith("/") -> File(rootfsDir, effective.removePrefix("/"))
+                    else -> File(workspaceDir, effective)
+                }
+            }
+
+            val notes = mutableListOf<String>()
+            for (rawPath in matches.take(3)) {
+                val f = resolveCandidate(rawPath)
+                val reason = inspectExecutableFile(f, rootfsDir)
+                if (reason != null) {
+                    notes.add("[Binary Diagnostic] `$rawPath`: $reason")
+                }
+            }
+            return notes.joinToString("\n")
         }
     }
 }

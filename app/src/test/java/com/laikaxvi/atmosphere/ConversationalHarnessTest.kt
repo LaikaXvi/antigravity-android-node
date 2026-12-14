@@ -792,4 +792,52 @@ print("hi")
         assertFalse(failFallback.contains("/bin/sh:"))
         assertFalse(failFallback.contains("ffmpeg"))
     }
+
+    @Test
+    fun diagnosesIncompatibleArmhfElfBinariesOnAarch64() {
+        val ws = tmpDir.root
+        val agentBin = File(ws, ".agents/bin").apply { mkdirs() }
+        val armhfBin = File(agentBin, "ffmpeg")
+        // Minimal 32-bit little-endian ARM (EM_ARM = 40 = 0x28) ELF header
+        val armhfHdr = ByteArray(64)
+        armhfHdr[0] = 0x7F
+        armhfHdr[1] = 'E'.code.toByte()
+        armhfHdr[2] = 'L'.code.toByte()
+        armhfHdr[3] = 'F'.code.toByte()
+        armhfHdr[4] = 1 // ELFCLASS32
+        armhfHdr[5] = 1 // ELFDATA2LSB
+        armhfHdr[18] = 40 // EM_ARM
+        armhfBin.writeBytes(armhfHdr)
+
+        assertTrue(ProotTerminalEmulator.isIncompatibleElfBinary(armhfBin))
+        val diagAbs = ProotTerminalEmulator.diagnoseShellFailure(
+            shellCmd = "/workspace/.agents/bin/ffmpeg -version",
+            output = "Command failed (exit code 127):\n/bin/sh: /workspace/.agents/bin/ffmpeg: not found",
+            workspaceDir = ws
+        )
+        assertTrue(diagAbs.contains("[Binary Diagnostic]"))
+        assertTrue(diagAbs.contains("32-bit ARM (armhf/armv7)"))
+
+        val diagRel = ProotTerminalEmulator.diagnoseShellFailure(
+            shellCmd = "cd /workspace/.agents/bin && ./ffmpeg -version",
+            output = "Command failed (exit code 127):\n/bin/sh: ./ffmpeg: not found",
+            workspaceDir = ws
+        )
+        assertTrue(diagRel.contains("32-bit ARM (armhf/armv7)"))
+
+        // Minimal 64-bit little-endian AArch64 (EM_AARCH64 = 183 = 0xB7) ELF header
+        val aarch64Bin = File(agentBin, "good_tool")
+        val aarch64Hdr = ByteArray(64)
+        aarch64Hdr[0] = 0x7F
+        aarch64Hdr[1] = 'E'.code.toByte()
+        aarch64Hdr[2] = 'L'.code.toByte()
+        aarch64Hdr[3] = 'F'.code.toByte()
+        aarch64Hdr[4] = 2 // ELFCLASS64
+        aarch64Hdr[5] = 1 // ELFDATA2LSB
+        aarch64Hdr[18] = 183.toByte() // EM_AARCH64
+        aarch64Bin.writeBytes(aarch64Hdr)
+
+        assertFalse(ProotTerminalEmulator.isIncompatibleElfBinary(aarch64Bin))
+        assertNull(ProotTerminalEmulator.inspectExecutableFile(aarch64Bin))
+    }
 }
