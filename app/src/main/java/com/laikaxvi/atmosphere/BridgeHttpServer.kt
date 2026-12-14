@@ -616,6 +616,21 @@ class BridgeHttpServer(
                         val incHidden = query["includeHidden"] == "1" || query["includeHidden"] == "true"
                         writeJson(out, 200, listWorkspaceFiles(incHidden))
                     }
+                    path == "/files/move" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = moveWorkspaceFile(body.optString("from"), body.optString("to"))
+                        writeJson(out, code, resp)
+                    }
+                    path == "/files/metadata" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val hasTitle = body.has("title") && !body.isNull("title")
+                        val (code, resp) = updateAudioMetadata(
+                            relPath = body.optString("path"),
+                            artist = body.optString("artist"),
+                            title = if (hasTitle) body.optString("title") else null
+                        )
+                        writeJson(out, code, resp)
+                    }
                     path.startsWith("/files/") && (method == "GET" || method == "HEAD") -> {
                         val rawRel = path.removePrefix("/files/").replace("+", "%2B")
                         val rel = URLDecoder.decode(rawRel, "UTF-8")
@@ -943,10 +958,62 @@ class BridgeHttpServer(
         else -> "audio/mpeg"
     }
 
+    private val audioMetaCache = ConcurrentHashMap<String, Pair<String, String>>()
+    private val audioMetaLock = Any()
+
+    private fun audioMetaFile(): File = File(agy.workspaceDir, ".agents/audio_metadata.json")
+
+    private fun readAudioMetadataMap(): JSONObject = synchronized(audioMetaLock) {
+        val f = audioMetaFile()
+        if (!f.exists()) return JSONObject()
+        return try {
+            JSONObject(f.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun saveAudioMetadataMap(obj: JSONObject) = synchronized(audioMetaLock) {
+        try {
+            val f = audioMetaFile()
+            f.parentFile?.mkdirs()
+            val tmp = File(f.parentFile, "${f.name}.tmp")
+            tmp.writeText(obj.toString(2), Charsets.UTF_8)
+            if (!tmp.renameTo(f)) {
+                f.writeText(obj.toString(2), Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun probeAudioTags(f: File): Pair<String, String> {
+        val len = f.length()
+        if (len <= 0L) return "" to ""
+        val key = "${f.absolutePath}:$len:${f.lastModified()}"
+        audioMetaCache[key]?.let { return it }
+        val result = try {
+            val mmr = android.media.MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(f.absolutePath)
+                val artist = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim().orEmpty()
+                val title = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
+                artist to title
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+            "" to ""
+        }
+        if (audioMetaCache.size > 1000) audioMetaCache.clear()
+        audioMetaCache[key] = result
+        return result
+    }
+
     private fun listWorkspaceFiles(includeHidden: Boolean = false): JSONObject {
         val root = agy.workspaceDir.canonicalFile
         val rootPath = root.path
         val items = JSONArray()
+        val sidecarMeta = readAudioMetadataMap()
         val files = root.walkTopDown()
             .onEnter { dir ->
                 if (dir == root) return@onEnter true
@@ -980,6 +1047,14 @@ class BridgeHttpServer(
                 else -> "file"
             }
             val dir = if (rel.contains('/')) rel.substringBeforeLast('/') else ""
+            var artist = ""
+            var title = ""
+            if (isAudio) {
+                val sc = sidecarMeta.optJSONObject(rel)
+                val (probedArtist, probedTitle) = probeAudioTags(f)
+                artist = if (sc != null && sc.has("artist")) sc.optString("artist", "").trim() else probedArtist
+                title = if (sc != null && sc.has("title")) sc.optString("title", "").trim() else probedTitle
+            }
             items.put(JSONObject().apply {
                 put("path", rel)
                 put("name", f.name)
@@ -991,12 +1066,170 @@ class BridgeHttpServer(
                 put("isAudio", isAudio)
                 put("isVideo", isVideo)
                 put("category", category)
+                if (artist.isNotEmpty()) put("artist", artist)
+                if (title.isNotEmpty()) put("title", title)
             })
         }
         return JSONObject()
             .put("ok", true)
             .put("workspace", rootPath)
             .put("files", items)
+    }
+
+    private fun moveWorkspaceFile(fromRelRaw: String, toRelRaw: String): Pair<Int, JSONObject> {
+        val root = agy.workspaceDir.canonicalFile
+        val fromClean = fromRelRaw.replace('\\', '/').trim().trimStart('/').trimEnd('/')
+        val toClean = toRelRaw.replace('\\', '/').trim().trimStart('/').trimEnd('/')
+        if (fromClean.isBlank() || toClean.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Missing source or destination path")
+        }
+        val src = try { File(root, fromClean).canonicalFile } catch (_: Exception) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid source path")
+        }
+        val dst = try { File(root, toClean).canonicalFile } catch (_: Exception) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid destination path")
+        }
+        if (src == root || !src.path.startsWith(root.path + File.separator) ||
+            dst == root || !dst.path.startsWith(root.path + File.separator)
+        ) {
+            return 403 to JSONObject().put("ok", false).put("error", "Access denied")
+        }
+        if (!src.exists()) {
+            return 404 to JSONObject().put("ok", false).put("error", "Source not found")
+        }
+        if (src.path == dst.path) {
+            return 200 to JSONObject().put("ok", true).put("from", fromClean).put("to", toClean)
+        }
+        if (src.isDirectory && dst.path.startsWith(src.path + File.separator)) {
+            return 400 to JSONObject().put("ok", false).put("error", "Cannot move a folder into itself")
+        }
+        if (dst.exists() && !src.path.equals(dst.path, ignoreCase = true)) {
+            return 409 to JSONObject().put("ok", false).put("error", "Destination already exists")
+        }
+        dst.parentFile?.mkdirs()
+        val moved = if (src.renameTo(dst)) {
+            true
+        } else {
+            try {
+                if (src.isDirectory) {
+                    src.copyRecursively(dst, overwrite = false) && src.deleteRecursively()
+                } else {
+                    src.copyTo(dst, overwrite = false)
+                    src.delete()
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+        if (!moved) {
+            return 500 to JSONObject().put("ok", false).put("error", "Failed to move or rename item")
+        }
+        // Migrate sidecar audio metadata keys for moved file or directory
+        try {
+            val meta = readAudioMetadataMap()
+            var metaChanged = false
+            val newMeta = JSONObject()
+            val prefix = "$fromClean/"
+            val keys = meta.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = meta.get(k)
+                when {
+                    k == fromClean -> {
+                        newMeta.put(toClean, v)
+                        metaChanged = true
+                    }
+                    k.startsWith(prefix) -> {
+                        newMeta.put("$toClean/${k.removePrefix(prefix)}", v)
+                        metaChanged = true
+                    }
+                    else -> newMeta.put(k, v)
+                }
+            }
+            if (metaChanged) saveAudioMetadataMap(newMeta)
+        } catch (_: Exception) {}
+        audioMetaCache.clear()
+        val finalTo = try { dst.canonicalFile.relativeTo(root).path.replace('\\', '/') } catch (_: Exception) { toClean }
+        return 200 to JSONObject().put("ok", true).put("from", fromClean).put("to", finalTo)
+    }
+
+    private fun updateAudioMetadata(relPath: String, artist: String, title: String? = null): Pair<Int, JSONObject> {
+        val root = agy.workspaceDir.canonicalFile
+        val clean = relPath.replace('\\', '/').trim().trimStart('/')
+        if (clean.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Missing path")
+        }
+        val target = try { File(root, clean).canonicalFile } catch (_: Exception) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid path")
+        }
+        if (target == root || !target.path.startsWith(root.path + File.separator)) {
+            return 403 to JSONObject().put("ok", false).put("error", "Access denied")
+        }
+        if (!target.exists() || !target.isFile) {
+            return 404 to JSONObject().put("ok", false).put("error", "Audio file not found")
+        }
+        val cleanArtist = artist.trim()
+        val cleanTitle = title?.trim()
+
+        // 1. Best-effort lossless container tag update via bundled native ARM64 libffmpeg.so
+        var embedded = false
+        try {
+            val ffmpegBin = File(agy.appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+            val ext = target.extension.lowercase()
+            if (ffmpegBin.exists() && ext in setOf("mp3", "m4a", "mp4", "aac", "ogg", "opus", "flac", "wav", "webm", "mkv", "mka")) {
+                val tmpOut = File(target.parentFile, ".meta_${System.currentTimeMillis()}_${target.name}")
+                val cmd = mutableListOf(
+                    ffmpegBin.absolutePath,
+                    "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", target.absolutePath,
+                    "-map", "0",
+                    "-c", "copy",
+                    "-map_metadata", "0",
+                    "-metadata", "artist=$cleanArtist"
+                )
+                if (cleanTitle != null) {
+                    cmd.add("-metadata")
+                    cmd.add("title=$cleanTitle")
+                }
+                if (ext in setOf("mp4", "m4a")) {
+                    cmd.add("-movflags")
+                    cmd.add("+faststart")
+                }
+                cmd.add(tmpOut.absolutePath)
+                val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                pb.environment().remove("LD_LIBRARY_PATH")
+                val proc = pb.start()
+                val done = proc.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)
+                if (done && proc.exitValue() == 0 && tmpOut.exists() && tmpOut.length() > 0L) {
+                    if (tmpOut.renameTo(target)) {
+                        embedded = true
+                    } else {
+                        tmpOut.copyTo(target, overwrite = true)
+                        tmpOut.delete()
+                        embedded = true
+                    }
+                } else {
+                    try { proc.destroyForcibly() } catch (_: Exception) {}
+                    try { tmpOut.delete() } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 2. Always persist in workspace sidecar metadata store so every format displays immediately
+        val meta = readAudioMetadataMap()
+        val entry = meta.optJSONObject(clean) ?: JSONObject()
+        entry.put("artist", cleanArtist)
+        if (cleanTitle != null) entry.put("title", cleanTitle)
+        meta.put(clean, entry)
+        saveAudioMetadataMap(meta)
+        audioMetaCache.clear()
+
+        return 200 to JSONObject()
+            .put("ok", true)
+            .put("path", clean)
+            .put("artist", cleanArtist)
+            .put("title", entry.optString("title", ""))
+            .put("embedded", embedded)
     }
 
     private fun deleteWorkspaceFile(relPath: String): Pair<Int, JSONObject> {
@@ -1015,6 +1248,23 @@ class BridgeHttpServer(
             return 404 to JSONObject().put("ok", false).put("error", "File not found")
         }
         val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
+        if (deleted) {
+            try {
+                val meta = readAudioMetadataMap()
+                val prefix = "$clean/"
+                val toDrop = mutableListOf<String>()
+                val keys = meta.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k == clean || k.startsWith(prefix)) toDrop.add(k)
+                }
+                if (toDrop.isNotEmpty()) {
+                    for (k in toDrop) meta.remove(k)
+                    saveAudioMetadataMap(meta)
+                }
+            } catch (_: Exception) {}
+            audioMetaCache.clear()
+        }
         return if (deleted) {
             200 to JSONObject().put("ok", true).put("deleted", clean)
         } else {
