@@ -51,7 +51,7 @@ jobs:
 
           if [[ "$URL" == *.tar.gz* ]]; then
             tar -xzf /tmp/agy-stage/payload -C /tmp/agy-stage
-            BIN=$(find /tmp/agy-stage -maxdepth 2 -type f \( -name "Atmosphere" -o -name "agy" \) | head -n 1)
+            BIN=$(find /tmp/agy-stage -maxdepth 2 -type f \( -name "antigravity" -o -name "agy" \) | head -n 1)
             cp "$BIN" app/src/main/jniLibs/arm64-v8a/libagy.so
           else
             cp /tmp/agy-stage/payload app/src/main/jniLibs/arm64-v8a/libagy.so
