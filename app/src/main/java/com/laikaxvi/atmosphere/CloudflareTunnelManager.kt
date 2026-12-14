@@ -114,6 +114,8 @@ class CloudflareTunnelManager(private val context: Context) {
                             "tunnel",
                             "--no-autoupdate",
                             "--protocol", "http2",
+                            "--edge-ip-version", "4",
+                            "--retries", "10",
                             "run",
                             "--token", namedToken.trim()
                         )
@@ -123,6 +125,8 @@ class CloudflareTunnelManager(private val context: Context) {
                             "tunnel",
                             "--url", "http://127.0.0.1:$port",
                             "--protocol", "http2",
+                            "--edge-ip-version", "4",
+                            "--retries", "10",
                             "--no-autoupdate"
                         )
                     }
@@ -358,11 +362,11 @@ class CloudflareTunnelManager(private val context: Context) {
 
     /**
      * Called by NodeForegroundService when Android switches Wi-Fi/cellular or regains connectivity.
-     * Schedules a fast end-to-end tunnel probe for Named Tunnels (or unestablished Quick Tunnels).
+     * Schedules a fast end-to-end tunnel probe to detect 530/1033 or dropped edge connections.
      */
     fun onNetworkChanged() {
         if (!wantedRunning) return
-        if (isScreenOffOrDoze()) return
+        if (isScreenOffOrDoze() && activeConnections.get() > 0) return
         networkCheckTask?.cancel(false)
         networkCheckTask = watchdogExec.schedule({
             runWatchdogProbe(fastRecycle = true)
@@ -376,7 +380,13 @@ class CloudflareTunnelManager(private val context: Context) {
         }, 45, 45, TimeUnit.SECONDS)
     }
 
-    private fun probeHealth(urlStr: String, timeoutMs: Int): Boolean {
+    private enum class ProbeResult {
+        OK,
+        TUNNEL_DEAD_530,
+        UNREACHABLE
+    }
+
+    private fun probeHealthStatus(urlStr: String, timeoutMs: Int): ProbeResult {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -387,13 +397,21 @@ class CloudflareTunnelManager(private val context: Context) {
                 setRequestProperty("Cache-Control", "no-cache")
                 setRequestProperty("Connection", "close")
             }
-            conn.responseCode in 200..299
+            val code = conn.responseCode
+            when {
+                code in 200..299 -> ProbeResult.OK
+                code == 530 -> ProbeResult.TUNNEL_DEAD_530
+                else -> ProbeResult.UNREACHABLE
+            }
         } catch (_: Exception) {
-            false
+            ProbeResult.UNREACHABLE
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
+
+    private fun probeHealth(urlStr: String, timeoutMs: Int): Boolean =
+        probeHealthStatus(urlStr, timeoutMs) == ProbeResult.OK
 
     private fun runWatchdogProbe(fastRecycle: Boolean) {
         if (!wantedRunning) return
@@ -408,15 +426,15 @@ class CloudflareTunnelManager(private val context: Context) {
         val screenOffOrDoze = isScreenOffOrDoze()
         val activeConns = activeConnections.get()
 
-        // While screen is off or Doze is active, outbound Java HTTP probes get throttled by Android
-        // and cause false-positive tunnel kills. Rely strictly on cloudflared's own edge connection
-        // state, and never rotate a Quick Tunnel while the screen is off.
+        // While screen is off or Doze is active, outbound Java HTTP probes can be throttled by Android
+        // and cause false-positive timeouts. Rely on cloudflared's own edge connection counter, and
+        // recycle BOTH Named and Quick tunnels if 0 connections persist for >= 90s (prevents stuck 1033).
         if (screenOffOrDoze) {
             consecutiveHealthFailures.set(0)
-            if (isNamedMode && activeConns <= 0) {
+            if (activeConns <= 0) {
                 val lostForMs = if (allConnectionsLostAtMs > 0L) now - allConnectionsLostAtMs else ageMs
-                if (lostForMs >= 120_000L) {
-                    NodeLog.add("[tunnel] Watchdog: Named Tunnel had no edge connections for ${lostForMs / 1000}s; recycling…")
+                if (lostForMs >= 90_000L) {
+                    NodeLog.add("[tunnel] Watchdog: 0 edge connections while idle for ${lostForMs / 1000}s; recycling cloudflared…")
                     recycleCurrentProcess()
                 }
             }
@@ -426,7 +444,7 @@ class CloudflareTunnelManager(private val context: Context) {
         // If cloudflared has 0 active edge connections for an extended period, recycle it
         if (activeConns <= 0) {
             val lostForMs = if (allConnectionsLostAtMs > 0L) now - allConnectionsLostAtMs else ageMs
-            val limitMs = if (isNamedMode) 60_000L else 120_000L
+            val limitMs = if (isNamedMode) 45_000L else 60_000L
             if (lostForMs >= limitMs) {
                 NodeLog.add("[tunnel] Watchdog: no active edge connections for ${lostForMs / 1000}s; recycling cloudflared…")
                 recycleCurrentProcess()
@@ -434,31 +452,36 @@ class CloudflareTunnelManager(private val context: Context) {
             return
         }
 
-        // For Quick Tunnels with active edge connections, NEVER kill cloudflared based on outbound
-        // probe timeouts — restarting rotates the *.trycloudflare.com URL and disconnects all clients.
-        if (!isNamedMode) {
-            consecutiveHealthFailures.set(0)
-            return
-        }
-
         val url = publicUrl ?: return
         // Only blame the tunnel if the local HTTP bridge itself is alive
         if (!probeHealth("http://127.0.0.1:$currentPort/health", 4_000)) return
 
-        val reachable = probeHealth("$url/health", 10_000)
-        if (reachable) {
+        val probe = probeHealthStatus("$url/health", 10_000)
+        if (probe == ProbeResult.OK) {
             consecutiveHealthFailures.set(0)
             isConnected = true
             return
         }
 
+        // For Quick Tunnels, NEVER kill cloudflared on transient network timeouts/errors —
+        // ONLY recycle when Cloudflare's edge explicitly responds HTTP 530 (Error 1033: dead tunnel).
+        if (!isNamedMode && probe != ProbeResult.TUNNEL_DEAD_530) {
+            consecutiveHealthFailures.set(0)
+            return
+        }
+
         val fails = consecutiveHealthFailures.incrementAndGet()
-        val threshold = if (fastRecycle) 2 else 3
-        NodeLog.add("[tunnel] Watchdog: public health probe failed ($fails/$threshold)")
+        val threshold = when {
+            probe == ProbeResult.TUNNEL_DEAD_530 -> if (fastRecycle) 1 else 2
+            fastRecycle -> 2
+            else -> 3
+        }
+        val reason = if (probe == ProbeResult.TUNNEL_DEAD_530) "HTTP 530 (Error 1033)" else "probe failed"
+        NodeLog.add("[tunnel] Watchdog: $reason ($fails/$threshold)")
         if (fails >= threshold) {
             consecutiveHealthFailures.set(0)
             isConnected = false
-            NodeLog.add("[tunnel] Watchdog: stale/zombie Named Tunnel detected; restarting cloudflared…")
+            NodeLog.add("[tunnel] Watchdog: dead/zombie tunnel detected ($reason); restarting cloudflared…")
             recycleCurrentProcess()
         }
     }

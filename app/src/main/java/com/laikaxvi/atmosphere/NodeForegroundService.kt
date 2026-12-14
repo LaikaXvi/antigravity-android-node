@@ -199,6 +199,9 @@ class NodeForegroundService : Service() {
     private var server: BridgeHttpServer? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastNetworkHandle: Long? = null
+    private val beaconExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var beaconKeepaliveTask: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile private var lastBeaconUrl: String? = null
     private lateinit var agyManager: AgyProcessManager
     private lateinit var tunnelManager: CloudflareTunnelManager
     private lateinit var hardwareManager: DeviceHardwareManager
@@ -311,20 +314,54 @@ class NodeForegroundService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun publishBeaconAsync(tunnelBaseUrl: String, logIfChanged: Boolean = true) {
+        if (!tunnelBaseUrl.startsWith("https://")) return
+        val tok = getOrCreateToken(this)
+        if (tok.isBlank()) return
+        beaconExecutor.execute {
+            val ok = PairingHelper.publishTunnelBeacon(tunnelBaseUrl, tok)
+            if (ok && logIfChanged && lastBeaconUrl != tunnelBaseUrl) {
+                lastBeaconUrl = tunnelBaseUrl
+                NodeLog.add("[tunnel] Auto-reconnect beacon published for paired clients.")
+            }
+        }
+    }
+
+    private fun startBeaconKeepalive() {
+        beaconKeepaliveTask?.cancel(false)
+        beaconKeepaliveTask = beaconExecutor.scheduleWithFixedDelay({
+            if (!isRunning) return@scheduleWithFixedDelay
+            val url = currentTunnelUrl
+            if (!url.isNullOrBlank() && tunnelStatus == "live" && url.startsWith("https://")) {
+                val tok = getOrCreateToken(this)
+                if (tok.isNotBlank()) {
+                    PairingHelper.publishTunnelBeacon(url, tok)
+                }
+            }
+        }, 10, 10, java.util.concurrent.TimeUnit.MINUTES)
+    }
+
     private fun startTunnel(refreshOnFirstStart: Boolean = false) {
         val cfToken = getCloudflareToken(this)
         val cfHost = getCloudflareHostname(this)
         notifyTunnelChanged(null, if (refreshOnFirstStart) "refreshing" else "starting")
         refreshNotification()
+        startBeaconKeepalive()
         tunnelManager.start(PORT, cfToken, cfHost, refreshOnFirstStart = refreshOnFirstStart) { url, status ->
             notifyTunnelChanged(url, status)
             refreshNotification()
+            if (status == "live" && !url.isNullOrBlank() && url.startsWith("https://")) {
+                publishBeaconAsync(url, logIfChanged = true)
+            }
         }
     }
 
     override fun onDestroy() {
         isRunning = false
         liveRuntime = null
+        beaconKeepaliveTask?.cancel(false)
+        beaconKeepaliveTask = null
+        lastBeaconUrl = null
         notifyTunnelChanged(null, "stopped")
         unregisterNetworkMonitor()
         tunnelManager.stop()

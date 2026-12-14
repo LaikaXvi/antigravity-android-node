@@ -498,4 +498,65 @@ object PairingHelper {
         }
         return null
     }
+
+    private fun bytesToHex(bytes: ByteArray): String = buildString(bytes.size * 2) {
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            append("0123456789abcdef"[v ushr 4])
+            append("0123456789abcdef"[v and 0x0F])
+        }
+    }
+
+    private fun sha256Hex(input: String): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return bytesToHex(md.digest(input.toByteArray(Charsets.UTF_8)))
+    }
+
+    private fun hmacSha256Hex(secret: String, message: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return bytesToHex(mac.doFinal(message.toByteArray(Charsets.UTF_8)))
+    }
+
+    /**
+     * Deterministic, unguessable ntfy.sh beacon topic derived from the node's persistent bearer token.
+     * Paired Slide-Out clients compute the same topic to auto-discover rotated Quick Tunnel URLs on HTTP 530.
+     */
+    fun deriveTunnelBeaconTopic(token: String): String {
+        val digest = sha256Hex("atmosphere-tunnel-beacon-v1:${token.trim()}")
+        return "atmsync-${digest.take(24)}"
+    }
+
+    /**
+     * Publishes the current public endpoint URL signed with HMAC-SHA256(token, "$endpointUrl|$ts")
+     * to the node's private beacon topic on ntfy.sh so paired clients seamlessly recover from 530/1033.
+     */
+    fun publishTunnelBeacon(endpointUrl: String, token: String): Boolean {
+        val cleanUrl = endpointUrl.trim().removeSuffix("/")
+        val cleanTok = token.trim()
+        if (!cleanUrl.startsWith("https://") || cleanTok.isBlank()) return false
+        val finalUrl = if (cleanUrl.endsWith("/chat")) cleanUrl else "$cleanUrl/chat"
+        return try {
+            val topic = deriveTunnelBeaconTopic(cleanTok)
+            val ts = System.currentTimeMillis()
+            val sig = hmacSha256Hex(cleanTok, "$finalUrl|$ts")
+            val payload = JSONObject().apply {
+                put("v", 1)
+                put("url", finalUrl)
+                put("ts", ts)
+                put("sig", sig)
+            }.toString()
+            val (code, _) = httpRequest(
+                "https://ntfy.sh/$topic",
+                method = "POST",
+                headers = mapOf("X-Cache" to "yes"),
+                body = payload,
+                contentType = "text/plain; charset=utf-8",
+                timeoutMs = 8_000
+            )
+            code in 200..299
+        } catch (_: Exception) {
+            false
+        }
+    }
 }
