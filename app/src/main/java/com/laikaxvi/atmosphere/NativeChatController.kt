@@ -2671,8 +2671,11 @@ class NativeChatController(
             if (currentShortCode.isNotBlank()) mainAct?.copyTextNative(currentShortCode, "Copied code $currentShortCode")
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
         shortBtns.addView(uiBtn("Copy Link") {
-            val v = currentShortUrl.ifBlank { currentShortCode }
-            if (v.isNotBlank()) mainAct?.copyTextNative(v, "Copied pairing link")
+            val isRealLink = currentShortUrl.startsWith("http", ignoreCase = true) ||
+                currentShortUrl.contains("spoo.me/", ignoreCase = true) ||
+                currentShortUrl.contains("dpaste.org/", ignoreCase = true)
+            val v = if (isRealLink) currentShortUrl else currentShortCode
+            if (v.isNotBlank()) mainAct?.copyTextNative(v, if (isRealLink) "Copied pairing link" else "Copied code $v")
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
         shortBtns.addView(uiBtn("New") { fetchShortPair(true) }
             .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f) })

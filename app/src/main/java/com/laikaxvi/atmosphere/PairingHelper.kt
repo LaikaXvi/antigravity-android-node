@@ -175,6 +175,17 @@ object PairingHelper {
                         val shortUrl = JSONObject(body).optString("short_url").trim()
                         val slug = shortUrl.substringAfterLast('/').trim()
                         if (shortUrl.contains("spoo.me/") && slug.length in 1..6) {
+                            // Best-effort mirror to ntfy.sh so Slideout still resolves even if spoo.me rate-limits
+                            try {
+                                httpRequest(
+                                    "https://ntfy.sh/atmpair-${slug.lowercase()}",
+                                    method = "POST",
+                                    headers = mapOf("X-Cache" to "yes"),
+                                    body = targetUrl,
+                                    contentType = "text/plain; charset=utf-8",
+                                    timeoutMs = 5_000
+                                )
+                            } catch (_: Exception) {}
                             return ShortPairResult(
                                 code = slug,
                                 shortUrl = "spoo.me/$slug",
@@ -205,9 +216,9 @@ object PairingHelper {
             }
         } catch (_: Exception) {}
 
-        // 3. Secondary fallback: dpaste.org (5-char code, auto-expires, no domain blacklist)
+        // 3. Secondary fallback: dpaste.org (valid expire value is 3600s, no domain blacklist)
         try {
-            val form = "content=$encoded&expires=900&format=url"
+            val form = "content=$encoded&expires=3600&format=url"
             val (code, body) = httpRequest(
                 "https://dpaste.org/api/",
                 method = "POST",
@@ -246,8 +257,8 @@ object PairingHelper {
     }
 
     private fun expandSpooMe(slug: String): String? {
-        return try {
-            val enc = URLEncoder.encode(slug, "UTF-8")
+        val enc = URLEncoder.encode(slug, "UTF-8")
+        try {
             val (code, body) = httpRequest(
                 "https://spoo.me/stats/$enc",
                 method = "POST",
@@ -255,39 +266,61 @@ object PairingHelper {
                 timeoutMs = 8_000
             )
             if (code in 200..299 && body.startsWith("{")) {
-                JSONObject(body).optString("url").takeIf { it.startsWith("http") }
-            } else null
+                JSONObject(body).optString("url").takeIf { it.startsWith("http") }?.let { return it }
+            }
+        } catch (_: Exception) {}
+        // Fallback: inspect HTTP 302 Location header directly if /stats/ is rate-limited
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("https://spoo.me/$enc").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "atmosphere/1.0")
+            }
+            val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+            if (loc.startsWith("http")) loc else null
         } catch (_: Exception) {
             null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
     private fun expandNtfy(code6: String): String? {
-        return try {
-            val enc = URLEncoder.encode(code6.lowercase(), "UTF-8")
-            val (code, body) = httpRequest(
-                "https://ntfy.sh/atmpair-$enc/json?poll=1&since=30m",
-                method = "GET",
-                headers = mapOf("Accept" to "application/x-ndjson"),
-                timeoutMs = 8_000
-            )
-            if (code !in 200..299 || body.isBlank()) return null
-            var latest: String? = null
-            for (line in body.lineSequence()) {
-                val t = line.trim()
-                if (!t.startsWith("{")) continue
+        val enc = URLEncoder.encode(code6.lowercase(), "UTF-8")
+        val topics = listOf("atmpair-$enc", "agpair-$enc")
+        fun pollOnce(): String? {
+            for (topic in topics) {
                 try {
-                    val obj = JSONObject(t)
-                    if (obj.optString("event") == "message") {
-                        val msg = obj.optString("message").trim()
-                        if (msg.startsWith("http") || msg.startsWith("atmpair://")) latest = msg
+                    val (code, body) = httpRequest(
+                        "https://ntfy.sh/$topic/json?poll=1&since=all",
+                        method = "GET",
+                        headers = mapOf("Accept" to "application/x-ndjson"),
+                        timeoutMs = 8_000
+                    )
+                    if (code !in 200..299 || body.isBlank()) continue
+                    var latest: String? = null
+                    for (line in body.lineSequence()) {
+                        val t = line.trim()
+                        if (!t.startsWith("{")) continue
+                        try {
+                            val obj = JSONObject(t)
+                            if (obj.optString("event") == "message") {
+                                val msg = obj.optString("message").trim()
+                                if (msg.startsWith("http") || msg.startsWith("atmpair://") || msg.startsWith("agpair://")) latest = msg
+                            }
+                        } catch (_: Exception) {}
                     }
+                    if (latest != null) return latest
                 } catch (_: Exception) {}
             }
-            latest
-        } catch (_: Exception) {
-            null
+            return null
         }
+        pollOnce()?.let { return it }
+        try { Thread.sleep(1200L) } catch (_: InterruptedException) {}
+        return pollOnce()
     }
 
     private fun expandDpaste(slug: String): String? {
@@ -295,7 +328,7 @@ object PairingHelper {
             val enc = URLEncoder.encode(slug, "UTF-8")
             val (code, body) = httpRequest("https://dpaste.org/$enc/raw", timeoutMs = 8_000)
             val expanded = body.lineSequence().firstOrNull()?.trim() ?: ""
-            if (code in 200..299 && (expanded.startsWith("http") || expanded.startsWith("atmpair://"))) expanded else null
+            if (code in 200..299 && (expanded.startsWith("http") || expanded.startsWith("atmpair://") || expanded.startsWith("agpair://"))) expanded else null
         } catch (_: Exception) {
             null
         }
@@ -340,17 +373,20 @@ object PairingHelper {
             return try { redeemTicketUrl(directTicket) } catch (_: Exception) { null }
         }
 
-        // Short link or bare <= 6 char code
+        // Short link, hint text, or bare <= 6 char code
         var expandedUrl: String? = null
         val spooMatch = Regex("(?:https?://)?(?:www\\.)?spoo\\.me/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
         val dpasteMatch = Regex("(?:https?://)?(?:www\\.)?dpaste\\.org/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
         val isGdMatch = Regex("(?:https?://)?(?:www\\.)?is\\.gd/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
         val daGdMatch = Regex("(?:https?://)?(?:www\\.)?da\\.gd/([A-Za-z0-9_-]{1,12})", RegexOption.IGNORE_CASE).find(trimmed)
+        val hintCodeMatch = Regex("(?:pair\\s*code\\s*:|wi-fi\\s*code\\s*[·:-]\\s*(?:type\\s+)?|type(?:\\s+code)?\\s+)\\s*([A-Za-z0-9]{4,6})\\b", RegexOption.IGNORE_CASE).find(trimmed)
 
         when {
             spooMatch != null -> {
                 val slug = spooMatch.groupValues[1]
-                expandedUrl = expandSpooMe(slug) ?: if (slug != slug.lowercase()) expandSpooMe(slug.lowercase()) else null
+                expandedUrl = expandSpooMe(slug)
+                    ?: (if (slug != slug.lowercase()) expandSpooMe(slug.lowercase()) else null)
+                    ?: expandNtfy(slug.lowercase())
             }
             dpasteMatch != null -> {
                 expandedUrl = expandDpaste(dpasteMatch.groupValues[1])
@@ -361,14 +397,15 @@ object PairingHelper {
             daGdMatch != null -> {
                 expandedUrl = expandDaGd(daGdMatch.groupValues[1])
             }
-            Regex("^[A-Za-z0-9]{4,6}$").matches(trimmed) -> {
-                val lower = trimmed.lowercase()
-                expandedUrl = expandSpooMe(trimmed)
-                    ?: (if (lower != trimmed) expandSpooMe(lower) else null)
+            Regex("^[A-Za-z0-9]{4,6}$").matches(trimmed) || hintCodeMatch != null -> {
+                val code = if (Regex("^[A-Za-z0-9]{4,6}$").matches(trimmed)) trimmed else hintCodeMatch!!.groupValues[1]
+                val lower = code.lowercase()
+                expandedUrl = expandSpooMe(code)
+                    ?: (if (lower != code) expandSpooMe(lower) else null)
                     ?: expandNtfy(lower)
-                    ?: expandDpaste(trimmed)
-                    ?: expandIsGd(trimmed)
-                    ?: expandDaGd(trimmed)
+                    ?: expandDpaste(code)
+                    ?: expandIsGd(code)
+                    ?: expandDaGd(code)
             }
         }
 
@@ -384,8 +421,8 @@ object PairingHelper {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
 
-        // 1. atmpair://<b64> or https://.../pair#<b64> anywhere in pasted/shared text
-        val agPairMatch = Regex("atmpair://([A-Za-z0-9_\\-+/=]+)").find(trimmed)?.groupValues?.getOrNull(1)
+        // 1. atmpair://<b64> (or legacy agpair://<b64>) or https://.../pair#<b64> anywhere in pasted/shared text
+        val agPairMatch = Regex("(?:atm|ag)pair://([A-Za-z0-9_\\-+/=]+)", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.getOrNull(1)
         val urlFragMatch = Regex("/pair#([A-Za-z0-9_\\-+/=]+)").find(trimmed)?.groupValues?.getOrNull(1)
         val b64 = agPairMatch ?: urlFragMatch
         if (!b64.isNullOrBlank()) {
