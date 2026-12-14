@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "antigravity-android-node"
+rootProject.name = "Atmosphere-android-node"
 include(":app")

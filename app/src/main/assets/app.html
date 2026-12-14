@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>Antigravity Node</title>
+    <title>Atmosphere</title>
     <script src="emoji-map.js"></script>
     <style>
       @font-face {
@@ -525,7 +525,7 @@
         display: block;
       }
 
-      /* Antigravity-parity working dialog: plaintext actions collapsed into shimmering status text */
+      /* Atmosphere-parity working dialog: plaintext actions collapsed into shimmering status text */
       .work-group {
         margin: 0 0 8px 0;
       }
@@ -1331,7 +1331,7 @@
         border: 1px solid rgba(255, 255, 255, 0.22);
       }
 
-      /* Antigravity IDE Parity: Filetype pills, Diff stats, Files Edited card & Review modal */
+      /* Atmosphere IDE Parity: Filetype pills, Diff stats, Files Edited card & Review modal */
       .ft-pill {
         display: inline-flex;
         align-items: center;
@@ -1615,7 +1615,7 @@
     </style>
   </head>
   <body>
-    <div id="authGateOverlay" role="dialog" aria-modal="true" aria-label="Sign in to Antigravity">
+    <div id="authGateOverlay" role="dialog" aria-modal="true" aria-label="Sign in to Atmosphere">
       <div class="auth-gate-card">
         <div class="auth-gate-brand">
           <div class="auth-gate-logo" aria-hidden="true">
@@ -1625,7 +1625,7 @@
             </svg>
           </div>
           <div>
-            <div class="auth-gate-title">Antigravity</div>
+            <div class="auth-gate-title">Atmosphere</div>
             <div class="auth-gate-sub">Sign in or create an account to continue</div>
           </div>
         </div>
@@ -1656,7 +1656,7 @@
             <circle cx="12" cy="15.5" r="1.4" fill="currentColor" stroke="none"></circle>
           </svg>
         </span>
-        <span class="brand-title" id="topConvTitle">Antigravity</span>
+        <span class="brand-title" id="topConvTitle">Atmosphere</span>
       </button>
       <div class="top-actions">
         <button class="icon-btn" id="newChatBtn" title="New chat" aria-label="New chat">
@@ -1677,7 +1677,7 @@
       <div class="composer-card">
         <div class="attach-row" id="attachPreviewRow"></div>
         <div class="composer-input-row">
-          <textarea id="chatInput" rows="1" placeholder="Ask Antigravity or run /agy …"></textarea>
+          <textarea id="chatInput" rows="1" placeholder="Ask Atmosphere or run /agy …"></textarea>
         </div>
         <div class="composer-bar">
           <div style="display:flex;align-items:center;gap:6px;min-width:0">
@@ -1765,7 +1765,7 @@
           </button>
 
           <div class="settings-group-label">Host Node</div>
-          <button class="settings-row" data-cat="node" data-title="Host This Node">
+          <button class="settings-row" data-cat="node" data-title="Host this world">
             <span class="settings-glyph">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2" y="3" width="20" height="7" rx="2"></rect>
@@ -1775,7 +1775,7 @@
               </svg>
             </span>
             <span class="settings-row-body">
-              <div class="settings-row-title">Host This Node</div>
+              <div class="settings-row-title">Host this world</div>
               <div class="settings-row-sub" id="subNode">Server controls, Google Sign-In, storage, sharing &amp; telemetry</div>
             </span>
             <svg class="settings-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -1912,7 +1912,7 @@
           </label>
           <label class="check-row">
             <input type="checkbox" id="mentionOnlyCheck" />
-            <span>Only summon Antigravity AI when <code>@agy</code> or <code>@ai</code> is mentioned</span>
+            <span>Only summon Atmosphere AI when <code>@agy</code> or <code>@ai</code> is mentioned</span>
           </label>
           <p style="font-size:11.5px;color:var(--muted)">
             When multiple devices pair to the same Node and open the same conversation, everyone's messages sync in real time with their own username and color.
@@ -1942,7 +1942,7 @@
           </div>
           <div class="btn-row" id="remoteQuickActions" style="display:none">
             <button class="btn" id="reconnectRemoteBtn">Reconnect / Ping</button>
-            <button class="btn btn-primary" id="quickShareActiveBtn">Share Active Node…</button>
+            <button class="btn btn-primary" id="quickShareActiveBtn">Share Active World…</button>
           </div>
         </div>
 
@@ -1953,14 +1953,14 @@
             <button class="btn btn-primary" id="uploadQrBtn">Upload QR</button>
           </div>
           <div class="field">
-            <label for="pairPasteInput">6-char code, short link, or agpair://</label>
+            <label for="pairPasteInput">6-char code, short link, or atmpair://</label>
             <input id="pairPasteInput" type="text" placeholder="e.g. k7m4p9 or spoo.me/k7m4p9" />
           </div>
           <button class="btn" id="pairPasteBtn">Connect to Remote Node</button>
         </div>
       </div>
 
-      <!-- Tab 1: Host This Node & Telemetry -->
+      <!-- Tab 1: Host this world & Telemetry -->
       <div class="tab-body" id="tab-node">
         <div class="card">
           <div class="card-title">Server Controls</div>
@@ -1990,7 +1990,7 @@
           <div class="field">
             <label>Inference Engine</label>
             <div class="seg-row" id="ggufEngineRow">
-              <button type="button" class="seg-btn active" data-gguf-engine="agy-engine">agy-engine (Custom)</button>
+              <button type="button" class="seg-btn active" data-gguf-engine="atmosphere-engine">atmosphere-engine (Custom)</button>
               <button type="button" class="seg-btn" data-gguf-engine="llama.cpp">llama.cpp</button>
             </div>
           </div>
@@ -2016,7 +2016,7 @@
             </summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
               <p style="font-size:11.5px;color:var(--muted);line-height:1.4">
-                Just like <code>agy</code> CLI, your Abliteration.ai API key is configured and stored exclusively on the Android node device (<strong>Settings → Host This Node</strong>), never on remote slide-outs.
+                Just like <code>agy</code> CLI, your Abliteration.ai API key is configured and stored exclusively on the Android node device (<strong>Settings → Host this world</strong>), never on remote slide-outs.
               </p>
               <div id="ablStatusMsg" style="font-size:11.5px;color:var(--muted)"></div>
             </div>
@@ -2071,9 +2071,9 @@
         </div>
 
         <div class="card" id="shareNodeCard">
-          <div class="card-title" id="shareCardTitle">Share Active Node</div>
+          <div class="card-title" id="shareCardTitle">Share Active World</div>
           <div class="seg-row" id="shareScopeRow" style="display:none">
-            <button class="seg-btn active" id="shareScopeActiveBtn" data-share-scope="active">Active Node</button>
+            <button class="seg-btn active" id="shareScopeActiveBtn" data-share-scope="active">Active World</button>
             <button class="seg-btn" id="shareScopeLocalBtn" data-share-scope="local">This Device</button>
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);text-align:center" id="shortPairBox">
@@ -2099,7 +2099,7 @@
             <button class="btn btn-primary" id="shareNodeBtn">Share…</button>
           </div>
           <div class="btn-row">
-            <button class="btn" id="copyPairCodeBtn">Copy agpair://</button>
+            <button class="btn" id="copyPairCodeBtn">Copy atmpair://</button>
             <button class="btn" id="copyPairUrlBtn">Copy /pair#</button>
             <button class="btn" id="copyPairBtn">URL + Token</button>
           </div>
@@ -2243,7 +2243,7 @@
       <img id="lightboxImg" alt="Preview" />
     </div>
 
-    <!-- Antigravity IDE File Review Modal -->
+    <!-- Atmosphere IDE File Review Modal -->
     <section id="reviewModal" aria-hidden="true">
       <div class="sheet-header">
         <div class="sheet-head-left">
@@ -2277,19 +2277,19 @@
       const FB_FS_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT_ID}/databases/(default)/documents`;
       let authSession = { sessionToken: "", refreshToken: "", expiresAt: 0, account: null };
 
-      // Automatically attach X-AG-Session to all node API requests
+      // Automatically attach X-Atmosphere-Session to all node API requests
       const _origFetch = window.fetch.bind(window);
       window.fetch = function (input, init) {
         const opts = init ? Object.assign({}, init) : {};
         if (authSession && authSession.sessionToken && opts.headers) {
           if (opts.headers instanceof Headers) {
-            if (!opts.headers.has("X-AG-Session") && opts.headers.has("Authorization")) {
-              opts.headers.set("X-AG-Session", authSession.sessionToken);
+            if (!opts.headers.has("X-Atmosphere-Session") && opts.headers.has("Authorization")) {
+              opts.headers.set("X-Atmosphere-Session", authSession.sessionToken);
             }
           } else if (typeof opts.headers === "object") {
             const h = Object.assign({}, opts.headers);
-            if (!h["X-AG-Session"] && (h["Authorization"] || h["authorization"])) {
-              h["X-AG-Session"] = authSession.sessionToken;
+            if (!h["X-Atmosphere-Session"] && (h["Authorization"] || h["authorization"])) {
+              h["X-Atmosphere-Session"] = authSession.sessionToken;
             }
             opts.headers = h;
           }
@@ -2434,7 +2434,7 @@
           const data = await res.json();
           const users = Array.isArray(data.users) ? data.users : [];
           if (!users.length) {
-            listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">No users registered on this node yet. Save a username above to join.</div>`;
+            listEl.innerHTML = `<div style="font-size:12px;color:var(--muted)">No users registered on this world yet. Save a username above to join.</div>`;
             return;
           }
           listEl.innerHTML = users.map((u) => {
@@ -2460,7 +2460,7 @@
       function authHeaders(extra = {}) {
         const h = Object.assign({ Authorization: `Bearer ${activeToken()}` }, extra);
         if (authSession && authSession.sessionToken) {
-          h["X-AG-Session"] = authSession.sessionToken;
+          h["X-Atmosphere-Session"] = authSession.sessionToken;
         }
         return h;
       }
@@ -2908,7 +2908,7 @@
           isDynamic: true,
         },
         {
-          id: "antigravity", name: "Antigravity", sub: "Classic dark blue",
+          id: "Atmosphere", name: "Atmosphere", sub: "Classic dark blue",
           swatch: "linear-gradient(135deg, #3b6fd8, #8ab4f8)",
           isLight: false,
           colors: { bg: "#0f1115", surface: "#161920", surface2: "#1f242e", border: "#252a35", text: "#e6e8ec", muted: "#8e96a4", accent: "#8ab4f8", accent2: "#c58af9", accentFg: "#0f1115", userBg: "#2855a8", userBg2: "#5a46b8", userFg: "#ffffff" },
@@ -3375,7 +3375,7 @@
         const topTitle = document.getElementById("topConvTitle");
         const active = conversations.find((c) => c.id === activeChatId)
           || nodeConversations.find((c) => (c.conversationId || c.id) === activeConversationId);
-        topTitle.textContent = active?.title || "Antigravity";
+        topTitle.textContent = active?.title || "Atmosphere";
 
         const nodeCids = new Set(nodeConversations.map((c) => c.conversationId || c.id));
         const localOnly = conversations.filter((c) => !c.conversationId || !nodeCids.has(c.conversationId));
@@ -3389,7 +3389,7 @@
         if (nodeConversations.length) {
           const secLabel = targetMode === "remote"
             ? `Active on ${nodeConvSourceName || "Remote Node"}`
-            : "Active on This Node";
+            : "Active on this world";
           html += `<div class="conv-section"><span>${esc(secLabel)}</span><span>${nodeConversations.length}</span></div>`;
           html += nodeConversations.map((c) => {
             const cid = c.conversationId || c.id;
@@ -4206,7 +4206,7 @@
                 </svg>
               </div>
               <h2>What are we working on?</h2>
-              <p>Chat directly with your on-device Antigravity agent, attach files with <b>+</b>, or prefix with <code>/agy</code> to run CLI commands.</p>
+              <p>Chat directly with your on-device Atmosphere agent, attach files with <b>+</b>, or prefix with <code>/agy</code> to run CLI commands.</p>
               <div class="chips">
                 <button class="chip" data-p="/agy mcp list">/agy mcp list</button>
                 <button class="chip" data-p="Check my device battery and RAM status.">Device status</button>
@@ -4360,7 +4360,7 @@
           color: userProfile.color,
         };
         const shouldTriggerAgent = !userProfile.groupMode || !userProfile.mentionOnly ||
-          /@(?:agy|ai|antigravity)\b/i.test(effectiveText) || text.startsWith("/agy");
+          /@(?:agy|ai|Atmosphere)\b/i.test(effectiveText) || text.startsWith("/agy");
 
         messages.push({
           role: "user",
@@ -4865,8 +4865,8 @@
         const qrUrl = sharingRemote ? (state.remoteQrDataUrl || state.qrDataUrl) : (state.localQrDataUrl || state.qrDataUrl);
 
         document.getElementById("shareCardTitle").textContent = sharingRemote
-          ? "Share Active Node (Connected Remote)"
-          : (isRemoteActive ? "Share This Device (Local Node)" : "Share Active Node (This Device)");
+          ? "Share Active World (Connected Remote)"
+          : (isRemoteActive ? "Share This Device (Local Node)" : "Share Active World (This Device)");
         document.getElementById("shareHint").textContent = sharingRemote
           ? "Share the active remote node with another Android client or the Slide-Out browser sidebar."
           : "Scan from another Android client or Slide-Out sidebar, or copy the pairing code below.";
@@ -5125,7 +5125,7 @@
       chatInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
       });
-      // File Review Modal (Antigravity IDE Diff / Full File viewer)
+      // File Review Modal (Atmosphere IDE Diff / Full File viewer)
       const reviewModal = document.getElementById("reviewModal");
       const reviewTabs = document.getElementById("reviewTabs");
       const reviewPathEl = document.getElementById("reviewPath");
@@ -5557,7 +5557,7 @@
             promptInp.value = d.systemPrompt;
           }
           if (promptSt && typeof d.isCustomSystemPrompt === "boolean") {
-            promptSt.textContent = d.isCustomSystemPrompt ? "Custom" : "Default (Antigravity)";
+            promptSt.textContent = d.isCustomSystemPrompt ? "Custom" : "Default (Atmosphere)";
           }
           const rpcBadge = document.getElementById("rpcClusterBadge");
           const ablBadge = document.getElementById("ablApiBadge");
@@ -5571,7 +5571,7 @@
             const cnt = Array.isArray(d.ablModels) ? d.ablModels.length : 0;
             ablMsg.textContent = d.ablConfigured
               ? `Active on node (${cnt} model(s) available in model picker).`
-              : "Not configured on node. Open Settings → Host This Node on the Android device to connect.";
+              : "Not configured on node. Open Settings → Host this world on the Android device to connect.";
           }
           const rpcBtn = document.getElementById("toggleRpcWorkerBtn");
           const rpcLine = document.getElementById("rpcWorkerLine");
@@ -5732,12 +5732,12 @@
           const d = await res.json();
           if (res.ok && d.ok) {
             if (inp && typeof d.systemPrompt === "string") inp.value = d.systemPrompt;
-            if (st) st.textContent = d.isCustomSystemPrompt ? "Saved (Custom)" : "Default (Antigravity)";
+            if (st) st.textContent = d.isCustomSystemPrompt ? "Saved (Custom)" : "Default (Atmosphere)";
           } else if (st) {
             st.textContent = "Save failed";
           }
         } catch {
-          if (st) st.textContent = "Node offline";
+          if (st) st.textContent = "World Offline";
         }
       }
       document.getElementById("saveGgufPromptBtn").onclick = () => {

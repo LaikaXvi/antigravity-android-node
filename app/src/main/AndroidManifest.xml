@@ -19,7 +19,7 @@
 
     <application
         android:allowBackup="true"
-        android:label="Antigravity Node"
+        android:label="Atmosphere"
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.Material3.DynamicColors.DayNight.NoActionBar"

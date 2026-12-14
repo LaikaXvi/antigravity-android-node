@@ -4,16 +4,16 @@ plugins {
 }
 
 android {
-    namespace = "com.laikaxvi.antigravitynode"
+    namespace = "com.laikaxvi.atmosphere"
     compileSdk = 35
 
     defaultConfig {
         val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
-        applicationId = "com.laikaxvi.antigravitynode"
+        applicationId = "com.laikaxvi.atmosphere"
         minSdk = 26
         targetSdk = 35
         versionCode = 20000 + ciRun
-        versionName = "2.0.0-agy-engine.51+$ciRun"
+        versionName = "2.0.0-atmosphere-engine.51+$ciRun"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

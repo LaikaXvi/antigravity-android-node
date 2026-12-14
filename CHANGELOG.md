@@ -1,13 +1,13 @@
 # Changelog
 
-All notable changes to **Antigravity Android Node** and the custom **`agy-engine`** runtime are documented here.
+All notable changes to **Atmosphere** and the custom **`atmosphere-engine`** runtime are documented here.
 
 ---
 
-## [v2.0.0-agy-engine.51] — Native C++ `agy-engine` v0.3.0 Systematic 5-Stage Antigravity Problem-Solving Loop
+## [v2.0.0-atmosphere-engine.51] — Native C++ `atmosphere-engine` v0.3.0 Systematic 5-Stage Atmosphere Problem-Solving Loop
 
 ### Added & Improved
-- **Native C++20 `agy-engine` v0.3.0 Agentic Primitives (`native/agy-engine/src/agentic_fsm.hpp`, `model.hpp`, `model.cpp`, `main.cpp`):**
+- **Native C++20 `atmosphere-engine` v0.3.0 Agentic Primitives (`native/atmosphere-engine/src/agentic_fsm.hpp`, `model.hpp`, `model.cpp`, `main.cpp`):**
   - **Pinned-Head KV Context Compaction:** Deep multi-step loops compact middle history tokens while keeping the system prompt / tool schema head pinned (`[0, keep_head)`) and preserving flash KV prefix hits.
   - **`agy_mode` Streaming Output State Machines:** Added `ToolJsonFsm` (`"tool_json"`, tracks RFC-8259 brace depth, auto-escapes raw `\n`/`\r`/`\t` inside string values, stops at exact root `}`), `CodeTagGuard` (`"code_tag"`, drops leaked opening Markdown fences right after `<write_file ...>`), and `PlanModeGuard` (`"plan"`, fast `<plan>` cutoff).
 - **Stage 1 — Early Disambiguation & Parallel Explore (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):**
@@ -20,7 +20,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.50] — Package Install-and-Run Flows, Module API Introspection & `$PYTHON_SITE/bin` Shims
+## [v2.0.0-atmosphere-engine.50] — Package Install-and-Run Flows, Module API Introspection & `$PYTHON_SITE/bin` Shims
 
 ### Fixed & Improved
 - **Pip Install-and-Use Intent Decomposition (`ConversationalHarness.kt`):**
@@ -35,10 +35,10 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.49] — Tokenizer Indentation Preservation, Atomic Syntax Auto-Repair & True Explore Phase
+## [v2.0.0-atmosphere-engine.49] — Tokenizer Indentation Preservation, Atomic Syntax Auto-Repair & True Explore Phase
 
 ### Fixed & Improved
-- **C++ Engine Multi-Space Indentation Decoding (`native/agy-engine/src/tokenizer.hpp`, `tokenizer.cpp`):**
+- **C++ Engine Multi-Space Indentation Decoding (`native/atmosphere-engine/src/tokenizer.hpp`, `tokenizer.cpp`):**
   - Fixed a bug where `Tokenizer::init` classified `token_type == 4` (`USER_DEFINED`) tokens into `special_ids_` and `decode_token()` returned `""` for all of them — silently stripping Gemma multi-space indentation tokens (`▁▁▁▁`) and causing `IndentationError` on generated Python code.
   - Separated `hidden_control_ids_` from prompt matching `special_ids_`, preserved `<tool_call>`/`</tool_call>` and all indentation tokens during decode, and added a greedy multi-metaspace collapse pass in `encode_segment_spm()`.
 - **True Explore & Resource-Acquisition Phase (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):**
@@ -53,7 +53,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.48] — Explore Phase, Local Syntax Auto-Repair & Automatic Resource Acquisition
+## [v2.0.0-atmosphere-engine.48] — Explore Phase, Local Syntax Auto-Repair & Automatic Resource Acquisition
 
 ### Added & Fixed
 - **Local syntax auto-repair (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):** When a written `.py`/`.sh` file fails its syntax check, the harness now tries deterministic repairs before failing — re-indenting Python whose block indentation was lost (the `IndentationError: expected an indented block` failure), expanding tabs, normalizing smart quotes, stripping leaked prose/Markdown fences, and closing unbalanced `if`/`fi` and `do`/`done` in Bash. The first candidate that passes `ast.parse` / `sh -n` is kept. Existing broken scripts are repaired and re-run directly on "can you run it?".
@@ -65,7 +65,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.47] — Direct Tool Execution, Tool-Verified Replies & Accurate Multi-Step Checklist
+## [v2.0.0-atmosphere-engine.47] — Direct Tool Execution, Tool-Verified Replies & Accurate Multi-Step Checklist
 
 ### Fixed & Improved
 - **Direct (model-free) tool actions (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):** When the user's words already fully determine the action — listing a folder, reading a named file, checking device status, running an explicit command (`run ls -la`), or "Will that actually run?" on a known script — the harness now runs the tool immediately with exact arguments and replies from the real output, skipping the slow and error-prone tool-selection generation round (seconds instead of ~1 minute).
@@ -77,7 +77,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.46] — Conversational Prose-to-Code Harness (`ConversationalHarness`), Raw `<write_file>` Authoring, Auto-Syntax & Execution Verification
+## [v2.0.0-atmosphere-engine.46] — Conversational Prose-to-Code Harness (`ConversationalHarness`), Raw `<write_file>` Authoring, Auto-Syntax & Execution Verification
 
 ### Added & Improved
 - **Conversational Prose-to-Code Decomposition (`ConversationalHarness.kt`, `LocalGgufAgent.kt`):**
@@ -94,7 +94,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.45] — Live Web Search (`web_search` & `fetch_url`), Executable Bash Scripts & Extensible `PATH`
+## [v2.0.0-atmosphere-engine.45] — Live Web Search (`web_search` & `fetch_url`), Executable Bash Scripts & Extensible `PATH`
 
 ### Added & Improved
 - **On-Device Web Search & Page Reading (`LocalGgufAgent.kt`, `AgyConsoleHandler.kt`):**
@@ -106,7 +106,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.44] — Follow-Up File Context (`to it` / Recent File), Unexecuted-Action Guard & Self-Correcting `edit_file`
+## [v2.0.0-atmosphere-engine.44] — Follow-Up File Context (`to it` / Recent File), Unexecuted-Action Guard & Self-Correcting `edit_file`
 
 ### Fixed & Improved
 - **Recent-File Pronoun & Code-Edit Routing (`LocalGgufAgent.kt`):**
@@ -119,14 +119,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.43] — Antigravity Multi-Step Checklist Card, Plain Shimmering Status, Collapsed Tool Steps & Centered Square Stop Button
+## [v2.0.0-atmosphere-engine.43] — Atmosphere Multi-Step Checklist Card, Plain Shimmering Status, Collapsed Tool Steps & Centered Square Stop Button
 
 ### Added & Improved
-- **Antigravity-Style Live Multi-Step Checklist Card (`LocalGgufAgent.kt`, `NodeConversationStore.kt`, `BridgeHttpServer.kt`, `app.html`, `NativeChatController.kt`):**
+- **Atmosphere-Style Live Multi-Step Checklist Card (`LocalGgufAgent.kt`, `NodeConversationStore.kt`, `BridgeHttpServer.kt`, `app.html`, `NativeChatController.kt`):**
   - Added a rounded bordered multi-step checklist card rendered directly above the shimmering status line (with pulsing 2×2 4-dot `in_progress` indicator, hollow circle `pending`, checkmark `done`, and `✕` `failed` icons) in both Classic Web UI and Native Android UI.
   - Added `update_plan` tool + automatic multi-step plan synthesis & live step tracking whenever the agent chains multiple problem-solving steps, plus conversation persistence (`steps`).
 - **Plain-Wording Shimmering Status & Collapsed-by-Default Steps (`LocalGgufAgent.kt`, `app.html`, `NativeChatController.kt`):**
-  - Replaced verbose engine phase telemetry (`Prefilled N tokens...`, `Model warm...`) in chat bubbles with calm, plain-worded Antigravity status updates (`Starting up…`, `Thinking…`, `Analyzing…`, `Working…`) while keeping full engine/tool logs in AGY Console.
+  - Replaced verbose engine phase telemetry (`Prefilled N tokens...`, `Model warm...`) in chat bubbles with calm, plain-worded Atmosphere status updates (`Starting up…`, `Thinking…`, `Analyzing…`, `Working…`) while keeping full engine/tool logs in AGY Console.
   - Added a real `LinearGradient` sweeping shimmer animation (`ShimmerTextView`) in Native Android UI matching `app.html`'s `.work-shimmer`.
   - Kept both the work summary group and individual tool call steps **collapsed by default** (tap to expand on demand).
 - **Multi-Step Problem Solving & Self-Correction (`LocalGgufAgent.kt`):**
@@ -136,7 +136,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.42] — Fixed Truncated Tool-List Replies (`abortOnToolCall` + Bullet Prefill & Inventory Safeguard)
+## [v2.0.0-atmosphere-engine.42] — Fixed Truncated Tool-List Replies (`abortOnToolCall` + Bullet Prefill & Inventory Safeguard)
 
 ### Fixed
 - **Fixed `"Here's a list of my tools!"` Mid-Response Cutoff (`LocalGgufAgent.kt`):**
@@ -145,7 +145,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.41] — Live AGY Console Tool Tracing, Honest Python Subprocess Error Detection & Auto-Expanded Execution Output
+## [v2.0.0-atmosphere-engine.41] — Live AGY Console Tool Tracing, Honest Python Subprocess Error Detection & Auto-Expanded Execution Output
 
 ### Fixed & Added
 - **Live AGY Console Visibility for Local Tool Execution (`LocalGgufAgent.kt`, `AgyConsoleHandler.kt`):**
@@ -160,7 +160,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.40] — Ultra-Compact Tool Prompt, Instant Balanced-JSON Cutoff & Clean Tool-Result Synthesis
+## [v2.0.0-atmosphere-engine.40] — Ultra-Compact Tool Prompt, Instant Balanced-JSON Cutoff & Clean Tool-Result Synthesis
 
 ### Fixed & Improved
 - **Slashed Turn-1 Prompt Size ~3.5× & Fixed Echo Regression (`LocalGgufAgent.kt`):**
@@ -174,7 +174,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.39] — Non-Blocking Subprocess Execution, First-Class `run_python` & `device_info` Tools, and Smarter Tool Context
+## [v2.0.0-atmosphere-engine.39] — Non-Blocking Subprocess Execution, First-Class `run_python` & `device_info` Tools, and Smarter Tool Context
 
 ### Fixed & Added
 - **Fixed Infinite `run_command` Subprocess Deadlock (`LocalGgufAgent.kt`):**
@@ -190,10 +190,10 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.38] — Grounded Local Tool Calling, Prompt-Safe Repeat Penalty & Light Material You Parity
+## [v2.0.0-atmosphere-engine.38] — Grounded Local Tool Calling, Prompt-Safe Repeat Penalty & Light Material You Parity
 
 ### Fixed & Improved
-- **Fixed Sampler Suppressing Tool Outputs (`native/agy-engine/src/model.hpp`, `model.cpp`):**
+- **Fixed Sampler Suppressing Tool Outputs (`native/atmosphere-engine/src/model.hpp`, `model.cpp`):**
   - Scoped `sample_logits()` repetition penalty strictly to tokens generated in the **current assistant turn** (`idx >= prompt_len`) and removed the flat `-0.35f` penalty bias. Previously, penalizing the last 64 prompt tokens suppressed exact filenames, commands, and `[Tool result]` error messages (e.g., `Exit code 127: npm: not found`), causing 4B models to ignore tool output and repeat earlier turns verbatim.
 - **Eliminated 45-Second Skill Dump Bloat & Fixed Tool Routing (`LocalGgufAgent.kt`):**
   - Replaced the 1,200-char (~450 token) raw `SKILL.md` auto-dump in `matchRelevantSkillContext()` with a compact 1–2 line skill hint (~35–55 tokens, full docs on demand via `read_skill`), slashing prefill latency and keeping context inside Gemma-3's local window.
@@ -206,7 +206,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.37] — Native Android UI 1:1 Visual & Layout Parity with `app.html`
+## [v2.0.0-atmosphere-engine.37] — Native Android UI 1:1 Visual & Layout Parity with `app.html`
 
 ### Fixed & Improved
 - **Exact `app.html` Layout & Design Parity (`NativeChatController.kt`):**
@@ -217,7 +217,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.36] — Local Model Self-Extension Parity (`bash`/`python3`/`pip`, `read_skill`, Auto Skill Activation & `write_skill`)
+## [v2.0.0-atmosphere-engine.36] — Local Model Self-Extension Parity (`bash`/`python3`/`pip`, `read_skill`, Auto Skill Activation & `write_skill`)
 
 ### Added & Improved
 - **Full `self-extend` & Bundled Binary Parity for Local GGUF Models (`LocalGgufAgent.kt`, `AgyProcessManager.kt`):**
@@ -227,7 +227,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.35] — Native Android UI (Zero-WebView RAM Savings + Direct In-Process Monitoring)
+## [v2.0.0-atmosphere-engine.35] — Native Android UI (Zero-WebView RAM Savings + Direct In-Process Monitoring)
 
 ### Added & Improved
 - **Zero-WebView Native Android UI (`NativeChatController.kt`, `MainActivity.kt`):**
@@ -238,7 +238,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.34] — Intent-Aware Tool Prefill + KV-Stable Balanced `<tools>` System Block (Fixes Repeated `list_dir` Loop)
+## [v2.0.0-atmosphere-engine.34] — Intent-Aware Tool Prefill + KV-Stable Balanced `<tools>` System Block (Fixes Repeated `list_dir` Loop)
 
 ### Fixed & Improved
 - **Eliminated Repeated `list_dir` Tool Loop & Copy-Paste Replies (`LocalGgufAgent.kt`):**
@@ -249,7 +249,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.33] — Forced `<tool_call>` Assistant Prefill + Universal Tool Parser + Multi-Turn Tool History
+## [v2.0.0-atmosphere-engine.33] — Forced `<tool_call>` Assistant Prefill + Universal Tool Parser + Multi-Turn Tool History
 
 ### Fixed & Improved
 - **Deterministic Step-0 `<tool_call>` Execution via Engine `assistant_prefill` (`src/model.hpp`, `src/tokenizer.hpp`, `src/tokenizer.cpp`, `src/model.cpp`, `src/main.cpp`):**
@@ -264,7 +264,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.32] — 8-Row Coalesced OpenCL Kernels + GPU/CPU Concurrent Co-Execution + Fast Step-0 Tool Priming
+## [v2.0.0-atmosphere-engine.32] — 8-Row Coalesced OpenCL Kernels + GPU/CPU Concurrent Co-Execution + Fast Step-0 Tool Priming
 
 ### Performance & Latency
 - **8-Row Zero-Loop-Barrier OpenCL Kernels (`src/opencl_backend.hpp`, `src/opencl_backend.cpp`):**
@@ -280,7 +280,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.31] — Restore Exact FP32 Q-Attention + `dot4x4` L2-Tiled Batch + Fused Parallel GeGLU+Q8_K + Pre-Prompt Tools
+## [v2.0.0-atmosphere-engine.31] — Restore Exact FP32 Q-Attention + `dot4x4` L2-Tiled Batch + Fused Parallel GeGLU+Q8_K + Pre-Prompt Tools
 
 ### Fixed & Improved
 - **Fixed Multi-Turn Attention Collapse / Repetition & Restored Exact FP32 `qh` (`src/kernels.cpp`, `src/model.cpp`):**
@@ -295,7 +295,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.30] — Fix 1-Core Pinning Bug (`X1+A78` 4-Core Restore) + `dot8` `Q8_K` + 1-Pass Prefill + `<system>` Delimiters & Bulletproof Tool Calling
+## [v2.0.0-atmosphere-engine.30] — Fix 1-Core Pinning Bug (`X1+A78` 4-Core Restore) + `dot8` `Q8_K` + 1-Pass Prefill + `<system>` Delimiters & Bulletproof Tool Calling
 
 ### Fixed & Improved
 - **Restored All 4 Performance Cores (`1x X1 + 3x A78`) (`src/kernels.cpp`):**
@@ -309,7 +309,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.29] — Full-Harness 20 tok/s Optimization Pass (`Q8_K` Integer `sdot` + 1:1 Perf-Core Pinning + Adreno `__local X` GPU Kernels + 4-Token Speculative Decode)
+## [v2.0.0-atmosphere-engine.29] — Full-Harness 20 tok/s Optimization Pass (`Q8_K` Integer `sdot` + 1:1 Perf-Core Pinning + Adreno `__local X` GPU Kernels + 4-Token Speculative Decode)
 
 ### Improved
 - **Pure-Integer `Q8_K` + `sdot` Quantized Kernels (`src/kernels.hpp`, `src/kernels.cpp`, `src/model.hpp`, `src/model.cpp`):**
@@ -329,11 +329,11 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.28] — Live Prefill/Load/Decode Progress Telemetry + Direct Replies (No `"Here's my response:"` / Turn-1 Tool Bloat)
+## [v2.0.0-atmosphere-engine.28] — Live Prefill/Load/Decode Progress Telemetry + Direct Replies (No `"Here's my response:"` / Turn-1 Tool Bloat)
 
 ### Improved
 - **Granular Live Status & Expandable Step Telemetry (`src/model.hpp`, `src/model.cpp`, `src/main.cpp`, `LocalGgufManager.kt`, `LocalGgufAgent.kt`, `NodeConversationStore.kt`, `BridgeHttpServer.kt`, `app.html`):**
-  - Streamed real-time `agy_status` and `agy_phase` SSE events directly from `agy-engine` for KV cache saves/flash restores, prompt tokenization, first-turn & incremental prefill (`done / total tokens · % · tok/s`), first-token sampling, and live decode (`generated tokens · tok/s`).
+  - Streamed real-time `agy_status` and `agy_phase` SSE events directly from `atmosphere-engine` for KV cache saves/flash restores, prompt tokenization, first-turn & incremental prefill (`done / total tokens · % · tok/s`), first-token sampling, and live decode (`generated tokens · tok/s`).
   - Used an adaptive 16-token initial batch chunk so Turn-1 progress appears within ~1.4s instead of sitting silently for 30s, and forwarded GGUF startup milestones (`Mapping weights…`, `Benchmarking kernels…`, `Initializing KV cache…`) from `LocalGgufManager.kt`.
   - Upgraded the chat UI work block and live conversation sync to update status in-place cleanly without DOM flicker and persist completed phase steps inside collapsible `Thought for ...` timelines.
 - **No More `"Here's my response:"` Preamble & Shrunk Turn-1 Prompt (`LocalGgufAgent.kt`):**
@@ -342,7 +342,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.27] — Spin-Park ThreadPool + Hardware `__fp16` + Fused QKV/FFN + Background Warmup + End-to-End Tool Calling
+## [v2.0.0-atmosphere-engine.27] — Spin-Park ThreadPool + Hardware `__fp16` + Fused QKV/FFN + Background Warmup + End-to-End Tool Calling
 
 ### Improved
 - **Lock-Free Spin-Then-Park `ThreadPool` + Normal Perf-Core Priority (`src/kernels.hpp`, `src/kernels.cpp`, `src/main.cpp`):** Replaced 273 per-token kernel mutex/condvar `futex` sleep-wake barriers and `std::function` heap dispatch with zero-allocation template dispatch and a 16k-iteration ARM64 `yield` spin-then-park barrier (0 futex syscalls during active generation while still sleeping at 0% idle CPU after ~30 µs). Restored normal `nice 0` priority on `0xf0` performance cores while keeping all 4 LITTLE cores (`cpu0..3`) strictly isolated for Android UI & FUSE.
@@ -354,7 +354,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.26] — Natural Full-Sentence Responses + Full 8-Tool Listing + Repetition Penalty (`1.08`) + Exact `tanh` Saturation
+## [v2.0.0-atmosphere-engine.26] — Natural Full-Sentence Responses + Full 8-Tool Listing + Repetition Penalty (`1.08`) + Exact `tanh` Saturation
 
 ### Improved
 - **Natural Full-Sentence Replies & Full 8-Tool Explanations (`LocalGgufAgent.kt`):** Replaced terse `"concisely"` / `"fast"` wording in `DEFAULT_SYSTEM_PROMPT` (auto-upgrading legacy `.agents/system_prompt.txt` entries), clarified `"Your 8 workspace tools: ..."` in `buildSystemPrompt`, and guided capabilities questions to describe all 8 tools in complete sentences without triggering tool calls.
@@ -363,7 +363,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.25] — Zero-Spill `Q6_K`/`Q8_0` + NEON `geglu`/`silu` & Shared RoPE + Clean Self-Chat Prompting
+## [v2.0.0-atmosphere-engine.25] — Zero-Spill `Q6_K`/`Q8_0` + NEON `geglu`/`silu` & Shared RoPE + Clean Self-Chat Prompting
 
 ### Improved
 - **19-Register Zero-Spill `Q6_K` + Tiled `Q8_0` (`src/kernels.cpp`):** Rewrote `dot4_q6_k_q8_0` and `dot_q6_k_q8_0_4tok` (`l = 0, 16` loop) to use only 19 live NEON registers instead of 33, eliminating inner-loop stack spills across the `550 MB` `Q6_K` `lm_head` and `w_down`; added `dot4_q8_0_q8_0` and `dot_q8_0_q8_0_4tok` and wired `Q8_0` into `matvec()` and `matmul_batch()`.
@@ -374,7 +374,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.24] — Zero-Stall Tiled NEON `sdot` + Lazy KV Cache + 4-Perf-Core Work-Stealing + Invariant Prefix Cache
+## [v2.0.0-atmosphere-engine.24] — Zero-Stall Tiled NEON `sdot` + Lazy KV Cache + 4-Perf-Core Work-Stealing + Invariant Prefix Cache
 
 ### Improved
 - **Zero-Stall Tiled NEON `dot4_*` & `dot_*_4tok` (`src/kernels.cpp`):** Eliminated every inner-loop `vaddvq_s32` cross-domain stall across `dot4_{q4_0,q4_k,q6_k}_q8_0` and `dot_{q4_0,q4_k,q6_k}_q8_0_4tok` using four parallel `float32x4_t` `vfmaq_n_f32` accumulators + `__builtin_prefetch`, and hoisted `compute_q8_block_sums()` out of `Q4_K` row/token inner loops (`matvec` & `matmul_batch`).
@@ -387,17 +387,17 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.23] — Fix Phone Hard-Freeze (`MADV_SEQUENTIAL` + 950 MB RAM Guard + UI/FUSE Core Reserve)
+## [v2.0.0-atmosphere-engine.23] — Fix Phone Hard-Freeze (`MADV_SEQUENTIAL` + 950 MB RAM Guard + UI/FUSE Core Reserve)
 
 ### Fixed
-- **UI & Screenshot Hard-Freeze (`LocalGgufManager.kt`, `src/main.cpp`):** `.22` pinned `agy-engine` onto 6 of 8 CPU cores (`0xfc` — every Big+Prime core plus 2 LITTLE cores), starving Android `SurfaceFlinger`, `SystemUI`, `kswapd0`, and `MediaProvider` (Android's FUSE daemon handling both `/storage/emulated/0/*.gguf` and screenshots). Reserved the highest-clocked **Prime core (Cortex-X1)** + all **4 LITTLE cores (Cortex-A55)** exclusively for Android UI & FUSE, running `agy-engine` cleanly on **3 homogeneous Big cores (Cortex-A78, `0x70`, or 2 in `eco`)** with `SCHED_BATCH` and `nice +15`.
+- **UI & Screenshot Hard-Freeze (`LocalGgufManager.kt`, `src/main.cpp`):** `.22` pinned `atmosphere-engine` onto 6 of 8 CPU cores (`0xfc` — every Big+Prime core plus 2 LITTLE cores), starving Android `SurfaceFlinger`, `SystemUI`, `kswapd0`, and `MediaProvider` (Android's FUSE daemon handling both `/storage/emulated/0/*.gguf` and screenshots). Reserved the highest-clocked **Prime core (Cortex-X1)** + all **4 LITTLE cores (Cortex-A55)** exclusively for Android UI & FUSE, running `atmosphere-engine` cleanly on **3 homogeneous Big cores (Cortex-A78, `0x70`, or 2 in `eco`)** with `SCHED_BATCH` and `nice +15`.
 - **FUSE IPC Page-Fault Storm (`src/gguf.cpp`, `src/kernels.cpp`):** Replaced `MADV_RANDOM` with `MADV_SEQUENTIAL` + larger contiguous work-stealing tiles (`>= 64` rows) so Linux issues 256 KB+ bulk FUSE readaheads instead of hundreds of thousands of synchronous 4 KB `/dev/fuse` stalls, while keeping GGUF pages easily reclaimable ahead of app swap/`zram`.
 - **`kswapd0` / Direct-Reclaim UI Hitching (`src/model.hpp`, `src/model.cpp`):** Added a live `/proc/meminfo` `MemAvailable` guard (`< 950 MB` evicts trailing layers via `MADV_DONTNEED` to preserve Android system headroom), pre-allocated batch scratchpads (`kBatchChunk=32`) to stop per-chunk heap churn, and added non-blocking socket disconnect abort checks (`MSG_PEEK | MSG_DONTWAIT`).
 - **OpenCL Startup RAM Spike & Safe Teardown (`LocalGgufManager.kt`, `src/opencl_backend.cpp`):** Set `gpuOffloadEnabled = false` by default on pure NEON `sdot` phones (still toggleable in settings) and kept `libOpenCL.so` mapped once opened so Qualcomm `libCB.so` worker threads cannot fault after `shutdown()`.
 
 ---
 
-## [v2.0.0-agy-engine.22] — Auto GPU/CPU Benchmark Gate + Tiled 4-Row/4-Token NEON `sdot` + Work-Stealing Pool
+## [v2.0.0-atmosphere-engine.22] — Auto GPU/CPU Benchmark Gate + Tiled 4-Row/4-Token NEON `sdot` + Work-Stealing Pool
 
 ### Improved
 - **Layer-0 OpenCL vs. NEON `sdot` Benchmark Gate (`src/model.cpp`):** `.21` achieved exact OpenCL parity (`q4k_err=0/0`, `q6k_err=8.94e-8/8.94e-8`), revealing that Adreno 660 serialized global byte loads (`wq_ms=39.13ms`, ~75 MB/s) — ~80x slower than multi-core ARMv8.2 NEON `sdot`. Startup now probes only `layers_[0].wq` first (`gpu_wq_ms` vs `cpu_wq_ms`); when NEON `sdot` wins (`gpu_wq_ms > cpu_wq_ms * 1.1`), OpenCL shuts down before uploading 700+ MB of duplicate weights, saving RAM and load latency while keeping full OpenCL offload active on faster Adreno 750/830 GPUs.
@@ -407,7 +407,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.21] — Unlock Hybrid Adreno OpenCL (`2D` Coalesced GEMM) + Zero-Stall NEON `sdot` + Clean Tool Triggering
+## [v2.0.0-atmosphere-engine.21] — Unlock Hybrid Adreno OpenCL (`2D` Coalesced GEMM) + Zero-Stall NEON `sdot` + Clean Tool Triggering
 
 ### Improved
 - **Adreno OpenCL 2D Coalesced GEMM (`src/opencl_backend.cpp`):** `.20` achieved `q4k_gemv_err=0` and `q6k_gemv_err=1.9e-6`, while Qualcomm Adreno miscompiled `.20`'s multi-`lmem0..3` `CL_REDUCE_4` GEMM reduction (`0.302782`). Replaced `CL_REDUCE_4` with a single-`lmem[64]` `2D` grid `(rows * 64, sb)` (`sb <= 8`) across all 4 `*_gemm_f32` kernels to unlock all 16–21 GPU hybrid layers cleanly.
@@ -416,7 +416,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.20] — Coalesced Intra-Block Adreno OpenCL Kernels + Fused QKV/FFN Dispatches (50x–150x Faster GPU)
+## [v2.0.0-atmosphere-engine.20] — Coalesced Intra-Block Adreno OpenCL Kernels + Fused QKV/FFN Dispatches (50x–150x Faster GPU)
 
 ### Improved
 - **Coalesced Intra-Block OpenCL GEMV & GEMM Kernels (`src/opencl_backend.cpp`):** Replaced strided per-superblock OpenCL thread mapping (where 54/64 GPU threads sat idle on `cols=2560` and suffered 64x uncoalesced cache-line amplification) with coalesced 64-thread intra-block mapping (`q4_k`, `q6_k`, `q4_0`, `q8_0`) plus 1D single-barrier 4-token `lmem0..lmem3` GEMM reduction (`B <= 4`), hitting 100% GPU occupancy with zero register spills.
@@ -425,7 +425,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.19] — Keep `9.5e-7` GPU Parity + Free Duplicate GPU mmap Pages + 15x Faster NEON `sdot` + `kChunk=64` Prefill
+## [v2.0.0-atmosphere-engine.19] — Keep `9.5e-7` GPU Parity + Free Duplicate GPU mmap Pages + 15x Faster NEON `sdot` + `kChunk=64` Prefill
 
 ### Improved
 - **Re-enabled 16-Way ARMv8.2 NEON `sdot` (`vdotq_s32`) on `Q4_K` & `Q6_K` (`src/kernels.cpp`, `src/model.cpp`):** Since `.18` proved the Gemma-3 gibberish was 100% the Adreno `&uchar` OpenCL compiler bug (`max_err=9.53674e-07`, `ref0=g0=c0=-0.605563`), re-enabled NEON `vdotq_s32` (`dot_q4_k_q8_0`, `dot_q6_k_q8_0`) on all CPU hybrid layers and the 262k-vocab `lm_head`.
@@ -434,7 +434,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.18] — Fix Adreno OpenCL `Q4_K` Scale-Pointer Miscompilation & `matmul_batch` Null-Pointer Crash
+## [v2.0.0-atmosphere-engine.18] — Fix Adreno OpenCL `Q4_K` Scale-Pointer Miscompilation & `matmul_batch` Null-Pointer Crash
 
 ### Fixed
 - **Root Cause of Multilingual Gibberish (`src/opencl_backend.cpp`):** Startup parity check caught `max_err=4.61867` (`g0=+0.291623` vs `c0=-0.605563`) on `Q4_K`! Inlined `cl_get_scale_min_k4` directly as pure `uint` expressions (eliminating `&uchar` private-pointer helper arguments & `#pragma unroll 4` that Qualcomm Adreno's OpenCL compiler miscompiled) and removed `-cl-mad-enable`.
@@ -443,7 +443,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.17] — Full-FP32 Gemma-3 `Q6_K` + GPU/CPU Parity Self-Test & Per-Stage Timing Telemetry
+## [v2.0.0-atmosphere-engine.17] — Full-FP32 Gemma-3 `Q6_K` + GPU/CPU Parity Self-Test & Per-Stage Timing Telemetry
 
 ### Fixed
 - **Full-FP32 `Q6_K` Path for Gemma-3 (`src/kernels.cpp`, `src/model.cpp`):** Added pure-FP32 `dot_q6_k_f32` and bypassed `Q8_0` activation quantization on Gemma-3 CPU hybrid layers (`ffn_down` / `output.weight`), preventing BF16 outlier clipping whenever `Q6_K` layers fall onto CPU under tighter RAM budgets.
@@ -451,7 +451,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.16] — Revert Adreno OpenCL `vals[4]` Bug & Restore `.10` Speed + Clean English
+## [v2.0.0-atmosphere-engine.16] — Revert Adreno OpenCL `vals[4]` Bug & Restore `.10` Speed + Clean English
 
 ### Fixed
 - **Adreno OpenCL `vals[4]` Compiler Bug & `local=16` Regression (`src/opencl_backend.cpp`):** Reverted OpenCL kernels back to the proven `.10` 2D-grid `local=64` implementation. On Qualcomm Adreno's OpenCL compiler, dynamically indexing private array `vals[t]` across `barrier(CLK_LOCAL_MEM_FENCE)` miscompiled and spilled registers, corrupting the prefill KV cache into multilingual gibberish and throttling prefill/decode to `0.33 tok/s`.
@@ -460,7 +460,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.15] — Full-FP32 NEON Q4_K (Fix Gemma-3 Outlier Clipping) + Fix MADV_SEQUENTIAL Thrashing + 4x K-Quant GPU Occupancy
+## [v2.0.0-atmosphere-engine.15] — Full-FP32 NEON Q4_K (Fix Gemma-3 Outlier Clipping) + Fix MADV_SEQUENTIAL Thrashing + 4x K-Quant GPU Occupancy
 
 ### Fixed
 - **Gemma-3 Multilingual Gibberish Regression (`src/kernels.cpp`):** Replaced `Q8_0`-quantized `dot_q4_k_q8_0` (which clipped Gemma-3's BF16 outlier activations) with **full-FP32 ARMv8.2 NEON (`vfmaq_f32`) `dot_q4_k_f32`**, restoring 100% clean English.
@@ -469,7 +469,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.14] — 15x Faster NEON sdot Q4_K + Fast Sequential Load + Crisp System Prompt
+## [v2.0.0-atmosphere-engine.14] — 15x Faster NEON sdot Q4_K + Fast Sequential Load + Crisp System Prompt
 
 ### Improved
 - **ARMv8.2 NEON `sdot` `Q4_K` Kernel (`src/kernels.cpp`):** Replaced scalar float `dot_q4_k_f32` with 16-way `vdotq_s32` (`dot_q4_k_q8_0`), accelerating CPU hybrid `Q4_K_M` layers by ~15x.
@@ -478,7 +478,7 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.13] — Zero-Spill Adreno OpenCL GEMM + UI Compositor Breather
+## [v2.0.0-atmosphere-engine.13] — Zero-Spill Adreno OpenCL GEMM + UI Compositor Breather
 
 ### Fixed
 - **Adreno Register-Spill Stall (`src/opencl_backend.cpp`):** Removed `float w1[32], w2[32], sum[8]` private arrays (which overflowed Adreno's 48-register file into slow global LPDDR5 scratchpad and stalled the GPU for minutes); replaced with zero-spill scalar register decoding (`B <= 4`, ~12 registers/thread).
@@ -486,14 +486,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.12] — Single-Pass Multi-Token OpenCL GEMM (Up to 8x Faster Cold Prefill)
+## [v2.0.0-atmosphere-engine.12] — Single-Pass Multi-Token OpenCL GEMM (Up to 8x Faster Cold Prefill)
 
 ### Improved
 - **Single-Pass Weight-Reuse OpenCL GEMM (`src/opencl_backend.cpp`):** Rewrote `q4_0_gemm_f32`, `q8_0_gemm_f32`, and `q4_k_gemm_f32` so each work-group loads every weight block **once** into registers and multiplies all `B` (up to 8) tokens in the prefill chunk — cutting LPDDR5 memory bandwidth by up to 8x and slashing cold-start Turn 1 prefill from ~90s down toward ~10s.
 
 ---
 
-## [v2.0.0-agy-engine.11] — Fix Gemma-3 Floating-Point Global RoPE Scaling + Natural Conversational Prompt
+## [v2.0.0-atmosphere-engine.11] — Fix Gemma-3 Floating-Point Global RoPE Scaling + Natural Conversational Prompt
 
 ### Fixed
 - **Gemma-3 Global RoPE Precision (`src/kernels.cpp`, `src/model.cpp`):** Changed `apply_rope_neox` position parameter from `int` to `float` so Gemma-3's `pos / 8.0f` linear scaling on global attention layers no longer truncates every 8 consecutive tokens to the same integer position (restoring sharp multi-turn comprehension).
@@ -501,14 +501,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.10] — Fix ARM64 ThreadPool Lost-Wakeup Deadlock
+## [v2.0.0-atmosphere-engine.10] — Fix ARM64 ThreadPool Lost-Wakeup Deadlock
 
 ### Fixed
 - **ARM64 Store-Load Deadlock (`src/kernels.cpp`):** Replaced lock-free `gen_`/`sleeping_` check in `ThreadPool` (which could miss a wakeup on ARM64's weak memory model and hang indefinitely) with a 100% deadlock-free mutex + `condition_variable` barrier while preserving 0.0% idle CPU.
 
 ---
 
-## [v2.0.0-agy-engine.9] — Thermal & UI-Freeze Hotfix (0% Idle CPU + Non-Blocking GPU Chunks)
+## [v2.0.0-atmosphere-engine.9] — Thermal & UI-Freeze Hotfix (0% Idle CPU + Non-Blocking GPU Chunks)
 
 ### Fixed
 - **100% Idle CPU Spin-Loop (`src/kernels.cpp`):** Fixed critical thermal bug where `ThreadPool` worker threads spun forever on `std::this_thread::yield()` even when idle or waiting on Adreno GPU — now sleeps cleanly on `std::condition_variable` after 300 short spins (0.0% idle CPU!).
@@ -516,14 +516,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.8] — Full Adreno OpenCL Q4_K + Q6_K GPU Kernels (100% GPU Offload on Q4_K_M & imatrix GGUFs)
+## [v2.0.0-atmosphere-engine.8] — Full Adreno OpenCL Q4_K + Q6_K GPU Kernels (100% GPU Offload on Q4_K_M & imatrix GGUFs)
 
 ### Added
-- **Adreno OpenCL `Q4_K` & `Q6_K` GEMV + Batched GEMM Kernels (`src/opencl_backend.cpp`):** Extends `agy-engine`'s GPU backend from `Q4_0`/`Q8_0` to full **`Q4_0` + `Q8_0` + `Q4_K` + `Q6_K`** support (all with pure FP32 accumulators for Gemma-3 stability), so `Q4_K_M` models like `gemma-3-4b-it-abliterated-v2.q4_k_m.gguf` and mixed Bartowski imatrix GGUFs run 100% on Adreno GPU instead of falling back to scalar CPU.
+- **Adreno OpenCL `Q4_K` & `Q6_K` GEMV + Batched GEMM Kernels (`src/opencl_backend.cpp`):** Extends `atmosphere-engine`'s GPU backend from `Q4_0`/`Q8_0` to full **`Q4_0` + `Q8_0` + `Q4_K` + `Q6_K`** support (all with pure FP32 accumulators for Gemma-3 stability), so `Q4_K_M` models like `gemma-3-4b-it-abliterated-v2.q4_k_m.gguf` and mixed Bartowski imatrix GGUFs run 100% on Adreno GPU instead of falling back to scalar CPU.
 
 ---
 
-## [v2.0.0-agy-engine.7] — Fix Mixed-Quant Stale Q8 Activation Bug + Gemma-3 Global RoPE Scaling
+## [v2.0.0-atmosphere-engine.7] — Fix Mixed-Quant Stale Q8 Activation Bug + Gemma-3 Global RoPE Scaling
 
 ### Fixed
 - **Stale `q8_buf_` Activation Bug (`src/model.cpp`):** Fixed critical accuracy bug where `quantize_row_q8_0()` was skipped whenever `wq` (or `w_gate`) was on Adreno GPU, causing mixed `Q6_K` `wv`/`w_up` tensors on CPU to multiply against stale activations from the previous layer (which caused disconnected 1-word replies like `"Perfect."` / `"Got it."`).
@@ -531,22 +531,22 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.6] — Fix Adreno OpenCL FP16 Scale Decoding Bug
+## [v2.0.0-atmosphere-engine.6] — Fix Adreno OpenCL FP16 Scale Decoding Bug
 
 ### Fixed
 - **OpenCL `load_fp16_as_f32` (`src/opencl_backend.cpp`):** Replaced `vload_half(0, (__private const half*)&h)` (which violated strict aliasing on Qualcomm Adreno's OpenCL compiler and corrupted GPU outputs to NaN/0/empty responses) with exact IEEE-754 integer bit conversion (`as_float`).
 
 ---
 
-## [v2.0.0-agy-engine.5] — Persistent Flash KV-Cache Snapshots + Full Context Preservation
+## [v2.0.0-atmosphere-engine.5] — Persistent Flash KV-Cache Snapshots + Full Context Preservation
 
 ### Added
-- **Persistent UFS Flash KV-Cache Snapshots (`model.cpp` / `main.cpp`):** `agy-engine` now saves each conversation's quantized Q8_0 KV cache + token sequence to `.agents/kv/<conversation_id>.kv` right after streaming `[DONE]` (zero user-facing latency) and restores it in ~40ms across chat switches and app restarts.
+- **Persistent UFS Flash KV-Cache Snapshots (`model.cpp` / `main.cpp`):** `atmosphere-engine` now saves each conversation's quantized Q8_0 KV cache + token sequence to `.agents/kv/<conversation_id>.kv` right after streaming `[DONE]` (zero user-facing latency) and restores it in ~40ms across chat switches and app restarts.
 - **Full Conversation Context Restored (`LocalGgufAgent.kt`):** Removed the 2-turn cap so local models keep full multi-turn conversation context without paying cold-start prefill penalties.
 
 ---
 
-## [v2.0.0-agy-engine.4] — Batched Adreno OpenCL Prefill + Compact 8B History Cap
+## [v2.0.0-atmosphere-engine.4] — Batched Adreno OpenCL Prefill + Compact 8B History Cap
 
 ### Added
 - **Batched Adreno OpenCL GEMM (`q4_0_gemm_f32` & `q8_0_gemm_f32`):** Prompt prefill now runs on the Adreno OpenCL GPU for all GPU-offloaded layers instead of falling back to CPU during prefill.
@@ -554,16 +554,16 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.3] — Hybrid GPU Layer Upload Fix + Live Token Telemetry
+## [v2.0.0-atmosphere-engine.3] — Hybrid GPU Layer Upload Fix + Live Token Telemetry
 
 ### Fixed
 - **Hybrid Adreno OpenCL Layer Upload (`src/model.cpp`):** Fixed early `break` at layer 0 when a Bartowski imatrix `Q4_0` GGUF contains a mixed `Q6_K`/`Q4_K` tensor (`0/36 layers on GPU`); now uploads every `Q4_0`/`Q8_0` tensor across all target GPU layers while routing mixed tensors to NEON `sdot`.
-- **Snapdragon Performance Core Utilization (`LocalGgufManager.kt`):** Uses 4 performance threads for `agy-engine` instead of throttling down to 2 threads on charged devices.
+- **Snapdragon Performance Core Utilization (`LocalGgufManager.kt`):** Uses 4 performance threads for `atmosphere-engine` instead of throttling down to 2 threads on charged devices.
 - **Live Prefill & Token Telemetry (`src/model.cpp`):** Logs `Generate: msgs=.. prompt_tok=..`, prefill ms/tok/s, and first 3 generated token IDs directly to AGY Console.
 
 ---
 
-## [v2.0.0-agy-engine.2] — `agy-engine` Phase 2 (Hybrid Adreno OpenCL GPU + Batched Prefill + NEON Q6_K)
+## [v2.0.0-atmosphere-engine.2] — `atmosphere-engine` Phase 2 (Hybrid Adreno OpenCL GPU + Batched Prefill + NEON Q6_K)
 
 ### Added
 - **Hybrid Adreno OpenCL GPU Backend (`src/opencl_backend.cpp`):**
@@ -578,10 +578,10 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
 
 ---
 
-## [v2.0.0-agy-engine.1] — `agy-engine` Phase 1 (Custom Mobile Inference Engine)
+## [v2.0.0-atmosphere-engine.1] — `atmosphere-engine` Phase 1 (Custom Mobile Inference Engine)
 
 ### Added
-- **Custom C++20 Inference Engine (`native/agy-engine` → `libagy_engine.so`)** built from scratch specifically for Snapdragon Android nodes:
+- **Custom C++20 Inference Engine (`native/atmosphere-engine` → `libatmosphere_engine.so`)** built from scratch specifically for Snapdragon Android nodes:
   - **Zero-Copy `mmap` GGUF v2/v3 Reader (`src/gguf.cpp`):** Maps `Q4_0`, `Q8_0`, `Q6_K`, `Q4_K`, `F16`, `BF16`, and `F32` tensors directly from UFS flash with **zero anonymous heap repacking** to prevent Android `lmkd` OOM kills on 6–8 GB devices.
   - **ARMv8.2-A NEON `sdot` + `fp16` GEMV Kernels (`src/kernels.cpp`):** Hand-written `vdotq_s32` dot-product kernels with persistent multi-threaded dispatch and pure FP32 accumulators.
   - **Unified Qwen3 / Llama-3 & Gemma-3 Transformer Core (`src/model.cpp`):**
@@ -590,14 +590,14 @@ All notable changes to **Antigravity Android Node** and the custom **`agy-engine
     - **Quantized Q8_0 KV Cache** (FP32 scales, 4x smaller than FP32) with automatic **prefix KV-cache reuse** across turns.
   - **Native GGUF BPE + SentencePiece Tokenizer (`src/tokenizer.cpp`):** Zero-Jinja native ChatML (`<|im_start|>`) and Gemma (`<start_of_turn>`) prompt formatting.
   - **Lean POSIX HTTP/SSE Server (`src/main.cpp`):** Direct `/health` (with live `tok_per_sec`) and streaming `/v1/chat/completions`, plus `--cpu-mask` performance-core affinity pinning.
-- **Inference Engine Selector in Settings:** Toggle between **`agy-engine (Custom)`** (default) and **`llama.cpp`** in **Settings → Host This Node → Local GGUF Engine** with automatic fallback.
-- **Versioned Release Pipeline:** Independent `2.0.0-agy-engine.1+<build>` versioning (`versionCode = 20000 + run`) and dedicated versioned GitHub Releases alongside rolling `latest`.
+- **Inference Engine Selector in Settings:** Toggle between **`atmosphere-engine (Custom)`** (default) and **`llama.cpp`** in **Settings → Host this world → Local GGUF Engine** with automatic fallback.
+- **Versioned Release Pipeline:** Independent `2.0.0-atmosphere-engine.1+<build>` versioning (`versionCode = 20000 + run`) and dedicated versioned GitHub Releases alongside rolling `latest`.
 
 ### Planned Roadmap
-- **Phase 2 (`v2.0.0-agy-engine.2` — Target: 20 tok/s):**
-  - Hybrid **Adreno OpenCL GPU + ARMv8.2 NEON** zero-copy layer offloading (`cl_qcom_ext_host_ptr`) inside `agy-engine`.
+- **Phase 2 (`v2.0.0-atmosphere-engine.2` — Target: 20 tok/s):**
+  - Hybrid **Adreno OpenCL GPU + ARMv8.2 NEON** zero-copy layer offloading (`cl_qcom_ext_host_ptr`) inside `atmosphere-engine`.
   - Logit-level **Tool-Calling Finite State Machine (FSM)** guaranteeing valid `<tool_call>` JSON without prose hallucinations.
-- **Phase 3 (`v2.0.0-agy-engine.3`):**
+- **Phase 3 (`v2.0.0-atmosphere-engine.3`):**
   - Zero-transfer 2-phone local-shard layer streaming over raw TCP (both phones keep weights on UFS flash, exchanging only ~8 KB hidden-state tensors per token).
 
 ---

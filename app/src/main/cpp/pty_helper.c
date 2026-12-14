@@ -29,7 +29,7 @@ static void free_c_array(char **arr) {
 }
 
 JNIEXPORT jintArray JNICALL
-Java_com_laikaxvi_antigravitynode_PtyProcess_nativeSpawnPty(
+Java_com_laikaxvi_atmosphere_PtyProcess_nativeSpawnPty(
     JNIEnv *env,
     jclass clazz,
     jstring cmdPath,
@@ -99,7 +99,7 @@ Java_com_laikaxvi_antigravitynode_PtyProcess_nativeSpawnPty(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_laikaxvi_antigravitynode_PtyProcess_nativeWaitPid(JNIEnv *env, jclass clazz, jint pid) {
+Java_com_laikaxvi_atmosphere_PtyProcess_nativeWaitPid(JNIEnv *env, jclass clazz, jint pid) {
     (void)env;
     (void)clazz;
     int status = 0;
@@ -109,7 +109,7 @@ Java_com_laikaxvi_antigravitynode_PtyProcess_nativeWaitPid(JNIEnv *env, jclass c
 }
 
 JNIEXPORT void JNICALL
-Java_com_laikaxvi_antigravitynode_PtyProcess_nativeKill(JNIEnv *env, jclass clazz, jint pid) {
+Java_com_laikaxvi_atmosphere_PtyProcess_nativeKill(JNIEnv *env, jclass clazz, jint pid) {
     (void)env;
     (void)clazz;
     if (pid > 0) kill((pid_t)pid, SIGKILL);
