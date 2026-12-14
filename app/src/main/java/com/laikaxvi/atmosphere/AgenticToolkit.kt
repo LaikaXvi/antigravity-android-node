@@ -104,7 +104,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
 
     fun hasCustomSystemPrompt(): Boolean {
         return try {
-            systemPromptFile.exists() && systemPromptFile.readText(Charsets.UTF_8).isNotBlank()
+            if (!systemPromptFile.exists()) return false
+            val raw = systemPromptFile.readText(Charsets.UTF_8).trim()
+            raw.isNotBlank() && raw !in LEGACY_SYSTEM_PROMPTS && raw != DEFAULT_SYSTEM_PROMPT
         } catch (_: Exception) {
             false
         }
@@ -273,8 +275,12 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("1. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("2. Chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
             append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
-            append("4. Do NOT paste raw console/command output into your chat reply; summarize the result concisely in plain prose (command outputs remain inspectable inside the collapsible command accordion).\n")
-            append("5. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
+            append("4. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
+            if (hasCustomSystemPrompt()) {
+                append("5. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
+            } else {
+                append("5. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
+            }
             if (includeCompatTools) {
                 append("\n\nCompat tool-call format:\n")
                 append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")

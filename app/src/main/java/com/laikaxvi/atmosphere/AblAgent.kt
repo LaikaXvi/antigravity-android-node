@@ -180,7 +180,7 @@ class AblAgent(
             val isRuntimeCapabilityQuestion = intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
             val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
 
-            if (isToolListQuestion) {
+            if (isToolListQuestion && !toolkit.hasCustomSystemPrompt()) {
                 val skillsBrief = toolkit.loadSkillsBrief().ifBlank { "none installed yet" }
                 val extBrief = toolkit.extTools.listInstalledToolsBrief()
                 val manNames = toolkit.extTools.listManPageNames().joinToString(", ").ifBlank { "none" }
@@ -228,6 +228,7 @@ class AblAgent(
             var useCompat = compatModeModels[modelSpec] ?: false
             val toolsDef = toolkit.toolDefinitions()
             val seenToolCalls = HashSet<String>()
+            val failedCmdCounts = HashMap<String, Int>()
             var finalReply = ""
             var replyEmitted = false
 
@@ -263,6 +264,55 @@ class AblAgent(
                         .put("tool_ok", ok)
                         .put("content", clipOut)
                 )
+            }
+
+            fun synthesizeFinalReply(reason: String): String {
+                if (isCancelled()) return ""
+                planSummaryStart()
+                onEvent(JSONObject().put("status", "Summarizing…"))
+                onHeartbeat?.invoke()
+                return try {
+                    val synthHistory = ArrayList(rawHistory)
+                    synthHistory.add(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "content",
+                                "Tool execution has finished ($reason). Do not call any more tools. " +
+                                    "Write your final reply to the user now based strictly on what actually succeeded or failed above. " +
+                                    "Never output raw shell commands, file-path play-by-plays, exit codes, stack traces, or \"Here's what I did: Ran ...\" logs. " +
+                                    "Stay strictly in your configured system prompt persona and summarize the outcome or blocker cleanly."
+                            )
+                    )
+                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = false)
+                    val msgs = toolkit.buildNormalizedMessages(sysPrompt, synthHistory, useCompat)
+                    val req = JSONObject().apply {
+                        put("model", ablModelId)
+                        put("messages", msgs)
+                        put("temperature", 0.55)
+                        put("top_p", 0.95)
+                        put("max_tokens", 2048)
+                        put("stream", true)
+                    }
+                    val res = toolkit.callChatCompletionsStream(
+                        reqBody = req,
+                        endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
+                        bearerToken = gguf.ablApiKey,
+                        isCancelled = isCancelled,
+                        onHeartbeat = onHeartbeat,
+                        holdAllProseDeltas = true,
+                        stopOnCompleteToolCall = false,
+                        bufferAllProse = true,
+                        onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
+                    ) {}
+                    if (res.httpCode in 200..299) {
+                        toolkit.stripPromptLeakArtifacts(toolkit.stripLeadingMetaPreamble(res.content)).trim()
+                    } else {
+                        ""
+                    }
+                } catch (_: Exception) {
+                    ""
+                }
             }
 
             var reasoningOnlyRetries = 0
@@ -385,7 +435,8 @@ class AblAgent(
                         continue
                     }
                     finalReply = stripped.ifBlank {
-                        ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
+                        (if (toolsLog.length() > 0) synthesizeFinalReply("no final response was produced after tool calls") else "")
+                            .ifBlank { ConversationalHarness.buildCleanToolFallback(toolsLog) }
                             .ifBlank { "(Empty response from Abliteration.ai)" }
                     }
                     if (!turnRes.streamedDeltas || finalReply != contentText) {
@@ -398,13 +449,17 @@ class AblAgent(
                 val uniqueCalls = mutableListOf<Triple<String, String, JSONObject>>()
                 for (c in callsToRun) {
                     val sig = "${c.second}:${c.third}"
+                    val isRepeatedFailingExec = c.second in setOf("run_command", "run_python", "run_tool") &&
+                        (failedCmdCounts[sig] ?: 0) >= 2
+                    if (isRepeatedFailingExec) continue
                     if (c.second in setOf("update_plan", "update_steps", "update_focus", "write_file", "edit_file", "run_command", "run_python", "run_tool", "install_tool") || sig !in seenToolCalls) {
                         seenToolCalls.add(sig)
                         uniqueCalls.add(c)
                     }
                 }
                 if (uniqueCalls.isEmpty()) {
-                    finalReply = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
+                    finalReply = synthesizeFinalReply("duplicate or repeatedly failing tool calls were stopped")
+                        .ifBlank { ConversationalHarness.buildCleanToolFallback(toolsLog) }
                         .ifBlank { toolkit.stripPromptLeakArtifacts(contentText).ifBlank { "Completed." } }
                     onEvent(JSONObject().put("delta", finalReply))
                     replyEmitted = true
@@ -469,6 +524,12 @@ class AblAgent(
                     val toolMs = maxOf(0L, System.currentTimeMillis() - toolT0)
                     planToolDone(ok)
 
+                    val execSig = "$fnName:$argsObj"
+                    if (fnName in setOf("run_command", "run_python", "run_tool")) {
+                        if (ok) failedCmdCounts.remove(execSig)
+                        else failedCmdCounts[execSig] = (failedCmdCounts[execSig] ?: 0) + 1
+                    }
+
                     val doneEntry = JSONObject()
                         .put("id", callId)
                         .put("name", fnName)
@@ -484,13 +545,14 @@ class AblAgent(
 
                     if (fnName == "write_file" || fnName == "edit_file") {
                         seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
+                        failedCmdCounts.clear()
                     }
                 }
             }
 
             if (!replyEmitted && !isCancelled()) {
-                planSummaryStart()
-                finalReply = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModify = false)
+                finalReply = synthesizeFinalReply("maximum compound tool steps reached")
+                    .ifBlank { ConversationalHarness.buildCleanToolFallback(toolsLog) }
                     .ifBlank { "(Reached maximum compound tool steps without final reply)" }
                 onEvent(JSONObject().put("delta", finalReply))
             }

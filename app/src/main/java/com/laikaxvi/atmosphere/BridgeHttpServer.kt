@@ -423,7 +423,9 @@ class BridgeHttpServer(
                     }
                     path == "/gguf/prompt" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
-                        ggufAgent.setSystemPrompt(body.optString("systemPrompt", ""))
+                        val nextPrompt = body.optString("systemPrompt", "")
+                        ggufAgent.setSystemPrompt(nextPrompt)
+                        agy.toolkit.setSystemPrompt(nextPrompt)
                         writeJson(
                             out,
                             200,

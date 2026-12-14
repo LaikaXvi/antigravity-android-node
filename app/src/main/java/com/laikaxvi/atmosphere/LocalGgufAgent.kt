@@ -124,7 +124,9 @@ class LocalGgufAgent(
 
     fun hasCustomSystemPrompt(): Boolean {
         return try {
-            systemPromptFile.exists() && systemPromptFile.readText(Charsets.UTF_8).isNotBlank()
+            if (!systemPromptFile.exists()) return false
+            val raw = systemPromptFile.readText(Charsets.UTF_8).trim()
+            raw.isNotBlank() && raw !in LEGACY_SYSTEM_PROMPTS && raw != DEFAULT_SYSTEM_PROMPT
         } catch (_: Exception) {
             false
         }
@@ -285,8 +287,12 @@ class LocalGgufAgent(
             append("1. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("2. Chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
             append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
-            append("4. Do NOT paste raw console/command output into your chat reply; summarize the result concisely in plain prose (command outputs remain inspectable inside the collapsible command accordion).\n")
-            append("5. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
+            append("4. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
+            if (hasCustomSystemPrompt()) {
+                append("5. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
+            } else {
+                append("5. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
+            }
             if (includeCompatTools) {
                 append("\n\nCompat tool-call format:\n")
                 append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")
@@ -3196,6 +3202,11 @@ class LocalGgufAgent(
                     callId, direct.tool, direct.args, false, output,
                     "Running `$fixTarget` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$fixTarget\">...</write_file>."
                 )
+            } else if (hasCustomSystemPrompt()) {
+                appendToolResult(
+                    callId, direct.tool, direct.args, ok, output,
+                    "Summarize the outcome above for the user in your configured persona without pasting raw shell commands or stderr logs."
+                )
             } else {
                 appendToolResult(callId, direct.tool, direct.args, ok, output, "")
                 finalReply = ConversationalHarness.formatDirectReply(direct.tool, direct.args, ok, output, intentPlan.kind) + directRepairNote
@@ -3211,7 +3222,7 @@ class LocalGgufAgent(
             onHeartbeat?.invoke()
             if (toolsLog.length() > 0 && !forceToolCallPrefill) planSummaryStart()
 
-            val usePrefillNow = (step == 0 && isImperativeToolRequest) || forceToolCallPrefill
+            val usePrefillNow = (step == 0 && isImperativeToolRequest && toolsLog.length() == 0) || forceToolCallPrefill
             val bufferFinalProse = toolsLog.length() > 0
 
             fun buildReq(compat: Boolean): JSONObject {
@@ -3390,8 +3401,12 @@ class LocalGgufAgent(
                 if (toolsLog.length() > 0) {
                     // Final answer after real tools: never trust an echo or a claim about work that didn't happen
                     val groundedOk = ConversationalHarness.isGroundedFinalReply(stripped, cleanUserText, lastPriorAssistantText, toolsLog)
-                    if (isCodeFlow || !groundedOk) {
-                        val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
+                    if ((!hasCustomSystemPrompt() && isCodeFlow) || !groundedOk) {
+                        val grounded = if (hasCustomSystemPrompt()) {
+                            ConversationalHarness.buildCleanToolFallback(toolsLog)
+                        } else {
+                            ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
+                        }
                         if (grounded.isNotBlank()) {
                             if (stripped.isNotBlank()) NodeLog.add("[gguf] Replaced ungrounded final reply with tool-verified summary.")
                             stripped = grounded
@@ -3659,7 +3674,11 @@ class LocalGgufAgent(
         if (!replyEmitted && !isCancelled()) {
             planSummaryStart()
             val cleanedFinal = stripPromptLeakArtifacts(stripLeadingMetaPreamble(finalReply)).trim()
-            val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent, replanNotes)
+            val grounded = if (hasCustomSystemPrompt()) {
+                ConversationalHarness.buildCleanToolFallback(toolsLog)
+            } else {
+                ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent, replanNotes)
+            }
             finalReply = grounded.ifBlank { cleanedFinal.ifBlank { "(Empty response from local GGUF model)" } }
             onEvent(JSONObject().put("delta", finalReply))
         }

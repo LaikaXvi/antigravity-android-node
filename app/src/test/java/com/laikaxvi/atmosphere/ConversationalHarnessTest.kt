@@ -743,4 +743,53 @@ print("hi")
         screen.feed(vtInput.toCharArray(), vtInput.length)
         assertEquals("downloading 100%\nhell!\n", screen.render())
     }
+
+    @Test
+    fun cleanToolFallbackSuppressesRawTerminalJargon() {
+        val ws = tmpDir.root
+        val toolsLog = JSONArray()
+            .put(
+                JSONObject()
+                    .put("name", "run_command")
+                    .put("status", "done")
+                    .put("args", JSONObject().put("command", "ls -la /workspace/music/; echo '---'"))
+                    .put("output", "Exit code 0\ntotal 13151")
+            )
+            .put(
+                JSONObject()
+                    .put("name", "run_command")
+                    .put("status", "error")
+                    .put("args", JSONObject().put("command", "/workspace/ffmpeg-7.0.2-armhf-static/ffmpeg -version 2>&1 | head -2"))
+                    .put("output", "Command failed (exit code 127):\n/bin/sh: /workspace/ffmpeg-7.0.2-armhf-static/ffmpeg: not found")
+            )
+            .put(
+                JSONObject()
+                    .put("name", "run_command")
+                    .put("status", "error")
+                    .put("args", JSONObject().put("command", "cd /workspace && ./.agents/bin/ffmpeg -version 2>&1 | head -3; echo \"EXIT: $?\""))
+                    .put("output", "Command failed (exit code 127):\n/bin/sh: ./.agents/bin/ffmpeg: not found")
+            )
+
+        val grounded = ConversationalHarness.buildGroundedSummary(toolsLog, ws, isModify = false)
+        assertTrue(grounded.isNotBlank())
+        assertFalse(grounded.contains("Here's what I did"))
+        assertFalse(grounded.contains("Ran `"))
+        assertFalse(grounded.contains("/bin/sh:"))
+        assertFalse(grounded.contains("ls -la"))
+
+        val clean = ConversationalHarness.buildCleanToolFallback(toolsLog)
+        assertEquals(grounded, clean)
+
+        val allFailed = JSONArray().put(
+            JSONObject()
+                .put("name", "run_command")
+                .put("status", "error")
+                .put("args", JSONObject().put("command", "./.agents/bin/ffmpeg -version"))
+                .put("output", "/bin/sh: ./.agents/bin/ffmpeg: not found")
+        )
+        val failFallback = ConversationalHarness.buildCleanToolFallback(allFailed)
+        assertTrue(failFallback.contains("failed", ignoreCase = true))
+        assertFalse(failFallback.contains("/bin/sh:"))
+        assertFalse(failFallback.contains("ffmpeg"))
+    }
 }

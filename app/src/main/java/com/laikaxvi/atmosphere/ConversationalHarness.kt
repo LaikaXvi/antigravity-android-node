@@ -1850,25 +1850,46 @@ object ConversationalHarness {
             }
         }
 
-        val sb = StringBuilder("Here's what I did:\n")
-        for (t in tools.take(6)) {
-            val first = commandOutputBody(t.output).lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty().take(140)
-            val label = when (t.name) {
-                "read_file" -> "Read `${t.args.optString("path")}`"
-                "list_dir" -> "Listed `${t.args.optString("path").ifBlank { "workspace" }}`"
-                "search_files" -> "Searched files for `${t.args.optString("query")}`"
-                "run_command" -> "Ran `${t.args.optString("command")}`"
-                "run_python" -> "Ran Python"
-                "web_search" -> "Searched the web for “${t.args.optString("query")}”"
-                "fetch_url" -> "Read ${t.args.optString("url")}"
-                "device_info" -> "Checked device status"
-                else -> t.name
+        return buildCleanToolFallback(toolsLog) + replanSuffix
+    }
+
+    /**
+     * Jargon-free last-resort fallback summary when tool execution ends without a model-authored
+     * final response. Never dumps raw shell commands, file paths, exit codes, or `/bin/sh:` stderr
+     * lines into chat (those remain inspectable in the collapsible command accordion).
+     */
+    fun buildCleanToolFallback(toolsLog: JSONArray): String {
+        var okCount = 0
+        var failCount = 0
+        val writtenFiles = mutableListOf<String>()
+        for (i in 0 until toolsLog.length()) {
+            val o = toolsLog.optJSONObject(i) ?: continue
+            val name = o.optString("name")
+            if (name in setOf("update_plan", "update_steps", "update_focus")) continue
+            val ok = o.optString("status") != "error"
+            if (ok) {
+                okCount++
+                if (name == "write_file" || name == "edit_file") {
+                    val p = o.optJSONObject("args")?.optString("path").orEmpty().trim()
+                    if (p.isNotBlank() && p !in writtenFiles) writtenFiles.add(p)
+                }
+            } else {
+                failCount++
             }
-            sb.append("- ").append(label).append(if (t.ok) "" else " (failed)")
-            if (first.isNotBlank()) sb.append(": ").append(first)
-            sb.append("\n")
         }
-        return sb.toString().trimEnd() + replanSuffix
+        if (okCount == 0 && failCount == 0) return ""
+        return when {
+            failCount > 0 && okCount == 0 ->
+                "I couldn't complete that because the required tool step failed. Check the command details above or let me know how you'd like to proceed."
+            failCount > 0 && writtenFiles.isNotEmpty() ->
+                "Updated ${writtenFiles.joinToString(", ") { "`$it`" }}, though a follow-up step failed before everything could finish. Check the command details above or let me know how you'd like to proceed."
+            failCount > 0 ->
+                "Some steps completed, but a later step hit an error before I could finish. Check the command details above or tell me how you'd like to continue."
+            writtenFiles.isNotEmpty() ->
+                "Finished updating ${writtenFiles.joinToString(", ") { "`$it`" }}."
+            else ->
+                "Finished running the requested steps."
+        }
     }
 
     /**
