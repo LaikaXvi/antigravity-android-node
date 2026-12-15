@@ -2220,8 +2220,8 @@ class NativeChatController(
                                 if (bytes.isNotEmpty()) {
                                     val clipName = "voice_${System.currentTimeMillis()}.m4a"
                                     pendingAttachments.add(PendingAttachment(clipName, "audio/mp4", bytes))
-                                    if (composerInput.text?.toString()?.trim().isNullOrEmpty()) {
-                                        composerInput.setText("Audio message: $clipName")
+                                    if (inputEdit.text?.toString()?.trim().isNullOrEmpty()) {
+                                        inputEdit.setText("Audio message: $clipName")
                                     }
                                     sendCurrentMessage()
                                 }
