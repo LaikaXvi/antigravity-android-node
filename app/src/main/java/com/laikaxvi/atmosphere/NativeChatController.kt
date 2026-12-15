@@ -2134,9 +2134,113 @@ class NativeChatController(
         }
         bar.addView(modelSelectBtn)
 
+        var voiceRecorder: android.media.MediaRecorder? = null
+        var voiceFile: java.io.File? = null
+        var voiceStartedAt = 0L
+        var isRecordingVoice = false
+        var voiceHoldTriggered = false
+        val voiceHoldRunnable = Runnable {
+            if (turnInFlight) return@Runnable
+            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                activity,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                voiceHoldTriggered = true
+                androidx.core.app.ActivityCompat.requestPermissions(
+                    activity,
+                    arrayOf(android.Manifest.permission.RECORD_AUDIO),
+                    1042
+                )
+                Toast.makeText(activity, "Allow microphone permission, then hold Send to record", Toast.LENGTH_SHORT).show()
+                return@Runnable
+            }
+            try {
+                val outF = java.io.File(activity.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+                val rec = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    android.media.MediaRecorder(activity)
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.media.MediaRecorder()
+                }
+                rec.setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+                rec.setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
+                rec.setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC)
+                rec.setAudioEncodingBitRate(96000)
+                rec.setAudioSamplingRate(44100)
+                rec.setOutputFile(outF.absolutePath)
+                rec.prepare()
+                rec.start()
+                voiceRecorder = rec
+                voiceFile = outF
+                voiceStartedAt = System.currentTimeMillis()
+                isRecordingVoice = true
+                voiceHoldTriggered = true
+                sendBtn.alpha = 0.65f
+                sendBtn.scaleX = 1.18f
+                sendBtn.scaleY = 1.18f
+                Toast.makeText(activity, "Recording audio… release Send to send", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                isRecordingVoice = false
+                voiceHoldTriggered = false
+                try { voiceRecorder?.release() } catch (_: Exception) {}
+                voiceRecorder = null
+                Toast.makeText(activity, "Mic error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         sendBtn = SendStopButtonView().apply {
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginStart = dp(6) }
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        voiceHoldTriggered = false
+                        if (!turnInFlight) {
+                            mainHandler.postDelayed(voiceHoldRunnable, 380L)
+                        }
+                        false
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(voiceHoldRunnable)
+                        if (isRecordingVoice) {
+                            isRecordingVoice = false
+                            sendBtn.alpha = 1f
+                            sendBtn.scaleX = 1f
+                            sendBtn.scaleY = 1f
+                            val durMs = System.currentTimeMillis() - voiceStartedAt
+                            val rec = voiceRecorder
+                            val outF = voiceFile
+                            voiceRecorder = null
+                            voiceFile = null
+                            try { rec?.stop() } catch (_: Exception) {}
+                            try { rec?.release() } catch (_: Exception) {}
+                            if (ev.actionMasked == android.view.MotionEvent.ACTION_UP && outF != null && outF.exists() && durMs >= 300L) {
+                                val bytes = try { outF.readBytes() } catch (_: Exception) { ByteArray(0) }
+                                try { outF.delete() } catch (_: Exception) {}
+                                if (bytes.isNotEmpty()) {
+                                    val clipName = "voice_${System.currentTimeMillis()}.m4a"
+                                    pendingAttachments.add(PendingAttachment(clipName, "audio/mp4", bytes))
+                                    if (composerInput.text?.toString()?.trim().isNullOrEmpty()) {
+                                        composerInput.setText("Audio message: $clipName")
+                                    }
+                                    sendCurrentMessage()
+                                }
+                            } else {
+                                try { outF?.delete() } catch (_: Exception) {}
+                            }
+                            true
+                        } else {
+                            voiceHoldTriggered
+                        }
+                    }
+                    else -> false
+                }
+            }
             setOnClickListener {
+                if (voiceHoldTriggered) {
+                    voiceHoldTriggered = false
+                    return@setOnClickListener
+                }
                 if (turnInFlight) {
                     activeCancelFlag?.set(true)
                     Toast.makeText(activity, "Stopping generation…", Toast.LENGTH_SHORT).show()
