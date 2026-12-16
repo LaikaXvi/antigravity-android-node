@@ -1192,4 +1192,100 @@ print("hi")
         assertTrue(diary.contains("[SLEEP]"))
         assertTrue(diary.contains("[WAKE]"))
     }
+
+    @Test
+    fun autonomousProactiveOutreachGuardrailsAndHistoryMergeWork() {
+        val ws = tmpDir.root
+        val now = 1_700_000_000_000L
+
+        // 1. Curious & bored after 25m quiet triggers REACHING_OUT
+        val curiousIdle = AgentMemoryStore.MindState(
+            enabled = true,
+            outreachEnabled = true,
+            phase = "IDLE",
+            boredom = 0.62,
+            energy = 0.85,
+            lastUserActivityMs = now - 25 * 60_000L,
+            lastReflectionUserMs = now - 25 * 60_000L,
+            lastPulseMs = now - 8 * 60_000L,
+            lastExperiment = "Built experiments/ascii_synth.py",
+            unansweredOutreachCount = 0,
+            lastOutreachMs = 0L
+        )
+        val dReach = AutonomousMindLoop.decideNextPulse(
+            state = curiousIdle,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = false,
+            isLocalModel = true,
+            localHourOfDay = 15
+        )
+        assertTrue(dReach.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.REACHING_OUT, dReach.phase)
+
+        // 2. Anti-spam: never double-text while an unanswered outreach is waiting
+        val alreadyReached = curiousIdle.copy(unansweredOutreachCount = 1)
+        val dNoDouble = AutonomousMindLoop.decideNextPulse(
+            state = alreadyReached,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = false,
+            isLocalModel = true,
+            localHourOfDay = 15
+        )
+        assertTrue(dNoDouble.phase != AutonomousMindLoop.CognitivePhase.REACHING_OUT)
+
+        // 3. Anti-spam: respects 2-hour outreach cooldown even after user replies
+        val recentOutreach = curiousIdle.copy(lastOutreachMs = now - 45 * 60_000L)
+        assertFalse(AutonomousMindLoop.canInitiateOutreach(recentOutreach, now, 25 * 60_000L))
+        val afterCooldown = curiousIdle.copy(lastOutreachMs = now - 130 * 60_000L)
+        assertTrue(AutonomousMindLoop.canInitiateOutreach(afterCooldown, now, 25 * 60_000L))
+
+        // 4. Respects outreachEnabled = false and night quiet hours
+        assertFalse(AutonomousMindLoop.canInitiateOutreach(curiousIdle.copy(outreachEnabled = false), now, 25 * 60_000L))
+        val nightOutreach = AutonomousMindLoop.decideNextPulse(
+            state = curiousIdle,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = true,
+            isLocalModel = true,
+            localHourOfDay = 2
+        )
+        assertEquals(AutonomousMindLoop.CognitivePhase.SLEEPING, nightOutreach.phase)
+
+        // 5. Autonomous message appends cleanly into conversation store & merges adjacent assistant messages in history
+        val convStore = NodeConversationStore(ws)
+        convStore.finishTurn(
+            turnKey = "conv_main",
+            finalConversationId = "conv_main",
+            userText = "Hey buddy, see you in a bit!",
+            reply = "SEE YOU SOON, KID!!",
+            tools = null,
+            priorMessages = null
+        )
+        val deliveredCid = convStore.appendAutonomousAssistantMessage(
+            requestedConversationId = null,
+            content = "HEY KID—I JUST BUILT A TINY SOUND WAVE TOY IN MY WORKSPACE! WANNA SEE WHAT IT DOES?",
+            phase = "REACHING_OUT"
+        )
+        assertEquals("conv_main", deliveredCid)
+        val savedConv = convStore.getConversation("conv_main")!!
+        val rawMsgs = savedConv.getJSONArray("messages")
+        assertEquals(3, rawMsgs.length())
+        assertTrue(rawMsgs.getJSONObject(2).optBoolean("autonomous", false))
+
+        // History window merges consecutive assistant turns so strict user/assistant templates stay valid
+        val window = ConversationalHarness.buildRecentHistoryWindow(rawMsgs)
+        assertEquals(2, window.size)
+        assertEquals("user", window[0].getString("role"))
+        assertEquals("assistant", window[1].getString("role"))
+        assertTrue(window[1].getString("content").contains("SEE YOU SOON"))
+        assertTrue(window[1].getString("content").contains("SOUND WAVE TOY"))
+    }
 }

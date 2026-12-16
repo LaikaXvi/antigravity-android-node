@@ -405,6 +405,67 @@ class NodeConversationStore(baseDir: File) {
         return cid
     }
 
+    /**
+     * Returns the most recently updated user conversation ID (ignoring internal autonomous pulse logs).
+     */
+    fun mostRecentConversationId(): String? {
+        synchronized(lock) {
+            val list = loadLocked()
+            return list.firstOrNull { c ->
+                val id = c.optString("conversationId", c.optString("id")).trim()
+                id.isNotBlank() && id != "mind_autonomous"
+            }?.let { c -> c.optString("conversationId", c.optString("id")).trim() }
+        }
+    }
+
+    /**
+     * Appends an autonomous agent-initiated ("first interaction") assistant message directly into an
+     * active/recent conversation so Android UI and Slideout clients sync and display it live.
+     */
+    fun appendAutonomousAssistantMessage(
+        requestedConversationId: String?,
+        content: String,
+        phase: String = "REACHING_OUT"
+    ): String {
+        val clean = content.trim()
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val list = loadLocked()
+            val cid = requestedConversationId
+                ?.takeIf { it.isNotBlank() && it != "mind_autonomous" }
+                ?: list.firstOrNull { c ->
+                    val id = c.optString("conversationId", c.optString("id")).trim()
+                    id.isNotBlank() && id != "mind_autonomous"
+                }?.let { c -> c.optString("conversationId", c.optString("id")).trim() }
+                ?: "mind-${UUID.randomUUID().toString().take(8)}"
+
+            val existing = findOrCreateLocked(list, cid, clean.take(48), priorMessages = null, now = now, isGroup = true)
+            val msgs = existing.optJSONArray("messages") ?: JSONArray().also { existing.put("messages", it) }
+            if (clean.isNotBlank()) {
+                msgs.put(JSONObject().apply {
+                    put("role", "assistant")
+                    put("content", clean)
+                    put("createdAt", now)
+                    put("completedAt", now)
+                    put("durationMs", 0L)
+                    put("autonomous", true)
+                    put("autonomousPhase", phase)
+                })
+            }
+            if (msgs.length() > maxMessagesPerConv) {
+                val trimmed = JSONArray()
+                for (i in (msgs.length() - maxMessagesPerConv) until msgs.length()) {
+                    trimmed.put(msgs.get(i))
+                }
+                existing.put("messages", trimmed)
+            }
+            existing.put("updatedAt", now)
+            list.sortByDescending { it.optLong("updatedAt", 0L) }
+            saveLocked(list)
+            return cid
+        }
+    }
+
     fun startTurn(
         requestedConversationId: String?,
         userText: String,

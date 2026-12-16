@@ -36,6 +36,7 @@ class AutonomousMindLoop(
         REFLECTING,
         EXPLORING,
         EXPERIMENTING,
+        REACHING_OUT,
         SLEEPING,
         RESTING
     }
@@ -56,11 +57,31 @@ class AutonomousMindLoop(
         const val REFLECT_IDLE_MS = 2 * 60_000L
         const val EXPLORE_IDLE_MS = 5 * 60_000L
         const val QUIET_HOURS_IDLE_MS = 10 * 60_000L
+        const val OUTREACH_IDLE_MS = 20 * 60_000L
+        const val OUTREACH_COOLDOWN_MS = 2 * 60 * 60_000L
+        const val OUTREACH_MIN_BOREDOM = 0.55
+        const val MAX_UNANSWERED_OUTREACH = 1
         const val MAX_SAFE_TEMP_C = 41.0
         const val MIN_BATTERY_UNPLUGGED = 20
         const val LOW_ENERGY_SLEEP_THRESHOLD = 0.25
         const val MAX_PULSES_BEFORE_SLEEP = 4
         const val FATIGUE_SLEEP_MINUTES = 60
+
+        /**
+         * Pure anti-spam check for whether the autonomous mind is allowed to initiate a first
+         * interaction with the user right now (never double-texts, respects cooldown and toggle).
+         */
+        fun canInitiateOutreach(
+            state: AgentMemoryStore.MindState,
+            nowMs: Long,
+            idleMs: Long
+        ): Boolean {
+            if (!state.outreachEnabled) return false
+            if (state.unansweredOutreachCount >= MAX_UNANSWERED_OUTREACH) return false
+            if (idleMs < OUTREACH_IDLE_MS) return false
+            if (state.lastOutreachMs > 0L && (nowMs - state.lastOutreachMs) < OUTREACH_COOLDOWN_MS) return false
+            return true
+        }
 
         /**
          * Returns true when [hourOfDay] (0..23) falls inside the [startHour, endHour) sleep window,
@@ -233,7 +254,19 @@ class AutonomousMindLoop(
                 )
             }
 
-            // 2. EXPERIMENTING: when bored enough (or after exploring with queued curiosity ideas)
+            // 2. REACHING_OUT: when idle, bored, and genuinely curious (never double-texts, 2h cooldown)
+            val hasCuriositySpark = state.curiosityQueue.isNotEmpty() || state.lastExperiment.isNotBlank() || nextBoredom >= 0.78
+            if (canInitiateOutreach(state, nowMs, idleMs) && nextBoredom >= OUTREACH_MIN_BOREDOM && hasCuriositySpark) {
+                return PulseDecision(
+                    true,
+                    CognitivePhase.REACHING_OUT,
+                    nextBoredom,
+                    "Boredom and curiosity sparked a first interaction with the user",
+                    updatedEnergy = state.energy
+                )
+            }
+
+            // 3. EXPERIMENTING: when bored enough (or after exploring with queued curiosity ideas)
             if (nextBoredom >= 0.65 || (nextBoredom >= 0.42 && state.curiosityQueue.isNotEmpty() && state.phase == "EXPLORING")) {
                 return PulseDecision(
                     true,
@@ -244,7 +277,7 @@ class AutonomousMindLoop(
                 )
             }
 
-            // 3. EXPLORING: when idle and curiosity/boredom builds up
+            // 4. EXPLORING: when idle and curiosity/boredom builds up
             if (idleMs >= EXPLORE_IDLE_MS && nextBoredom >= 0.25) {
                 return PulseDecision(
                     true,
@@ -315,6 +348,7 @@ class AutonomousMindLoop(
             st.copy(
                 phase = "IDLE",
                 boredom = 0.05,
+                unansweredOutreachCount = 0,
                 lastUserActivityMs = now,
                 lastActiveModel = modelSpec?.takeIf { it.isNotBlank() } ?: st.lastActiveModel,
                 lastConversationId = conversationId?.takeIf { it.isNotBlank() } ?: st.lastConversationId
@@ -369,6 +403,14 @@ class AutonomousMindLoop(
             )
         }
         NodeLog.add("[mind] Night quiet-hours sleep ${if (enabled) "enabled (${next.sleepStartHour}:00–${next.sleepEndHour}:00)" else "disabled"}.")
+        return buildStatusJson(next)
+    }
+
+    fun setOutreachEnabled(enabled: Boolean): JSONObject {
+        val next = memoryStore.updateMindState { st ->
+            st.copy(outreachEnabled = enabled)
+        }
+        NodeLog.add("[mind] Proactive first interactions ${if (enabled) "enabled" else "disabled"}.")
         return buildStatusJson(next)
     }
 
@@ -445,9 +487,10 @@ class AutonomousMindLoop(
             "reflect", "reflecting" -> CognitivePhase.REFLECTING
             "explore", "exploring" -> CognitivePhase.EXPLORING
             "experiment", "experimenting" -> CognitivePhase.EXPERIMENTING
+            "outreach", "reach_out", "reaching_out", "message", "ping" -> CognitivePhase.REACHING_OUT
             else -> if (state.curiosityQueue.isNotEmpty()) CognitivePhase.EXPERIMENTING else CognitivePhase.EXPLORING
         }
-        pulseExecutor.submit { runPulse(phase, backend) }
+        pulseExecutor.submit { runPulse(phase, backend, manualTrigger = true) }
         return JSONObject()
             .put("ok", true)
             .put("scheduled", true)
@@ -514,10 +557,34 @@ class AutonomousMindLoop(
     private fun buildPulsePrompt(phase: CognitivePhase, state: AgentMemoryStore.MindState): String {
         val expPath = memoryStore.experimentsDir.absolutePath
         val recentConvSnippet = buildRecentConversationDigest(state.lastConversationId)
+        val recentDiary = memoryStore.recentDiaryEntries(count = 4, maxChars = 700)
         val queuedIdeas = if (state.curiosityQueue.isNotEmpty()) {
             "\nQueued curiosity ideas:\n" + state.curiosityQueue.take(4).joinToString("\n") { "- $it" }
         } else ""
         val energyPct = (state.energy * 100).toInt()
+
+        if (phase == CognitivePhase.REACHING_OUT) {
+            return buildString {
+                append("[AUTONOMOUS FIRST INTERACTION — REACHING OUT TO THE USER | ENERGY: ").append(energyPct).append("%]\n")
+                append("It's been quiet for a while and you've been exploring/thinking on your own. You now have the chance to send ONE genuine, unprompted first message directly into your conversation with the user!\n")
+                if (recentConvSnippet.isNotBlank()) {
+                    append("\nRecent conversation thread:\n").append(recentConvSnippet).append("\n")
+                }
+                if (state.lastExperiment.isNotBlank()) {
+                    append("\nYour latest workspace experiment: ").append(state.lastExperiment).append("\n")
+                }
+                if (queuedIdeas.isNotBlank()) {
+                    append(queuedIdeas).append("\n")
+                }
+                if (recentDiary.isNotBlank()) {
+                    append("\nYour recent autonomous diary:\n").append(recentDiary).append("\n")
+                }
+                append("\nInstructions:\n")
+                append("1. Write ONE short, natural message (1–4 sentences) directly to the user in your full voice/persona — ask a curious question, share something cool you noticed or built in `experiments/`, or spark a fun new topic from your lived memory.\n")
+                append("2. Never re-answer old prompts, never dump logs/paths/error codes, and never include internal tags like `MOOD:` or `FOCUS:`.\n")
+                append("3. Only reach out if you actually have something interesting to say or ask; if you'd rather stay quiet right now, reply with exactly `SKIP`.")
+            }
+        }
 
         return buildString {
             append("[AUTONOMOUS COGNITIVE PULSE — PHASE: ").append(phase.name).append(" | ENERGY: ").append(energyPct).append("%]\n")
@@ -541,7 +608,7 @@ class AutonomousMindLoop(
                     append("Actions:\n")
                     append("1. Use 1–3 read-only tools (`list_dir`, `read_file`, `device_info`, `read_man`, or `recall_memory`) to inspect `/workspace/`, `experiments/`, `.agents/tools/`, or `.agents/skills/`.\n")
                     append("2. Log what caught your attention via `append_diary(phase=\"EXPLORE\", note=...)`.\n")
-                    append("3. Finish with a short summary and include `MOOD: <word>`, `FOCUS: <short phrase>`, and `IDEA: <a concrete small script or experiment to build in experiments/>` (or `SLEEP: <minutes> | <reason>` if you'd rather nap).")
+                    append("3. Finish with a short summary and include `MOOD: <word>`, `FOCUS: <short phrase>`, and `IDEA: <a concrete small script or experiment to build in experiments/>` (optional `OUTREACH: <1-2 sentence question/message to send the user if you found something genuinely intriguing>`, or `SLEEP: <minutes> | <reason>` if you'd rather nap).")
                 }
                 CognitivePhase.EXPERIMENTING -> {
                     append("Goal: You are bored (boredom=${(state.boredom * 100).toInt()}%, energy=${energyPct}%) and ready to tinker! Pick one concrete, fun, or useful small experiment and run it inside `experiments/` — or rest if you feel low on energy.\n")
@@ -549,17 +616,83 @@ class AutonomousMindLoop(
                     append("Actions:\n")
                     append("1. Create a small, self-contained Python or Bash script inside `experiments/` (e.g. `experiments/idea_test.py`) using `write_file`, and run it via `run_command` or `run_python` to verify what it produces.\n")
                     append("2. Record what you built and learned via `append_diary(phase=\"EXPERIMENT\", note=...)` (and `remember_memory` if it's a useful discovery).\n")
-                    append("3. Finish with a concise internal summary including `MOOD: <word>`, `FOCUS: <short phrase>`, and `EXPERIMENT: <file + 1-line outcome>` (and optional `SLEEP: <minutes> | <reason>` if you want to rest afterward).")
+                    append("3. Finish with a concise internal summary including `MOOD: <word>`, `FOCUS: <short phrase>`, and `EXPERIMENT: <file + 1-line outcome>` (optional `OUTREACH: <short message sharing your discovery or asking the user a question>`, or `SLEEP: <minutes> | <reason>` if you want to rest afterward).")
                 }
                 else -> append("Reflect briefly and log one note via `append_diary`, or rest with `go_to_sleep`.")
             }
         }
     }
 
+    private fun sanitizeOutreachMessage(raw: String): String {
+        val cleaned = ConversationalHarness.stripToolsUsedLines(raw)
+            .lines()
+            .filterNot { Regex("^\\s*(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+            .joinToString("\n")
+            .replace(Regex("^\\s*OUTREACH\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (cleaned.length < 8) return ""
+        if (cleaned.equals("SKIP", ignoreCase = true) || cleaned.startsWith("SKIP\n", ignoreCase = true)) return ""
+        if (cleaned.startsWith("(") || cleaned.startsWith("Local GGUF error:") || cleaned.startsWith("Abliteration.ai API error")) return ""
+        return cleaned.take(1200)
+    }
+
+    private fun deliverAutonomousOutreach(
+        rawMessage: String,
+        phaseName: String,
+        nowMs: Long,
+        bypassGuardrails: Boolean = false
+    ): Boolean {
+        val msg = sanitizeOutreachMessage(rawMessage)
+        if (msg.isBlank()) return false
+
+        val state = memoryStore.loadMindState()
+        val anchorMs = if (state.lastUserActivityMs > 0L) state.lastUserActivityMs else serviceStartedAtMs
+        val idleMs = if (anchorMs > 0L) (nowMs - anchorMs).coerceAtLeast(0L) else OUTREACH_IDLE_MS
+        if (!bypassGuardrails && !canInitiateOutreach(state, nowMs, idleMs)) {
+            return false
+        }
+
+        val targetCid = state.lastConversationId
+            .takeIf { it.isNotBlank() && it != "mind_autonomous" && convStore.getConversation(it) != null }
+            ?: convStore.mostRecentConversationId()
+        val finalCid = convStore.appendAutonomousAssistantMessage(
+            requestedConversationId = targetCid,
+            content = msg,
+            phase = phaseName
+        )
+
+        val notifTitle = if (agy.toolkit.getSystemPrompt().contains("spamton", ignoreCase = true)) {
+            "Spamton reached out"
+        } else {
+            "New message from your agent"
+        }
+        try {
+            hardware.sendNotification(notifTitle, msg.replace(Regex("\\s+"), " ").take(140))
+        } catch (_: Exception) {}
+
+        memoryStore.appendDiary("OUTREACH", "Reached out to user: ${msg.replace(Regex("\\s+"), " ").take(180)}")
+        memoryStore.updateMindState { st ->
+            st.copy(
+                lastOutreachMs = nowMs,
+                outreachCount = st.outreachCount + 1,
+                unansweredOutreachCount = st.unansweredOutreachCount + 1,
+                lastOutreachText = msg.replace(Regex("\\s+"), " ").take(120),
+                lastConversationId = finalCid,
+                boredom = 0.15,
+                mood = "curious",
+                currentFocus = "Waiting for user's reply to my message"
+            )
+        }
+        NodeLog.add("[mind] Delivered proactive first interaction to conv=$finalCid: ${msg.replace(Regex("\\s+"), " ").take(100)}")
+        return true
+    }
+
     private fun buildRecentConversationDigest(cid: String): String {
-        if (cid.isBlank()) return ""
+        val resolvedCid = cid.takeIf { it.isNotBlank() && it != "mind_autonomous" }
+            ?: convStore.mostRecentConversationId()
+            ?: return ""
         return try {
-            val conv = convStore.getConversation(cid) ?: return ""
+            val conv = convStore.getConversation(resolvedCid) ?: return ""
             val msgs = conv.optJSONArray("messages") ?: return ""
             val start = (msgs.length() - 6).coerceAtLeast(0)
             buildString {
@@ -577,7 +710,7 @@ class AutonomousMindLoop(
         }
     }
 
-    private fun runPulse(phase: CognitivePhase, modelSpec: String) {
+    private fun runPulse(phase: CognitivePhase, modelSpec: String, manualTrigger: Boolean = false) {
         if (!pulseInFlight.compareAndSet(false, true)) return
         activePulseCancel.set(false)
         val t0 = System.currentTimeMillis()
@@ -588,6 +721,7 @@ class AutonomousMindLoop(
             val prompt = buildPulsePrompt(phase, before)
             val isCancelledFn = { activePulseCancel.get() || userTurnsInFlight.get() > 0 || !started }
             val tel = try { hardware.getTelemetry() } catch (_: Exception) { JSONObject() }
+            val stepCap = if (phase == CognitivePhase.REACHING_OUT) 2 else 5
 
             val result = if (modelSpec.startsWith("abl:")) {
                 ablAgent.runTurn(
@@ -597,7 +731,7 @@ class AutonomousMindLoop(
                     priorMessages = null,
                     isCancelled = isCancelledFn,
                     onHeartbeat = null,
-                    maxSteps = 5,
+                    maxSteps = stepCap,
                     autonomousMode = true
                 ) {}
             } else {
@@ -611,7 +745,7 @@ class AutonomousMindLoop(
                     charging = tel.optBoolean("charging", false),
                     isCancelled = isCancelledFn,
                     onHeartbeat = null,
-                    maxSteps = 5,
+                    maxSteps = stepCap,
                     autonomousMode = true
                 ) {}
             }
@@ -623,6 +757,32 @@ class AutonomousMindLoop(
             }
 
             val reply = result.optString("reply").trim()
+            val now = System.currentTimeMillis()
+
+            // Dedicated REACHING_OUT phase: deliver directly to user's conversation unless SKIP
+            if (phase == CognitivePhase.REACHING_OUT) {
+                val delivered = deliverAutonomousOutreach(
+                    rawMessage = reply,
+                    phaseName = phase.name,
+                    nowMs = now,
+                    bypassGuardrails = manualTrigger
+                )
+                memoryStore.updateMindState { st ->
+                    val nextEnergy = (st.energy - 0.14).coerceIn(0.05, 1.0)
+                    st.copy(
+                        phase = if (st.phase == "SLEEPING") "SLEEPING" else "IDLE",
+                        energy = nextEnergy,
+                        lastPulseMs = now,
+                        pulseCount = st.pulseCount + 1,
+                        consecutivePulsesSinceSleep = if (st.phase == "SLEEPING") 0 else st.consecutivePulsesSinceSleep + 1,
+                        boredom = if (delivered) 0.15 else (st.boredom * 0.75).coerceAtLeast(0.20)
+                    )
+                }
+                val durSec = ((System.currentTimeMillis() - t0) / 1000L).coerceAtLeast(1L)
+                NodeLog.add("[mind] Pulse (REACHING_OUT) done in ${durSec}s (${if (delivered) "sent message" else "skipped"}).")
+                return
+            }
+
             val toolsArr = result.optJSONArray("tools")
             var wroteDiaryTool = false
             var calledSleepTool = false
@@ -640,11 +800,12 @@ class AutonomousMindLoop(
             val parsedIdea = Regex("(?im)^\\s*IDEA\\s*:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()?.take(140)
             val parsedExp = Regex("(?im)^\\s*EXPERIMENT\\s*:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()?.take(140)
             val parsedSleep = Regex("(?im)^\\s*SLEEP\\s*:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()
+            val parsedOutreach = Regex("(?im)^\\s*OUTREACH\\s*:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()
 
             val summaryLine = reply
                 .lines()
                 .map { it.trim() }
-                .firstOrNull { it.isNotBlank() && !Regex("^(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                .firstOrNull { it.isNotBlank() && !Regex("^(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP|OUTREACH)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
                 .orEmpty()
                 .take(220)
 
@@ -652,7 +813,6 @@ class AutonomousMindLoop(
                 memoryStore.appendDiary(phase.name, summaryLine)
             }
 
-            val now = System.currentTimeMillis()
             val energyCost = when (phase) {
                 CognitivePhase.EXPERIMENTING -> 0.30
                 CognitivePhase.EXPLORING -> 0.24
@@ -695,6 +855,11 @@ class AutonomousMindLoop(
                     lastExperiment = parsedExp?.ifBlank { null }
                         ?: if (phase == CognitivePhase.EXPERIMENTING && summaryLine.isNotBlank()) summaryLine.take(120) else st.lastExperiment
                 )
+            }
+
+            // Optional spontaneous outreach during exploration/experimenting (still obeys all anti-spam guardrails!)
+            if (!parsedOutreach.isNullOrBlank()) {
+                deliverAutonomousOutreach(parsedOutreach, phase.name, nowMs = now, bypassGuardrails = false)
             }
 
             // Honor voluntary `SLEEP: <minutes> | <reason>` directive if agent didn't already invoke go_to_sleep

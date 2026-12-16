@@ -2966,12 +2966,14 @@ class NativeChatController(
             val sleepRem = st.optInt("sleepRemainingMin", 0)
             val focus = st.optString("currentFocus", "").ifBlank { "Waiting for idle threshold" }
             val lastExp = st.optString("lastExperiment", "")
+            val lastOut = st.optString("lastOutreachText", "")
             return buildString {
                 append("Phase: ").append(ph)
                 if (sleeping && sleepRem > 0) append(" (${sleepRem}m left)")
                 append(" · Energy: ").append(energy).append("% · Boredom: ").append(brd).append("% · Pulses: ").append(pulses)
                 append("\nFocus: ").append(focus)
                 if (lastExp.isNotBlank()) append("\nLast experiment: ").append(lastExp)
+                if (lastOut.isNotBlank()) append("\nLast outreach: ").append(lastOut)
             }
         }
         val mindInfoTv = TextView(activity).apply {
@@ -3011,6 +3013,23 @@ class NativeChatController(
             }
         })
         mindCard.addView(CheckBox(activity).apply {
+            text = "Allow curious first interactions (reach out when bored; max 1 unanswered)"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isChecked = initMindStatus.optBoolean("outreachEnabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+                if (m != null) {
+                    m.setOutreachEnabled(checked)
+                    refreshMindInfo()
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(4)
+            }
+        })
+        mindCard.addView(CheckBox(activity).apply {
             text = "Allow automatic night sleep (11 PM–7 AM quiet hours) & fatigue naps"
             typeface = uiTypeface
             setTextColor(palette.text)
@@ -3030,7 +3049,9 @@ class NativeChatController(
         mindCard.addView(mindInfoTv)
         val mindBtnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
         }
         mindBtnRow.addView(uiBtn("Explore") {
             val m = NodeForegroundService.liveRuntime?.server?.mindLoop
@@ -3052,6 +3073,21 @@ class NativeChatController(
                 mainHandler.postDelayed({ refreshMindInfo() }, 1500)
             }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = dp(5) } })
+        mindBtnRow.addView(uiBtn("Reach Out") {
+            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+            if (m == null) {
+                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
+            } else {
+                val res = m.triggerPulseNow("outreach")
+                Toast.makeText(activity, if (res.optBoolean("ok")) "Curious check-in started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
+                mainHandler.postDelayed({ refreshMindInfo() }, 1500)
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        mindCard.addView(mindBtnRow)
+        val mindBtnRow2 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
         val initSleeping = initMindStatus.optBoolean("isSleeping", initMindStatus.optString("phase") == "SLEEPING")
         val sleepBtn = uiBtn(if (initSleeping) "Wake Up" else "Sleep") {
             val m = NodeForegroundService.liveRuntime?.server?.mindLoop
@@ -3069,12 +3105,12 @@ class NativeChatController(
                 }
                 refreshMindInfo()
             }
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { marginEnd = dp(5) } }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } }
         sleepWakeBtnRef = sleepBtn
-        mindBtnRow.addView(sleepBtn)
-        mindBtnRow.addView(uiBtn("↻") { refreshMindInfo() }
-            .apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT) })
-        mindCard.addView(mindBtnRow)
+        mindBtnRow2.addView(sleepBtn)
+        mindBtnRow2.addView(uiBtn("Refresh Status") { refreshMindInfo() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        mindCard.addView(mindBtnRow2)
         col.addView(mindCard)
 
         fun isSharingLocalNode(): Boolean {

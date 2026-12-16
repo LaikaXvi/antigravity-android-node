@@ -607,6 +607,9 @@ class BridgeHttpServer(
                             val eh = if (body.has("sleepEndHour")) body.optInt("sleepEndHour") else null
                             resp = mindLoop.setQuietHours(qh, sh, eh)
                         }
+                        if (body.has("outreachEnabled")) {
+                            resp = mindLoop.setOutreachEnabled(body.optBoolean("outreachEnabled", true))
+                        }
                         writeJson(out, 200, resp)
                     }
                     path == "/mind/sleep" && method == "POST" -> {

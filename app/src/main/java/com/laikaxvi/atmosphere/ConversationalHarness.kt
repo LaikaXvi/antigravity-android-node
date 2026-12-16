@@ -1081,7 +1081,19 @@ object ConversationalHarness {
             selectedReversed.removeAt(0)
         }
 
-        return selectedReversed.map { (role, content) ->
+        // Merge directly adjacent assistant messages (e.g. a normal reply followed later by an
+        // autonomous proactive outreach message) so strict user/assistant templates stay valid.
+        val merged = mutableListOf<Pair<String, String>>()
+        for ((role, content) in selectedReversed) {
+            if (role == "assistant" && merged.isNotEmpty() && merged.last().first == "assistant") {
+                val prev = merged.removeAt(merged.lastIndex)
+                merged.add("assistant" to (prev.second + "\n\n" + content).take(maxPerMessageChars * 2))
+            } else {
+                merged.add(role to content)
+            }
+        }
+
+        return merged.map { (role, content) ->
             JSONObject().put("role", role).put("content", content)
         }
     }

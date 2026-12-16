@@ -46,7 +46,12 @@ class AgentMemoryStore(private val workspaceDir: File) {
         val sleepCount: Int = 0,
         val quietHoursEnabled: Boolean = true,
         val sleepStartHour: Int = 23,
-        val sleepEndHour: Int = 7
+        val sleepEndHour: Int = 7,
+        val outreachEnabled: Boolean = true,
+        val lastOutreachMs: Long = 0L,
+        val outreachCount: Int = 0,
+        val unansweredOutreachCount: Int = 0,
+        val lastOutreachText: String = ""
     ) {
         fun isSleeping(nowMs: Long = System.currentTimeMillis()): Boolean =
             phase == "SLEEPING" && (sleepUntilMs <= 0L || nowMs < sleepUntilMs)
@@ -76,6 +81,11 @@ class AgentMemoryStore(private val workspaceDir: File) {
             put("quietHoursEnabled", quietHoursEnabled)
             put("sleepStartHour", sleepStartHour)
             put("sleepEndHour", sleepEndHour)
+            put("outreachEnabled", outreachEnabled)
+            put("lastOutreachMs", lastOutreachMs)
+            put("outreachCount", outreachCount)
+            put("unansweredOutreachCount", unansweredOutreachCount)
+            put("lastOutreachText", lastOutreachText)
         }
 
         companion object {
@@ -112,7 +122,12 @@ class AgentMemoryStore(private val workspaceDir: File) {
                     sleepCount = obj.optInt("sleepCount", 0).coerceAtLeast(0),
                     quietHoursEnabled = obj.optBoolean("quietHoursEnabled", true),
                     sleepStartHour = obj.optInt("sleepStartHour", 23).coerceIn(0, 23),
-                    sleepEndHour = obj.optInt("sleepEndHour", 7).coerceIn(0, 23)
+                    sleepEndHour = obj.optInt("sleepEndHour", 7).coerceIn(0, 23),
+                    outreachEnabled = obj.optBoolean("outreachEnabled", true),
+                    lastOutreachMs = obj.optLong("lastOutreachMs", 0L),
+                    outreachCount = obj.optInt("outreachCount", 0).coerceAtLeast(0),
+                    unansweredOutreachCount = obj.optInt("unansweredOutreachCount", 0).coerceAtLeast(0),
+                    lastOutreachText = obj.optString("lastOutreachText", "")
                 )
             }
         }
