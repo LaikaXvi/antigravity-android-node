@@ -2953,6 +2953,130 @@ class NativeChatController(
         srvCard.addView(endpointCopyTv)
         col.addView(srvCard)
 
+        // 2b. Autonomous Mind & Continuous Memory Controls
+        val mindCard = settingsCard("Autonomous Mind & Continuous Memory")
+        val liveMind = NodeForegroundService.liveRuntime?.server?.mindLoop
+        val initMindStatus = liveMind?.getStatusJson() ?: JSONObject()
+        fun formatMindStatusText(st: JSONObject): String {
+            val ph = st.optString("phase", "IDLE")
+            val brd = (st.optDouble("boredom", 0.0) * 100).toInt()
+            val energy = (st.optDouble("energy", 1.0) * 100).toInt()
+            val pulses = st.optInt("pulseCount", 0)
+            val sleeping = st.optBoolean("isSleeping", ph == "SLEEPING")
+            val sleepRem = st.optInt("sleepRemainingMin", 0)
+            val focus = st.optString("currentFocus", "").ifBlank { "Waiting for idle threshold" }
+            val lastExp = st.optString("lastExperiment", "")
+            return buildString {
+                append("Phase: ").append(ph)
+                if (sleeping && sleepRem > 0) append(" (${sleepRem}m left)")
+                append(" · Energy: ").append(energy).append("% · Boredom: ").append(brd).append("% · Pulses: ").append(pulses)
+                append("\nFocus: ").append(focus)
+                if (lastExp.isNotBlank()) append("\nLast experiment: ").append(lastExp)
+            }
+        }
+        val mindInfoTv = TextView(activity).apply {
+            text = formatMindStatusText(initMindStatus)
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        var sleepWakeBtnRef: TextView? = null
+        fun refreshMindInfo() {
+            val m = NodeForegroundService.liveRuntime?.server?.mindLoop ?: return
+            val st = m.getStatusJson()
+            mindInfoTv.text = formatMindStatusText(st)
+            val sleeping = st.optBoolean("isSleeping", st.optString("phase") == "SLEEPING")
+            sleepWakeBtnRef?.text = if (sleeping) "Wake Up" else "Sleep"
+        }
+        mindCard.addView(CheckBox(activity).apply {
+            text = "Continuous autonomous loop (reflect, experiment & rest when idle)"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isChecked = initMindStatus.optBoolean("enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+                if (m != null) {
+                    m.setEnabled(checked)
+                    refreshMindInfo()
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(4)
+            }
+        })
+        mindCard.addView(CheckBox(activity).apply {
+            text = "Allow automatic night sleep (11 PM–7 AM quiet hours) & fatigue naps"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isChecked = initMindStatus.optBoolean("quietHoursEnabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+                if (m != null) {
+                    m.setQuietHours(checked)
+                    refreshMindInfo()
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        })
+        mindCard.addView(mindInfoTv)
+        val mindBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        mindBtnRow.addView(uiBtn("Explore") {
+            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+            if (m == null) {
+                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
+            } else {
+                val res = m.triggerPulseNow("explore")
+                Toast.makeText(activity, if (res.optBoolean("ok")) "Autonomous exploration started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
+                mainHandler.postDelayed({ refreshMindInfo() }, 1500)
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
+        mindBtnRow.addView(uiBtn("Experiment", primary = true) {
+            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+            if (m == null) {
+                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
+            } else {
+                val res = m.triggerPulseNow("experiment")
+                Toast.makeText(activity, if (res.optBoolean("ok")) "Workspace experiment pulse started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
+                mainHandler.postDelayed({ refreshMindInfo() }, 1500)
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = dp(5) } })
+        val initSleeping = initMindStatus.optBoolean("isSleeping", initMindStatus.optString("phase") == "SLEEPING")
+        val sleepBtn = uiBtn(if (initSleeping) "Wake Up" else "Sleep") {
+            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+            if (m == null) {
+                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
+            } else {
+                val st = m.getStatusJson()
+                val sleepingNow = st.optBoolean("isSleeping", st.optString("phase") == "SLEEPING")
+                if (sleepingNow) {
+                    m.wakeNow("Woken from Host settings")
+                    Toast.makeText(activity, "Mind woken up", Toast.LENGTH_SHORT).show()
+                } else {
+                    m.sleepNow(AutonomousMindLoop.FATIGUE_SLEEP_MINUTES, "Rest time from Host settings")
+                    Toast.makeText(activity, "Mind tucked in to sleep (~60m)", Toast.LENGTH_SHORT).show()
+                }
+                refreshMindInfo()
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { marginEnd = dp(5) } }
+        sleepWakeBtnRef = sleepBtn
+        mindBtnRow.addView(sleepBtn)
+        mindBtnRow.addView(uiBtn("↻") { refreshMindInfo() }
+            .apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT) })
+        mindCard.addView(mindBtnRow)
+        col.addView(mindCard)
+
         fun isSharingLocalNode(): Boolean {
             val mode = NodeForegroundService.getTargetMode(activity)
             val remoteEp = NodeForegroundService.getRemoteEndpoint(activity)
@@ -8619,60 +8743,71 @@ class NativeChatController(
 
                 val isAblModel = chosenModel != null && chosenModel.startsWith("abl:")
                 val useLocalGguf = chosenModel != null && chosenModel.startsWith("gguf:")
-                val result = when {
-                    isAblModel -> {
-                        localRt.server.ablAgent.runTurn(
-                            prompt = fullPrompt,
-                            modelSpec = chosenModel!!,
-                            requestedConversationId = cidSnapshot,
-                            priorMessages = priorJson,
-                            isCancelled = { cancelFlag.get() },
-                            onHeartbeat = {},
-                            onEvent = onEventDirect
-                        )
+                localRt.server.mindLoop.onUserTurnStarted(chosenModel, cidSnapshot)
+                var mindCid: String? = cidSnapshot
+                var mindReply = ""
+                val finalCid: String?
+                val finalReply: String
+                try {
+                    val result = when {
+                        isAblModel -> {
+                            localRt.server.ablAgent.runTurn(
+                                prompt = fullPrompt,
+                                modelSpec = chosenModel!!,
+                                requestedConversationId = cidSnapshot,
+                                priorMessages = priorJson,
+                                isCancelled = { cancelFlag.get() },
+                                onHeartbeat = {},
+                                onEvent = onEventDirect
+                            )
+                        }
+                        useLocalGguf -> {
+                            val tel = hardware.getTelemetry()
+                            localRt.server.ggufAgent.runTurn(
+                                prompt = fullPrompt,
+                                modelSpec = chosenModel!!,
+                                requestedConversationId = cidSnapshot,
+                                priorMessages = priorJson,
+                                tempC = tel.optDouble("tempC", 34.0),
+                                batteryPct = tel.optInt("batteryPct", 80),
+                                charging = tel.optBoolean("charging", false),
+                                isCancelled = { cancelFlag.get() },
+                                onHeartbeat = {},
+                                onEvent = onEventDirect
+                            )
+                        }
+                        else -> {
+                            localRt.agy.runTurn(
+                                prompt = fullPrompt,
+                                model = chosenModel,
+                                requestedConversationId = cidSnapshot,
+                                priorMessages = priorJson,
+                                isCancelled = { cancelFlag.get() },
+                                onHeartbeat = {},
+                                onEvent = onEventDirect
+                            )
+                        }
                     }
-                    useLocalGguf -> {
-                        val tel = hardware.getTelemetry()
-                        localRt.server.ggufAgent.runTurn(
-                            prompt = fullPrompt,
-                            modelSpec = chosenModel!!,
-                            requestedConversationId = cidSnapshot,
-                            priorMessages = priorJson,
-                            tempC = tel.optDouble("tempC", 34.0),
-                            batteryPct = tel.optInt("batteryPct", 80),
-                            charging = tel.optBoolean("charging", false),
-                            isCancelled = { cancelFlag.get() },
-                            onHeartbeat = {},
-                            onEvent = onEventDirect
-                        )
-                    }
-                    else -> {
-                        localRt.agy.runTurn(
-                            prompt = fullPrompt,
-                            model = chosenModel,
-                            requestedConversationId = cidSnapshot,
-                            priorMessages = priorJson,
-                            isCancelled = { cancelFlag.get() },
-                            onHeartbeat = {},
-                            onEvent = onEventDirect
-                        )
-                    }
-                }
 
-                val finalCid = result.optString("conversationId").ifBlank { cidSnapshot }
-                val finalReply = result.optString("reply")
-                localRt.server.convStore.finishTurn(
-                    turnKey = turnKey,
-                    finalConversationId = finalCid,
-                    userText = displayUser,
-                    reply = finalReply,
-                    tools = result.optJSONArray("tools"),
-                    priorMessages = priorJson,
-                    sender = mySender,
-                    isGroup = true,
-                    phases = result.optJSONArray("phases"),
-                    steps = result.optJSONArray("steps")
-                )
+                    finalCid = result.optString("conversationId").ifBlank { cidSnapshot }
+                    finalReply = result.optString("reply")
+                    mindCid = finalCid
+                    mindReply = finalReply
+                    localRt.server.convStore.finishTurn(
+                        turnKey = turnKey,
+                        finalConversationId = finalCid,
+                        userText = displayUser,
+                        reply = finalReply,
+                        tools = result.optJSONArray("tools"),
+                        priorMessages = priorJson,
+                        sender = mySender,
+                        isGroup = true,
+                        phases = result.optJSONArray("phases"),
+                        steps = result.optJSONArray("steps")
+                    )
+                } finally {
+                    localRt.server.mindLoop.onUserTurnFinished(mindCid, displayUser, mindReply)
+                }
                 if (!finalCid.isNullOrBlank()) {
                     val saved = localRt.server.convStore.getConversation(finalCid)
                     lastSyncedSignature = buildConversationSignature(saved?.optJSONArray("messages"))

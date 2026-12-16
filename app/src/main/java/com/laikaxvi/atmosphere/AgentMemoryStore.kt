@@ -1,0 +1,477 @@
+package com.laikaxvi.atmosphere
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Persistent cross-session memory, rolling conversation summaries, autonomous diary, and
+ * continuous cognitive state store under `.agents/`.
+ *
+ * Pure Kotlin (no Android framework dependencies) so it can be unit-tested on JVM.
+ */
+class AgentMemoryStore(private val workspaceDir: File) {
+
+    val agentsDir: File get() = File(workspaceDir, ".agents").apply { mkdirs() }
+    val memoryFile: File get() = File(agentsDir, "memory.md")
+    val diaryFile: File get() = File(agentsDir, "diary.md")
+    val mindStateFile: File get() = File(agentsDir, "mind_state.json")
+    val summariesDir: File get() = File(agentsDir, "conv_summaries").apply { mkdirs() }
+    val experimentsDir: File get() = File(workspaceDir, "experiments").apply { mkdirs() }
+
+    data class MindState(
+        val enabled: Boolean = true,
+        val phase: String = "IDLE",
+        val boredom: Double = 0.0,
+        val energy: Double = 1.0,
+        val mood: String = "ready",
+        val currentFocus: String = "",
+        val curiosityQueue: List<String> = emptyList(),
+        val lastUserActivityMs: Long = 0L,
+        val lastPulseMs: Long = 0L,
+        val lastReflectionUserMs: Long = 0L,
+        val pulseCount: Int = 0,
+        val consecutivePulsesSinceSleep: Int = 0,
+        val lastExperiment: String = "",
+        val lastActiveModel: String = "",
+        val lastConversationId: String = "",
+        val sleepStartedAtMs: Long = 0L,
+        val sleepUntilMs: Long = 0L,
+        val sleepReason: String = "",
+        val lastWakeMs: Long = 0L,
+        val lastSleepDurationMin: Int = 0,
+        val sleepCount: Int = 0,
+        val quietHoursEnabled: Boolean = true,
+        val sleepStartHour: Int = 23,
+        val sleepEndHour: Int = 7
+    ) {
+        fun isSleeping(nowMs: Long = System.currentTimeMillis()): Boolean =
+            phase == "SLEEPING" && (sleepUntilMs <= 0L || nowMs < sleepUntilMs)
+
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("enabled", enabled)
+            put("phase", phase)
+            put("boredom", (boredom * 100.0).toInt() / 100.0)
+            put("energy", (energy * 100.0).toInt() / 100.0)
+            put("mood", mood)
+            put("currentFocus", currentFocus)
+            put("curiosityQueue", JSONArray(curiosityQueue))
+            put("lastUserActivityMs", lastUserActivityMs)
+            put("lastPulseMs", lastPulseMs)
+            put("lastReflectionUserMs", lastReflectionUserMs)
+            put("pulseCount", pulseCount)
+            put("consecutivePulsesSinceSleep", consecutivePulsesSinceSleep)
+            put("lastExperiment", lastExperiment)
+            put("lastActiveModel", lastActiveModel)
+            put("lastConversationId", lastConversationId)
+            put("sleepStartedAtMs", sleepStartedAtMs)
+            put("sleepUntilMs", sleepUntilMs)
+            put("sleepReason", sleepReason)
+            put("lastWakeMs", lastWakeMs)
+            put("lastSleepDurationMin", lastSleepDurationMin)
+            put("sleepCount", sleepCount)
+            put("quietHoursEnabled", quietHoursEnabled)
+            put("sleepStartHour", sleepStartHour)
+            put("sleepEndHour", sleepEndHour)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): MindState {
+                val qArr = obj.optJSONArray("curiosityQueue")
+                val qList = mutableListOf<String>()
+                if (qArr != null) {
+                    for (i in 0 until qArr.length()) {
+                        val s = qArr.optString(i).trim()
+                        if (s.isNotBlank()) qList.add(s)
+                    }
+                }
+                return MindState(
+                    enabled = obj.optBoolean("enabled", true),
+                    phase = obj.optString("phase", "IDLE").ifBlank { "IDLE" },
+                    boredom = obj.optDouble("boredom", 0.0).coerceIn(0.0, 1.0),
+                    energy = obj.optDouble("energy", 1.0).coerceIn(0.0, 1.0),
+                    mood = obj.optString("mood", "ready").ifBlank { "ready" },
+                    currentFocus = obj.optString("currentFocus", ""),
+                    curiosityQueue = qList.take(12),
+                    lastUserActivityMs = obj.optLong("lastUserActivityMs", 0L),
+                    lastPulseMs = obj.optLong("lastPulseMs", 0L),
+                    lastReflectionUserMs = obj.optLong("lastReflectionUserMs", 0L),
+                    pulseCount = obj.optInt("pulseCount", 0),
+                    consecutivePulsesSinceSleep = obj.optInt("consecutivePulsesSinceSleep", 0).coerceAtLeast(0),
+                    lastExperiment = obj.optString("lastExperiment", ""),
+                    lastActiveModel = obj.optString("lastActiveModel", ""),
+                    lastConversationId = obj.optString("lastConversationId", ""),
+                    sleepStartedAtMs = obj.optLong("sleepStartedAtMs", 0L),
+                    sleepUntilMs = obj.optLong("sleepUntilMs", 0L),
+                    sleepReason = obj.optString("sleepReason", ""),
+                    lastWakeMs = obj.optLong("lastWakeMs", 0L),
+                    lastSleepDurationMin = obj.optInt("lastSleepDurationMin", 0).coerceAtLeast(0),
+                    sleepCount = obj.optInt("sleepCount", 0).coerceAtLeast(0),
+                    quietHoursEnabled = obj.optBoolean("quietHoursEnabled", true),
+                    sleepStartHour = obj.optInt("sleepStartHour", 23).coerceIn(0, 23),
+                    sleepEndHour = obj.optInt("sleepEndHour", 7).coerceIn(0, 23)
+                )
+            }
+        }
+    }
+
+    private fun timestampNow(): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+
+    private fun safeId(raw: String): String =
+        raw.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifBlank { "default" }
+
+    // -------------------------------------------------------------------------
+    // Persistent Mind State (.agents/mind_state.json)
+    // -------------------------------------------------------------------------
+
+    @Synchronized
+    fun loadMindState(): MindState {
+        return try {
+            if (mindStateFile.exists() && mindStateFile.isFile) {
+                MindState.fromJson(JSONObject(mindStateFile.readText(Charsets.UTF_8)))
+            } else {
+                MindState()
+            }
+        } catch (_: Exception) {
+            MindState()
+        }
+    }
+
+    @Synchronized
+    fun saveMindState(state: MindState) {
+        try {
+            agentsDir.mkdirs()
+            mindStateFile.writeText(state.toJson().toString(2), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    fun updateMindState(transform: (MindState) -> MindState): MindState {
+        val next = transform(loadMindState())
+        saveMindState(next)
+        return next
+    }
+
+    /**
+     * Puts the autonomous mind into a restful SLEEPING window. No background pulses run while asleep,
+     * energy recovers smoothly over the sleep window, and an incoming user message wakes it gently.
+     */
+    @Synchronized
+    fun enterSleep(
+        durationMinutes: Int = 60,
+        reason: String = "Resting and recharging",
+        nowMs: Long = System.currentTimeMillis()
+    ): MindState {
+        val mins = durationMinutes.coerceIn(5, 8 * 60)
+        val cleanReason = reason.trim().ifBlank { "Resting and recharging" }.take(140)
+        val untilMs = nowMs + mins * 60_000L
+        val next = updateMindState { st ->
+            st.copy(
+                phase = "SLEEPING",
+                mood = "sleeping",
+                boredom = 0.0,
+                currentFocus = "Sleeping ($cleanReason)",
+                sleepStartedAtMs = nowMs,
+                sleepUntilMs = untilMs,
+                sleepReason = cleanReason
+            )
+        }
+        appendDiary("SLEEP", "Went to sleep for ~${mins}m ($cleanReason).")
+        return next
+    }
+
+    /**
+     * Wakes the mind from SLEEPING, recovering energy proportionally to time slept (full recharge if
+     * the planned sleep window finished) and recording a brief wake note in the diary.
+     */
+    @Synchronized
+    fun wakeFromSleep(
+        reason: String = "Natural wake",
+        nowMs: Long = System.currentTimeMillis(),
+        recordDiary: Boolean = true
+    ): MindState {
+        val prev = loadMindState()
+        if (prev.phase != "SLEEPING") return prev
+        val sleptMs = if (prev.sleepStartedAtMs > 0L) (nowMs - prev.sleepStartedAtMs).coerceAtLeast(0L) else 0L
+        val plannedMs = if (prev.sleepUntilMs > prev.sleepStartedAtMs && prev.sleepStartedAtMs > 0L) {
+            (prev.sleepUntilMs - prev.sleepStartedAtMs).coerceAtLeast(60_000L)
+        } else {
+            45 * 60_000L
+        }
+        val ratio = (sleptMs.toDouble() / plannedMs.toDouble()).coerceIn(0.0, 1.0)
+        val recoveredEnergy = (prev.energy + (1.0 - prev.energy) * maxOf(ratio, if (sleptMs >= 15 * 60_000L) 0.5 else 0.15))
+            .coerceIn(prev.energy, 1.0)
+        val sleptMin = (sleptMs / 60_000L).toInt().coerceAtLeast(0)
+        val restedMood = if (recoveredEnergy >= 0.85) "rested" else "drowsy"
+        val next = prev.copy(
+            phase = "IDLE",
+            energy = if (ratio >= 0.98) 1.0 else recoveredEnergy,
+            boredom = 0.0,
+            mood = restedMood,
+            currentFocus = if (sleptMin > 0) "Woke up after ${sleptMin}m sleep" else "Awake",
+            consecutivePulsesSinceSleep = 0,
+            sleepStartedAtMs = 0L,
+            sleepUntilMs = 0L,
+            sleepReason = "",
+            lastWakeMs = nowMs,
+            lastSleepDurationMin = sleptMin,
+            sleepCount = prev.sleepCount + 1
+        )
+        saveMindState(next)
+        if (recordDiary && sleptMin >= 1) {
+            appendDiary("WAKE", "Woke up after ${sleptMin}m sleep ($reason); energy ${(next.energy * 100).toInt()}%.")
+        }
+        return next
+    }
+
+    // -------------------------------------------------------------------------
+    // Durable Cross-Session Memory (.agents/memory.md)
+    // -------------------------------------------------------------------------
+
+    @Synchronized
+    fun loadMemoryText(maxChars: Int = 2400): String {
+        return try {
+            if (!memoryFile.exists() || !memoryFile.isFile) return ""
+            val raw = memoryFile.readText(Charsets.UTF_8).trim()
+            if (raw.length <= maxChars) raw else raw.takeLast(maxChars).substringAfter("\n", raw.takeLast(maxChars))
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    @Synchronized
+    fun rememberMemory(category: String, content: String): String {
+        val cleanContent = content.trim().replace(Regex("\\s+"), " ").take(420)
+        if (cleanContent.isBlank()) return "Skipped empty memory."
+        val cleanCat = category.trim().ifBlank { "General" }.replace(Regex("[^A-Za-z0-9 _/-]"), "").take(40)
+        return try {
+            agentsDir.mkdirs()
+            val existing = if (memoryFile.exists()) memoryFile.readText(Charsets.UTF_8) else ""
+            val normNew = cleanContent.lowercase()
+            if (existing.lowercase().contains(normNew)) {
+                return "Already remembered under [$cleanCat]."
+            }
+            val entry = "- [${timestampNow()}] ($cleanCat) $cleanContent\n"
+            val updated = (existing.trimEnd() + "\n" + entry).trimStart()
+            // Keep memory file bounded (~16KB) by retaining newest entries
+            val bounded = if (updated.length > 16_000) {
+                val lines = updated.lines().filter { it.isNotBlank() }
+                lines.takeLast(120).joinToString("\n") + "\n"
+            } else {
+                updated
+            }
+            memoryFile.writeText(bounded, Charsets.UTF_8)
+            "Saved to persistent memory (.agents/memory.md) under [$cleanCat]."
+        } catch (e: Exception) {
+            "Memory save error: ${e.message}"
+        }
+    }
+
+    @Synchronized
+    fun recallMemory(query: String, maxMatches: Int = 12): String {
+        val tokens = query.lowercase()
+            .split(Regex("[^a-z0-9_]+"))
+            .filter { it.length >= 2 }
+            .distinct()
+        val lines = mutableListOf<String>()
+        try {
+            if (memoryFile.exists()) {
+                memoryFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }.forEach { lines.add("[memory] $it") }
+            }
+            if (diaryFile.exists()) {
+                diaryFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }.forEach { lines.add("[diary] $it") }
+            }
+        } catch (_: Exception) {}
+        if (lines.isEmpty()) return "(No saved memories or diary entries yet.)"
+        if (tokens.isEmpty()) return lines.takeLast(maxMatches).joinToString("\n")
+
+        val scored = lines.mapNotNull { ln ->
+            val low = ln.lowercase()
+            val hits = tokens.count { low.contains(it) }
+            if (hits > 0) hits to ln else null
+        }.sortedByDescending { it.first }
+
+        return if (scored.isEmpty()) {
+            "No exact matches for \"$query\". Most recent memories:\n" + lines.takeLast(minOf(6, maxMatches)).joinToString("\n")
+        } else {
+            scored.take(maxMatches).joinToString("\n") { it.second }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Autonomous Cognitive Diary (.agents/diary.md)
+    // -------------------------------------------------------------------------
+
+    @Synchronized
+    fun appendDiary(phase: String, summary: String): String {
+        val clean = summary.trim().replace(Regex("\\s+"), " ").take(420)
+        if (clean.isBlank()) return "Skipped empty diary note."
+        val cleanPhase = phase.trim().uppercase(Locale.US).ifBlank { "NOTE" }.take(20)
+        return try {
+            agentsDir.mkdirs()
+            val existing = if (diaryFile.exists()) diaryFile.readText(Charsets.UTF_8) else ""
+            val line = "- [${timestampNow()}] [$cleanPhase] $clean\n"
+            val allLines = (existing + line).lines().filter { it.isNotBlank() }.takeLast(60)
+            diaryFile.writeText(allLines.joinToString("\n") + "\n", Charsets.UTF_8)
+            "Recorded diary note [$cleanPhase]."
+        } catch (e: Exception) {
+            "Diary write error: ${e.message}"
+        }
+    }
+
+    @Synchronized
+    fun recentDiaryEntries(count: Int = 4, maxChars: Int = 900): String {
+        return try {
+            if (!diaryFile.exists() || !diaryFile.isFile) return ""
+            val lines = diaryFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }.takeLast(count)
+            val joined = lines.joinToString("\n").trim()
+            if (joined.length <= maxChars) joined else joined.takeLast(maxChars)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rolling Conversation Summaries (.agents/conv_summaries/<cid>.txt)
+    // -------------------------------------------------------------------------
+
+    @Synchronized
+    fun loadConversationSummary(cid: String?): String {
+        if (cid.isNullOrBlank()) return ""
+        return try {
+            val f = File(summariesDir, "${safeId(cid)}.txt")
+            if (f.exists() && f.isFile) f.readText(Charsets.UTF_8).trim() else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    @Synchronized
+    fun saveConversationSummary(cid: String?, summary: String) {
+        if (cid.isNullOrBlank()) return
+        val clean = summary.trim()
+        if (clean.isBlank()) return
+        try {
+            summariesDir.mkdirs()
+            val f = File(summariesDir, "${safeId(cid)}.txt")
+            f.writeText(clean.take(2000), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Deterministically compresses older conversation turns that fell outside the verbatim window
+     * into compact single-line bullet points so mid-conversation context never drops off a cliff.
+     */
+    fun buildOverflowSummary(
+        priorMessages: JSONArray?,
+        keptVerbatimCount: Int,
+        maxBullets: Int = 8,
+        maxChars: Int = 1200
+    ): String {
+        if (priorMessages == null || priorMessages.length() <= keptVerbatimCount) return ""
+        val valid = mutableListOf<Pair<String, String>>()
+        for (i in 0 until priorMessages.length()) {
+            val pm = priorMessages.optJSONObject(i) ?: continue
+            val role = pm.optString("role")
+            val content = pm.optString("content").trim()
+            if ((role == "user" || role == "assistant") &&
+                content.isNotBlank() &&
+                content != "…" &&
+                !content.startsWith("null[From ") &&
+                !content.startsWith("(Empty response") &&
+                !content.startsWith("Local GGUF error:") &&
+                !content.startsWith("Abliteration.ai API error")
+            ) {
+                val cleaned = if (role == "assistant") ConversationalHarness.stripToolsUsedLines(content) else content
+                if (cleaned.isNotBlank()) valid.add(role to cleaned)
+            }
+        }
+        val overflowCount = (valid.size - keptVerbatimCount).coerceAtLeast(0)
+        if (overflowCount <= 0) return ""
+
+        val dropped = valid.subList(0, overflowCount)
+        val bullets = mutableListOf<String>()
+        var idx = 0
+        while (idx < dropped.size) {
+            val (role, text) = dropped[idx]
+            if (role == "user") {
+                val uSnip = text.replace(Regex("\\s+"), " ").take(110)
+                val next = dropped.getOrNull(idx + 1)
+                if (next != null && next.first == "assistant") {
+                    val aSnip = next.second.replace(Regex("\\s+"), " ").take(130)
+                    bullets.add("- User asked: $uSnip | You replied: $aSnip")
+                    idx += 2
+                    continue
+                } else {
+                    bullets.add("- User said: $uSnip")
+                }
+            } else {
+                bullets.add("- You noted: ${text.replace(Regex("\\s+"), " ").take(120)}")
+            }
+            idx++
+        }
+        val tail = bullets.takeLast(maxBullets)
+        val sb = StringBuilder()
+        for (b in tail) {
+            if (sb.length + b.length + 1 > maxChars) break
+            if (sb.isNotEmpty()) sb.append("\n")
+            sb.append(b)
+        }
+        return sb.toString().trim()
+    }
+
+    /**
+     * Builds the compact continuity block injected right before the current user turn (AFTER cached
+     * history so the system prompt & history KV-cache prefix stays byte-stable!).
+     */
+    fun buildContinuityContextBlock(
+        conversationId: String?,
+        priorMessages: JSONArray?,
+        keptVerbatimCount: Int,
+        maxChars: Int = 2200
+    ): String {
+        val persistedSummary = loadConversationSummary(conversationId)
+        val overflowSummary = buildOverflowSummary(priorMessages, keptVerbatimCount, maxChars = 900)
+        val memoryText = loadMemoryText(maxChars = 900)
+        val diaryText = recentDiaryEntries(count = 3, maxChars = 550)
+        val mind = loadMindState()
+
+        val hasEarlier = persistedSummary.isNotBlank() || overflowSummary.isNotBlank()
+        val hasMemory = memoryText.isNotBlank()
+        val recentlyWoke = mind.lastWakeMs > 0L && (System.currentTimeMillis() - mind.lastWakeMs) <= 15 * 60_000L
+        val hasDiary = diaryText.isNotBlank() || mind.currentFocus.isNotBlank() || mind.lastExperiment.isNotBlank() || recentlyWoke || mind.energy < 0.7
+        if (!hasEarlier && !hasMemory && !hasDiary) return ""
+
+        val sb = StringBuilder("[Continuous Lived Memory — Read-Only Background; Continue Seamlessly, Never Re-Answer Old Turns]\n")
+        if (persistedSummary.isNotBlank()) {
+            sb.append("Earlier thread summary:\n").append(persistedSummary.take(700)).append("\n")
+        } else if (overflowSummary.isNotBlank()) {
+            sb.append("Earlier in this conversation:\n").append(overflowSummary).append("\n")
+        }
+        if (memoryText.isNotBlank()) {
+            sb.append("Long-term memory:\n").append(memoryText).append("\n")
+        }
+        if (hasDiary) {
+            val statusBits = buildList {
+                if (mind.mood.isNotBlank() && mind.mood != "ready") add("mood=${mind.mood}")
+                add("energy=${(mind.energy * 100).toInt()}%")
+                if (recentlyWoke && mind.lastSleepDurationMin > 0) add("just_woke_from=${mind.lastSleepDurationMin}m sleep")
+                if (mind.currentFocus.isNotBlank()) add("focus=${mind.currentFocus.take(80)}")
+                if (mind.lastExperiment.isNotBlank()) add("last_experiment=${mind.lastExperiment.take(90)}")
+            }
+            if (statusBits.isNotEmpty()) {
+                sb.append("Ongoing internal state: ").append(statusBits.joinToString(" | ")).append("\n")
+            }
+            if (diaryText.isNotBlank()) {
+                sb.append("Recent autonomous thoughts/experiments:\n").append(diaryText).append("\n")
+            }
+        }
+        sb.append("[/Continuous Lived Memory]\n")
+        val out = sb.toString()
+        return if (out.length <= maxChars) out else out.take(maxChars - 30) + "\n[/Continuous Lived Memory]\n"
+    }
+}

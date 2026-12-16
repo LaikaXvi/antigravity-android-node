@@ -46,6 +46,7 @@ class BridgeHttpServer(
     internal val localGguf = LocalGgufManager(agy.appContext, agy.workspaceDir)
     internal val ggufAgent = LocalGgufAgent(agy, localGguf)
     internal val ablAgent = AblAgent(agy, localGguf)
+    internal val mindLoop = AutonomousMindLoop(agy, hardware, localGguf, ggufAgent, ablAgent, convStore)
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -75,6 +76,7 @@ class BridgeHttpServer(
             serverSocket = openServerSocket()
         }
         NodeLog.add("HTTP/SSE bridge listening on 0.0.0.0:$port")
+        mindLoop.start()
 
         pool.submit {
             while (running) {
@@ -136,6 +138,7 @@ class BridgeHttpServer(
 
     fun stop() {
         running = false
+        mindLoop.stop()
         synchronized(bindLock) {
             try { serverSocket?.close() } catch (_: Exception) {}
             serverSocket = null
@@ -588,6 +591,48 @@ class BridgeHttpServer(
                             body.optString("decision")
                         )
                         writeJson(out, code, resp)
+                    }
+                    path == "/mind/status" && method == "GET" -> {
+                        writeJson(out, 200, mindLoop.getStatusJson())
+                    }
+                    path == "/mind/toggle" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        var resp = mindLoop.getStatusJson()
+                        if (body.has("enabled")) {
+                            resp = mindLoop.setEnabled(body.optBoolean("enabled", true))
+                        }
+                        if (body.has("quietHoursEnabled") || body.has("sleepStartHour") || body.has("sleepEndHour")) {
+                            val qh = body.optBoolean("quietHoursEnabled", resp.optBoolean("quietHoursEnabled", true))
+                            val sh = if (body.has("sleepStartHour")) body.optInt("sleepStartHour") else null
+                            val eh = if (body.has("sleepEndHour")) body.optInt("sleepEndHour") else null
+                            resp = mindLoop.setQuietHours(qh, sh, eh)
+                        }
+                        writeJson(out, 200, resp)
+                    }
+                    path == "/mind/sleep" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val mins = body.optInt("minutes", AutonomousMindLoop.FATIGUE_SLEEP_MINUTES)
+                        val reason = body.optString("reason", "Resting and recharging").ifBlank { "Resting and recharging" }
+                        writeJson(out, 200, mindLoop.sleepNow(mins, reason))
+                    }
+                    path == "/mind/wake" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val reason = body.optString("reason", "Woken up").ifBlank { "Woken up" }
+                        writeJson(out, 200, mindLoop.wakeNow(reason))
+                    }
+                    path == "/mind/pulse" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val phase = body.optString("phase", "auto")
+                        val resp = mindLoop.triggerPulseNow(phase)
+                        writeJson(out, if (resp.optBoolean("ok")) 200 else 409, resp)
+                    }
+                    path == "/mind/memory" && method == "GET" -> {
+                        val mem = JSONObject().apply {
+                            put("ok", true)
+                            put("memory", agy.toolkit.memoryStore.loadMemoryText(16_000))
+                            put("diary", agy.toolkit.memoryStore.recentDiaryEntries(60, 16_000))
+                        }
+                        writeJson(out, 200, mem)
                     }
                     path == "/device" && method == "GET" -> {
                         writeJson(out, 200, hardware.getTelemetry())
@@ -1567,7 +1612,10 @@ class BridgeHttpServer(
             prompt
         }
         val turnKey = convStore.startTurn(reqCid, lastUser, priorMessages, sender = sender, isGroup = isGroup)
-
+        mindLoop.onUserTurnStarted(model, reqCid)
+        var finishedCid: String? = reqCid
+        var finishedReply = ""
+        try {
         if (wantsSse) {
             headersSent.set(true)
             writeSseHeaders(out)
@@ -1641,11 +1689,13 @@ class BridgeHttpServer(
                 }
             }
 
+            finishedCid = result.optString("conversationId").ifBlank { reqCid }
+            finishedReply = result.optString("reply")
             convStore.finishTurn(
                 turnKey = turnKey,
-                finalConversationId = result.optString("conversationId").ifBlank { reqCid },
+                finalConversationId = finishedCid,
                 userText = lastUser,
-                reply = result.optString("reply"),
+                reply = finishedReply,
                 tools = result.optJSONArray("tools"),
                 priorMessages = priorMessages,
                 sender = sender,
@@ -1656,7 +1706,7 @@ class BridgeHttpServer(
 
             if (!disconnected.get()) {
                 val doneObj = JSONObject()
-                    .put("reply", result.optString("reply"))
+                    .put("reply", finishedReply)
                     .put("conversationId", result.optString("conversationId"))
                 writeSseRaw("data: $doneObj\n\ndata: [DONE]\n\n")
             }
@@ -1698,11 +1748,13 @@ class BridgeHttpServer(
                     )
                 }
             }
+            finishedCid = result.optString("conversationId").ifBlank { reqCid }
+            finishedReply = result.optString("reply")
             convStore.finishTurn(
                 turnKey = turnKey,
-                finalConversationId = result.optString("conversationId").ifBlank { reqCid },
+                finalConversationId = finishedCid,
                 userText = lastUser,
-                reply = result.optString("reply"),
+                reply = finishedReply,
                 tools = result.optJSONArray("tools"),
                 priorMessages = priorMessages,
                 sender = sender,
@@ -1711,6 +1763,9 @@ class BridgeHttpServer(
                 steps = result.optJSONArray("steps")
             )
             writeJson(out, 200, result)
+        }
+        } finally {
+            mindLoop.onUserTurnFinished(finishedCid, lastUser, finishedReply)
         }
     }
 

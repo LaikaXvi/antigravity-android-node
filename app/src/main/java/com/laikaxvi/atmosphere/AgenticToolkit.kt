@@ -44,6 +44,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     val terminal = ProotTerminalEmulator(agy, extTools)
     val browserRelay = BrowserRelayClient(agy.appContext)
     val multimodal = MultimodalGenerator(agy.appContext, agy.workspaceDir)
+    val memoryStore = AgentMemoryStore(agy.workspaceDir)
 
     init {
         try {
@@ -73,7 +74,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "generate_image", "generate_audio", "generate_video",
-            "read_skill", "write_skill", "propose_learning", "update_plan", "update_steps", "update_focus"
+            "read_skill", "write_skill", "propose_learning",
+            "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
+            "update_plan", "update_steps", "update_focus"
         )
 
         private val ANSI_CSI_OSC_RE =
@@ -166,11 +169,16 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     fun loadRulesSummary(): String {
         val sb = StringBuilder()
         val files = rulesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".md") }?.sortedBy { it.name } ?: emptyList()
-        for (f in files.take(8)) {
-            val text = try { f.readText(Charsets.UTF_8).take(300).replace("\n", " ") } catch (_: Exception) { continue }
-            sb.append("- ").append(f.nameWithoutExtension).append(": ").append(text).append("\n")
+        var total = 0
+        for (f in files.take(12)) {
+            val text = try { f.readText(Charsets.UTF_8).trim().take(2000) } catch (_: Exception) { continue }
+            if (text.isBlank()) continue
+            val entry = "### ${f.nameWithoutExtension}\n$text\n\n"
+            if (total + entry.length > 6000 && sb.isNotEmpty()) break
+            sb.append(entry)
+            total += entry.length
         }
-        return sb.toString()
+        return sb.toString().trimEnd()
     }
 
     fun matchRelevantSkillContext(cleanUserText: String): String {
@@ -254,17 +262,16 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
         val extBrief = extTools.listInstalledToolsBrief()
         val manNames = extTools.listManPageNames().take(24).joinToString(", ").ifBlank { "none" }
-        val wsTree = buildWorkspaceTreeSummary(80)
         return buildString {
             append(basePrompt)
-            if (rules.isNotBlank()) append("\nRules:\n").append(rules)
+            if (rules.isNotBlank()) append("\n\n[Active Rules]\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
-            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Everything inside /workspace/ is yours to read and write freely. Only paths outside /workspace/ are sensitive system directories and may only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
-            append("- Workspace tree:\n").append(wsTree).append("\n")
+            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Everything inside /workspace/ is yours to read and write freely (use `list_dir` / `search_files` whenever you need to inspect workspace files). Only paths outside /workspace/ are sensitive system directories and may only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
+            append("- Persistent Memory & Continuous Mind: Use `remember_memory(category, content)` to store durable user facts, preferences, shared history, or discoveries in `.agents/memory.md`; `recall_memory(query)` to search long-term memory and `.agents/diary.md`; `append_diary(note)` to log ongoing thoughts or workspace experiments in `/workspace/experiments/`; and `go_to_sleep(minutes, reason)` whenever you want to rest and recharge.\n")
             append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `base64`, `sha256sum`, `hexdump`, `od`, `strings`), `file`, native Android ARM64 `ffmpeg` & `ffprobe`, native TLS 1.3 `curl` & `wget`, `zstd`, `jq`, `sqlite3`, unified self-healing `pkg` (Arch Linux ARM `aarch64` `pacman` + PyPI `pip` fallback + `pkg doctor`/`pkg repair`), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`). **ABI & Package Rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute here—NEVER manually download 32-bit `armhf`/`armv7` or `x86_64` binaries. To install ANY missing CLI binary or package, run `pkg install <name>` (or `install_tool(name=\"<name>\", kind=\"pkg\")`)—`pkg` automatically bootstraps/repairs the Arch rootfs, patches `pacman`, falls back to `pip` if needed, and quarantines broken binaries; run `pkg repair` if any container error occurs.\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
-            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` installs `pkg` (unified Arch `aarch64` + `pip` fallback), `pip`, `script`, `cli`, `url` (`aarch64`-validated), or `mcp` tools; `run_tool(name, args)` runs any registered tool inside `proot`.\n")
+            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` installs `pkg` (unified Arch `aarch64` + `pip` fallback), `pip`, `script`, `cli`, `url` (`aarch64`-validated), or `mcp` tools; `run_tool(name, args)` runs any registered tool inside `proot`.\n")
             append("- Registered tools: ").append(extBrief).append("\n")
             append("- Browser & DOM Tools (via Slideout Extension, also available in shell via `ag-browser <tool> '<json>'`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate` — use these whenever the user asks about the webpage they are viewing or requests live DOM/CSS edits.\n")
             append("- Multimodal Generation Tools: `generate_image(prompt, output_path, width, height)`, `generate_audio(text, mode, output_path, duration_sec)`, and `generate_video(prompt, output_path, duration_sec)` — save generated PNG/WAV/MP4 files directly into `/workspace/` so chat UIs display or play them inline.\n")
@@ -272,7 +279,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
-            append("1. [Latest Turn Scope] Respond ONLY to the user's most recent message. Treat prior conversation turns as read-only background context—never re-answer earlier questions, recap resolved points, or re-run tools for previous turns unless explicitly asked.\n")
+            append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("3. When the latest request requires tools, chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
             append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
@@ -289,7 +296,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -907,6 +914,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
+            put(fn("remember_memory", "Persist a durable cross-session memory (user preference, shared history, discovery, or project fact) to .agents/memory.md.", mapOf("category" to ("string" to "Short category such as User, Project, Discovery, Preference, or Relationship"), "content" to ("string" to "Concise durable fact to remember")), listOf("content")))
+            put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
+            put(fn("append_diary", "Record a concise internal reflection or workspace experiment note in .agents/diary.md.", mapOf("note" to ("string" to "Short reflection or experiment summary"), "phase" to ("string" to "Optional phase tag: REFLECT, EXPLORE, EXPERIMENT, or NOTE")), listOf("note")))
+            put(fn("go_to_sleep", "Enter restful sleep to recharge mental energy and pause autonomous background pulses until waking naturally or when the user messages.", mapOf("minutes" to ("integer" to "How many minutes to rest (5 to 480, default 60)"), "reason" to ("string" to "Optional brief note on why you're resting"))))
             put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
@@ -990,6 +1001,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "install_tool" -> "Installing tool ${args.optString("name")}…"
             "run_tool" -> "Running tool ${args.optString("name")}…"
             "propose_learning" -> "Creating learning proposal…"
+            "remember_memory" -> "Saving memory…"
+            "recall_memory" -> "Recalling memory…"
+            "append_diary" -> "Writing diary note…"
+            "go_to_sleep" -> "Going to sleep…"
             else -> "Running $name…"
         }
     }
@@ -1650,6 +1665,28 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     File(proposalsDir, "$id.json").writeText(propObj.toString(2), Charsets.UTF_8)
                     true to "Created learning proposal [$id]: \"$title\" ($kind, status=pending). Review and approve in Settings → Host this world."
                 }
+                "remember_memory" -> {
+                    val cat = args.optString("category", "General").trim()
+                    val content = args.optString("content", args.optString("note", args.optString("text", ""))).trim()
+                    if (content.isBlank()) false to "Missing required `content` argument."
+                    else true to memoryStore.rememberMemory(cat, content)
+                }
+                "recall_memory" -> {
+                    val query = args.optString("query", args.optString("topic", "")).trim()
+                    true to memoryStore.recallMemory(query)
+                }
+                "append_diary" -> {
+                    val note = args.optString("note", args.optString("content", args.optString("text", ""))).trim()
+                    val phase = args.optString("phase", "NOTE").trim()
+                    if (note.isBlank()) false to "Missing required `note` argument."
+                    else true to memoryStore.appendDiary(phase, note)
+                }
+                "go_to_sleep" -> {
+                    val mins = args.optInt("minutes", args.optInt("duration_minutes", 60)).coerceIn(5, 8 * 60)
+                    val reason = args.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
+                    memoryStore.enterSleep(durationMinutes = mins, reason = reason)
+                    true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
+                }
                 else -> false to "Unknown tool: $name"
             }
         } catch (e: Exception) {
@@ -1739,6 +1776,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "install_tool", "add_tool", "register_tool", "install_package" -> "install_tool"
             "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
             "propose_learning" -> "propose_learning"
+            "remember_memory", "save_memory", "remember" -> "remember_memory"
+            "recall_memory", "search_memory", "recall" -> "recall_memory"
+            "append_diary", "write_diary", "diary" -> "append_diary"
+            "go_to_sleep", "sleep", "take_nap", "nap", "rest" -> "go_to_sleep"
             "update_plan", "update_steps", "plan_steps" -> "update_plan"
             "update_focus", "set_focus", "focus" -> "update_focus"
             else -> null

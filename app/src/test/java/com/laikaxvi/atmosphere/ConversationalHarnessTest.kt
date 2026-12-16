@@ -989,4 +989,207 @@ print("hi")
         assertFalse(unrelated.includeActiveFileContent)
         assertTrue(unrelated.taskGuidance.isBlank())
     }
+
+    @Test
+    fun persistentMemoryRollingSummaryAndAutonomousMindStateMachineWork() {
+        val ws = tmpDir.root
+        val store = AgentMemoryStore(ws)
+
+        // 1. Durable cross-session memory + deduplication + recall
+        val save1 = store.rememberMemory("User", "User prefers Spamton G. Spamton persona with unbroken continuity")
+        assertTrue(save1.contains("Saved to persistent memory"))
+        val saveDup = store.rememberMemory("User", "User prefers Spamton G. Spamton persona with unbroken continuity")
+        assertTrue(saveDup.contains("Already remembered"))
+        store.appendDiary("EXPERIMENT", "Built experiments/ascii_wave.py and verified animated stdout output.")
+
+        val recalled = store.recallMemory("Spamton continuity")
+        assertTrue(recalled.contains("Spamton G. Spamton"))
+        assertTrue(store.recentDiaryEntries().contains("ascii_wave.py"))
+
+        // 2. Rolling overflow summary compresses dropped older turns so nothing hits a hard cliff
+        val longChat = JSONArray()
+        for (i in 1..8) {
+            longChat.put(JSONObject().put("role", "user").put("content", "Turn $i question about feature $i"))
+            longChat.put(JSONObject().put("role", "assistant").put("content", "Turn $i answer explaining feature $i cleanly"))
+        }
+        val continuity = store.buildContinuityContextBlock("conv_42", longChat, keptVerbatimCount = 6)
+        assertTrue(continuity.contains("[Continuous Lived Memory"))
+        assertTrue(continuity.contains("Earlier in this conversation:"))
+        assertTrue(continuity.contains("feature 1"))
+        assertTrue(continuity.contains("Spamton G. Spamton"))
+        assertTrue(continuity.contains("ascii_wave.py"))
+
+        // 3. Consistent-logic cognitive state machine transitions:
+        //    Recent user chat -> REFLECTING -> idle & curious -> EXPLORING -> bored -> EXPERIMENTING
+        val now = 1_700_000_000_000L
+        val afterChat = AgentMemoryStore.MindState(
+            enabled = true,
+            phase = "IDLE",
+            boredom = 0.05,
+            lastUserActivityMs = now - 3 * 60_000L,
+            lastReflectionUserMs = 0L,
+            lastPulseMs = 0L
+        )
+        val dReflect = AutonomousMindLoop.decideNextPulse(
+            state = afterChat,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = false,
+            isLocalModel = true
+        )
+        assertTrue(dReflect.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.REFLECTING, dReflect.phase)
+
+        val idleAfterReflect = afterChat.copy(
+            lastUserActivityMs = now - 10 * 60_000L,
+            lastReflectionUserMs = now - 10 * 60_000L,
+            lastPulseMs = now - 6 * 60_000L,
+            boredom = 0.35
+        )
+        val dExplore = AutonomousMindLoop.decideNextPulse(
+            state = idleAfterReflect,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 35.0,
+            batteryPct = 80,
+            charging = false,
+            isLocalModel = true
+        )
+        assertTrue(dExplore.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.EXPLORING, dExplore.phase)
+
+        val boredState = idleAfterReflect.copy(
+            phase = "EXPLORING",
+            boredom = 0.72,
+            curiosityQueue = listOf("Write a tiny terminal synth visualizer in experiments/")
+        )
+        val dExperiment = AutonomousMindLoop.decideNextPulse(
+            state = boredState,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 35.0,
+            batteryPct = 80,
+            charging = false,
+            isLocalModel = true
+        )
+        assertTrue(dExperiment.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.EXPERIMENTING, dExperiment.phase)
+
+        // Guardrails: active user turn preempts; overheating rests; low unplugged battery rests
+        assertFalse(AutonomousMindLoop.decideNextPulse(boredState, now, userTurnActive = true, 35.0, 80, false, true).shouldRun)
+        val hot = AutonomousMindLoop.decideNextPulse(boredState, now, userTurnActive = false, 43.0, 80, true, true)
+        assertFalse(hot.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.RESTING, hot.phase)
+        val lowBat = AutonomousMindLoop.decideNextPulse(boredState, now, userTurnActive = false, 34.0, 12, false, true)
+        assertFalse(lowBat.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.RESTING, lowBat.phase)
+    }
+
+    @Test
+    fun autonomousMindSleepEnergyAndQuietHoursCycleWorks() {
+        val ws = tmpDir.root
+        val store = AgentMemoryStore(ws)
+        val now = 1_700_000_000_000L
+
+        // 1. Quiet hours midnight wrap-around check (default 23:00 -> 07:00)
+        assertTrue(AutonomousMindLoop.isWithinQuietHours(23, 23, 7))
+        assertTrue(AutonomousMindLoop.isWithinQuietHours(2, 23, 7))
+        assertTrue(AutonomousMindLoop.isWithinQuietHours(6, 23, 7))
+        assertFalse(AutonomousMindLoop.isWithinQuietHours(7, 23, 7))
+        assertFalse(AutonomousMindLoop.isWithinQuietHours(14, 23, 7))
+
+        // 2. Fatigue sleep triggers when energy drops low or consecutive pulses hit threshold
+        val tiredState = AgentMemoryStore.MindState(
+            enabled = true,
+            phase = "IDLE",
+            boredom = 0.8,
+            energy = 0.20,
+            lastUserActivityMs = now - 20 * 60_000L,
+            lastReflectionUserMs = now - 20 * 60_000L,
+            lastPulseMs = now - 10 * 60_000L,
+            consecutivePulsesSinceSleep = 4
+        )
+        val dTired = AutonomousMindLoop.decideNextPulse(
+            state = tiredState,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = true,
+            isLocalModel = true,
+            localHourOfDay = 14
+        )
+        assertFalse(dTired.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.SLEEPING, dTired.phase)
+        assertEquals(AutonomousMindLoop.FATIGUE_SLEEP_MINUTES, dTired.enterSleepMinutes)
+
+        // 3. Circadian night sleep triggers when idle at 2 AM even with full energy
+        val nightState = AgentMemoryStore.MindState(
+            enabled = true,
+            phase = "IDLE",
+            boredom = 0.7,
+            energy = 0.95,
+            lastUserActivityMs = now - 15 * 60_000L,
+            lastReflectionUserMs = now - 15 * 60_000L,
+            quietHoursEnabled = true,
+            sleepStartHour = 23,
+            sleepEndHour = 7
+        )
+        val dNight = AutonomousMindLoop.decideNextPulse(
+            state = nightState,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 90,
+            charging = true,
+            isLocalModel = true,
+            localHourOfDay = 2
+        )
+        assertFalse(dNight.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.SLEEPING, dNight.phase)
+        assertTrue(dNight.enterSleepMinutes >= 60)
+
+        // 4. While sleeping, no pulses run and energy recharges smoothly; wakes naturally when timer finishes
+        val asleep = store.enterSleep(durationMinutes = 60, reason = "Recharging after tinkering", nowMs = now)
+        assertEquals("SLEEPING", asleep.phase)
+        val midSleep = AutonomousMindLoop.decideNextPulse(
+            state = asleep.copy(energy = 0.20),
+            nowMs = now + 30 * 60_000L,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = true,
+            isLocalModel = true,
+            localHourOfDay = 14
+        )
+        assertFalse(midSleep.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.SLEEPING, midSleep.phase)
+        assertTrue(midSleep.updatedEnergy > 0.50)
+
+        val endSleep = AutonomousMindLoop.decideNextPulse(
+            state = asleep.copy(energy = 0.20),
+            nowMs = now + 65 * 60_000L,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 85,
+            charging = true,
+            isLocalModel = true,
+            localHourOfDay = 14
+        )
+        assertFalse(endSleep.shouldRun)
+        assertTrue(endSleep.shouldWake)
+        assertEquals(1.0, endSleep.updatedEnergy, 0.001)
+
+        // 5. Gentle wake records diary + restores energy and surfaces in continuity block
+        store.updateMindState { it.copy(energy = 0.20) }
+        val woke = store.wakeFromSleep("Natural wake", nowMs = now + 60 * 60_000L, recordDiary = true)
+        assertEquals("IDLE", woke.phase)
+        assertEquals(1.0, woke.energy, 0.001)
+        assertEquals(60, woke.lastSleepDurationMin)
+        val diary = store.recentDiaryEntries(count = 6)
+        assertTrue(diary.contains("[SLEEP]"))
+        assertTrue(diary.contains("[WAKE]"))
+    }
 }

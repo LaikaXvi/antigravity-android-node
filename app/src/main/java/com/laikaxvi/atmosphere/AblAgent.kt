@@ -30,6 +30,8 @@ class AblAgent(
         priorMessages: JSONArray? = null,
         isCancelled: () -> Boolean = { false },
         onHeartbeat: (() -> Unit)? = null,
+        maxSteps: Int = 16,
+        autonomousMode: Boolean = false,
         onEvent: (JSONObject) -> Unit
     ): JSONObject {
         val cid = requestedConversationId?.takeIf { it.isNotBlank() }
@@ -157,8 +159,8 @@ class AblAgent(
                 .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
                 .trim()
             val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
-            val isToolListQuestion = intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
-            val isRuntimeCapabilityQuestion = intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
+            val isToolListQuestion = !autonomousMode && intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
+            val isRuntimeCapabilityQuestion = !autonomousMode && intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
             val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
 
             if (isToolListQuestion && !toolkit.hasCustomSystemPrompt()) {
@@ -174,7 +176,7 @@ class AblAgent(
                     append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/`)\n")
                     append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
                     append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
-                    append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_steps`, `update_focus`\n")
+                    append("- **Memory & Skills:** `remember_memory`, `recall_memory`, `append_diary`, `read_skill`, `write_skill`, `propose_learning`, `update_steps`, `update_focus`\n")
                     append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
                     append("- **Man pages (`.agents/man/`):** $manNames\n")
                     append("- **Installed skills:** $skillsBrief")
@@ -188,6 +190,12 @@ class AblAgent(
                 }
             }
 
+            val continuityCtx = toolkit.memoryStore.buildContinuityContextBlock(
+                conversationId = cid,
+                priorMessages = priorMessages,
+                keptVerbatimCount = rawHistory.size,
+                maxChars = 2200
+            )
             val matchedSkillCtx = if (!isPureCapabilitiesQuestion) toolkit.matchRelevantSkillContext(cleanUserText) else ""
             val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
                 ConversationalHarness.buildWorkspaceContextBlock(
@@ -199,10 +207,11 @@ class AblAgent(
             } else ""
 
             val effectiveUserPrompt = buildString {
+                if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
                 append(prompt.take(3000))
-                if (intentPlan.taskGuidance.isNotBlank()) append("\n\n").append(intentPlan.taskGuidance)
+                if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) append("\n\n").append(intentPlan.taskGuidance)
             }
             rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
@@ -297,7 +306,7 @@ class AblAgent(
             }
 
             var reasoningOnlyRetries = 0
-            for (step in 0 until 16) {
+            for (step in 0 until maxSteps.coerceIn(1, 20)) {
                 if (isCancelled()) break
                 onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
                 onHeartbeat?.invoke()

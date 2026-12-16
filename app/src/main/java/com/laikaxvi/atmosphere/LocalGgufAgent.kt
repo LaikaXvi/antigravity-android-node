@@ -103,7 +103,9 @@ class LocalGgufAgent(
             "web_search", "fetch_url",
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
-            "read_skill", "write_skill", "propose_learning", "update_plan", "update_steps", "update_focus"
+            "read_skill", "write_skill", "propose_learning",
+            "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
+            "update_plan", "update_steps", "update_focus"
         )
 
         private val ANSI_CSI_OSC_RE = Regex("\\x1B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-Z\\\\-_])")
@@ -190,11 +192,16 @@ class LocalGgufAgent(
     private fun loadRulesSummary(): String {
         val sb = StringBuilder()
         val files = rulesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".md") }?.sortedBy { it.name } ?: emptyList()
-        for (f in files.take(8)) {
-            val text = try { f.readText(Charsets.UTF_8).take(300).replace("\n", " ") } catch (_: Exception) { continue }
-            sb.append("- ").append(f.nameWithoutExtension).append(": ").append(text).append("\n")
+        var total = 0
+        for (f in files.take(12)) {
+            val text = try { f.readText(Charsets.UTF_8).trim().take(2000) } catch (_: Exception) { continue }
+            if (text.isBlank()) continue
+            val entry = "### ${f.nameWithoutExtension}\n$text\n\n"
+            if (total + entry.length > 6000 && sb.isNotEmpty()) break
+            sb.append(entry)
+            total += entry.length
         }
-        return sb.toString()
+        return sb.toString().trimEnd()
     }
 
     private fun matchRelevantSkillContext(cleanUserText: String): String {
@@ -267,16 +274,15 @@ class LocalGgufAgent(
         val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
         val extBrief = extTools.listInstalledToolsBrief()
         val manNames = extTools.listManPageNames().take(24).joinToString(", ").ifBlank { "none" }
-        val wsTree = buildWorkspaceTreeSummary(80)
         return buildString {
             append(basePrompt)
-            if (rules.isNotBlank()) append("\nRules:\n").append(rules)
+            if (rules.isNotBlank()) append("\n\n[Active Rules]\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
-            append("- Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
-            append("- Workspace tree:\n").append(wsTree).append("\n")
+            append("- Workspace: ").append(agy.workspaceDir.absolutePath).append(" (use `list_dir` / `search_files` whenever you need to inspect workspace files).\n")
+            append("- Persistent Memory & Continuous Mind: Use `remember_memory(category, content)` to store durable user facts, preferences, shared history, or discoveries in `.agents/memory.md`; `recall_memory(query)` to search long-term memory and `.agents/diary.md`; `append_diary(note)` to log ongoing thoughts or workspace experiments in `/workspace/experiments/`; and `go_to_sleep(minutes, reason)` whenever you want to rest and recharge.\n")
             append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` container with `bash`, `sh`, `file`, native `ffmpeg` & `ffprobe`, `curl`, `wget`, `pip`, unified self-healing `pkg` (Arch `aarch64` `pacman` + PyPI fallback + `pkg doctor`/`pkg repair`), `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`. **ABI & Package Rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute—use `pkg install <name>` (or `install_tool`) to install any missing tool or package, and `pkg repair` to self-heal container issues.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
-            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generates from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
+            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Browser & DOM Tools (via Slideout Extension / `ag-browser`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate`.\n")
             append("- Multimodal Generation Tools: `generate_image`, `generate_audio`, `generate_video` — save outputs into `/workspace/`.\n")
             append("- MCP Servers & ADB Tools: Use `android_device` MCP (`/workspace/tools/mcp/android_device/server.py`) and any MCP servers under `/workspace/tools/mcp/` via `run_command` or `run_tool`, or register new MCP servers via `install_tool(name, kind=\"mcp\", source=...)`. For ADB tasks (`adb devices`, `adb connect`, `adb shell`, `adb install`, `adb logcat`), run `adb` via `run_command` (install with `pkg -Sy --noconfirm android-tools` if missing).\n")
@@ -284,7 +290,7 @@ class LocalGgufAgent(
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
-            append("1. [Latest Turn Scope] Respond ONLY to the user's most recent message. Treat prior conversation turns as read-only background context—never re-answer earlier questions, recap resolved points, or re-run tools for previous turns unless explicitly asked.\n")
+            append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("3. When the latest request requires tools, chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
             append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
@@ -301,7 +307,7 @@ class LocalGgufAgent(
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -771,6 +777,10 @@ class LocalGgufAgent(
             put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
+            put(fn("remember_memory", "Persist a durable cross-session memory (user preference, shared history, discovery, or project fact) to .agents/memory.md.", mapOf("category" to ("string" to "Short category such as User, Project, Discovery, Preference, or Relationship"), "content" to ("string" to "Concise durable fact to remember")), listOf("content")))
+            put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
+            put(fn("append_diary", "Record a concise internal reflection or workspace experiment note in .agents/diary.md.", mapOf("note" to ("string" to "Short reflection or experiment summary"), "phase" to ("string" to "Optional phase tag: REFLECT, EXPLORE, EXPERIMENT, or NOTE")), listOf("note")))
+            put(fn("go_to_sleep", "Enter restful sleep to recharge mental energy and pause autonomous background pulses until waking naturally or when the user messages.", mapOf("minutes" to ("integer" to "How many minutes to rest (5 to 480, default 60)"), "reason" to ("string" to "Optional brief note on why you're resting"))))
             put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
@@ -845,6 +855,10 @@ class LocalGgufAgent(
             "install_tool" -> "Installing tool ${args.optString("name")}…"
             "run_tool" -> "Running tool ${args.optString("name")}…"
             "propose_learning" -> "Creating learning proposal…"
+            "remember_memory" -> "Saving memory…"
+            "recall_memory" -> "Recalling memory…"
+            "append_diary" -> "Writing diary note…"
+            "go_to_sleep" -> "Going to sleep…"
             else -> "Running $name…"
         }
     }
@@ -1639,6 +1653,28 @@ class LocalGgufAgent(
                     propFile.writeText(propObj.toString(2), Charsets.UTF_8)
                     true to "Created learning proposal [$id]: \"$title\" ($kind, status=pending). Review and approve in Settings → Host this world."
                 }
+                "remember_memory" -> {
+                    val cat = args.optString("category", "General").trim()
+                    val content = args.optString("content", args.optString("note", args.optString("text", ""))).trim()
+                    if (content.isBlank()) false to "Missing required `content` argument."
+                    else true to agy.toolkit.memoryStore.rememberMemory(cat, content)
+                }
+                "recall_memory" -> {
+                    val query = args.optString("query", args.optString("topic", "")).trim()
+                    true to agy.toolkit.memoryStore.recallMemory(query)
+                }
+                "append_diary" -> {
+                    val note = args.optString("note", args.optString("content", args.optString("text", ""))).trim()
+                    val phase = args.optString("phase", "NOTE").trim()
+                    if (note.isBlank()) false to "Missing required `note` argument."
+                    else true to agy.toolkit.memoryStore.appendDiary(phase, note)
+                }
+                "go_to_sleep" -> {
+                    val mins = args.optInt("minutes", args.optInt("duration_minutes", 60)).coerceIn(5, 8 * 60)
+                    val reason = args.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
+                    agy.toolkit.memoryStore.enterSleep(durationMinutes = mins, reason = reason)
+                    true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
+                }
                 else -> false to "Unknown tool: $name"
             }
         } catch (e: Exception) {
@@ -1756,6 +1792,10 @@ class LocalGgufAgent(
             "install_tool", "add_tool", "register_tool", "install_package" -> "install_tool"
             "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
             "propose_learning" -> "propose_learning"
+            "remember_memory", "save_memory", "remember" -> "remember_memory"
+            "recall_memory", "search_memory", "recall" -> "recall_memory"
+            "append_diary", "write_diary", "diary" -> "append_diary"
+            "go_to_sleep", "sleep", "take_nap", "nap", "rest" -> "go_to_sleep"
             "update_plan", "update_steps", "plan_steps" -> "update_plan"
             "update_focus", "set_focus", "focus" -> "update_focus"
             else -> null
@@ -2289,6 +2329,8 @@ class LocalGgufAgent(
         charging: Boolean = false,
         isCancelled: () -> Boolean = { false },
         onHeartbeat: (() -> Unit)? = null,
+        maxSteps: Int = 10,
+        autonomousMode: Boolean = false,
         onEvent: (JSONObject) -> Unit
     ): JSONObject {
         val cid = requestedConversationId?.takeIf { it.isNotBlank() } ?: ("gguf_" + UUID.randomUUID().toString().take(12))
@@ -2581,6 +2623,12 @@ class LocalGgufAgent(
             emitPlan()
         }
 
+        val continuityCtx = agy.toolkit.memoryStore.buildContinuityContextBlock(
+            conversationId = cid,
+            priorMessages = priorMessages,
+            keptVerbatimCount = rawHistory.size,
+            maxChars = 1600
+        )
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
         val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
             ConversationalHarness.buildWorkspaceContextBlock(
@@ -2591,18 +2639,19 @@ class LocalGgufAgent(
             )
         } else ""
         val effectiveUserPrompt = when {
-            isRuntimeCapabilityQuestion -> {
+            isRuntimeCapabilityQuestion && !autonomousMode -> {
                 "${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
             }
-            isToolListQuestion -> {
+            isToolListQuestion && !autonomousMode -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
-                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
+                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), remember_memory, recall_memory, append_diary, read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             else -> buildString {
+                if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
                 append(prompt.take(2200))
-                if (intentPlan.taskGuidance.isNotBlank()) {
+                if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) {
                     append("\n\n").append(intentPlan.taskGuidance)
                 }
             }
@@ -3202,7 +3251,7 @@ class LocalGgufAgent(
             }
         }
 
-        for (step in 0 until 10) {
+        for (step in 0 until maxSteps.coerceIn(1, 16)) {
             if (turnComplete || isCancelled()) break
             onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
             onHeartbeat?.invoke()
