@@ -272,14 +272,15 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
-            append("1. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
-            append("2. Chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
-            append("3. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
-            append("4. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
+            append("1. [Latest Turn Scope] Respond ONLY to the user's most recent message. Treat prior conversation turns as read-only background context—never re-answer earlier questions, recap resolved points, or re-run tools for previous turns unless explicitly asked.\n")
+            append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
+            append("3. When the latest request requires tools, chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
+            append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
+            append("5. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, `[Tools used: ...]` logs, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
             if (hasCustomSystemPrompt()) {
-                append("5. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
+                append("6. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, `[Tools used: ...]` summaries, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
             } else {
-                append("5. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
+                append("6. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
             }
             if (includeCompatTools) {
                 append("\n\nCompat tool-call format:\n")
@@ -301,6 +302,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
         s = s.replace(Regex("(?is)<write_file\\b[^>]*>[\\s\\S]*?(?:</write_file>|$)"), "")
         s = s.replace(Regex("(?is)<edit_file\\b[^>]*>[\\s\\S]*?(?:</edit_file>|$)"), "")
+        s = s.replace(Regex("(?im)^\\s*\\[Tools used:[^\\n]*\\]\\s*\\n?"), "")
         s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
         return s.trim()
     }

@@ -143,34 +143,15 @@ class AblAgent(
                 emitPlan()
             }
 
-            // Build history from prior turns
-            val rawHistory = mutableListOf<JSONObject>()
-            if (priorMessages != null) {
-                val total = priorMessages.length()
-                val startIdx = (total - 10).coerceAtLeast(0)
-                var totalChars = 0
-                for (i in startIdx until total) {
-                    val pm = priorMessages.optJSONObject(i) ?: continue
-                    val role = pm.optString("role")
-                    val content = pm.optString("content")
-                    if ((role == "user" || role == "assistant") && content != "…" && !content.startsWith("Abliteration.ai API error")) {
-                        val cleaned = if (role == "assistant") toolkit.stripPromptLeakArtifacts(content) else content
-                        val toolMem = if (role == "assistant") {
-                            ConversationalHarness.formatPriorToolsMemory(pm.optJSONArray("tools"))
-                        } else ""
-                        val combined = when {
-                            toolMem.isNotBlank() && cleaned.isNotBlank() -> "$toolMem\n$cleaned"
-                            toolMem.isNotBlank() -> toolMem
-                            else -> cleaned
-                        }
-                        if (combined.isBlank()) continue
-                        val clipped = combined.take(1200)
-                        if (totalChars + clipped.length > 5000) continue
-                        totalChars += clipped.length
-                        rawHistory.add(JSONObject().put("role", role).put("content", clipped))
-                    }
-                }
-            }
+            // Build history from prior turns (backward scan so newest paired turns stay intact)
+            val rawHistory = ConversationalHarness.buildRecentHistoryWindow(
+                priorMessages = priorMessages,
+                maxMessages = 10,
+                maxPerMessageChars = 1200,
+                maxTotalChars = 5000,
+                includeToolsMemory = false,
+                assistantCleaner = { toolkit.stripPromptLeakArtifacts(it) }
+            ).toMutableList()
 
             val cleanUserText = prompt.substringAfterLast("[User message]\n")
                 .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
@@ -208,11 +189,11 @@ class AblAgent(
             }
 
             val matchedSkillCtx = if (!isPureCapabilitiesQuestion) toolkit.matchRelevantSkillContext(cleanUserText) else ""
-            val workspaceCtx = if (!isPureCapabilitiesQuestion) {
+            val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
                 ConversationalHarness.buildWorkspaceContextBlock(
                     workspaceDir = agy.workspaceDir,
                     activeFile = intentPlan.activeFile,
-                    includeListing = true,
+                    includeListing = intentPlan.includeWorkspaceListing,
                     includeActiveFileContent = intentPlan.includeActiveFileContent
                 )
             } else ""
@@ -279,8 +260,8 @@ class AblAgent(
                             .put(
                                 "content",
                                 "Tool execution has finished ($reason). Do not call any more tools. " +
-                                    "Write your final reply to the user now based strictly on what actually succeeded or failed above. " +
-                                    "Never output raw shell commands, file-path play-by-plays, exit codes, stack traces, or \"Here's what I did: Ran ...\" logs. " +
+                                    "Write your final reply addressing ONLY the user's latest message based strictly on what actually succeeded or failed in this turn. " +
+                                    "Never re-answer earlier turns or output raw shell commands, `[Tools used: ...]` summaries, file-path play-by-plays, exit codes, stack traces, or \"Here's what I did: Ran ...\" logs. " +
                                     "Stay strictly in your configured system prompt persona and summarize the outcome or blocker cleanly."
                             )
                     )

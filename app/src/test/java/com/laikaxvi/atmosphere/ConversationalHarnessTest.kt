@@ -901,4 +901,92 @@ print("hi")
         assertTrue(goodScript.exists())
         assertTrue(goodAarch64.exists())
     }
+
+    @Test
+    fun recentHistoryWindowKeepsNewestPairedTurnsWithoutDroppingAssistantReplies() {
+        // 6 turns with short user prompts and long assistant replies that exceed the char budget.
+        // Previously, a forward scan using `continue` skipped the newest long assistant replies
+        // while still keeping the newest short user prompts, causing them to merge into the next turn.
+        val prior = JSONArray()
+        for (turn in 1..6) {
+            prior.put(JSONObject().put("role", "user").put("content", "Question #$turn about topic $turn?"))
+            val longReply = "[Tools used: web_search(topic $turn) -> snippet]\n" +
+                "Answer #$turn: " + "Detailed response text for turn $turn. ".repeat(24)
+            prior.put(
+                JSONObject()
+                    .put("role", "assistant")
+                    .put("content", longReply)
+                    .put(
+                        "tools",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("name", "web_search")
+                                .put("args", JSONObject().put("query", "topic $turn"))
+                                .put("output", "result $turn")
+                        )
+                    )
+            )
+        }
+
+        val window = ConversationalHarness.buildRecentHistoryWindow(
+            priorMessages = prior,
+            maxMessages = 10,
+            maxPerMessageChars = 960,
+            maxTotalChars = 3200,
+            includeToolsMemory = false
+        )
+
+        assertTrue("Expected at least 2 paired turns", window.size >= 4)
+        assertEquals("Window must start on a user turn", "user", window.first().getString("role"))
+        assertEquals("Window must end on the newest assistant turn", "assistant", window.last().getString("role"))
+        assertTrue("Newest turn #6 assistant reply must be retained", window.last().getString("content").contains("Answer #6"))
+        assertTrue("Newest turn #6 user prompt must be retained", window[window.size - 2].getString("content").contains("Question #6"))
+
+        // Roles must strictly alternate with zero orphaned consecutive user messages,
+        // and no `[Tools used: ...]` prefixes may leak into assistant messages.
+        for (idx in window.indices) {
+            val expectedRole = if (idx % 2 == 0) "user" else "assistant"
+            assertEquals("Role mismatch at index $idx", expectedRole, window[idx].getString("role"))
+            assertFalse("Must not leak [Tools used:]", window[idx].getString("content").contains("[Tools used:"))
+        }
+    }
+
+    @Test
+    fun recentHistoryWindowDropsOrphanedFailedTurnsAndUnrelatedTurnDoesNotBleedTools() {
+        val ws = tmpDir.root
+        File(ws, "old_script.py").writeText("print('old')\n")
+
+        val prior = JSONArray()
+            .put(JSONObject().put("role", "user").put("content", "Create old_script.py"))
+            .put(
+                JSONObject()
+                    .put("role", "assistant")
+                    .put("content", "Created old_script.py.")
+                    .put(
+                        "tools",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("name", "write_file")
+                                .put("args", JSONObject().put("path", "old_script.py"))
+                                .put("output", "Wrote old_script.py")
+                        )
+                    )
+            )
+            // Failed turn whose assistant reply was an API error
+            .put(JSONObject().put("role", "user").put("content", "Old failed prompt"))
+            .put(JSONObject().put("role", "assistant").put("content", "Abliteration.ai API error: timeout"))
+
+        val window = ConversationalHarness.buildRecentHistoryWindow(prior)
+        assertEquals(2, window.size)
+        assertEquals("user", window[0].getString("role"))
+        assertEquals("assistant", window[1].getString("role"))
+        assertFalse(window.any { it.getString("content").contains("Old failed prompt") })
+
+        // An unrelated conversational question after a tool turn must NOT force tools or inject old_script.py
+        val unrelated = ConversationalHarness.analyze("What is your favorite snack?", prior, ws)
+        assertEquals(ConversationalHarness.IntentKind.PURE_CHAT, unrelated.kind)
+        assertFalse(unrelated.needsTools)
+        assertFalse(unrelated.includeActiveFileContent)
+        assertTrue(unrelated.taskGuidance.isBlank())
+    }
 }

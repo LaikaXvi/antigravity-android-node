@@ -171,7 +171,7 @@ object ConversationalHarness {
         if (TOOL_WORD_REGEX.containsMatchIn(clean)) return true
         if (EVERYDAY_BUILD_PHRASE_REGEX.containsMatchIn(clean) || EVERYDAY_NEED_CODE_REGEX.containsMatchIn(clean)) return true
         if (!activeFile.isNullOrBlank() && hasConversationalBackReference(clean)) return true
-        if (priorMessages != null) {
+        if (priorMessages != null && hasConversationalBackReference(clean)) {
             val start = (priorMessages.length() - 4).coerceAtLeast(0)
             for (i in start until priorMessages.length()) {
                 val pm = priorMessages.optJSONObject(i) ?: continue
@@ -703,9 +703,9 @@ object ConversationalHarness {
             )
         }
 
-        // 13. Fallback: general conversational turn (tools enabled if workspace/code/follow-up context exists)
+        // 13. Fallback: general conversational turn (tools enabled only if current turn requests/references them)
         val needs = promptNeedsTools(t, priorMessages, activeFile)
-        val looksLikeCodeFollowup = needs && !activeFile.isNullOrBlank() && (hasBackRef || priorHadCodeOrTools)
+        val looksLikeCodeFollowup = needs && !activeFile.isNullOrBlank() && (hasBackRef || explicitFile != null)
         return IntentPlan(
             kind = if (needs) IntentKind.GENERAL_AGENTIC else IntentKind.PURE_CHAT,
             activeFile = activeFile,
@@ -971,6 +971,119 @@ object ConversationalHarness {
             parts.add(if (outLine.isNotBlank()) "$sig -> $outLine" else sig)
         }
         return if (parts.isEmpty()) "" else "[Tools used: ${parts.joinToString("; ")}]"
+    }
+
+    /**
+     * Strips leaked `[Tools used: ...]` lines that models sometimes imitate from prior-turn memory.
+     */
+    fun stripToolsUsedLines(raw: String): String {
+        return raw.replace(Regex("(?im)^\\s*\\[Tools used:[^\\n]*\\]\\s*\\n?"), "").trim()
+    }
+
+    /**
+     * Builds a chronologically ordered window of the most recent valid prior turns within [maxMessages]
+     * and [maxTotalChars], scanning backwards from the newest turn and stopping on overflow (never
+     * using `continue` in a forward scan, which can skip long assistant replies while retaining short
+     * trailing user prompts that later merge into the current user turn).
+     *
+     * Also drops orphaned prior user prompts whose assistant reply failed/was empty, and avoids
+     * leaving dangling trailing prior user messages that would fuse into the new turn.
+     */
+    fun buildRecentHistoryWindow(
+        priorMessages: JSONArray?,
+        maxMessages: Int = 10,
+        maxPerMessageChars: Int = 1200,
+        maxTotalChars: Int = 5000,
+        includeToolsMemory: Boolean = false,
+        assistantCleaner: (String) -> String = { it }
+    ): List<JSONObject> {
+        if (priorMessages == null || priorMessages.length() == 0) return emptyList()
+
+        fun isBadAssistantContent(c: String): Boolean {
+            return c.isBlank() ||
+                c == "…" ||
+                c.startsWith("null[From ") ||
+                c.startsWith("(Empty response") ||
+                c.startsWith("Local GGUF error:") ||
+                c.startsWith("Abliteration.ai API error")
+        }
+
+        val valid = mutableListOf<Pair<String, String>>()
+        var i = 0
+        while (i < priorMessages.length()) {
+            val pm = priorMessages.optJSONObject(i)
+            if (pm == null) {
+                i++
+                continue
+            }
+            val role = pm.optString("role")
+            val rawContent = pm.optString("content").trim()
+            if (role == "user") {
+                if (rawContent.isBlank() || rawContent == "…" || rawContent.startsWith("null[From ")) {
+                    i++
+                    continue
+                }
+                val next = if (i + 1 < priorMessages.length()) priorMessages.optJSONObject(i + 1) else null
+                if (next != null && next.optString("role") == "assistant") {
+                    val nextRaw = next.optString("content").trim()
+                    val nextCleaned = stripToolsUsedLines(assistantCleaner(nextRaw))
+                    val nextTools = if (includeToolsMemory) formatPriorToolsMemory(next.optJSONArray("tools")) else ""
+                    if (isBadAssistantContent(nextRaw) || (nextCleaned.isBlank() && nextTools.isBlank())) {
+                        i += 2
+                        continue
+                    }
+                }
+                valid.add("user" to rawContent)
+            } else if (role == "assistant") {
+                if (!isBadAssistantContent(rawContent)) {
+                    val cleaned = stripToolsUsedLines(assistantCleaner(rawContent))
+                    val toolMem = if (includeToolsMemory) formatPriorToolsMemory(pm.optJSONArray("tools")) else ""
+                    val combined = when {
+                        toolMem.isNotBlank() && cleaned.isNotBlank() -> "$toolMem\n$cleaned"
+                        cleaned.isNotBlank() -> cleaned
+                        toolMem.isNotBlank() -> toolMem
+                        else -> ""
+                    }
+                    if (combined.isNotBlank()) {
+                        valid.add("assistant" to combined)
+                    }
+                }
+            }
+            i++
+        }
+
+        // Drop dangling trailing prior user messages (unless explicitly from another group sender)
+        // so old prompts never merge into the new user turn.
+        while (valid.isNotEmpty() && valid.last().first == "user" && !valid.last().second.startsWith("[From ")) {
+            valid.removeAt(valid.lastIndex)
+        }
+        if (valid.isEmpty()) return emptyList()
+
+        val recentSlice = if (valid.size > maxMessages) valid.subList(valid.size - maxMessages, valid.size) else valid
+        val selectedReversed = mutableListOf<Pair<String, String>>()
+        var totalChars = 0
+        for (idx in recentSlice.size - 1 downTo 0) {
+            val (role, content) = recentSlice[idx]
+            val clipped = content.take(maxPerMessageChars)
+            if (totalChars + clipped.length > maxTotalChars) {
+                if (selectedReversed.isEmpty() && maxTotalChars > 0) {
+                    selectedReversed.add(role to clipped.take(maxTotalChars))
+                }
+                break
+            }
+            totalChars += clipped.length
+            selectedReversed.add(role to clipped)
+        }
+        selectedReversed.reverse()
+
+        // Avoid starting mid-turn on a dangling oldest assistant message when newer turns exist.
+        if (selectedReversed.size > 1 && selectedReversed.first().first == "assistant") {
+            selectedReversed.removeAt(0)
+        }
+
+        return selectedReversed.map { (role, content) ->
+            JSONObject().put("role", role).put("content", content)
+        }
     }
 
     /**
