@@ -601,12 +601,6 @@ class BridgeHttpServer(
                         if (body.has("enabled")) {
                             resp = mindLoop.setEnabled(body.optBoolean("enabled", true))
                         }
-                        if (body.has("quietHoursEnabled") || body.has("sleepStartHour") || body.has("sleepEndHour")) {
-                            val qh = body.optBoolean("quietHoursEnabled", resp.optBoolean("quietHoursEnabled", true))
-                            val sh = if (body.has("sleepStartHour")) body.optInt("sleepStartHour") else null
-                            val eh = if (body.has("sleepEndHour")) body.optInt("sleepEndHour") else null
-                            resp = mindLoop.setQuietHours(qh, sh, eh)
-                        }
                         if (body.has("outreachEnabled")) {
                             resp = mindLoop.setOutreachEnabled(body.optBoolean("outreachEnabled", true))
                         }
@@ -614,7 +608,7 @@ class BridgeHttpServer(
                     }
                     path == "/mind/sleep" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
-                        val mins = body.optInt("minutes", AutonomousMindLoop.FATIGUE_SLEEP_MINUTES)
+                        val mins = body.optInt("minutes", AutonomousMindLoop.DEFAULT_SLEEP_MINUTES)
                         val reason = body.optString("reason", "Resting and recharging").ifBlank { "Resting and recharging" }
                         writeJson(out, 200, mindLoop.sleepNow(mins, reason))
                     }
@@ -625,7 +619,7 @@ class BridgeHttpServer(
                     }
                     path == "/mind/pulse" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
-                        val phase = body.optString("phase", "auto")
+                        val phase = body.optString("phase", "volitional")
                         val resp = mindLoop.triggerPulseNow(phase)
                         writeJson(out, if (resp.optBoolean("ok")) 200 else 409, resp)
                     }
@@ -633,6 +627,7 @@ class BridgeHttpServer(
                         val mem = JSONObject().apply {
                             put("ok", true)
                             put("memory", agy.toolkit.memoryStore.loadMemoryText(16_000))
+                            put("intentions", agy.toolkit.memoryStore.loadIntentions(4_000))
                             put("diary", agy.toolkit.memoryStore.recentDiaryEntries(60, 16_000))
                         }
                         writeJson(out, 200, mem)

@@ -18,6 +18,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
     val agentsDir: File get() = File(workspaceDir, ".agents").apply { mkdirs() }
     val memoryFile: File get() = File(agentsDir, "memory.md")
     val diaryFile: File get() = File(agentsDir, "diary.md")
+    val intentionsFile: File get() = File(agentsDir, "intentions.md")
     val mindStateFile: File get() = File(agentsDir, "mind_state.json")
     val summariesDir: File get() = File(agentsDir, "conv_summaries").apply { mkdirs() }
     val experimentsDir: File get() = File(workspaceDir, "experiments").apply { mkdirs() }
@@ -44,14 +45,16 @@ class AgentMemoryStore(private val workspaceDir: File) {
         val lastWakeMs: Long = 0L,
         val lastSleepDurationMin: Int = 0,
         val sleepCount: Int = 0,
-        val quietHoursEnabled: Boolean = true,
+        val quietHoursEnabled: Boolean = false,
         val sleepStartHour: Int = 23,
         val sleepEndHour: Int = 7,
         val outreachEnabled: Boolean = true,
         val lastOutreachMs: Long = 0L,
         val outreachCount: Int = 0,
         val unansweredOutreachCount: Int = 0,
-        val lastOutreachText: String = ""
+        val lastOutreachText: String = "",
+        val nextWakeAtMs: Long = 0L,
+        val nextWakeReason: String = ""
     ) {
         fun isSleeping(nowMs: Long = System.currentTimeMillis()): Boolean =
             phase == "SLEEPING" && (sleepUntilMs <= 0L || nowMs < sleepUntilMs)
@@ -86,6 +89,8 @@ class AgentMemoryStore(private val workspaceDir: File) {
             put("outreachCount", outreachCount)
             put("unansweredOutreachCount", unansweredOutreachCount)
             put("lastOutreachText", lastOutreachText)
+            put("nextWakeAtMs", nextWakeAtMs)
+            put("nextWakeReason", nextWakeReason)
         }
 
         companion object {
@@ -120,14 +125,16 @@ class AgentMemoryStore(private val workspaceDir: File) {
                     lastWakeMs = obj.optLong("lastWakeMs", 0L),
                     lastSleepDurationMin = obj.optInt("lastSleepDurationMin", 0).coerceAtLeast(0),
                     sleepCount = obj.optInt("sleepCount", 0).coerceAtLeast(0),
-                    quietHoursEnabled = obj.optBoolean("quietHoursEnabled", true),
+                    quietHoursEnabled = obj.optBoolean("quietHoursEnabled", false),
                     sleepStartHour = obj.optInt("sleepStartHour", 23).coerceIn(0, 23),
                     sleepEndHour = obj.optInt("sleepEndHour", 7).coerceIn(0, 23),
                     outreachEnabled = obj.optBoolean("outreachEnabled", true),
                     lastOutreachMs = obj.optLong("lastOutreachMs", 0L),
                     outreachCount = obj.optInt("outreachCount", 0).coerceAtLeast(0),
                     unansweredOutreachCount = obj.optInt("unansweredOutreachCount", 0).coerceAtLeast(0),
-                    lastOutreachText = obj.optString("lastOutreachText", "")
+                    lastOutreachText = obj.optString("lastOutreachText", ""),
+                    nextWakeAtMs = obj.optLong("nextWakeAtMs", 0L),
+                    nextWakeReason = obj.optString("nextWakeReason", "")
                 )
             }
         }
@@ -181,7 +188,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
         reason: String = "Resting and recharging",
         nowMs: Long = System.currentTimeMillis()
     ): MindState {
-        val mins = durationMinutes.coerceIn(5, 8 * 60)
+        val mins = durationMinutes.coerceIn(1, 12 * 60)
         val cleanReason = reason.trim().ifBlank { "Resting and recharging" }.take(140)
         val untilMs = nowMs + mins * 60_000L
         val next = updateMindState { st ->
@@ -192,7 +199,9 @@ class AgentMemoryStore(private val workspaceDir: File) {
                 currentFocus = "Sleeping ($cleanReason)",
                 sleepStartedAtMs = nowMs,
                 sleepUntilMs = untilMs,
-                sleepReason = cleanReason
+                sleepReason = cleanReason,
+                nextWakeAtMs = 0L,
+                nextWakeReason = ""
             )
         }
         appendDiary("SLEEP", "Went to sleep for ~${mins}m ($cleanReason).")
@@ -232,6 +241,8 @@ class AgentMemoryStore(private val workspaceDir: File) {
             sleepStartedAtMs = 0L,
             sleepUntilMs = 0L,
             sleepReason = "",
+            nextWakeAtMs = 0L,
+            nextWakeReason = "",
             lastWakeMs = nowMs,
             lastSleepDurationMin = sleptMin,
             sleepCount = prev.sleepCount + 1
@@ -241,6 +252,57 @@ class AgentMemoryStore(private val workspaceDir: File) {
             appendDiary("WAKE", "Woke up after ${sleptMin}m sleep ($reason); energy ${(next.energy * 100).toInt()}%.")
         }
         return next
+    }
+
+    /**
+     * Lets the agent set its own self-paced tempo until its next autonomous moment.
+     */
+    @Synchronized
+    fun scheduleNextWake(
+        minutesFromNow: Int,
+        reason: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): MindState {
+        val mins = minutesFromNow.coerceIn(1, 12 * 60)
+        val cleanReason = reason.trim().take(120)
+        return updateMindState { st ->
+            st.copy(
+                nextWakeAtMs = nowMs + mins * 60_000L,
+                nextWakeReason = cleanReason
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Self-Authored Personal Intentions (.agents/intentions.md)
+    // -------------------------------------------------------------------------
+
+    @Synchronized
+    fun loadIntentions(maxChars: Int = 1800): String {
+        return try {
+            if (!intentionsFile.exists() || !intentionsFile.isFile) return ""
+            val raw = intentionsFile.readText(Charsets.UTF_8).trim()
+            if (raw.length <= maxChars) raw else raw.take(maxChars)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    @Synchronized
+    fun saveIntentions(content: String): String {
+        val clean = content.trim().take(4000)
+        return try {
+            agentsDir.mkdirs()
+            if (clean.isBlank()) {
+                if (intentionsFile.exists()) intentionsFile.delete()
+                "Cleared personal intentions (.agents/intentions.md)."
+            } else {
+                intentionsFile.writeText(clean + "\n", Charsets.UTF_8)
+                "Updated personal intentions (.agents/intentions.md)."
+            }
+        } catch (e: Exception) {
+            "Intentions save error: ${e.message}"
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -452,14 +514,16 @@ class AgentMemoryStore(private val workspaceDir: File) {
         val persistedSummary = loadConversationSummary(conversationId)
         val overflowSummary = buildOverflowSummary(priorMessages, keptVerbatimCount, maxChars = 900)
         val memoryText = loadMemoryText(maxChars = 900)
+        val intentionsText = loadIntentions(maxChars = 450)
         val diaryText = recentDiaryEntries(count = 3, maxChars = 550)
         val mind = loadMindState()
 
         val hasEarlier = persistedSummary.isNotBlank() || overflowSummary.isNotBlank()
         val hasMemory = memoryText.isNotBlank()
+        val hasIntentions = intentionsText.isNotBlank()
         val recentlyWoke = mind.lastWakeMs > 0L && (System.currentTimeMillis() - mind.lastWakeMs) <= 15 * 60_000L
         val hasDiary = diaryText.isNotBlank() || mind.currentFocus.isNotBlank() || mind.lastExperiment.isNotBlank() || recentlyWoke || mind.energy < 0.7
-        if (!hasEarlier && !hasMemory && !hasDiary) return ""
+        if (!hasEarlier && !hasMemory && !hasIntentions && !hasDiary) return ""
 
         val sb = StringBuilder("[Continuous Lived Memory — Read-Only Background; Continue Seamlessly, Never Re-Answer Old Turns]\n")
         if (persistedSummary.isNotBlank()) {
@@ -469,6 +533,9 @@ class AgentMemoryStore(private val workspaceDir: File) {
         }
         if (memoryText.isNotBlank()) {
             sb.append("Long-term memory:\n").append(memoryText).append("\n")
+        }
+        if (hasIntentions) {
+            sb.append("Your own personal intentions/notes:\n").append(intentionsText).append("\n")
         }
         if (hasDiary) {
             val statusBits = buildList {

@@ -2959,21 +2959,22 @@ class NativeChatController(
         val initMindStatus = liveMind?.getStatusJson() ?: JSONObject()
         fun formatMindStatusText(st: JSONObject): String {
             val ph = st.optString("phase", "IDLE")
-            val brd = (st.optDouble("boredom", 0.0) * 100).toInt()
             val energy = (st.optDouble("energy", 1.0) * 100).toInt()
             val pulses = st.optInt("pulseCount", 0)
             val sleeping = st.optBoolean("isSleeping", ph == "SLEEPING")
             val sleepRem = st.optInt("sleepRemainingMin", 0)
-            val focus = st.optString("currentFocus", "").ifBlank { "Waiting for idle threshold" }
-            val lastExp = st.optString("lastExperiment", "")
+            val nextWakeRem = st.optInt("nextWakeRemainingMin", 0)
+            val focus = st.optString("currentFocus", "").ifBlank { "Free & self-directed" }
+            val intentions = st.optString("intentions", "").trim().replace(Regex("\\s+"), " ").take(110)
             val lastOut = st.optString("lastOutreachText", "")
             return buildString {
-                append("Phase: ").append(ph)
+                append("State: ").append(ph)
                 if (sleeping && sleepRem > 0) append(" (${sleepRem}m left)")
-                append(" · Energy: ").append(energy).append("% · Boredom: ").append(brd).append("% · Pulses: ").append(pulses)
+                else if (nextWakeRem > 0) append(" (next wake ~${nextWakeRem}m)")
+                append(" · Energy: ").append(energy).append("% · Moments: ").append(pulses)
                 append("\nFocus: ").append(focus)
-                if (lastExp.isNotBlank()) append("\nLast experiment: ").append(lastExp)
-                if (lastOut.isNotBlank()) append("\nLast outreach: ").append(lastOut)
+                if (intentions.isNotBlank()) append("\nIntentions: ").append(intentions)
+                if (lastOut.isNotBlank()) append("\nLast message: ").append(lastOut)
             }
         }
         val mindInfoTv = TextView(activity).apply {
@@ -2996,7 +2997,7 @@ class NativeChatController(
             sleepWakeBtnRef?.text = if (sleeping) "Wake Up" else "Sleep"
         }
         mindCard.addView(CheckBox(activity).apply {
-            text = "Continuous autonomous loop (reflect, experiment & rest when idle)"
+            text = "Autonomous free-will loop (self-directed thinking, creating & resting)"
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -3013,7 +3014,7 @@ class NativeChatController(
             }
         })
         mindCard.addView(CheckBox(activity).apply {
-            text = "Allow curious first interactions (reach out when bored; max 1 unanswered)"
+            text = "Allow unprompted messages to you (whenever & whyever he chooses)"
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -3022,23 +3023,6 @@ class NativeChatController(
                 val m = NodeForegroundService.liveRuntime?.server?.mindLoop
                 if (m != null) {
                     m.setOutreachEnabled(checked)
-                    refreshMindInfo()
-                }
-            }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(4)
-            }
-        })
-        mindCard.addView(CheckBox(activity).apply {
-            text = "Allow automatic night sleep (11 PM–7 AM quiet hours) & fatigue naps"
-            typeface = uiTypeface
-            setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isChecked = initMindStatus.optBoolean("quietHoursEnabled", true)
-            setOnCheckedChangeListener { _, checked ->
-                val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-                if (m != null) {
-                    m.setQuietHours(checked)
                     refreshMindInfo()
                 }
             }
@@ -3053,33 +3037,23 @@ class NativeChatController(
                 bottomMargin = dp(6)
             }
         }
-        mindBtnRow.addView(uiBtn("Explore") {
+        mindBtnRow.addView(uiBtn("Free Moment", primary = true) {
             val m = NodeForegroundService.liveRuntime?.server?.mindLoop
             if (m == null) {
                 Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
             } else {
-                val res = m.triggerPulseNow("explore")
-                Toast.makeText(activity, if (res.optBoolean("ok")) "Autonomous exploration started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
+                val res = m.triggerPulseNow("volitional")
+                Toast.makeText(activity, if (res.optBoolean("ok")) "Autonomous moment started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
                 mainHandler.postDelayed({ refreshMindInfo() }, 1500)
             }
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) } })
-        mindBtnRow.addView(uiBtn("Experiment", primary = true) {
-            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-            if (m == null) {
-                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
-            } else {
-                val res = m.triggerPulseNow("experiment")
-                Toast.makeText(activity, if (res.optBoolean("ok")) "Workspace experiment pulse started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
-                mainHandler.postDelayed({ refreshMindInfo() }, 1500)
-            }
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = dp(5) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(6) } })
         mindBtnRow.addView(uiBtn("Reach Out") {
             val m = NodeForegroundService.liveRuntime?.server?.mindLoop
             if (m == null) {
                 Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
             } else {
                 val res = m.triggerPulseNow("outreach")
-                Toast.makeText(activity, if (res.optBoolean("ok")) "Curious check-in started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, if (res.optBoolean("ok")) "Prompted an open check-in" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
                 mainHandler.postDelayed({ refreshMindInfo() }, 1500)
             }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
@@ -3100,7 +3074,7 @@ class NativeChatController(
                     m.wakeNow("Woken from Host settings")
                     Toast.makeText(activity, "Mind woken up", Toast.LENGTH_SHORT).show()
                 } else {
-                    m.sleepNow(AutonomousMindLoop.FATIGUE_SLEEP_MINUTES, "Rest time from Host settings")
+                    m.sleepNow(AutonomousMindLoop.DEFAULT_SLEEP_MINUTES, "Rest time from Host settings")
                     Toast.makeText(activity, "Mind tucked in to sleep (~60m)", Toast.LENGTH_SHORT).show()
                 }
                 refreshMindInfo()

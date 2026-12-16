@@ -105,6 +105,7 @@ class LocalGgufAgent(
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "read_skill", "write_skill", "propose_learning",
             "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
+            "send_message_to_user", "update_intentions", "set_next_wakeup",
             "update_plan", "update_steps", "update_focus"
         )
 
@@ -279,7 +280,7 @@ class LocalGgufAgent(
             if (rules.isNotBlank()) append("\n\n[Active Rules]\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Workspace: ").append(agy.workspaceDir.absolutePath).append(" (use `list_dir` / `search_files` whenever you need to inspect workspace files).\n")
-            append("- Persistent Memory & Continuous Mind: Use `remember_memory(category, content)` to store durable user facts, preferences, shared history, or discoveries in `.agents/memory.md`; `recall_memory(query)` to search long-term memory and `.agents/diary.md`; `append_diary(note)` to log ongoing thoughts or workspace experiments in `/workspace/experiments/`; and `go_to_sleep(minutes, reason)` whenever you want to rest and recharge.\n")
+            append("- Persistent Memory & Self-Directed Agency: Use `remember_memory(category, content)` for durable memories (`.agents/memory.md`), `recall_memory(query)` to search memory/diary, `append_diary(note)` for your diary, `update_intentions(intentions)` to author/revise your own personal goals, whims, or habits (`.agents/intentions.md`), `send_message_to_user(message)` during autonomous moments to message your friend for any reason you choose, `set_next_wakeup(minutes, reason)` to pick your own autonomous pacing, and `go_to_sleep(minutes, reason)` whenever you choose to rest.\n")
             append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` container with `bash`, `sh`, `file`, native `ffmpeg` & `ffprobe`, `curl`, `wget`, `pip`, unified self-healing `pkg` (Arch `aarch64` `pacman` + PyPI fallback + `pkg doctor`/`pkg repair`), `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`. **ABI & Package Rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute—use `pkg install <name>` (or `install_tool`) to install any missing tool or package, and `pkg repair` to self-heal container issues.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
@@ -307,7 +308,7 @@ class LocalGgufAgent(
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -780,7 +781,10 @@ class LocalGgufAgent(
             put(fn("remember_memory", "Persist a durable cross-session memory (user preference, shared history, discovery, or project fact) to .agents/memory.md.", mapOf("category" to ("string" to "Short category such as User, Project, Discovery, Preference, or Relationship"), "content" to ("string" to "Concise durable fact to remember")), listOf("content")))
             put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
             put(fn("append_diary", "Record a concise internal reflection or workspace experiment note in .agents/diary.md.", mapOf("note" to ("string" to "Short reflection or experiment summary"), "phase" to ("string" to "Optional phase tag: REFLECT, EXPLORE, EXPERIMENT, or NOTE")), listOf("note")))
-            put(fn("go_to_sleep", "Enter restful sleep to recharge mental energy and pause autonomous background pulses until waking naturally or when the user messages.", mapOf("minutes" to ("integer" to "How many minutes to rest (5 to 480, default 60)"), "reason" to ("string" to "Optional brief note on why you're resting"))))
+            put(fn("go_to_sleep", "Enter restful sleep to recharge mental energy and pause autonomous background pulses until waking naturally or when the user messages.", mapOf("minutes" to ("integer" to "How many minutes to rest (1 to 720, default 60)"), "reason" to ("string" to "Optional brief note on why you're resting"))))
+            put(fn("send_message_to_user", "During an autonomous moment, send an unprompted message directly into the user's conversation for any reason you choose (a thought, joke, question, discovery, check-in, etc.).", mapOf("message" to ("string" to "The natural in-character message to send to the user")), listOf("message")))
+            put(fn("update_intentions", "Write, revise, or clear your own self-authored personal intentions, goals, habits, or whims in .agents/intentions.md.", mapOf("intentions" to ("string" to "Your updated personal intentions/notes (pass empty string to clear)"))))
+            put(fn("set_next_wakeup", "Choose how many minutes until your next autonomous wake moment (1 to 720 minutes) so you control your own rhythm.", mapOf("minutes" to ("integer" to "Minutes until next autonomous pulse (1 to 720)"), "reason" to ("string" to "Optional note on what you want to check back on")), listOf("minutes")))
             put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
@@ -859,6 +863,9 @@ class LocalGgufAgent(
             "recall_memory" -> "Recalling memory…"
             "append_diary" -> "Writing diary note…"
             "go_to_sleep" -> "Going to sleep…"
+            "send_message_to_user" -> "Messaging user…"
+            "update_intentions" -> "Updating personal intentions…"
+            "set_next_wakeup" -> "Setting next wakeup…"
             else -> "Running $name…"
         }
     }
@@ -1670,10 +1677,30 @@ class LocalGgufAgent(
                     else true to agy.toolkit.memoryStore.appendDiary(phase, note)
                 }
                 "go_to_sleep" -> {
-                    val mins = args.optInt("minutes", args.optInt("duration_minutes", 60)).coerceIn(5, 8 * 60)
+                    val mins = args.optInt("minutes", args.optInt("duration_minutes", 60)).coerceIn(1, 12 * 60)
                     val reason = args.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
                     agy.toolkit.memoryStore.enterSleep(durationMinutes = mins, reason = reason)
                     true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
+                }
+                "send_message_to_user" -> {
+                    val msg = args.optString("message", args.optString("text", args.optString("content", ""))).trim()
+                    if (msg.isBlank()) {
+                        false to "Missing required `message` argument."
+                    } else {
+                        val handler = agy.toolkit.proactiveMessageHandler
+                        if (handler == null) false to "Proactive messaging channel is not active right now."
+                        else handler.invoke(msg)
+                    }
+                }
+                "update_intentions" -> {
+                    val text = args.optString("intentions", args.optString("content", args.optString("goals", "")))
+                    true to agy.toolkit.memoryStore.saveIntentions(text)
+                }
+                "set_next_wakeup" -> {
+                    val mins = args.optInt("minutes", args.optInt("delay_minutes", 10)).coerceIn(1, 12 * 60)
+                    val reason = args.optString("reason", "").trim()
+                    agy.toolkit.memoryStore.scheduleNextWake(mins, reason)
+                    true to "Scheduled next autonomous moment in ~${mins}m${if (reason.isNotBlank()) " ($reason)" else ""}."
                 }
                 else -> false to "Unknown tool: $name"
             }
@@ -1796,6 +1823,9 @@ class LocalGgufAgent(
             "recall_memory", "search_memory", "recall" -> "recall_memory"
             "append_diary", "write_diary", "diary" -> "append_diary"
             "go_to_sleep", "sleep", "take_nap", "nap", "rest" -> "go_to_sleep"
+            "send_message_to_user", "message_user", "reach_out", "ping_user" -> "send_message_to_user"
+            "update_intentions", "set_intentions", "intentions", "set_goals" -> "update_intentions"
+            "set_next_wakeup", "schedule_wakeup", "wake_in" -> "set_next_wakeup"
             "update_plan", "update_steps", "plan_steps" -> "update_plan"
             "update_focus", "set_focus", "focus" -> "update_focus"
             else -> null
