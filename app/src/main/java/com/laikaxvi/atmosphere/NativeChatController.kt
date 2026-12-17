@@ -8325,7 +8325,7 @@ class NativeChatController(
                 (lm != null && lm.findLastVisibleItemPosition() >= messages.size - 2)
             activeConversationId = cid
         NodeForegroundService.liveRuntime?.server?.mindLoop?.let { ml ->
-            bgExec.submit { ml.recordUserActivity(cid) }
+            bgExec.submit { ml.setActiveConversationId(cid) }
         }
             activeCustomTitle = if (hasCustom) title else null
             topConvTitle.text = title

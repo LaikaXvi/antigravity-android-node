@@ -267,6 +267,14 @@ class AutonomousMindLoop(
         try { pulseExecutor.shutdownNow() } catch (_: Exception) {}
     }
 
+    fun setActiveConversationId(conversationId: String?) {
+        val cid = conversationId?.trim().orEmpty()
+        if (cid.isBlank() || cid == "mind_autonomous") return
+        memoryStore.updateMindState { st ->
+            if (st.lastConversationId == cid) st else st.copy(lastConversationId = cid)
+        }
+    }
+
     fun onUserTurnStarted(modelSpec: String?, conversationId: String?) {
         userTurnsInFlight.incrementAndGet()
         activePulseCancel.set(true)
