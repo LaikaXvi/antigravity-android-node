@@ -95,7 +95,9 @@ class NativeChatController(
     private val onPickAttachments: () -> Unit,
     private val onPickAvatar: () -> Unit,
     private val onRequestStorageAccess: () -> Unit,
-    private val onToggleNodeService: () -> Unit
+    private val onToggleNodeService: () -> Unit,
+    private val onPickVoiceClips: ((List<File>) -> Unit) -> Unit = {},
+    private val onImportToWorkspace: (File, () -> Unit) -> Unit = { _, _ -> }
 ) {
 
     data class Palette(
@@ -179,7 +181,9 @@ class NativeChatController(
     data class PendingAttachment(
         val name: String,
         val mimeType: String,
-        val bytes: ByteArray
+        val bytes: ByteArray = ByteArray(0),
+        val localFile: File? = null,
+        val sizeBytes: Long = localFile?.length() ?: bytes.size.toLong()
     )
 
     data class ModelOption(
@@ -3952,16 +3956,33 @@ class NativeChatController(
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         card.addView(fullWidth(row1, 8))
 
-        card.addView(note("Voice training: attach audio clips of the target voice in chat (or drop them in uploads/), then train. Clips are measured for pitch, intonation and tempo. On-device speech can only approximate a voice; for true timbre matching, point the clone URL at an XTTS / F5-TTS / OpenAI-style /audio/speech server — it receives the learned reference clip."))
+        card.addView(note("Voice training: tap Import Audio to pick vocal clips of any size directly from your phone (up to 250 MB each), or pick existing workspace/uploads clips. Atmosphere Workspace is also accessible in Android's Files app. On-device speech approximates pitch & tempo; set Voice-clone URL below for true neural timbre matching."))
+        val rowImport = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        rowImport.addView(uiBtn("Import Audio & Train", primary = true) {
+            onPickVoiceClips { importedFiles ->
+                if (importedFiles.isEmpty()) return@onPickVoiceClips
+                profileTv.text = "Analyzing ${importedFiles.size} imported clip(s)…"
+                bgExec.submit {
+                    val (ok, msg) = voice.trainVoice(importedFiles)
+                    mainHandler.post {
+                        refreshProfile()
+                        Toast.makeText(activity, if (ok) "Voice trained from ${importedFiles.size} clip(s)" else msg.take(140), Toast.LENGTH_LONG).show()
+                        if (ok) voice.speak("Okay. I've been listening. How about now?")
+                    }
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) })
+        card.addView(fullWidth(rowImport, 6))
+
         val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(uiBtn("Train From Clips", primary = true) {
+        row2.addView(uiBtn("Train From Workspace") {
             val ws = voice.workspaceDir
             val pool = (File(ws, "uploads").listFiles().orEmpty().toList() + voice.sampleFiles())
                 .filter { it.isFile && VoiceEngine.isAudioFile(it.name) }
                 .distinctBy { it.name }
                 .sortedByDescending { it.lastModified() }
             if (pool.isEmpty()) {
-                Toast.makeText(activity, "No audio clips found — attach some in chat first", Toast.LENGTH_LONG).show()
+                Toast.makeText(activity, "No audio clips in workspace yet — tap Import Audio & Train above", Toast.LENGTH_LONG).show()
                 return@uiBtn
             }
             val checked = BooleanArray(pool.size) { true }
@@ -6297,30 +6318,116 @@ class NativeChatController(
 
     private fun attachFileFromBrowser(f: File) {
         if (!f.exists() || !f.isFile) return
-        if (f.length() > 12L * 1024L * 1024L) {
-            Toast.makeText(activity, "File too large to attach (>12 MB).", Toast.LENGTH_SHORT).show()
+        if (f.length() > 250L * 1024L * 1024L) {
+            Toast.makeText(activity, "File too large to attach (>250 MB).", Toast.LENGTH_SHORT).show()
             return
         }
+        val mime = fbGuessMime(f)
+        addPickedAttachmentFile(f.name, mime, f)
+        Toast.makeText(activity, "Attached ${f.name} to chat", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveFileToDownloads(f: File) {
+        if (!f.exists() || !f.isFile) return
         bgExec.submit {
             try {
-                val bytes = f.readBytes()
                 val mime = fbGuessMime(f)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, f.name)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                        put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Atmosphere")
+                    }
+                    val resolver = activity.contentResolver
+                    val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("MediaStore rejected download")
+                    resolver.openOutputStream(uri)?.use { out ->
+                        f.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
+                    } ?: throw IllegalStateException("Could not open Downloads stream")
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Atmosphere").apply { mkdirs() }
+                    val dst = File(dlDir, f.name)
+                    f.inputStream().use { inp -> java.io.FileOutputStream(dst).use { out -> inp.copyTo(out, 64 * 1024) } }
+                }
                 mainHandler.post {
-                    addPickedAttachment(f.name, mime, bytes)
-                    Toast.makeText(activity, "Attached ${f.name} to chat", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Saved to Downloads/Atmosphere/${f.name}", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    Toast.makeText(activity, "Attach failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
+    }
+
+    private fun promptRenameFile(f: File, onChanged: () -> Unit) {
+        val inp = styledInput("New name", f.name)
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+            addView(inp)
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("Rename ${f.name}")
+            .setView(wrap)
+            .setPositiveButton("Rename") { _, _ ->
+                val nn = inp.text?.toString()?.trim()?.replace('/', '_')?.replace('\\', '_').orEmpty()
+                if (nn.isBlank() || nn == f.name) return@setPositiveButton
+                val dst = File(f.parentFile ?: return@setPositiveButton, nn)
+                if (dst.exists()) {
+                    Toast.makeText(activity, "A file named \"$nn\" already exists", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (f.renameTo(dst)) {
+                    Toast.makeText(activity, "Renamed to $nn", Toast.LENGTH_SHORT).show()
+                    onChanged()
+                } else {
+                    Toast.makeText(activity, "Rename failed", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun openFileBrowserItem(f: File, rootDir: File, onChanged: () -> Unit) {
         if (!f.exists() || !f.isFile) return
         val cat = fbCategoryOf(f)
         val rel = try { f.relativeTo(rootDir).path.ifEmpty { f.name } } catch (_: Exception) { f.name }
+        fun addActionRow(container: LinearLayout, dlgRef: () -> AlertDialog?) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(10)
+                }
+            }
+            row.addView(uiBtn("Save to Downloads") {
+                saveFileToDownloads(f)
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+            row.addView(uiBtn("Rename") {
+                dlgRef()?.dismiss()
+                promptRenameFile(f, onChanged)
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            container.addView(row)
+            if (VoiceEngine.isAudioFile(f.name)) {
+                val trainBtn = uiBtn("Train Voice on This Clip", primary = true) {
+                    dlgRef()?.dismiss()
+                    Toast.makeText(activity, "Training voice on ${f.name}…", Toast.LENGTH_SHORT).show()
+                    bgExec.submit {
+                        val voice = VoiceEngine.shared(activity)
+                        val (ok, msg) = voice.trainVoice(listOf(f))
+                        mainHandler.post {
+                            Toast.makeText(activity, if (ok) "Voice trained on ${f.name}" else msg.take(140), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(6)
+                    }
+                }
+                container.addView(trainBtn)
+            }
+        }
         when (cat) {
             "images" -> {
                 bgExec.submit {
@@ -6345,7 +6452,9 @@ class NativeChatController(
                     buildVideoPlayerCard(f.name, f, null)
                 }
                 wrap.addView(mediaView)
-                AlertDialog.Builder(activity)
+                var dlg: AlertDialog? = null
+                addActionRow(wrap) { dlg }
+                dlg = AlertDialog.Builder(activity)
                     .setTitle(rel)
                     .setView(wrap)
                     .setPositiveButton("Attach to Chat") { _, _ -> attachFileFromBrowser(f) }
@@ -6368,8 +6477,11 @@ class NativeChatController(
                 } else {
                     "File size: ${fbFormatSize(f.length())}\nPath: ${f.absolutePath}"
                 }
-                val msgScroll = ScrollView(activity).apply {
+                val wrap = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
                     setPadding(dp(16), dp(10), dp(16), dp(8))
+                }
+                val msgScroll = ScrollView(activity).apply {
                     addView(TextView(activity).apply {
                         text = body
                         typeface = firaTypeface
@@ -6377,10 +6489,14 @@ class NativeChatController(
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                         setTextIsSelectable(true)
                     })
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220))
                 }
-                AlertDialog.Builder(activity)
+                wrap.addView(msgScroll)
+                var dlg: AlertDialog? = null
+                addActionRow(wrap) { dlg }
+                dlg = AlertDialog.Builder(activity)
                     .setTitle(rel)
-                    .setView(msgScroll)
+                    .setView(wrap)
                     .setPositiveButton("Attach to Chat") { _, _ -> attachFileFromBrowser(f) }
                     .setNegativeButton("Delete") { _, _ ->
                         AlertDialog.Builder(activity)
@@ -6471,6 +6587,17 @@ class NativeChatController(
                 marginStart = dp(6)
             }
         }
+        val addBtn = TextView(activity).apply {
+            text = "+"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setPadding(dp(10), dp(4), dp(10), dp(5))
+            background = roundedBg(palette.bg, 9, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            }
+        }
         val refreshBtn = TextView(activity).apply {
             text = "↻"
             typeface = uiTypeface
@@ -6484,6 +6611,7 @@ class NativeChatController(
         }
         controlsRow.addView(searchBox)
         controlsRow.addView(filtersBtn)
+        controlsRow.addView(addBtn)
         controlsRow.addView(refreshBtn)
 
         val playlistScroll = HorizontalScrollView(activity).apply {
@@ -6782,6 +6910,41 @@ class NativeChatController(
             val safeDir = if (currentDir.exists() && currentDir.isDirectory) currentDir else {
                 fbRelPath = ""
                 activeRoot
+            }
+            addBtn.setOnClickListener {
+                val actions = arrayOf("Import Files from Device (up to 250 MB)", "New Folder")
+                AlertDialog.Builder(activity)
+                    .setTitle("Add to ${if (fbRelPath.isEmpty()) "/" else fbRelPath}")
+                    .setItems(actions) { _, which ->
+                        when (which) {
+                            0 -> onImportToWorkspace(safeDir) { renderBrowser() }
+                            1 -> {
+                                val inp = styledInput("Folder name")
+                                val w = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    setPadding(dp(18), dp(10), dp(18), dp(4))
+                                    addView(inp)
+                                }
+                                AlertDialog.Builder(activity)
+                                    .setTitle("New Folder")
+                                    .setView(w)
+                                    .setPositiveButton("Create") { _, _ ->
+                                        val nm = inp.text?.toString()?.trim()?.replace('/', '_')?.replace('\\', '_').orEmpty()
+                                        if (nm.isBlank()) return@setPositiveButton
+                                        val dir = File(safeDir, nm)
+                                        if (dir.mkdirs() || dir.isDirectory) {
+                                            Toast.makeText(activity, "Created $nm/", Toast.LENGTH_SHORT).show()
+                                            renderBrowser()
+                                        } else {
+                                            Toast.makeText(activity, "Could not create folder", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                        }
+                    }
+                    .show()
             }
 
             crumbsRow.removeAllViews()
@@ -7657,7 +7820,14 @@ class NativeChatController(
 
     fun addPickedAttachment(name: String, mimeType: String, bytes: ByteArray) {
         mainHandler.post {
-            pendingAttachments.add(PendingAttachment(name, mimeType, bytes))
+            pendingAttachments.add(PendingAttachment(name = name, mimeType = mimeType, bytes = bytes, sizeBytes = bytes.size.toLong()))
+            renderAttachmentsRow()
+        }
+    }
+
+    fun addPickedAttachmentFile(name: String, mimeType: String, file: File) {
+        mainHandler.post {
+            pendingAttachments.add(PendingAttachment(name = name, mimeType = mimeType, localFile = file, sizeBytes = file.length()))
             renderAttachmentsRow()
         }
     }
@@ -7671,7 +7841,7 @@ class NativeChatController(
         attachRow.visibility = View.VISIBLE
         for ((idx, att) in pendingAttachments.withIndex()) {
             val chip = TextView(activity).apply {
-                text = "${att.name} (${att.bytes.size / 1024} KB) ×"
+                text = "${att.name} (${fbFormatSize(att.sizeBytes)}) ×"
                 typeface = firaTypeface
                 setTextColor(palette.text)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -8742,17 +8912,31 @@ class NativeChatController(
 
     private fun saveAttachmentsToWorkspace(rt: NodeForegroundService.LiveRuntime, atts: List<PendingAttachment>): String {
         if (atts.isEmpty()) return ""
-        val dir = File(rt.agy.workspaceDir, "uploads").apply { mkdirs() }
+        val root = rt.agy.workspaceDir.canonicalFile
+        val dir = File(root, "uploads").apply { mkdirs() }
         val sb = StringBuilder("[Attached files saved in workspace]\n")
         for (a in atts) {
             val safe = a.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
-            val target = File(dir, "${System.currentTimeMillis()}_$safe")
             try {
-                target.writeBytes(a.bytes)
-                sb.append("- File: ").append(a.name).append(" (").append(a.mimeType).append(", ").append(a.bytes.size).append(" bytes)\n")
-                sb.append("  Saved path: ").append(target.absolutePath).append(" (workspace relative: uploads/").append(target.name).append(")\n")
-                if (a.mimeType.startsWith("text/") || safe.endsWith(".md") || safe.endsWith(".py") || safe.endsWith(".json") || safe.endsWith(".kt")) {
-                    val snippet = String(a.bytes, Charsets.UTF_8).take(12_000)
+                val src = a.localFile?.takeIf { it.exists() && it.isFile }
+                val target = if (src != null && src.canonicalFile.path.startsWith(root.path + File.separator)) {
+                    src.canonicalFile
+                } else {
+                    val dst = File(dir, "${System.currentTimeMillis()}_$safe")
+                    if (src != null) {
+                        src.inputStream().use { inp -> java.io.FileOutputStream(dst).use { out -> inp.copyTo(out, 64 * 1024) } }
+                    } else {
+                        dst.writeBytes(a.bytes)
+                    }
+                    dst
+                }
+                val rel = try { target.canonicalFile.relativeTo(root).path.replace('\\', '/') } catch (_: Exception) { "uploads/${target.name}" }
+                val sz = target.length()
+                sb.append("- File: ").append(a.name).append(" (").append(a.mimeType).append(", ").append(sz).append(" bytes)\n")
+                sb.append("  Saved path: ").append(target.absolutePath).append(" (workspace relative: ").append(rel).append(")\n")
+                val isText = a.mimeType.startsWith("text/") || safe.endsWith(".md") || safe.endsWith(".py") || safe.endsWith(".json") || safe.endsWith(".kt")
+                if (isText && sz <= 40_000L) {
+                    val snippet = target.readText(Charsets.UTF_8).take(12_000)
                     sb.append("  Content:\n```\n").append(snippet).append("\n```\n")
                 } else {
                     val perceived = rt.agy.toolkit.senses.perceiveAttachment(target)
@@ -9041,10 +9225,59 @@ class NativeChatController(
                     val tok = NodeForegroundService.getRemoteToken(activity)
                     val hasOtherSenders = messages.any { it.role == "user" && it.senderId.isNotBlank() && it.senderId != mySender.id }
                     val promptBody = if (hasOtherSenders && mySender.name.isNotBlank()) "[From ${mySender.name}]: $displayUser" else displayUser
+                    val remoteAtts = JSONArray()
+                    for ((idx, att) in attsSnapshot.withIndex()) {
+                        val safe = att.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file_$idx" }.take(80)
+                        val relTarget = "uploads/${System.currentTimeMillis()}_${idx}_$safe"
+                        val encodedRel = relTarget.split("/").joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+                        val f = att.localFile?.takeIf { it.exists() && it.isFile }
+                        val len = f?.length() ?: att.bytes.size.toLong()
+                        var uploadedRel = ""
+                        try {
+                            val upConn = (java.net.URL("$base/files/$encodedRel").openConnection() as java.net.HttpURLConnection).apply {
+                                requestMethod = "PUT"
+                                doOutput = true
+                                connectTimeout = 15_000
+                                readTimeout = 180_000
+                                setFixedLengthStreamingMode(len)
+                                setRequestProperty("Content-Type", att.mimeType.ifBlank { "application/octet-stream" })
+                                if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                            }
+                            upConn.outputStream.use { os ->
+                                if (f != null) {
+                                    f.inputStream().use { inp -> inp.copyTo(os, 64 * 1024) }
+                                } else {
+                                    os.write(att.bytes)
+                                }
+                            }
+                            if (upConn.responseCode in 200..299) {
+                                val upObj = try { JSONObject(upConn.inputStream.bufferedReader().readText()) } catch (_: Exception) { JSONObject() }
+                                uploadedRel = upObj.optString("path", relTarget)
+                            }
+                            upConn.disconnect()
+                        } catch (_: Exception) {}
+                        if (uploadedRel.isNotBlank()) {
+                            remoteAtts.put(JSONObject().apply {
+                                put("name", att.name)
+                                put("mimeType", att.mimeType)
+                                put("size", len)
+                                put("workspacePath", uploadedRel)
+                            })
+                        } else if (len <= 15L * 1024L * 1024L) {
+                            val rawBytes = f?.readBytes() ?: att.bytes
+                            remoteAtts.put(JSONObject().apply {
+                                put("name", att.name)
+                                put("mimeType", att.mimeType)
+                                put("size", rawBytes.size)
+                                put("dataBase64", android.util.Base64.encodeToString(rawBytes, android.util.Base64.NO_WRAP))
+                            })
+                        }
+                    }
                     val payload = JSONObject().apply {
                         put("prompt", promptBody)
                         if (!cidSnapshot.isNullOrBlank()) put("conversationId", cidSnapshot)
                         if (!chosenModel.isNullOrBlank()) put("model", chosenModel)
+                        if (remoteAtts.length() > 0) put("attachments", remoteAtts)
                         put("priorMessages", priorJson)
                         put("sender", JSONObject().apply {
                             put("id", mySender.id)

@@ -316,13 +316,33 @@ class BridgeHttpServer(
                 return
             }
 
-            val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
-            if (contentLen > 28 * 1024 * 1024) {
-                writeJson(out, 400, JSONObject().put("ok", false).put("error", "Request payload too large (max ~20 MB attachments)"))
+            val contentLenLong = headers["content-length"]?.toLongOrNull() ?: 0L
+            // Streaming binary upload route: write straight to disk without buffering into RAM
+            if ((method == "PUT" && path.startsWith("/files/")) || (method == "POST" && path == "/files/upload")) {
+                val rawRel = if (method == "PUT") {
+                    path.removePrefix("/files/").replace("+", "%2B")
+                } else {
+                    (query["path"] ?: headers["x-file-path"] ?: "").replace("+", "%2B")
+                }
+                val rel = try { URLDecoder.decode(rawRel, "UTF-8") } catch (_: Exception) { rawRel }
+                val maxStreamBytes = 250L * 1024L * 1024L
+                if (contentLenLong < 0L || contentLenLong > maxStreamBytes) {
+                    writeJson(out, 413, JSONObject().put("ok", false).put("error", "File too large (max 250 MB)"))
+                    return
+                }
+                try { sock.soTimeout = 180_000 } catch (_: Exception) {}
+                val (code, resp) = streamUploadWorkspaceFile(rel, input, contentLenLong)
+                writeJson(out, code, resp)
                 return
             }
+
+            if (contentLenLong > 48L * 1024L * 1024L) {
+                writeJson(out, 413, JSONObject().put("ok", false).put("error", "Request payload too large (use PUT /files/<path> for files up to 250 MB)"))
+                return
+            }
+            val contentLen = contentLenLong.toInt()
             if (contentLen > 1024 * 1024) {
-                try { sock.soTimeout = 90_000 } catch (_: Exception) {}
+                try { sock.soTimeout = 120_000 } catch (_: Exception) {}
             }
             val bodyBytes = if (contentLen > 0) readExact(input, contentLen) else ByteArray(0)
             val bodyStr = String(bodyBytes, Charsets.UTF_8)
@@ -653,11 +673,17 @@ class BridgeHttpServer(
                     }
                     path == "/file" && (method == "GET" || method == "HEAD") -> {
                         val absPath = query["path"] ?: ""
-                        serveAbsoluteFile(out, absPath, headers["range"], headOnly = method == "HEAD")
+                        val asDl = query["download"] == "1" || query["download"] == "true"
+                        serveAbsoluteFile(out, absPath, headers["range"], headOnly = method == "HEAD", asDownload = asDl)
                     }
                     path == "/files" && method == "GET" -> {
                         val incHidden = query["includeHidden"] == "1" || query["includeHidden"] == "true"
                         writeJson(out, 200, listWorkspaceFiles(incHidden))
+                    }
+                    path == "/files/mkdir" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val (code, resp) = mkdirWorkspaceDir(body.optString("path"))
+                        writeJson(out, code, resp)
                     }
                     path == "/files/move" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
@@ -677,7 +703,8 @@ class BridgeHttpServer(
                     path.startsWith("/files/") && (method == "GET" || method == "HEAD") -> {
                         val rawRel = path.removePrefix("/files/").replace("+", "%2B")
                         val rel = URLDecoder.decode(rawRel, "UTF-8")
-                        serveWorkspaceFile(out, rel, headers["range"], headOnly = method == "HEAD")
+                        val asDl = query["download"] == "1" || query["download"] == "true"
+                        serveWorkspaceFile(out, rel, headers["range"], headOnly = method == "HEAD", asDownload = asDl)
                     }
                     path.startsWith("/files/") && method == "DELETE" -> {
                         val rawRel = path.removePrefix("/files/").replace("+", "%2B")
@@ -1135,9 +1162,25 @@ class BridgeHttpServer(
                 if (title.isNotEmpty()) put("title", title)
             })
         }
+        val dirs = JSONArray()
+        val seenDirs = linkedSetOf<String>()
+        root.walkTopDown()
+            .onEnter { dir ->
+                if (dir == root) return@onEnter true
+                val name = dir.name
+                if (name == "__pycache__" || name == ".git" || name == "node_modules") return@onEnter false
+                val relDir = try { dir.canonicalFile.relativeTo(root).path.replace('\\', '/') } catch (_: Exception) { name }
+                if (relDir == ".agents/pkg/root" || relDir.startsWith(".agents/pkg/root/")) return@onEnter false
+                val ok = includeHidden || !name.startsWith(".")
+                if (ok && seenDirs.size < 200) seenDirs.add(relDir)
+                ok
+            }
+            .forEach { _ -> }
+        for (d in seenDirs.sorted()) dirs.put(d)
         return JSONObject()
             .put("ok", true)
             .put("workspace", rootPath)
+            .put("dirs", dirs)
             .put("files", items)
     }
 
@@ -1337,11 +1380,92 @@ class BridgeHttpServer(
         }
     }
 
+    private fun streamUploadWorkspaceFile(
+        relPath: String,
+        input: BufferedInputStream,
+        contentLen: Long
+    ): Pair<Int, JSONObject> {
+        val root = agy.workspaceDir.canonicalFile
+        val clean = relPath.trim().replace('\\', '/').trimStart('/')
+        if (clean.isBlank() || clean.endsWith("/")) {
+            return 400 to JSONObject().put("ok", false).put("error", "Missing target file path")
+        }
+        val target = try { File(root, clean).canonicalFile } catch (_: Exception) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid path")
+        }
+        if (target == root || !target.path.startsWith(root.path + File.separator)) {
+            return 403 to JSONObject().put("ok", false).put("error", "Access denied")
+        }
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, ".upload_${System.nanoTime()}_${target.name}.tmp")
+        return try {
+            var remaining = contentLen
+            var written = 0L
+            val buf = ByteArray(64 * 1024)
+            java.io.FileOutputStream(tmp).use { fos ->
+                while (remaining > 0L) {
+                    val want = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = input.read(buf, 0, want)
+                    if (n <= 0) break
+                    fos.write(buf, 0, n)
+                    remaining -= n.toLong()
+                    written += n.toLong()
+                }
+            }
+            if (remaining > 0L) {
+                tmp.delete()
+                return 400 to JSONObject().put("ok", false).put("error", "Upload truncated ($written / $contentLen bytes)")
+            }
+            if (target.exists() && target.isDirectory) {
+                tmp.delete()
+                return 400 to JSONObject().put("ok", false).put("error", "Target is a directory")
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            val finalRel = target.canonicalFile.relativeTo(root).path.replace('\\', '/')
+            200 to JSONObject()
+                .put("ok", true)
+                .put("path", finalRel)
+                .put("name", target.name)
+                .put("size", target.length())
+                .put("mime", guessMime(target.name))
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            500 to JSONObject().put("ok", false).put("error", e.message ?: "Upload failed")
+        }
+    }
+
+    private fun mkdirWorkspaceDir(relPath: String): Pair<Int, JSONObject> {
+        val root = agy.workspaceDir.canonicalFile
+        val clean = relPath.trim().replace('\\', '/').trim('/')
+        if (clean.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Missing folder path")
+        }
+        val target = try { File(root, clean).canonicalFile } catch (_: Exception) {
+            return 400 to JSONObject().put("ok", false).put("error", "Invalid folder path")
+        }
+        if (target == root || !target.path.startsWith(root.path + File.separator)) {
+            return 403 to JSONObject().put("ok", false).put("error", "Access denied")
+        }
+        if (target.exists() && !target.isDirectory) {
+            return 400 to JSONObject().put("ok", false).put("error", "A file already exists at that path")
+        }
+        if (!target.exists() && !target.mkdirs()) {
+            return 500 to JSONObject().put("ok", false).put("error", "Failed to create folder")
+        }
+        val finalRel = target.canonicalFile.relativeTo(root).path.replace('\\', '/')
+        return 200 to JSONObject().put("ok", true).put("path", finalRel)
+    }
+
     private fun serveWorkspaceFile(
         out: BufferedOutputStream,
         relPath: String,
         rangeHeader: String? = null,
-        headOnly: Boolean = false
+        headOnly: Boolean = false,
+        asDownload: Boolean = false
     ) {
         val root = agy.workspaceDir.canonicalFile
         val target = File(root, relPath).canonicalFile
@@ -1349,14 +1473,15 @@ class BridgeHttpServer(
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
-        streamFileWithRanges(out, target, rangeHeader, headOnly)
+        streamFileWithRanges(out, target, rangeHeader, headOnly, asDownload)
     }
 
     private fun serveAbsoluteFile(
         out: BufferedOutputStream,
         rawPath: String,
         rangeHeader: String? = null,
-        headOnly: Boolean = false
+        headOnly: Boolean = false,
+        asDownload: Boolean = false
     ) {
         val clean = rawPath.trim().removePrefix("file://").substringBefore("#")
         if (clean.isBlank()) {
@@ -1375,14 +1500,15 @@ class BridgeHttpServer(
             writeJson(out, 404, JSONObject().put("ok", false).put("error", "File not found"))
             return
         }
-        streamFileWithRanges(out, target, rangeHeader, headOnly)
+        streamFileWithRanges(out, target, rangeHeader, headOnly, asDownload)
     }
 
     private fun streamFileWithRanges(
         out: BufferedOutputStream,
         target: File,
         rangeHeader: String? = null,
-        headOnly: Boolean = false
+        headOnly: Boolean = false,
+        asDownload: Boolean = false
     ) {
         val totalLen = target.length()
         val mime = guessMime(target.name)
@@ -1412,9 +1538,13 @@ class BridgeHttpServer(
         }
 
         val contentLen = if (totalLen == 0L) 0L else (end - start + 1L)
+        val safeDlName = target.name.replace("\"", "_").replace("\r", "").replace("\n", "")
         val header = buildString {
             append(if (isPartial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
             append("Content-Type: $mime\r\n")
+            if (asDownload) {
+                append("Content-Disposition: attachment; filename=\"$safeDlName\"\r\n")
+            }
             append("Accept-Ranges: bytes\r\n")
             if (isPartial) {
                 append("Content-Range: bytes $start-$end/$totalLen\r\n")
@@ -1423,9 +1553,9 @@ class BridgeHttpServer(
             append("Cache-Control: no-cache\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Range, X-Atmosphere-Session\r\n")
-            append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n")
-            append("Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Range, X-Atmosphere-Session, X-File-Path\r\n")
+            append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, Content-Disposition\r\n")
+            append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
         if (!headOnly && contentLen > 0L) {
@@ -1492,7 +1622,8 @@ class BridgeHttpServer(
 
     private fun saveAndFormatAttachments(attachments: JSONArray?): String {
         if (attachments == null || attachments.length() == 0) return ""
-        val uploadsDir = File(agy.workspaceDir, "uploads").apply { mkdirs() }
+        val root = agy.workspaceDir.canonicalFile
+        val uploadsDir = File(root, "uploads").apply { mkdirs() }
         val sb = StringBuilder("[Attached files]\n")
         val stamp = System.currentTimeMillis()
         for (i in 0 until attachments.length()) {
@@ -1502,11 +1633,23 @@ class BridgeHttpServer(
             val mime = att.optString("mimeType", "").ifBlank { guessMime(rawName) }
             val dataB64 = att.optString("dataBase64", "")
             var textContent = att.optString("textContent", "")
+            val preRel = att.optString("workspacePath", "").trim().replace('\\', '/').trimStart('/')
 
-            val targetFile = File(uploadsDir, "${stamp}_${i}_$safeName")
-            var writtenSize = att.optLong("size", 0L)
+            val preFile = if (preRel.isNotBlank()) {
+                try {
+                    val f = File(root, preRel).canonicalFile
+                    if (f.path.startsWith(root.path + File.separator) && f.exists() && f.isFile) f else null
+                } catch (_: Exception) { null }
+            } else null
+
+            val targetFile = preFile ?: File(uploadsDir, "${stamp}_${i}_$safeName")
+            var writtenSize = if (preFile != null) preFile.length() else att.optLong("size", 0L)
             try {
-                if (dataB64.isNotBlank()) {
+                if (preFile != null) {
+                    if (textContent.isBlank() && isTextLikeAttachment(mime, rawName) && preFile.length() <= 40_000L) {
+                        textContent = preFile.readText(Charsets.UTF_8)
+                    }
+                } else if (dataB64.isNotBlank()) {
                     val bytes = Base64.decode(dataB64, Base64.DEFAULT)
                     targetFile.writeBytes(bytes)
                     writtenSize = bytes.size.toLong()
@@ -1522,7 +1665,11 @@ class BridgeHttpServer(
                 NodeLog.add("[upload] Failed to save $rawName: ${e.message}")
             }
 
-            val relPath = "uploads/${targetFile.name}"
+            val relPath = try {
+                targetFile.canonicalFile.relativeTo(root).path.replace('\\', '/')
+            } catch (_: Exception) {
+                "uploads/${targetFile.name}"
+            }
             sb.append("- File: ").append(rawName)
                 .append(" (").append(mime).append(", ").append(writtenSize).append(" bytes)\n")
                 .append("  Saved path: ").append(targetFile.absolutePath)
@@ -1806,8 +1953,8 @@ class BridgeHttpServer(
             append("X-Accel-Buffering: no\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Atmosphere-Session\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Atmosphere-Session, X-File-Path\r\n")
+            append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
         out.flush()
@@ -1823,8 +1970,10 @@ class BridgeHttpServer(
             204 -> "No Content"
             400 -> "Bad Request"
             401 -> "Unauthorized"
+            403 -> "Forbidden"
             404 -> "Not Found"
             410 -> "Gone"
+            413 -> "Payload Too Large"
             else -> "Internal Server Error"
         }
         val header = buildString {
@@ -1833,8 +1982,8 @@ class BridgeHttpServer(
             append("Content-Length: ${body.size}\r\n")
             append("Connection: close\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Atmosphere-Session\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Atmosphere-Session, X-File-Path\r\n")
+            append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
         if (body.isNotEmpty()) out.write(body)

@@ -67,6 +67,24 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) loadProfileAvatar(uri)
     }
 
+    private var onVoiceClipsImported: ((List<File>) -> Unit)? = null
+    private var pendingImportTargetDir: File? = null
+    private var onWorkspaceFilesImported: (() -> Unit)? = null
+
+    private val voiceClipPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        val cb = onVoiceClipsImported
+        onVoiceClipsImported = null
+        if (uris.isNotEmpty()) importVoiceClips(uris, cb)
+    }
+
+    private val workspaceImportPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        val dir = pendingImportTargetDir
+        val cb = onWorkspaceFilesImported
+        pendingImportTargetDir = null
+        onWorkspaceFilesImported = null
+        if (uris.isNotEmpty() && dir != null) importFilesToDirectory(uris, dir, cb)
+    }
+
     private fun loadProfileAvatar(uri: Uri) {
         consoleExec.submit {
             try {
@@ -147,35 +165,120 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadChatAttachments(uris: List<Uri>) {
-        val maxBytes = 15 * 1024 * 1024
+    private fun streamUriToFile(uri: Uri, target: File, maxBytes: Long = 250L * 1024L * 1024L): Long {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, ".import_${System.nanoTime()}_${target.name}.tmp")
+        try {
+            var total = 0L
+            contentResolver.openInputStream(uri)?.use { stream ->
+                java.io.FileOutputStream(tmp).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n.toLong()
+                        if (total > maxBytes) {
+                            throw IllegalStateException("${target.name} exceeds ${maxBytes / (1024 * 1024)} MB limit")
+                        }
+                        fos.write(buf, 0, n)
+                    }
+                }
+            } ?: throw IllegalStateException("Cannot read ${target.name}")
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            return total
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            throw e
+        }
+    }
+
+    private fun importVoiceClips(uris: List<Uri>, onDone: ((List<File>) -> Unit)?) {
         consoleExec.submit {
+            val samplesDir = File(File(filesDir, "workspace"), ".agents/voice/samples").apply { mkdirs() }
+            val imported = mutableListOf<File>()
+            for (uri in uris) {
+                try {
+                    val rawName = resolveDisplayName(uri)
+                    val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "clip_${System.currentTimeMillis()}.wav" }
+                    val target = File(samplesDir, safeName)
+                    streamUriToFile(uri, target, maxBytes = 250L * 1024L * 1024L)
+                    imported.add(target)
+                } catch (e: Exception) {
+                    NodeLog.add("Voice clip import error: ${e.message}")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, e.message ?: "Failed to import clip", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            if (imported.isNotEmpty()) {
+                runOnUiThread { onDone?.invoke(imported) }
+            }
+        }
+    }
+
+    private fun importFilesToDirectory(uris: List<Uri>, targetDir: File, onDone: (() -> Unit)?) {
+        consoleExec.submit {
+            targetDir.mkdirs()
+            var count = 0
+            for (uri in uris) {
+                try {
+                    val rawName = resolveDisplayName(uri)
+                    val safeName = rawName.replace('/', '_').replace('\\', '_').ifBlank { "file_${System.currentTimeMillis()}" }
+                    var target = File(targetDir, safeName)
+                    if (target.exists()) {
+                        val dot = safeName.lastIndexOf('.')
+                        val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                        val ext = if (dot > 0) safeName.substring(dot) else ""
+                        var n = 2
+                        while (target.exists() && n < 1000) {
+                            target = File(targetDir, "$stem ($n)$ext")
+                            n++
+                        }
+                    }
+                    streamUriToFile(uri, target, maxBytes = 250L * 1024L * 1024L)
+                    count++
+                } catch (e: Exception) {
+                    NodeLog.add("Workspace import error: ${e.message}")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, e.message ?: "Import failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            if (count > 0) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Imported $count file${if (count == 1) "" else "s"}", Toast.LENGTH_SHORT).show()
+                    onDone?.invoke()
+                }
+            }
+        }
+    }
+
+    private fun loadChatAttachments(uris: List<Uri>) {
+        val maxBytes = 250L * 1024L * 1024L
+        consoleExec.submit {
+            val wsUploads = File(File(filesDir, "workspace"), "uploads").apply { mkdirs() }
             for (uri in uris) {
                 try {
                     val name = resolveDisplayName(uri)
                     val mime = resolveMimeType(uri, name)
-                    val bytes = contentResolver.openInputStream(uri)?.use { stream ->
-                        val baos = ByteArrayOutputStream()
-                        val buf = ByteArray(16384)
-                        var total = 0
-                        while (true) {
-                            val n = stream.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > maxBytes) {
-                                throw IllegalStateException("$name exceeds 15 MB limit")
-                            }
-                            baos.write(buf, 0, n)
-                        }
-                        baos.toByteArray()
-                    } ?: throw IllegalStateException("Cannot read $name")
+                    val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment" }.take(80)
+                    val staged = File(wsUploads, "${System.currentTimeMillis()}_$safeName")
+                    val total = streamUriToFile(uri, staged, maxBytes = maxBytes)
 
                     val activeNative = nativeChat
                     if (activeNative != null) {
-                        activeNative.addPickedAttachment(name, mime, bytes)
+                        activeNative.addPickedAttachmentFile(name, mime, staged)
                         continue
                     }
 
+                    if (total > 20L * 1024L * 1024L) {
+                        throw IllegalStateException("$name saved to uploads/${staged.name} (${total / (1024 * 1024)} MB)")
+                    }
+                    val bytes = staged.readBytes()
                     val id = UUID.randomUUID().toString()
                     val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                     val previewUrl = if (mime.startsWith("image/")) buildImageThumbDataUrl(bytes) else ""
@@ -349,7 +452,27 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onRequestStorageAccess = { openStoragePermissionSettings() },
-            onToggleNodeService = { toggleNodeService() }
+            onToggleNodeService = { toggleNodeService() },
+            onPickVoiceClips = { onImported ->
+                try {
+                    onVoiceClipsImported = onImported
+                    voiceClipPicker.launch(arrayOf("audio/*", "video/mp4", "video/webm"))
+                } catch (e: Exception) {
+                    onVoiceClipsImported = null
+                    Toast.makeText(this, "Audio picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onImportToWorkspace = { dir, onDone ->
+                try {
+                    pendingImportTargetDir = dir
+                    onWorkspaceFilesImported = onDone
+                    workspaceImportPicker.launch(arrayOf("*/*"))
+                } catch (e: Exception) {
+                    pendingImportTargetDir = null
+                    onWorkspaceFilesImported = null
+                    Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
         )
         nativeChat = ctrl
         setContentView(ctrl.buildRootView())
