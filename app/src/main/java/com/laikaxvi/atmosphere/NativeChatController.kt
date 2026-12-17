@@ -8107,8 +8107,8 @@ class NativeChatController(
                 tag ?: "Local World"
             }
             val rt = NodeForegroundService.liveRuntime
-            val mind = rt?.server?.agy?.toolkit?.memoryStore?.loadMindState()
-            val (bgCount, bgTitle) = rt?.server?.agy?.toolkit?.backgroundTasks?.activeSummary() ?: (0 to "")
+            val mind = rt?.agy?.toolkit?.memoryStore?.loadMindState()
+            val (bgCount, bgTitle) = rt?.agy?.toolkit?.backgroundTasks?.activeSummary() ?: (0 to "")
             val statusStr = when {
                 turnInFlight -> {
                     val f = mind?.currentFocus?.takeIf { it.isNotBlank() }
