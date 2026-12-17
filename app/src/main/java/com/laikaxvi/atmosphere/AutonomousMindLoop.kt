@@ -120,8 +120,7 @@ class AutonomousMindLoop(
                     } else {
                         DEFAULT_SLEEP_MINUTES * 60_000L
                     }
-                    val progress = (sleptMs.toDouble() / plannedMs.toDouble()).coerceIn(0.0, 1.0)
-                    val recharged = maxOf(state.energy, (state.energy + (1.0 - state.energy) * progress).coerceIn(0.0, 1.0))
+                    val recharged = AgentMemoryStore.MindState.sleepRecharge(state.sleepStartEnergy, state.energy, sleptMs, plannedMs)
                     return PulseDecision(
                         shouldRun = false,
                         phase = CognitivePhase.SLEEPING,
@@ -212,10 +211,15 @@ class AutonomousMindLoop(
     }
 
     private val memoryStore: AgentMemoryStore get() = agy.toolkit.memoryStore
-    private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+    // Recreated on start() after a stop() (a shut-down executor can never accept work again)
+    @Volatile private var scheduler = newScheduler()
+    @Volatile private var pulseExecutor = newPulseExecutor()
+
+    private fun newScheduler() = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "atmosphere-mind-loop").apply { isDaemon = true }
     }
-    private val pulseExecutor = Executors.newSingleThreadExecutor { r ->
+
+    private fun newPulseExecutor() = Executors.newSingleThreadExecutor { r ->
         Thread(r, "atmosphere-mind-pulse").apply { isDaemon = true }
     }
 
@@ -243,6 +247,8 @@ class AutonomousMindLoop(
 
     fun start() {
         if (started) return
+        if (scheduler.isShutdown) scheduler = newScheduler()
+        if (pulseExecutor.isShutdown) pulseExecutor = newPulseExecutor()
         started = true
         serviceStartedAtMs = System.currentTimeMillis()
         registerToolkitHooks()
@@ -275,6 +281,8 @@ class AutonomousMindLoop(
         }
     }
 
+    fun recordUserActivity(conversationId: String?) = setActiveConversationId(conversationId)
+
     fun onUserTurnStarted(modelSpec: String?, conversationId: String?) {
         userTurnsInFlight.incrementAndGet()
         activePulseCancel.set(true)
@@ -288,8 +296,6 @@ class AutonomousMindLoop(
                 phase = "IDLE",
                 boredom = 0.05,
                 unansweredOutreachCount = 0,
-                nextWakeAtMs = 0L,
-                nextWakeReason = "",
                 lastUserActivityMs = now,
                 lastActiveModel = modelSpec?.takeIf { it.isNotBlank() } ?: st.lastActiveModel,
                 lastConversationId = conversationId?.takeIf { it.isNotBlank() } ?: st.lastConversationId
@@ -301,13 +307,19 @@ class AutonomousMindLoop(
         val left = userTurnsInFlight.decrementAndGet().coerceAtLeast(0)
         if (left == 0) userTurnsInFlight.set(0)
         val now = System.currentTimeMillis()
+        val cleanReply = ConversationalHarness.stripToolsUsedLines(reply).replace(Regex("\\s+"), " ").trim()
+        val topic = userText.replace(Regex("\\s+"), " ").trim().take(70)
         memoryStore.updateMindState { st ->
-            val nextEnergy = (st.energy - 0.02).coerceIn(0.05, 1.0)
+            // If he chose to go to sleep during this very turn, honor it: no drain, keep his sleep focus
+            val asleep = st.phase == "SLEEPING"
             st.copy(
                 lastUserActivityMs = now,
                 lastConversationId = conversationId?.takeIf { it.isNotBlank() } ?: st.lastConversationId,
-                boredom = if (st.phase == "SLEEPING") 0.0 else 0.05,
-                energy = nextEnergy
+                boredom = if (asleep) 0.0 else 0.05,
+                energy = if (asleep) st.energy else (st.energy - 0.02).coerceIn(0.05, 1.0),
+                currentFocus = if (asleep || topic.isBlank()) st.currentFocus else "Talking with you: $topic",
+                lastReplyText = if (cleanReply.isNotBlank()) cleanReply.take(160) else st.lastReplyText,
+                lastReplyMs = if (cleanReply.isNotBlank()) now else st.lastReplyMs
             )
         }
         if (!conversationId.isNullOrBlank()) {
@@ -366,13 +378,66 @@ class AutonomousMindLoop(
         val nextWakeMin = if (!sleeping && state.nextWakeAtMs > now) {
             ((state.nextWakeAtMs - now + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
         } else 0
+        val liveEnergy = if (sleeping && state.sleepStartedAtMs > 0L) {
+            val sleptMs = (now - state.sleepStartedAtMs).coerceAtLeast(0L)
+            val plannedMs = if (state.sleepUntilMs > state.sleepStartedAtMs) {
+                (state.sleepUntilMs - state.sleepStartedAtMs).coerceAtLeast(60_000L)
+            } else {
+                DEFAULT_SLEEP_MINUTES * 60_000L
+            }
+            AgentMemoryStore.MindState.sleepRecharge(state.sleepStartEnergy, state.energy, sleptMs, plannedMs)
+        } else {
+            state.energy
+        }
+        var replyText = state.lastReplyText
+        var replyMs = state.lastReplyMs
+        if (replyText.isBlank()) {
+            try {
+                val cid = state.lastConversationId
+                    .takeIf { it.isNotBlank() && it != "mind_autonomous" && convStore.getConversation(it) != null }
+                    ?: convStore.mostRecentConversationId()
+                if (!cid.isNullOrBlank()) {
+                    val msgs = convStore.getConversation(cid)?.optJSONArray("messages")
+                    if (msgs != null) {
+                        for (i in (msgs.length() - 1) downTo 0) {
+                            val m = msgs.optJSONObject(i) ?: continue
+                            if (m.optString("role") == "assistant") {
+                                val c = ConversationalHarness.stripToolsUsedLines(m.optString("content"))
+                                    .replace(Regex("\\s+"), " ").trim()
+                                if (c.isNotBlank()) {
+                                    replyText = c.take(160)
+                                    replyMs = m.optLong("timestamp", m.optLong("ts", 0L))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        val userTurnActive = userTurnsInFlight.get() > 0
+        val displayPhase = when {
+            sleeping -> "SLEEPING"
+            userTurnActive -> "CHATTING"
+            pulseInFlight.get() -> state.phase.takeIf { it != "IDLE" } ?: "THINKING"
+            state.phase == "RESTING" -> "RESTING"
+            else -> "IDLE"
+        }
         return state.toJson().apply {
             put("ok", true)
+            put("running", started)
+            put("statusAtMs", now)
+            put("displayPhase", displayPhase)
+            put("energy", Math.round(liveEnergy * 100.0) / 100.0)
+            put("energyPct", Math.round(liveEnergy * 100.0).toInt().coerceIn(0, 100))
+            put("lastReplyText", replyText)
+            put("lastReplyMs", replyMs)
+            put("lastPulseAgoMin", if (state.lastPulseMs > 0L) ((now - state.lastPulseMs) / 60_000L).coerceAtLeast(0L) else -1L)
             put("isSleeping", sleeping)
             put("sleepRemainingMin", sleepRemMin)
             put("nextWakeRemainingMin", nextWakeMin)
             put("pulseInFlight", pulseInFlight.get())
-            put("userTurnActive", userTurnsInFlight.get() > 0)
+            put("userTurnActive", userTurnActive)
             put("activeBackend", activeBackend ?: "")
             put("intentions", memoryStore.loadIntentions(1600))
             put("recentDiary", memoryStore.recentDiaryEntries(count = 6, maxChars = 1400))
@@ -401,6 +466,9 @@ class AutonomousMindLoop(
     fun triggerPulseNow(requestedPhase: String = "volitional"): JSONObject {
         if (requestedPhase.trim().lowercase() in setOf("sleep", "sleeping", "nap", "rest")) {
             return sleepNow(DEFAULT_SLEEP_MINUTES, "Rest time")
+        }
+        if (!started) {
+            return JSONObject().put("ok", false).put("error", "Autonomous mind loop isn't running (start the Host Node first).")
         }
         if (userTurnsInFlight.get() > 0) {
             return JSONObject().put("ok", false).put("error", "User chat turn is currently active.")
@@ -432,7 +500,13 @@ class AutonomousMindLoop(
 
     private fun tick() {
         if (!started || pulseInFlight.get() || userTurnsInFlight.get() > 0) return
-        val state = memoryStore.loadMindState()
+        var state = memoryStore.loadMindState()
+        // Heal a stale working phase left behind if the app was killed mid-moment
+        if (state.phase !in setOf("IDLE", "SLEEPING", "RESTING")) {
+            state = memoryStore.updateMindState { st ->
+                if (st.phase !in setOf("IDLE", "SLEEPING", "RESTING")) st.copy(phase = "IDLE") else st
+            }
+        }
         val backend = resolveAutonomousModel(state)
         val isLocal = backend?.startsWith("gguf:") ?: true
         val tel = try { hardware.getTelemetry() } catch (_: Exception) { JSONObject() }
@@ -460,11 +534,17 @@ class AutonomousMindLoop(
 
         if (!decision.shouldRun) {
             val boredomChanged = kotlin.math.abs(decision.updatedBoredom - state.boredom) >= 0.03
-            val energyChanged = kotlin.math.abs(decision.updatedEnergy - state.energy) >= 0.03
+            // While asleep, persist every visible 1% of recharge so the status monitor stays live
+            val energyStep = if (decision.phase == CognitivePhase.SLEEPING) 0.01 else 0.03
+            val energyChanged = kotlin.math.abs(decision.updatedEnergy - state.energy) >= energyStep
             val phaseChanged = (decision.phase == CognitivePhase.RESTING && state.phase != "RESTING") ||
                 (decision.phase == CognitivePhase.IDLE && state.phase == "RESTING")
             if (boredomChanged || energyChanged || phaseChanged) {
                 memoryStore.updateMindState { st ->
+                    // Skip if a chat turn / tool changed his state since we read it (avoid clobbering fresh values)
+                    if (st.phase != state.phase || st.lastUserActivityMs != state.lastUserActivityMs ||
+                        st.sleepStartedAtMs != state.sleepStartedAtMs
+                    ) return@updateMindState st
                     st.copy(
                         boredom = decision.updatedBoredom,
                         energy = decision.updatedEnergy,
@@ -630,13 +710,15 @@ class AutonomousMindLoop(
 
         memoryStore.appendDiary("OUTREACH", "Messaged user: ${msg.replace(Regex("\\s+"), " ").take(180)}")
         memoryStore.updateMindState { st ->
+            val preview = msg.replace(Regex("\\s+"), " ").trim()
             st.copy(
                 lastOutreachMs = nowMs,
                 outreachCount = st.outreachCount + 1,
                 unansweredOutreachCount = st.unansweredOutreachCount + 1,
-                lastOutreachText = msg.replace(Regex("\\s+"), " ").take(120),
+                lastOutreachText = preview.take(120),
                 lastConversationId = finalCid,
-                boredom = 0.12
+                boredom = 0.12,
+                currentFocus = if (st.phase == "SLEEPING") st.currentFocus else "Messaged you: ${preview.take(72)}"
             )
         }
         NodeLog.add("[mind] Delivered self-initiated message to conv=$finalCid: ${msg.replace(Regex("\\s+"), " ").take(100)}")
@@ -738,6 +820,8 @@ class AutonomousMindLoop(
             var wroteDiaryTool = false
             var calledSleepTool = false
             var calledMessageTool = false
+            var usedIntentionsTool = false
+            var usedMemoryTool = false
             var didHeavyWork = false
             var toolCount = 0
             if (toolsArr != null) {
@@ -747,7 +831,9 @@ class AutonomousMindLoop(
                         "append_diary" -> wroteDiaryTool = true
                         "go_to_sleep" -> calledSleepTool = true
                         "send_message_to_user" -> calledMessageTool = true
-                        "write_file", "edit_file", "run_python", "run_command", "generate_image", "generate_audio", "generate_video" -> didHeavyWork = true
+                        "update_intentions" -> usedIntentionsTool = true
+                        "remember_memory", "recall_memory" -> usedMemoryTool = true
+                        "write_file", "edit_file", "run_python", "run_command", "generate_image", "generate_audio", "generate_video", "edit_image", "train_voice" -> didHeavyWork = true
                     }
                 }
             }
@@ -765,6 +851,17 @@ class AutonomousMindLoop(
                 .firstOrNull { it.isNotBlank() && !Regex("^(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP|OUTREACH)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
                 .orEmpty()
                 .take(220)
+
+            val fallbackFocus = if (parsedFocus.isNullOrBlank() && summaryLine.isBlank() && toolCount > 0) {
+                when {
+                    calledMessageTool -> "Messaged you"
+                    wroteDiaryTool -> "Wrote in diary"
+                    usedIntentionsTool -> "Updated intentions"
+                    usedMemoryTool -> "Saved a memory"
+                    didHeavyWork -> "Tinkering in experiments/"
+                    else -> null
+                }
+            } else null
 
             if (!wroteDiaryTool && !calledSleepTool && !calledMessageTool && summaryLine.isNotBlank() && !summaryLine.startsWith("(")) {
                 memoryStore.appendDiary(if (didHeavyWork) "CREATE" else "THOUGHT", summaryLine)
@@ -789,7 +886,7 @@ class AutonomousMindLoop(
                     boredom = if (alreadySleeping || didHeavyWork || calledMessageTool) 0.12 else (st.boredom * 0.85).coerceIn(0.05, 1.0),
                     energy = (st.energy + energyDelta).coerceIn(0.05, 1.0),
                     mood = if (alreadySleeping) "sleeping" else parsedMood?.ifBlank { null } ?: st.mood,
-                    currentFocus = if (alreadySleeping) st.currentFocus else parsedFocus?.ifBlank { null } ?: summaryLine.take(90).ifBlank { st.currentFocus },
+                    currentFocus = if (alreadySleeping) st.currentFocus else parsedFocus?.ifBlank { null } ?: summaryLine.take(90).ifBlank { fallbackFocus ?: st.currentFocus },
                     curiosityQueue = nextQueue.takeLast(8),
                     lastPulseMs = now,
                     pulseCount = st.pulseCount + 1,
@@ -815,7 +912,9 @@ class AutonomousMindLoop(
             NodeLog.add("[mind] Autonomous moment (${phase.name}) done in ${durSec}s: ${summaryLine.ifBlank { "quiet" }.take(120)}")
         } catch (e: Exception) {
             NodeLog.add("[mind] Autonomous moment (${phase.name}) error: ${e.message}")
-            memoryStore.updateMindState { st -> st.copy(phase = "IDLE", lastPulseMs = System.currentTimeMillis()) }
+            memoryStore.updateMindState { st ->
+                st.copy(phase = if (st.phase == "SLEEPING") "SLEEPING" else "IDLE", lastPulseMs = System.currentTimeMillis())
+            }
         } finally {
             pulseInFlight.set(false)
         }

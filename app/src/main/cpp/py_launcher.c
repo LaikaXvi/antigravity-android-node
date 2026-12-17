@@ -7,10 +7,8 @@
 
 typedef int (*py_bytes_main_fn)(int argc, char **argv);
 
-static void *open_libpython(void) {
-    void *handle = dlopen("libpython3.14.so", RTLD_NOW | RTLD_GLOBAL);
-    if (handle) return handle;
-
+static void resolve_exe_dir(const char *argv0, char *out_dir, size_t out_sz) {
+    out_dir[0] = '\0';
     char exe_path[PATH_MAX];
     ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
     if (len > 0) {
@@ -18,18 +16,75 @@ static void *open_libpython(void) {
         char *slash = strrchr(exe_path, '/');
         if (slash) {
             *slash = '\0';
-            char lib_path[PATH_MAX];
-            if (snprintf(lib_path, sizeof(lib_path), "%s/libpython3.14.so", exe_path) < (int)sizeof(lib_path)) {
-                handle = dlopen(lib_path, RTLD_NOW | RTLD_GLOBAL);
-                if (handle) return handle;
+            snprintf(out_dir, out_sz, "%s", exe_path);
+            return;
+        }
+    }
+    if (argv0) {
+        const char *slash = strrchr(argv0, '/');
+        if (slash && (size_t)(slash - argv0) < out_sz) {
+            size_t n = (size_t)(slash - argv0);
+            memcpy(out_dir, argv0, n);
+            out_dir[n] = '\0';
+        }
+    }
+}
+
+static void *open_libpython(const char *exe_dir) {
+    if (exe_dir && exe_dir[0] != '\0') {
+        const char *preloads[] = {
+            "libcrypto_python.so",
+            "libssl_python.so",
+            "libsqlite3_python.so",
+            NULL
+        };
+        char lib_path[PATH_MAX];
+        for (int i = 0; preloads[i] != NULL; ++i) {
+            if (snprintf(lib_path, sizeof(lib_path), "%s/%s", exe_dir, preloads[i]) < (int)sizeof(lib_path)) {
+                (void)dlopen(lib_path, RTLD_NOW | RTLD_GLOBAL);
+            }
+        }
+        if (snprintf(lib_path, sizeof(lib_path), "%s/libpython3.14.so", exe_dir) < (int)sizeof(lib_path)) {
+            void *handle = dlopen(lib_path, RTLD_NOW | RTLD_GLOBAL);
+            if (handle) return handle;
+        }
+    }
+    return dlopen("libpython3.14.so", RTLD_NOW | RTLD_GLOBAL);
+}
+
+static void ensure_default_python_env(void) {
+    const char *cur_home = getenv("PYTHONHOME");
+    if (!cur_home || cur_home[0] == '\0') {
+        const char *candidates[] = {
+            "/data/user/0/com.laikaxvi.atmosphere/files/python",
+            "/data/data/com.laikaxvi.atmosphere/files/python",
+            NULL
+        };
+        char check_path[PATH_MAX];
+        for (int i = 0; candidates[i] != NULL; ++i) {
+            if (snprintf(check_path, sizeof(check_path), "%s/lib/python3.14/os.py", candidates[i]) < (int)sizeof(check_path) &&
+                access(check_path, R_OK) == 0) {
+                setenv("PYTHONHOME", candidates[i], 0);
+                cur_home = candidates[i];
+                break;
             }
         }
     }
-    return NULL;
+    if (cur_home && cur_home[0] != '\0') {
+        char ca_path[PATH_MAX];
+        if (snprintf(ca_path, sizeof(ca_path), "%s/cacert.pem", cur_home) < (int)sizeof(ca_path) &&
+            access(ca_path, R_OK) == 0) {
+            setenv("SSL_CERT_FILE", ca_path, 0);
+            setenv("REQUESTS_CA_BUNDLE", ca_path, 0);
+        }
+    }
 }
 
 int main(int argc, char **argv) {
-    void *handle = open_libpython();
+    char exe_dir[PATH_MAX];
+    resolve_exe_dir(argc > 0 ? argv[0] : NULL, exe_dir, sizeof(exe_dir));
+    ensure_default_python_env();
+    void *handle = open_libpython(exe_dir);
     if (!handle) {
         fprintf(stderr, "libpy3: failed to load libpython3.14.so: %s\n", dlerror());
         return 127;

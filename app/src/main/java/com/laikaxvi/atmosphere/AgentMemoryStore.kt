@@ -54,7 +54,11 @@ class AgentMemoryStore(private val workspaceDir: File) {
         val unansweredOutreachCount: Int = 0,
         val lastOutreachText: String = "",
         val nextWakeAtMs: Long = 0L,
-        val nextWakeReason: String = ""
+        val nextWakeReason: String = "",
+        /** Energy level at the moment sleep began (-1 = unknown), so recharge doesn't compound per tick. */
+        val sleepStartEnergy: Double = -1.0,
+        val lastReplyText: String = "",
+        val lastReplyMs: Long = 0L
     ) {
         fun isSleeping(nowMs: Long = System.currentTimeMillis()): Boolean =
             phase == "SLEEPING" && (sleepUntilMs <= 0L || nowMs < sleepUntilMs)
@@ -91,9 +95,24 @@ class AgentMemoryStore(private val workspaceDir: File) {
             put("lastOutreachText", lastOutreachText)
             put("nextWakeAtMs", nextWakeAtMs)
             put("nextWakeReason", nextWakeReason)
+            put("sleepStartEnergy", (sleepStartEnergy * 100.0).toInt() / 100.0)
+            put("lastReplyText", lastReplyText)
+            put("lastReplyMs", lastReplyMs)
         }
 
         companion object {
+            /**
+             * Smooth, non-compounding sleep recharge: energy climbs from where it was when sleep began
+             * toward full in proportion to how much of the self-chosen sleep window has elapsed.
+             */
+            fun sleepRecharge(startEnergy: Double, currentEnergy: Double, sleptMs: Long, plannedMs: Long): Double {
+                val base = if (startEnergy in 0.0..1.0) startEnergy else currentEnergy
+                val planned = plannedMs.coerceAtLeast(60_000L)
+                val ratio = (sleptMs.coerceAtLeast(0L).toDouble() / planned.toDouble()).coerceIn(0.0, 1.0)
+                val target = (base + (1.0 - base) * ratio).coerceIn(0.0, 1.0)
+                return maxOf(currentEnergy.coerceIn(0.0, 1.0), target)
+            }
+
             fun fromJson(obj: JSONObject): MindState {
                 val qArr = obj.optJSONArray("curiosityQueue")
                 val qList = mutableListOf<String>()
@@ -134,7 +153,10 @@ class AgentMemoryStore(private val workspaceDir: File) {
                     unansweredOutreachCount = obj.optInt("unansweredOutreachCount", 0).coerceAtLeast(0),
                     lastOutreachText = obj.optString("lastOutreachText", ""),
                     nextWakeAtMs = obj.optLong("nextWakeAtMs", 0L),
-                    nextWakeReason = obj.optString("nextWakeReason", "")
+                    nextWakeReason = obj.optString("nextWakeReason", ""),
+                    sleepStartEnergy = obj.optDouble("sleepStartEnergy", -1.0).let { if (it.isNaN()) -1.0 else it.coerceIn(-1.0, 1.0) },
+                    lastReplyText = obj.optString("lastReplyText", ""),
+                    lastReplyMs = obj.optLong("lastReplyMs", 0L)
                 )
             }
         }
@@ -200,6 +222,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
                 sleepStartedAtMs = nowMs,
                 sleepUntilMs = untilMs,
                 sleepReason = cleanReason,
+                sleepStartEnergy = st.energy,
                 nextWakeAtMs = 0L,
                 nextWakeReason = ""
             )
@@ -227,8 +250,11 @@ class AgentMemoryStore(private val workspaceDir: File) {
             45 * 60_000L
         }
         val ratio = (sleptMs.toDouble() / plannedMs.toDouble()).coerceIn(0.0, 1.0)
-        val recoveredEnergy = (prev.energy + (1.0 - prev.energy) * maxOf(ratio, if (sleptMs >= 15 * 60_000L) 0.5 else 0.15))
-            .coerceIn(prev.energy, 1.0)
+        val base = if (prev.sleepStartEnergy in 0.0..1.0) prev.sleepStartEnergy else prev.energy
+        val proportional = MindState.sleepRecharge(prev.sleepStartEnergy, prev.energy, sleptMs, plannedMs)
+        // Even a short rest helps a little; a solid nap (15m+) restores at least half the deficit
+        val restFloor = (base + (1.0 - base) * (if (sleptMs >= 15 * 60_000L) 0.5 else 0.15)).coerceIn(0.0, 1.0)
+        val recoveredEnergy = maxOf(proportional, restFloor, prev.energy).coerceIn(0.0, 1.0)
         val sleptMin = (sleptMs / 60_000L).toInt().coerceAtLeast(0)
         val restedMood = if (recoveredEnergy >= 0.85) "rested" else "drowsy"
         val next = prev.copy(
@@ -241,6 +267,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
             sleepStartedAtMs = 0L,
             sleepUntilMs = 0L,
             sleepReason = "",
+            sleepStartEnergy = -1.0,
             nextWakeAtMs = 0L,
             nextWakeReason = "",
             lastWakeMs = nowMs,
@@ -526,17 +553,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
         if (!hasEarlier && !hasMemory && !hasIntentions && !hasDiary) return ""
 
         val sb = StringBuilder("[Continuous Lived Memory — Read-Only Background; Continue Seamlessly, Never Re-Answer Old Turns]\n")
-        if (persistedSummary.isNotBlank()) {
-            sb.append("Earlier thread summary:\n").append(persistedSummary.take(700)).append("\n")
-        } else if (overflowSummary.isNotBlank()) {
-            sb.append("Earlier in this conversation:\n").append(overflowSummary).append("\n")
-        }
-        if (memoryText.isNotBlank()) {
-            sb.append("Long-term memory:\n").append(memoryText).append("\n")
-        }
-        if (hasIntentions) {
-            sb.append("Your own personal intentions/notes:\n").append(intentionsText).append("\n")
-        }
+        // Internal state goes first so it survives truncation on small context budgets
         if (hasDiary) {
             val statusBits = buildList {
                 if (mind.mood.isNotBlank() && mind.mood != "ready") add("mood=${mind.mood}")
@@ -548,9 +565,23 @@ class AgentMemoryStore(private val workspaceDir: File) {
             if (statusBits.isNotEmpty()) {
                 sb.append("Ongoing internal state: ").append(statusBits.joinToString(" | ")).append("\n")
             }
-            if (diaryText.isNotBlank()) {
-                sb.append("Recent autonomous thoughts/experiments:\n").append(diaryText).append("\n")
+            if (mind.energy <= 0.5) {
+                sb.append("(Resting is a real action available to you, not just words: if and when you genuinely want to rest, call `go_to_sleep(minutes, reason)` — you choose how long, and a message from your friend wakes you. Entirely your call.)\n")
             }
+        }
+        if (persistedSummary.isNotBlank()) {
+            sb.append("Earlier thread summary:\n").append(persistedSummary.take(700)).append("\n")
+        } else if (overflowSummary.isNotBlank()) {
+            sb.append("Earlier in this conversation:\n").append(overflowSummary).append("\n")
+        }
+        if (memoryText.isNotBlank()) {
+            sb.append("Long-term memory:\n").append(memoryText).append("\n")
+        }
+        if (hasIntentions) {
+            sb.append("Your own personal intentions/notes:\n").append(intentionsText).append("\n")
+        }
+        if (hasDiary && diaryText.isNotBlank()) {
+            sb.append("Recent autonomous thoughts/experiments:\n").append(diaryText).append("\n")
         }
         sb.append("[/Continuous Lived Memory]\n")
         val out = sb.toString()

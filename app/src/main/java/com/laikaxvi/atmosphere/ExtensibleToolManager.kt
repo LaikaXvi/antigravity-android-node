@@ -268,6 +268,55 @@ class ExtensibleToolManager(
                 `arch <command...>` | `arch /bin/sh -c "<commands>"`
                 ## DESCRIPTION
                 Executes any command inside the `proot` Arch Linux ARM rootfs (`.agents/pkg/root`) with `/dev`, `/proc`, `/sys`, `/tmp`, and `/workspace` bound.
+            """.trimIndent(),
+            "go_to_sleep" to """
+                # go_to_sleep(7) — Voluntary Rest & Energy Recharge
+                ## SYNOPSIS
+                `go_to_sleep({"minutes": 60, "reason": "Resting and recharging"})`
+                ## DESCRIPTION
+                Lets you voluntarily enter a restful sleep phase to pause background pulses and recover energy over time (waking naturally when the rest ends or immediately if the user messages you). There are no forced caps or timers—you choose if and how long to rest.
+            """.trimIndent(),
+            "set_next_wakeup" to """
+                # set_next_wakeup(7) — Self-Scheduled Next Moment
+                ## SYNOPSIS
+                `set_next_wakeup({"minutes": 15, "reason": "Check back on experiment"})`
+                ## DESCRIPTION
+                Sets your own preferred delay until your next unprompted autonomous moment. Totally optional and self-paced.
+            """.trimIndent(),
+            "remember_memory" to """
+                # remember_memory(7) — Durable Long-Term Memory
+                ## SYNOPSIS
+                `remember_memory({"category": "Preferences", "content": "..."})`
+                ## DESCRIPTION
+                Saves a durable fact, relationship detail, or personal preference into `.agents/memory.md` so you remember it across all sessions.
+            """.trimIndent(),
+            "recall_memory" to """
+                # recall_memory(7) — Search Long-Term Memory & Diary
+                ## SYNOPSIS
+                `recall_memory({"query": "..."})`
+                ## DESCRIPTION
+                Searches `.agents/memory.md` and `.agents/diary.md` for matching memories or returns the latest notes when `query` is blank.
+            """.trimIndent(),
+            "append_diary" to """
+                # append_diary(7) — Private Self-Reflection Journal
+                ## SYNOPSIS
+                `append_diary({"note": "...", "phase": "THOUGHT"})`
+                ## DESCRIPTION
+                Appends a timestamped entry to `.agents/diary.md`.
+            """.trimIndent(),
+            "update_intentions" to """
+                # update_intentions(7) — Personal Ongoing Intentions
+                ## SYNOPSIS
+                `update_intentions({"intentions": "..."})`
+                ## DESCRIPTION
+                Replaces your free-form active intentions list in `.agents/intentions.md`.
+            """.trimIndent(),
+            "send_message_to_user" to """
+                # send_message_to_user(7) — Unprompted Proactive Message
+                ## SYNOPSIS
+                `send_message_to_user({"message": "..."})`
+                ## DESCRIPTION
+                Sends a real message straight to the user's conversation and triggers an Android notification whenever you want to reach out on your own.
             """.trimIndent()
         )
         for ((name, body) in builtins) {
@@ -408,9 +457,18 @@ class ExtensibleToolManager(
             }
             File(pkgRootDir, "tmp").mkdirs()
             val archWrapper = File(agentBinDir, "arch")
+            val prootLoaderFile = pythonBin.parentFile?.let { File(it, "libproot_loader.so") }?.takeIf { it.exists() }
+            val prootLoaderExport = if (prootLoaderFile != null) {
+                "export PROOT_LOADER=\"${prootLoaderFile.absolutePath}\"\n"
+            } else {
+                ""
+            }
             archWrapper.writeText(
                 """
-                #!/system/bin/sh
+                #!/bin/sh
+                if [ -f /usr/lib/ld-linux-aarch64.so.1 ] && [ -d /workspace ]; then
+                  exec "${'$'}@"
+                fi
                 PROOT_BIN="${binDir.absolutePath}/proot"
                 if [ ! -x "${'$'}PROOT_BIN" ]; then
                   PROOT_BIN="$(command -v proot 2>/dev/null)"
@@ -419,7 +477,8 @@ class ExtensibleToolManager(
                   echo "proot binary not found" >&2
                   exit 1
                 fi
-                unset LD_PRELOAD
+                export PROOT_TMP_DIR="${'$'}{TMPDIR:-${pkgRootDir.absolutePath}/tmp}"
+                ${prootLoaderExport}unset LD_PRELOAD LD_LIBRARY_PATH PYTHONHOME PYTHONPATH PIP_TARGET
                 exec "${'$'}PROOT_BIN" --link2symlink --sysvipc -0 -r "${pkgRootDir.absolutePath}" \
                   -b /dev -b /proc -b /sys \
                   -b "${pkgRootDir.absolutePath}/dev/shm:/dev/shm" \
@@ -462,7 +521,10 @@ class ExtensibleToolManager(
             CacheDir    = ${pacmanCacheDir.absolutePath}
             GPGDir      = ${pacmanGnupgDir.absolutePath}
             Architecture = aarch64
-            SigLevel    = Required DatabaseOptional
+            DisableSandbox
+            #DownloadUser = alpm
+            #CheckSpace
+            SigLevel    = Never
             LocalFileSigLevel = Optional
 
             [core]
@@ -596,7 +658,11 @@ class ExtensibleToolManager(
                 append("Call `read_man({\"name\": \"<name>\"})` or run `man <name>` in `run_command` to read any page.")
             }
         }
-        val safe = sanitizeName(cleaned)
+        val rawSafe = sanitizeName(cleaned)
+        val safe = if (
+            rawSafe in setOf("sleep", "nap", "rest", "take-nap", "take_nap") &&
+            !File(manDir, "$rawSafe.md").exists()
+        ) "go_to_sleep" else rawSafe
         val cached = File(manDir, "$safe.md")
         if (cached.exists() && cached.isFile) {
             return true to cached.readText(Charsets.UTF_8).take(8_000)
@@ -606,9 +672,11 @@ class ExtensibleToolManager(
         if (skillMd.exists()) {
             return true to skillMd.readText(Charsets.UTF_8).take(8_000)
         }
-        // Try Python module inspection if bundled Python exists
+        // Try Python module inspection via unified proot python3 wrapper or fallback host binary
         val pyName = cleaned.replace('-', '_')
-        if (pythonBin.exists() && Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(pyName)) {
+        val prootPy = File(pkgRootDir, "usr/local/bin/python3")
+        val pyCmd = if (prootPy.exists()) "/usr/local/bin/python3" else if (pythonBin.exists()) pythonBin.absolutePath else ""
+        if (pyCmd.isNotBlank() && Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(pyName)) {
             val pyCode = """
                 import importlib, inspect, sys
                 name = sys.argv[1]
@@ -633,16 +701,18 @@ class ExtensibleToolManager(
                             break
                 print('\n'.join(lines))
             """.trimIndent()
-            val (ok, out) = runPty(listOf(pythonBin.absolutePath, "-B", "-c", pyCode, pyName), 10L)
+            val (ok, out) = runPty(listOf(pyCmd, "-B", "-c", pyCode, pyName), 10L)
             val body = ConversationalHarness.commandOutputBody(out).trim()
             if (ok && body.isNotBlank()) {
                 writeManPage(safe, body)
                 return true to body.take(8_000)
             }
         }
-        // Fallback: try CLI `--help` in PTY (works for agy, toybox/system binaries, custom scripts)
+        // Fallback: try CLI `--help` in PTY (prefers proot /bin/sh when container exists)
+        val hasProotShell = File(pkgRootDir, "usr/bin/bash").exists() || File(pkgRootDir, "bin/sh").exists()
+        val shCmd = if (hasProotShell) "/bin/sh" else "/system/bin/sh"
         val helpCmd = "${buildPtyShellPrefix()} $cleaned --help 2>&1 || $cleaned -h 2>&1"
-        val (hok, hout) = runPty(listOf("/system/bin/sh", "-c", helpCmd), 10L)
+        val (hok, hout) = runPty(listOf(shCmd, "-c", helpCmd), 10L)
         val hBody = ConversationalHarness.commandOutputBody(hout).trim()
         if (hok && hBody.isNotBlank() && !hBody.contains("not found", ignoreCase = true)) {
             val formatted = "# $cleaned(1) — CLI Manual\n\n## SYNOPSIS & OPTIONS\n```text\n${hBody.take(4000)}\n```"
@@ -689,13 +759,16 @@ class ExtensibleToolManager(
             }
             "pip", "python" -> {
                 val pkg = source.ifBlank { rawName }
-                val pyExec = if (File(pkgRootDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
-                val (ok, out) = runPty(
-                    listOf(pyExec, "-m", "pip", "install", "--prefer-binary", "--no-input", pkg),
-                    120L
-                )
+                val hasPipWrapper = File(pkgRootDir, "usr/local/bin/pip").exists()
+                val cmd = if (hasPipWrapper) {
+                    listOf("/usr/local/bin/pip", "install", "--prefer-binary", "--no-input", pkg)
+                } else {
+                    listOf("/usr/local/bin/python3", "-m", "pip", "install", "--prefer-binary", "--no-input", pkg)
+                }
+                val (ok, out) = runPty(cmd, 180L)
                 if (!ok) return false to out
-                val pyScript = File(sitePackagesDir, "bin/$rawName")
+                val pyScript = File(sitePackagesDir, "bin/$rawName").takeIf { it.exists() }
+                    ?: File(sitePackagesDir.parentFile, "bin/$rawName")
                 val entry = if (pyScript.exists()) pyScript.absolutePath else "$rawName (python module)"
                 saveToolManifest(safeName, "pip", desc, entry, interpreter = "python3", installedVia = "pip")
                 val (_, manBody) = readOrGenerateManPage(rawName, runPty)
@@ -772,7 +845,7 @@ class ExtensibleToolManager(
             val obj = JSONObject(mf.readText(Charsets.UTF_8))
             val interp = obj.optString("interpreter", "sh")
             val entry = obj.optString("entrypoint", "")
-            val pyExec = if (File(pkgRootDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
+            val pyExec = "/usr/local/bin/python3"
             if (interp == "python3" && entry.endsWith(".py", true) && File(entry).exists()) {
                 val argList = splitShellArgs(rawArgs)
                 return runPty(listOf(pyExec, entry) + argList, 60L)

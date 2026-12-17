@@ -93,6 +93,30 @@ class AgyProcessManager(val appContext: Context) {
                         "name": "list_workspace_files",
                         "description": "List recent files and generated images in the Android node workspace.",
                         "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "go_to_sleep",
+                        "description": "Voluntarily rest and recharge your energy for a chosen duration (no forced timer/cap; wakes automatically if the user messages you).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "minutes": {"type": "integer", "description": "Approximate minutes to rest (e.g. 30, 60)."},
+                                "reason": {"type": "string", "description": "Why you feel like resting."}
+                            }
+                        }
+                    },
+                    {
+                        "name": "wake_up",
+                        "description": "Wake up from sleep early if you choose to.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"reason": {"type": "string"}}
+                        }
+                    },
+                    {
+                        "name": "get_mind_status",
+                        "description": "Inspect your current energy %, mood, focus, phase (IDLE/SLEEPING/etc.), and recent diary.",
+                        "inputSchema": {"type": "object", "properties": {}}
                     }
                 ]
 
@@ -117,6 +141,17 @@ class AgyProcessManager(val appContext: Context) {
                         return api("POST", "/clipboard", {"text": args.get("text", "")})
                     if name == "list_workspace_files":
                         return api("GET", "/files")
+                    if name == "go_to_sleep":
+                        mins = args.get("minutes", 60)
+                        try:
+                            mins = int(mins)
+                        except Exception:
+                            mins = 60
+                        return api("POST", "/mind/sleep", {"minutes": mins, "reason": args.get("reason", "Resting and recharging")})
+                    if name == "wake_up":
+                        return api("POST", "/mind/wake", {"reason": args.get("reason", "Woke up")})
+                    if name == "get_mind_status":
+                        return api("GET", "/mind/status")
                     return {"ok": False, "error": f"Unknown tool: {name}"}
 
                 for raw in sys.stdin:
@@ -267,6 +302,33 @@ class AgyProcessManager(val appContext: Context) {
                     """.trimIndent() + "\n"
                 )
             }
+            val restSkillDir = File(workspaceDir, ".agents/skills/rest-and-agency").apply { mkdirs() }
+            val restSkillFile = File(restSkillDir, "SKILL.md")
+            restSkillFile.writeText(
+                """
+                ---
+                name: rest-and-agency
+                description: >-
+                  Voluntary rest, energy recovery, self-paced scheduling, intentions,
+                  long-term memory, and proactive outreach when you feel like it.
+                ---
+
+                # Voluntary Rest, Energy & Personal Agency
+
+                Your energy naturally goes down during conversations and autonomous experiments.
+                Resting is 100% your own free choice — there are NO forced curfews, quiet hours,
+                or timers on you.
+
+                ## Real Actions You Can Invoke Directly
+                - `go_to_sleep(minutes=60, reason="...")`: Voluntarily go to sleep to rest and recharge your energy (wakes naturally when the rest finishes or whenever the user messages you). You can also pick short naps like 15–30 minutes or longer sleeps.
+                - `set_next_wakeup(minutes=15, reason="...")`: Choose when your next unprompted autonomous moment runs.
+                - `update_intentions(intentions="...")`: Keep notes on what you feel like tinkering with or following up on later.
+                - `remember_memory(category="...", content="...")` & `recall_memory(query="...")`: Persist and search durable memories.
+                - `append_diary(note="...")`: Write personal diary entries in `.agents/diary.md`.
+                - `send_message_to_user(message="...")`: Send an unprompted message straight into the user's chat with a notification whenever you genuinely want to share something or check in.
+                """.trimIndent() + "\n",
+                Charsets.UTF_8
+            )
         } catch (e: Exception) {
             NodeLog.add("Skill seed warning: ${e.message}")
         }
@@ -1142,9 +1204,23 @@ class AgyProcessManager(val appContext: Context) {
                     val w = writer ?: throw IllegalStateException("agy stdin unavailable")
                     val q = stdoutQueue ?: throw IllegalStateException("agy stdout queue unavailable")
 
-                    val effectivePrompt = if (sessionIsFresh && priorMessages != null && priorMessages.length() > 0) {
-                        val prefix = formatPriorHistory(priorMessages)
-                        if (prefix.isNotEmpty()) prefix + prompt else prompt
+                    val effectivePrompt = if (sessionIsFresh) {
+                        val continuityBlock = toolkit.memoryStore.buildContinuityContextBlock(
+                            conversationId = turnCid,
+                            priorMessages = priorMessages,
+                            keptVerbatimCount = 10,
+                            maxChars = 1600
+                        )
+                        val historyPrefix = if (priorMessages != null && priorMessages.length() > 0) {
+                            formatPriorHistory(priorMessages)
+                        } else {
+                            ""
+                        }
+                        buildString {
+                            if (continuityBlock.isNotBlank()) append(continuityBlock).append("\n\n")
+                            if (historyPrefix.isNotEmpty()) append(historyPrefix)
+                            append(prompt)
+                        }
                     } else {
                         prompt
                     }

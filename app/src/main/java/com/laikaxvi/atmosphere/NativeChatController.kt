@@ -2143,6 +2143,62 @@ class NativeChatController(
         }
         bar.addView(modelSelectBtn)
 
+        var dictating = false
+        var dictationBase = ""
+        val micBtn = TextView(activity).apply {
+            text = "🎙"
+            contentDescription = "Dictate (speech to text)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            background = roundedBg(palette.surface2, 999, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginStart = dp(4) }
+        }
+        fun resetMicUi() {
+            dictating = false
+            micBtn.background = roundedBg(palette.surface2, 999, palette.border, 1)
+            micBtn.scaleX = 1f; micBtn.scaleY = 1f
+        }
+        micBtn.setOnClickListener {
+            val voice = VoiceEngine.shared(activity)
+            if (dictating) { voice.finishDictation(); return@setOnClickListener }
+            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                activity, android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                androidx.core.app.ActivityCompat.requestPermissions(activity, arrayOf(android.Manifest.permission.RECORD_AUDIO), 1043)
+                Toast.makeText(activity, "Allow microphone access, then tap the mic again", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!voice.dictationAvailable()) {
+                Toast.makeText(activity, "No speech recognition service on this device", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            dictating = true
+            dictationBase = inputEdit.text?.toString()?.trimEnd().orEmpty()
+            micBtn.background = roundedBg(withAlpha(palette.danger, 0.35f), 999, palette.danger, 1)
+            fun merged(spoken: String) = if (dictationBase.isBlank()) spoken else "$dictationBase $spoken"
+            voice.startDictation(
+                onPartial = { partial ->
+                    inputEdit.setText(merged(partial))
+                    inputEdit.setSelection(inputEdit.text?.length ?: 0)
+                },
+                onFinal = { final ->
+                    resetMicUi()
+                    if (!final.isNullOrBlank()) {
+                        inputEdit.setText(merged(final))
+                        inputEdit.setSelection(inputEdit.text?.length ?: 0)
+                    } else if (inputEdit.text?.toString().orEmpty() == dictationBase) {
+                        Toast.makeText(activity, "Didn't catch that", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onLevel = { db ->
+                    val s = 1f + ((db.coerceIn(0f, 10f)) / 40f)
+                    micBtn.scaleX = s; micBtn.scaleY = s
+                }
+            )
+        }
+        bar.addView(micBtn)
+
         var voiceRecorder: android.media.MediaRecorder? = null
         var voiceFile: java.io.File? = null
         var voiceStartedAt = 0L
@@ -2962,32 +3018,10 @@ class NativeChatController(
         srvCard.addView(endpointCopyTv)
         col.addView(srvCard)
 
-        // 2b. Autonomous Mind & Continuous Memory Controls
+        // 2b. Autonomous Mind & Continuous Memory Controls (live, source-aware status monitor)
         val mindCard = settingsCard("Autonomous Mind & Continuous Memory")
-        val liveMind = NodeForegroundService.liveRuntime?.server?.mindLoop
-        val initMindStatus = liveMind?.getStatusJson() ?: JSONObject()
-        fun formatMindStatusText(st: JSONObject): String {
-            val ph = st.optString("phase", "IDLE")
-            val energy = (st.optDouble("energy", 1.0) * 100).toInt()
-            val pulses = st.optInt("pulseCount", 0)
-            val sleeping = st.optBoolean("isSleeping", ph == "SLEEPING")
-            val sleepRem = st.optInt("sleepRemainingMin", 0)
-            val nextWakeRem = st.optInt("nextWakeRemainingMin", 0)
-            val focus = st.optString("currentFocus", "").ifBlank { "Free & self-directed" }
-            val intentions = st.optString("intentions", "").trim().replace(Regex("\\s+"), " ").take(110)
-            val lastOut = st.optString("lastOutreachText", "")
-            return buildString {
-                append("State: ").append(ph)
-                if (sleeping && sleepRem > 0) append(" (${sleepRem}m left)")
-                else if (nextWakeRem > 0) append(" (next wake ~${nextWakeRem}m)")
-                append(" · Energy: ").append(energy).append("% · Moments: ").append(pulses)
-                append("\nFocus: ").append(focus)
-                if (intentions.isNotBlank()) append("\nIntentions: ").append(intentions)
-                if (lastOut.isNotBlank()) append("\nLast message: ").append(lastOut)
-            }
-        }
         val mindInfoTv = TextView(activity).apply {
-            text = formatMindStatusText(initMindStatus)
+            text = "Loading live status…"
             typeface = uiTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -2997,48 +3031,115 @@ class NativeChatController(
                 bottomMargin = dp(8)
             }
         }
-        var sleepWakeBtnRef: TextView? = null
-        fun refreshMindInfo() {
-            val m = NodeForegroundService.liveRuntime?.server?.mindLoop ?: return
-            val st = m.getStatusJson()
-            mindInfoTv.text = formatMindStatusText(st)
-            val sleeping = st.optBoolean("isSleeping", st.optString("phase") == "SLEEPING")
-            sleepWakeBtnRef?.text = if (sleeping) "Wake Up" else "Sleep"
+        val mindEnergyBar = android.widget.ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                bottomMargin = dp(6)
+            }
         }
-        mindCard.addView(CheckBox(activity).apply {
+        var sleepWakeBtnRef: TextView? = null
+        var enabledCbRef: CheckBox? = null
+        var outreachCbRef: CheckBox? = null
+        var suppressMindToggles = false
+        val mindFetchBusy = AtomicBoolean(false)
+
+        fun applyMindStatus(st: JSONObject) {
+            mindInfoTv.text = formatMindStatus(st)
+            if (st.optBoolean("ok", false)) {
+                mindEnergyBar.progress = st.optInt("energyPct", (st.optDouble("energy", 1.0) * 100).toInt()).coerceIn(0, 100)
+                val sleeping = st.optBoolean("isSleeping", st.optString("phase") == "SLEEPING")
+                sleepWakeBtnRef?.text = if (sleeping) "Wake Up" else "Sleep"
+                suppressMindToggles = true
+                if (st.has("enabled")) enabledCbRef?.isChecked = st.optBoolean("enabled", true)
+                if (st.has("outreachEnabled")) outreachCbRef?.isChecked = st.optBoolean("outreachEnabled", true)
+                suppressMindToggles = false
+            }
+        }
+
+        fun refreshMindInfo(userInitiated: Boolean = false) {
+            if (!mindFetchBusy.compareAndSet(false, true)) return
+            bgExec.submit {
+                val st = try { fetchMindStatusBlocking() } catch (e: Exception) {
+                    JSONObject().put("ok", false).put("error", e.message ?: "status error")
+                }
+                mainHandler.post {
+                    mindFetchBusy.set(false)
+                    applyMindStatus(st)
+                    if (userInitiated) {
+                        val toastMsg = if (st.optBoolean("ok", false)) {
+                            val pct = st.optInt("energyPct", (st.optDouble("energy", 1.0) * 100).toInt()).coerceIn(0, 100)
+                            val ph = st.optString("displayPhase", st.optString("phase", "IDLE"))
+                            "Status refreshed ($pct% energy · $ph)"
+                        } else {
+                            "Status refresh failed: ${st.optString("error", "unavailable")}"
+                        }
+                        Toast.makeText(activity, toastMsg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        fun runMindAction(action: String, body: JSONObject = JSONObject(), onDone: (JSONObject) -> Unit = {}) {
+            bgExec.submit {
+                val res = try { mindActionBlocking(action, body) } catch (e: Exception) {
+                    JSONObject().put("ok", false).put("error", e.message ?: "action failed")
+                }
+                mainHandler.post {
+                    onDone(res)
+                    refreshMindInfo()
+                    mainHandler.postDelayed({ refreshMindInfo() }, 1500)
+                }
+            }
+        }
+
+        // Auto-refresh every few seconds while the card is on screen; stops when the page closes
+        val mindAutoRefresh = object : Runnable {
+            override fun run() {
+                if (!mindInfoTv.isAttachedToWindow) return
+                refreshMindInfo()
+                mainHandler.postDelayed(this, 4000)
+            }
+        }
+        mindInfoTv.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                mainHandler.removeCallbacks(mindAutoRefresh)
+                mainHandler.post(mindAutoRefresh)
+            }
+            override fun onViewDetachedFromWindow(v: View) {
+                mainHandler.removeCallbacks(mindAutoRefresh)
+            }
+        })
+
+        enabledCbRef = CheckBox(activity).apply {
             text = "Autonomous free-will loop (self-directed thinking, creating & resting)"
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            isChecked = initMindStatus.optBoolean("enabled", true)
+            isChecked = true
             setOnCheckedChangeListener { _, checked ->
-                val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-                if (m != null) {
-                    m.setEnabled(checked)
-                    refreshMindInfo()
-                }
+                if (!suppressMindToggles) runMindAction("toggle", JSONObject().put("enabled", checked))
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(4)
             }
-        })
-        mindCard.addView(CheckBox(activity).apply {
+        }
+        mindCard.addView(enabledCbRef)
+        outreachCbRef = CheckBox(activity).apply {
             text = "Allow unprompted messages to you (whenever & whyever he chooses)"
             typeface = uiTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isChecked = initMindStatus.optBoolean("outreachEnabled", true)
+            isChecked = true
             setOnCheckedChangeListener { _, checked ->
-                val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-                if (m != null) {
-                    m.setOutreachEnabled(checked)
-                    refreshMindInfo()
-                }
+                if (!suppressMindToggles) runMindAction("toggle", JSONObject().put("outreachEnabled", checked))
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(6)
             }
-        })
+        }
+        mindCard.addView(outreachCbRef)
+        mindCard.addView(mindEnergyBar)
         mindCard.addView(mindInfoTv)
         val mindBtnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3047,23 +3148,13 @@ class NativeChatController(
             }
         }
         mindBtnRow.addView(uiBtn("Free Moment", primary = true) {
-            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-            if (m == null) {
-                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
-            } else {
-                val res = m.triggerPulseNow("volitional")
+            runMindAction("pulse", JSONObject().put("phase", "volitional")) { res ->
                 Toast.makeText(activity, if (res.optBoolean("ok")) "Autonomous moment started" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
-                mainHandler.postDelayed({ refreshMindInfo() }, 1500)
             }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(6) } })
         mindBtnRow.addView(uiBtn("Reach Out") {
-            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-            if (m == null) {
-                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
-            } else {
-                val res = m.triggerPulseNow("outreach")
+            runMindAction("pulse", JSONObject().put("phase", "outreach")) { res ->
                 Toast.makeText(activity, if (res.optBoolean("ok")) "Prompted an open check-in" else res.optString("error", "Busy"), Toast.LENGTH_SHORT).show()
-                mainHandler.postDelayed({ refreshMindInfo() }, 1500)
             }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         mindCard.addView(mindBtnRow)
@@ -3071,30 +3162,28 @@ class NativeChatController(
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        val initSleeping = initMindStatus.optBoolean("isSleeping", initMindStatus.optString("phase") == "SLEEPING")
-        val sleepBtn = uiBtn(if (initSleeping) "Wake Up" else "Sleep") {
-            val m = NodeForegroundService.liveRuntime?.server?.mindLoop
-            if (m == null) {
-                Toast.makeText(activity, "Start Host Node first", Toast.LENGTH_SHORT).show()
-            } else {
-                val st = m.getStatusJson()
-                val sleepingNow = st.optBoolean("isSleeping", st.optString("phase") == "SLEEPING")
-                if (sleepingNow) {
-                    m.wakeNow("Woken from Host settings")
-                    Toast.makeText(activity, "Mind woken up", Toast.LENGTH_SHORT).show()
-                } else {
-                    m.sleepNow(AutonomousMindLoop.DEFAULT_SLEEP_MINUTES, "Rest time from Host settings")
-                    Toast.makeText(activity, "Mind tucked in to sleep (~60m)", Toast.LENGTH_SHORT).show()
+        val sleepBtn = uiBtn("Sleep") {
+            val wantsWake = sleepWakeBtnRef?.text?.toString() == "Wake Up"
+            if (wantsWake) {
+                runMindAction("wake", JSONObject().put("reason", "Woken from Host settings")) { res ->
+                    Toast.makeText(activity, if (res.optBoolean("ok", true) && !res.has("error")) "Mind woken up" else res.optString("error", "Couldn't wake"), Toast.LENGTH_SHORT).show()
                 }
-                refreshMindInfo()
+            } else {
+                runMindAction("sleep", JSONObject().put("minutes", AutonomousMindLoop.DEFAULT_SLEEP_MINUTES).put("reason", "Rest time from Host settings")) { res ->
+                    Toast.makeText(activity, if (res.optBoolean("ok", true) && !res.has("error")) "Mind tucked in to sleep (~60m)" else res.optString("error", "Couldn't start sleep"), Toast.LENGTH_SHORT).show()
+                }
             }
         }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } }
         sleepWakeBtnRef = sleepBtn
         mindBtnRow2.addView(sleepBtn)
-        mindBtnRow2.addView(uiBtn("Refresh Status") { refreshMindInfo() }
-            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        mindBtnRow2.addView(uiBtn("Refresh Status") {
+            mindInfoTv.text = "Refreshing…\n" + mindInfoTv.text
+            refreshMindInfo(userInitiated = true)
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         mindCard.addView(mindBtnRow2)
         col.addView(mindCard)
+        refreshMindInfo()
+        col.addView(buildVoiceVisionCard())
 
         fun isSharingLocalNode(): Boolean {
             val mode = NodeForegroundService.getTargetMode(activity)
@@ -3655,6 +3744,274 @@ class NativeChatController(
         col.addView(ggCard)
         scroll.addView(col)
         return scroll
+    }
+
+    private fun formatMindStatus(st: JSONObject): String = MindStatusFormatter.format(st)
+
+    private fun isRemoteMindTarget(): Boolean =
+        NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+
+    /** Calls the paired remote node's `/mind/...` API; returns parsed JSON (also for 4xx bodies) or null if unreachable. */
+    private fun mindRemoteCall(method: String, path: String, body: JSONObject?): JSONObject? {
+        return try {
+            val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+            val tok = NodeForegroundService.getRemoteToken(activity)
+            val conn = (java.net.URL("$base$path").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
+                if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                if (method == "POST") {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
+            if (method == "POST") {
+                conn.outputStream.use { it.write((body ?: JSONObject()).toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+            if (text.isBlank()) {
+                JSONObject().put("ok", false).put("error", "HTTP $code from paired node")
+            } else {
+                JSONObject(text).also { if (code !in 200..299 && !it.has("ok")) it.put("ok", false) }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Fresh mind status from wherever his mind actually lives (remote node, local host, or saved snapshot). */
+    private fun fetchMindStatusBlocking(): JSONObject {
+        if (isRemoteMindTarget()) {
+            val remote = mindRemoteCall("GET", "/mind/status", null)
+            return (remote ?: JSONObject().put("ok", false).put("error", "Couldn't reach the paired node")).put("source", "remote")
+        }
+        val live = NodeForegroundService.liveRuntime?.server?.mindLoop
+        if (live != null) return live.getStatusJson().put("source", "local")
+        return try {
+            val store = AgentMemoryStore(File(activity.filesDir, "workspace"))
+            val st = store.loadMindState()
+            val now = System.currentTimeMillis()
+            val sleeping = st.isSleeping(now)
+            val liveEnergy = if (sleeping && st.sleepStartedAtMs > 0L) {
+                val sleptMs = (now - st.sleepStartedAtMs).coerceAtLeast(0L)
+                val plannedMs = if (st.sleepUntilMs > st.sleepStartedAtMs) {
+                    (st.sleepUntilMs - st.sleepStartedAtMs).coerceAtLeast(60_000L)
+                } else {
+                    AutonomousMindLoop.DEFAULT_SLEEP_MINUTES * 60_000L
+                }
+                AgentMemoryStore.MindState.sleepRecharge(st.sleepStartEnergy, st.energy, sleptMs, plannedMs)
+            } else {
+                st.energy
+            }
+            st.toJson().apply {
+                put("ok", true)
+                put("source", "offline")
+                put("running", false)
+                put("statusAtMs", now)
+                put("isSleeping", sleeping)
+                put("displayPhase", if (sleeping) "SLEEPING" else "OFFLINE")
+                put("energy", Math.round(liveEnergy * 100.0) / 100.0)
+                put("energyPct", Math.round(liveEnergy * 100.0).toInt().coerceIn(0, 100))
+                put("sleepRemainingMin", if (sleeping && st.sleepUntilMs > now) ((st.sleepUntilMs - now + 59_999L) / 60_000L).toInt() else 0)
+                put("intentions", store.loadIntentions(1600))
+            }
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("source", "offline").put("error", e.message ?: "couldn't read saved state")
+        }
+    }
+
+    /** Runs a mind control action (toggle/sleep/wake/pulse) against wherever the mind lives. */
+    private fun mindActionBlocking(action: String, body: JSONObject): JSONObject {
+        if (isRemoteMindTarget()) {
+            val path = when (action) {
+                "toggle" -> "/mind/toggle"
+                "sleep" -> "/mind/sleep"
+                "wake" -> "/mind/wake"
+                "pulse" -> "/mind/pulse"
+                else -> "/mind/status"
+            }
+            return mindRemoteCall(if (path == "/mind/status") "GET" else "POST", path, body)
+                ?: JSONObject().put("ok", false).put("error", "Couldn't reach the paired node")
+        }
+        val m = NodeForegroundService.liveRuntime?.server?.mindLoop
+            ?: return JSONObject().put("ok", false).put("error", "Start Host Node first")
+        return when (action) {
+            "toggle" -> {
+                var r = m.getStatusJson()
+                if (body.has("enabled")) r = m.setEnabled(body.optBoolean("enabled", true))
+                if (body.has("outreachEnabled")) r = m.setOutreachEnabled(body.optBoolean("outreachEnabled", true))
+                r
+            }
+            "sleep" -> m.sleepNow(
+                body.optInt("minutes", AutonomousMindLoop.DEFAULT_SLEEP_MINUTES),
+                body.optString("reason", "Rest time from Host settings").ifBlank { "Rest time from Host settings" }
+            )
+            "wake" -> m.wakeNow(body.optString("reason", "Woken from Host settings").ifBlank { "Woken from Host settings" })
+            "pulse" -> m.triggerPulseNow(body.optString("phase", "volitional"))
+            else -> m.getStatusJson()
+        }
+    }
+
+    /** Settings card for the agent's senses: speaking voice, voice training, listening and vision endpoints. */
+    private fun buildVoiceVisionCard(): LinearLayout {
+        val card = settingsCard("Voice, Hearing & Vision")
+        val voice = VoiceEngine.shared(activity)
+        val prefs = activity.getSharedPreferences(VoiceEngine.PREFS, Context.MODE_PRIVATE)
+        fun note(t: String) = TextView(activity).apply {
+            text = t
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        fun fullWidth(v: View, bottom: Int = 6): View = v.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(bottom) }
+        }
+
+        val profileTv = TextView(activity).apply {
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+        }
+        fun refreshProfile() {
+            val p = voice.loadProfile()
+            val samples = voice.sampleFiles().size
+            profileTv.text = p.describe() + if (samples > 0) "\nStored clips: $samples" else "\nNo training clips yet."
+        }
+        refreshProfile()
+        card.addView(fullWidth(profileTv, 8))
+
+        card.addView(CheckBox(activity).apply {
+            text = "Speak replies aloud automatically"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isChecked = voice.autoSpeak
+            setOnCheckedChangeListener { _, on -> voice.autoSpeak = on; if (!on) voice.stop() }
+        })
+
+        // Pitch and tempo sliders (0.5x – 2.0x), persisted into the voice profile.
+        fun slider(label: String, initial: Float, onSet: (Float) -> Unit): View {
+            val wrap = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            val lbl = note("$label: ${"%.2f".format(initial)}x")
+            val bar = android.widget.SeekBar(activity).apply {
+                max = 150
+                progress = ((initial - 0.5f) * 100).toInt().coerceIn(0, 150)
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                        lbl.text = "$label: ${"%.2f".format(0.5f + p / 100f)}x"
+                    }
+                    override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                        onSet(0.5f + (sb?.progress ?: 50) / 100f)
+                        refreshProfile()
+                    }
+                })
+            }
+            wrap.addView(lbl)
+            wrap.addView(bar)
+            return fullWidth(wrap, 2)
+        }
+        val prof = voice.loadProfile()
+        card.addView(slider("Pitch", prof.ttsPitch) { voice.setTuning(pitch = it) })
+        card.addView(slider("Tempo", prof.ttsRate) { voice.setTuning(rate = it) })
+
+        val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(uiBtn("Test Voice", primary = true) {
+            voice.speak("Testing, testing. This is my voice now. How do I sound?")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        row1.addView(uiBtn("Choose Voice") {
+            bgExec.submit {
+                val voices = voice.listVoices()
+                mainHandler.post {
+                    if (voices.isEmpty()) {
+                        Toast.makeText(activity, "No TTS voices found — install a speech engine (e.g. Google TTS)", Toast.LENGTH_LONG).show()
+                        return@post
+                    }
+                    val labels = voices.map { "${it.name}  (${it.locale}${if (it.offline) ", offline" else ""})" }.toTypedArray()
+                    AlertDialog.Builder(activity)
+                        .setTitle("Speaking voice")
+                        .setItems(labels) { _, which ->
+                            voice.setTuning(voiceName = voices[which].name)
+                            refreshProfile()
+                            voice.speak("This one?")
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        card.addView(fullWidth(row1, 8))
+
+        card.addView(note("Voice training: attach audio clips of the target voice in chat (or drop them in uploads/), then train. Clips are measured for pitch, intonation and tempo. On-device speech can only approximate a voice; for true timbre matching, point the clone URL at an XTTS / F5-TTS / OpenAI-style /audio/speech server — it receives the learned reference clip."))
+        val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(uiBtn("Train From Clips", primary = true) {
+            val ws = voice.workspaceDir
+            val pool = (File(ws, "uploads").listFiles().orEmpty().toList() + voice.sampleFiles())
+                .filter { it.isFile && VoiceEngine.isAudioFile(it.name) }
+                .distinctBy { it.name }
+                .sortedByDescending { it.lastModified() }
+            if (pool.isEmpty()) {
+                Toast.makeText(activity, "No audio clips found — attach some in chat first", Toast.LENGTH_LONG).show()
+                return@uiBtn
+            }
+            val checked = BooleanArray(pool.size) { true }
+            AlertDialog.Builder(activity)
+                .setTitle("Train voice on…")
+                .setMultiChoiceItems(pool.map { it.name }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
+                .setPositiveButton("Train") { _, _ ->
+                    val chosen = pool.filterIndexed { i, _ -> checked[i] }
+                    if (chosen.isEmpty()) return@setPositiveButton
+                    profileTv.text = "Analyzing ${chosen.size} clip(s)…"
+                    bgExec.submit {
+                        val (ok, msg) = voice.trainVoice(chosen)
+                        mainHandler.post {
+                            refreshProfile()
+                            Toast.makeText(activity, if (ok) "Voice trained" else msg.take(140), Toast.LENGTH_LONG).show()
+                            if (ok) voice.speak("Okay. I've been listening. How about now?")
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        row2.addView(uiBtn("Reset Training", danger = true) {
+            voice.clearVoiceTraining()
+            refreshProfile()
+            Toast.makeText(activity, "Voice training cleared", Toast.LENGTH_SHORT).show()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        card.addView(fullWidth(row2, 10))
+
+        val cloneIn = styledInput("Voice-clone URL (optional, e.g. http://192.168.1.20:8020/v1/audio/speech)",
+            prefs.getString(VoiceEngine.PREF_CLONE_URL, "") ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val cloneVoiceIn = styledInput("Clone server voice/speaker id (optional)", prefs.getString(VoiceEngine.PREF_CLONE_VOICE, "") ?: "")
+        val sttIn = styledInput("Speech-to-text URL (optional Whisper/OpenAI /audio/transcriptions)",
+            prefs.getString(VoiceEngine.PREF_STT_URL, "") ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val visionUrlIn = styledInput("Vision model URL (optional OpenAI-compatible base, e.g. http://host:11434/v1)",
+            prefs.getString("ag_vision_url", "") ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val visionModelIn = styledInput("Vision model name (optional, e.g. llava, qwen2-vl, gpt-4o-mini)", prefs.getString("ag_vision_model", "") ?: "")
+        listOf(cloneIn, cloneVoiceIn, sttIn, visionUrlIn, visionModelIn).forEach { card.addView(fullWidth(it, 6)) }
+        card.addView(note("Photos are always analyzed on-device (objects, faces, text, colors, lighting). A vision model adds a natural-language scene description on top."))
+        card.addView(fullWidth(uiBtn("Save Voice & Vision Settings", primary = true) {
+            prefs.edit()
+                .putString(VoiceEngine.PREF_CLONE_URL, cloneIn.text?.toString()?.trim().orEmpty())
+                .putString(VoiceEngine.PREF_CLONE_VOICE, cloneVoiceIn.text?.toString()?.trim().orEmpty())
+                .putString(VoiceEngine.PREF_STT_URL, sttIn.text?.toString()?.trim().orEmpty())
+                .putString("ag_vision_url", visionUrlIn.text?.toString()?.trim().orEmpty())
+                .putString("ag_vision_model", visionModelIn.text?.toString()?.trim().orEmpty())
+                .apply()
+            Toast.makeText(activity, "Saved", Toast.LENGTH_SHORT).show()
+        }, 0))
+        return card
     }
 
     private fun styledInput(
@@ -8397,6 +8754,12 @@ class NativeChatController(
                 if (a.mimeType.startsWith("text/") || safe.endsWith(".md") || safe.endsWith(".py") || safe.endsWith(".json") || safe.endsWith(".kt")) {
                     val snippet = String(a.bytes, Charsets.UTF_8).take(12_000)
                     sb.append("  Content:\n```\n").append(snippet).append("\n```\n")
+                } else {
+                    val perceived = rt.agy.toolkit.senses.perceiveAttachment(target)
+                    if (perceived.isNotBlank()) {
+                        sb.append("  What you perceive in it (auto-analysis — form your own observations from this):\n")
+                        perceived.lines().forEach { sb.append("    ").append(it).append("\n") }
+                    }
                 }
             } catch (e: Exception) {
                 NodeLog.add("[upload] Failed saving ${a.name}: ${e.message}")
@@ -8994,6 +9357,12 @@ class NativeChatController(
             chatAdapter.notifyDataSetChanged()
         }
         refreshTopNodePill()
+        if (!isErr && finalContent.isNotBlank()) {
+            runCatching {
+                val voice = VoiceEngine.shared(activity)
+                if (voice.autoSpeak) voice.speak(finalContent)
+            }
+        }
     }
 
     private fun stripHtml(html: String): String =
@@ -9379,6 +9748,10 @@ class NativeChatController(
             card.addView(stepsWrap)
             row.addView(card)
 
+            val metaRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val ts = TextView(activity).apply {
                 tag = "ts"
                 typeface = firaTypeface
@@ -9386,7 +9759,18 @@ class NativeChatController(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setPadding(dp(2), dp(3), dp(2), 0)
             }
-            row.addView(ts)
+            val speakBtn = TextView(activity).apply {
+                tag = "speakBtn"
+                text = "🔊"
+                contentDescription = "Speak this reply aloud"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(dp(8), dp(3), dp(8), 0)
+                alpha = 0.7f
+                visibility = View.GONE
+            }
+            metaRow.addView(ts)
+            metaRow.addView(speakBtn)
+            row.addView(metaRow)
             return row
         }
 
@@ -9474,6 +9858,12 @@ class NativeChatController(
                 vh.body.setTextColor(if (msg.isError) palette.danger else palette.text)
                 vh.body.text = if (msg.status.isNotEmpty()) msg.content else formatMarkdownLite(msg.content)
                 vh.ts.text = formatRelativeAge(msg.createdAt)
+                val canSpeak = msg.status.isEmpty() && !msg.isError && msg.content.isNotBlank()
+                vh.speakBtn.visibility = if (canSpeak) View.VISIBLE else View.GONE
+                vh.speakBtn.setOnClickListener {
+                    val voice = VoiceEngine.shared(activity)
+                    if (voice.speaking) voice.stop() else voice.speak(msg.content)
+                }
                 if (msg.status.isEmpty()) {
                     bindAssistantMedia(vh, msg.content)
                 } else {
@@ -9803,6 +10193,7 @@ class NativeChatController(
         val body: TextView = root.findViewWithTag("body")
         val mediaCol: LinearLayout = root.findViewWithTag("mediaCol")
         val ts: TextView = root.findViewWithTag("ts")
+        val speakBtn: TextView = root.findViewWithTag("speakBtn")
     }
 
     private var activeAudioPlayer: MediaPlayer? = null

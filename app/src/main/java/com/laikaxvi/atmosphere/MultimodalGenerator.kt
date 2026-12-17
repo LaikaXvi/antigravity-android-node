@@ -185,7 +185,8 @@ class MultimodalGenerator(
         val outFile = safeOutputFile(args.optString("output_path", args.optString("path")), "audio", "wav")
 
         if (mode == "speech" || mode == "tts" || mode == "voice") {
-            val ttsOk = synthesizeTtsWav(text, outFile)
+            val ttsOk = (runCatching { VoiceEngine.shared(context).synthesizeToFile(text, outFile) }.getOrDefault(false))
+                || synthesizeTtsWav(text, outFile)
             if (ttsOk && outFile.exists() && outFile.length() > 44L) {
                 val rel = relPath(outFile)
                 return true to "Generated speech audio saved to $rel (${outFile.length()} bytes). Mention `$rel` in your reply so it renders as a playable audio pill."

@@ -923,6 +923,28 @@ class BridgeHttpServer(
                         val (ok, output) = agy.toolkit.multimodal.executeTool("generate_image", body)
                         writeJson(out, if (ok) 200 else 502, JSONObject().put("ok", ok).put("output", output))
                     }
+                    method == "POST" && path in setOf("/vision/inspect", "/image/edit", "/voice/speak", "/voice/transcribe", "/voice/train", "/senses/tool") -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val toolName = when (path) {
+                            "/vision/inspect" -> "inspect_image"
+                            "/image/edit" -> "edit_image"
+                            "/voice/speak" -> "speak"
+                            "/voice/transcribe" -> "transcribe_audio"
+                            "/voice/train" -> "train_voice"
+                            else -> SensesToolkit.canonicalAlias(body.optString("name")) ?: body.optString("name")
+                        }
+                        val toolArgs = if (path == "/senses/tool") (body.optJSONObject("args") ?: JSONObject()) else body
+                        val (ok, output) = agy.toolkit.senses.executeTool(toolName, toolArgs)
+                        writeJson(out, if (ok) 200 else 502, JSONObject().put("ok", ok).put("tool", toolName).put("output", output))
+                    }
+                    path == "/voice/profile" && method == "GET" -> {
+                        val v = agy.toolkit.senses.voice
+                        val p = v.loadProfile()
+                        writeJson(out, 200, JSONObject().put("ok", true).put("profile", p.toJson())
+                            .put("summary", p.describe()).put("autoSpeak", v.autoSpeak)
+                            .put("samples", JSONArray().apply { v.sampleFiles().forEach { put(it.name) } })
+                            .put("sttAvailable", v.sttAvailable()))
+                    }
                     path == "/reset" && method == "POST" -> {
                         agy.closeProcess(preserveConversation = false)
                         writeJson(out, 200, JSONObject().put("ok", true))
@@ -1509,7 +1531,16 @@ class BridgeHttpServer(
                 val snippet = if (textContent.length > 24_000) textContent.take(24_000) + "\n… [truncated; read full file from saved path]" else textContent
                 sb.append("  Content:\n```\n").append(snippet).append("\n```\n")
             } else {
-                sb.append("  Note: Binary/media attachment saved on disk — inspect or process this file at the saved path with your tools (e.g. view_file or Python).\n")
+                val perceived = if (targetFile.exists()) agy.toolkit.senses.perceiveAttachment(targetFile) else ""
+                if (perceived.isNotBlank()) {
+                    sb.append("  What you perceive in it (auto-analysis — form your own observations from this):\n")
+                    perceived.lines().forEach { sb.append("    ").append(it).append("\n") }
+                    if (ImageProcessor.isImageFile(rawName, mime)) {
+                        sb.append("  Tip: use inspect_image(path, question) for a focused look, or edit_image to modify it.\n")
+                    }
+                } else {
+                    sb.append("  Note: Binary/media attachment saved on disk — inspect or process this file at the saved path with your tools (e.g. inspect_image, transcribe_audio, or Python).\n")
+                }
             }
         }
         sb.append("\n")

@@ -8,3 +8,5 @@ local.properties
 .idea/
 app/src/main/jniLibs/
 app/src/main/assets/python-stdlib.zip
+.cxx/
+app/.cxx/

@@ -100,12 +100,14 @@ class LocalGgufAgent(
             "read_file", "view_file", "write_file", "edit_file",
             "list_dir", "search_files", "run_python", "run_command", "device_info",
             "read_man", "install_tool", "run_tool",
-            "web_search", "fetch_url",
+            "web_search", "fetch_url", "get_time",
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "read_skill", "write_skill", "propose_learning",
             "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
             "send_message_to_user", "update_intentions", "set_next_wakeup",
+            "generate_image", "generate_audio", "generate_video",
+            "inspect_image", "edit_image", "speak", "transcribe_audio", "train_voice",
             "update_plan", "update_steps", "update_focus"
         )
 
@@ -286,6 +288,7 @@ class LocalGgufAgent(
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
             append("- Browser & DOM Tools (via Slideout Extension / `ag-browser`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate`.\n")
             append("- Multimodal Generation Tools: `generate_image`, `generate_audio`, `generate_video` — save outputs into `/workspace/`.\n")
+            append("- Senses (sight, voice, hearing):\n").append(SensesToolkit.PROMPT_BULLETS).append("\n")
             append("- MCP Servers & ADB Tools: Use `android_device` MCP (`/workspace/tools/mcp/android_device/server.py`) and any MCP servers under `/workspace/tools/mcp/` via `run_command` or `run_tool`, or register new MCP servers via `install_tool(name, kind=\"mcp\", source=...)`. For ADB tasks (`adb devices`, `adb connect`, `adb shell`, `adb install`, `adb logcat`), run `adb` via `run_command` (install with `pkg -Sy --noconfirm android-tools` if missing).\n")
             append("- Registered tools: ").append(extBrief).append("\n")
             append("- Available man pages: ").append(manNames).append("\n")
@@ -308,7 +311,7 @@ class LocalGgufAgent(
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -761,6 +764,7 @@ class LocalGgufAgent(
             put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
             put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
             put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
+            put(fn("get_time", "Built-in clock: read the current local & UTC date/time and optionally sync against an internet time header.", mapOf("sync" to ("boolean" to "Optional: true (default) to sync clock over the internet"))))
             put(fn("list_tabs", "List open browser tabs (title, url, tabId, active) from the paired Slideout extension.", emptyMap()))
             put(fn("read_page", "Read the current active browser tab's URL, title, visible text, and interactive elements.", mapOf("tab_id" to ("integer" to "Optional tabId from list_tabs"))))
             put(fn("query_dom", "Query DOM elements on the active browser tab by CSS selector.", mapOf("selector" to ("string" to "CSS selector"), "limit" to ("integer" to "Max elements to return")), listOf("selector")))
@@ -785,6 +789,13 @@ class LocalGgufAgent(
             put(fn("send_message_to_user", "During an autonomous moment, send an unprompted message directly into the user's conversation for any reason you choose (a thought, joke, question, discovery, check-in, etc.).", mapOf("message" to ("string" to "The natural in-character message to send to the user")), listOf("message")))
             put(fn("update_intentions", "Write, revise, or clear your own self-authored personal intentions, goals, habits, or whims in .agents/intentions.md.", mapOf("intentions" to ("string" to "Your updated personal intentions/notes (pass empty string to clear)"))))
             put(fn("set_next_wakeup", "Choose how many minutes until your next autonomous wake moment (1 to 720 minutes) so you control your own rhythm.", mapOf("minutes" to ("integer" to "Minutes until next autonomous pulse (1 to 720)"), "reason" to ("string" to "Optional note on what you want to check back on")), listOf("minutes")))
+            agy.toolkit.toolDefinitions().let { all ->
+                for (i in 0 until all.length()) {
+                    val d = all.optJSONObject(i) ?: continue
+                    val n = d.optJSONObject("function")?.optString("name").orEmpty()
+                    if (n in MultimodalGenerator.MULTIMODAL_TOOL_NAMES || n in SensesToolkit.SENSES_TOOL_NAMES) put(d)
+                }
+            }
             put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
@@ -853,6 +864,7 @@ class LocalGgufAgent(
             "device_info" -> "Checking device info…"
             "web_search" -> "Searching the web…"
             "fetch_url" -> "Reading web page…"
+            "get_time" -> "Syncing clock…"
             "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
             "read_man" -> "Reading man page ${args.optString("name").ifBlank { "index" }}…"
@@ -866,6 +878,8 @@ class LocalGgufAgent(
             "send_message_to_user" -> "Messaging user…"
             "update_intentions" -> "Updating personal intentions…"
             "set_next_wakeup" -> "Setting next wakeup…"
+            in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
+            in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> "Generating ${name.removePrefix("generate_")}…"
             else -> "Running $name…"
         }
     }
@@ -1267,16 +1281,18 @@ class LocalGgufAgent(
         }
     }
 
-    /** Returns which of [modules] are neither stdlib nor importable (checked with the bundled Python). */
+    /** Returns which of [modules] are neither stdlib nor importable (checked with the active Python runtime). */
     private fun findMissingPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
         val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct()
         if (mods.isEmpty()) return emptyList()
+        val useProot = agy.toolkit.terminal.isProotAvailable()
         val pyBin = agy.pythonRuntime.pythonBin
-        if (!pyBin.exists()) return emptyList()
+        if (!useProot && !pyBin.exists()) return emptyList()
+        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
         val code = "import importlib.util, sys\n" +
             "print(' '.join(m for m in sys.argv[1:] if m not in sys.stdlib_module_names and importlib.util.find_spec(m) is None))\n"
         return try {
-            val (ok, out) = runSubprocess(listOf(pyBin.absolutePath, "-B", "-c", code) + mods, 15L, isCancelled)
+            val (ok, out) = runSubprocess(listOf(pyExec, "-B", "-c", code) + mods, 15L, isCancelled)
             if (!ok) return emptyList()
             ConversationalHarness.commandOutputBody(out).trim().split(Regex("\\s+")).filter { it in mods }
         } catch (_: Exception) {
@@ -1310,8 +1326,10 @@ class LocalGgufAgent(
     private fun inspectPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
         val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct().take(4)
         if (mods.isEmpty()) return emptyList()
+        val useProot = agy.toolkit.terminal.isProotAvailable()
         val pyBin = agy.pythonRuntime.pythonBin
-        if (!pyBin.exists()) return emptyList()
+        if (!useProot && !pyBin.exists()) return emptyList()
+        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
         val code = "import importlib, inspect, sys\n" +
             "for name in sys.argv[1:]:\n" +
             "    if name in sys.stdlib_module_names:\n" +
@@ -1334,7 +1352,7 @@ class LocalGgufAgent(
             "    except Exception:\n" +
             "        pass\n"
         return try {
-            val (ok, out) = runSubprocess(listOf(pyBin.absolutePath, "-B", "-c", code) + mods, 8L, isCancelled)
+            val (ok, out) = runSubprocess(listOf(pyExec, "-B", "-c", code) + mods, 8L, isCancelled)
             if (!ok) return emptyList()
             ConversationalHarness.commandOutputBody(out).lines().map { it.trim() }.filter { it.isNotBlank() }
         } catch (_: Exception) {
@@ -1346,8 +1364,11 @@ class LocalGgufAgent(
         if (bin.isBlank()) return false
         val candidates = listOf(
             File(agy.binDir, bin),
+            File(agy.pythonRuntime.scriptsBinDir, bin),
             File(agy.pythonRuntime.sitePackages, "bin/$bin"),
             File(agy.workspaceDir, ".agents/bin/$bin"),
+            File(agy.toolkit.terminal.rootfsDir, "usr/local/bin/$bin"),
+            File(agy.toolkit.terminal.rootfsDir, "usr/bin/$bin"),
             File("/system/bin/$bin"),
             File("/system/xbin/$bin")
         )
@@ -1523,19 +1544,20 @@ class LocalGgufAgent(
                     if (nonCommentLines.size == 1 && Regex("^(['\"]).*\\1$|^pass$").matches(nonCommentLines[0])) {
                         return false to "Python snippet '${nonCommentLines[0]}' is a no-op literal. Provide real Python code (e.g. print(...))."
                     }
+                    val useProot = agy.toolkit.terminal.isProotAvailable()
                     val pyBin = agy.pythonRuntime.pythonBin
-                    if (!pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
+                    if (!useProot && !pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
                     val scriptFile = File(agy.tmpDir, "run_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.py")
                     try {
                         scriptFile.writeText(code + "\n", Charsets.UTF_8)
-                        val (ok, rawOut) = runSubprocess(listOf(pyBin.absolutePath, scriptFile.absolutePath), timeoutSec = 25L, isCancelled = isCancelled)
+                        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
+                        val pyScriptArg = if (useProot) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
+                        val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 60L, isCancelled = isCancelled)
                         val lowerOut = rawOut.lowercase()
                         val hadSubcmdError = ok && (
-                            lowerOut.contains("not found") ||
-                                lowerOut.contains("no such file or directory") ||
-                                lowerOut.contains("traceback (most recent call last)") ||
+                            lowerOut.contains("traceback (most recent call last)") ||
                                 lowerOut.contains("modulenotfounderror") ||
-                                lowerOut.contains("permission denied")
+                                lowerOut.contains("importerror:")
                             )
                         if (hadSubcmdError) {
                             false to "Python subprocess reported an error:\n$rawOut"
@@ -1614,7 +1636,10 @@ class LocalGgufAgent(
                 }
                 "web_search" -> performWebSearch(args.optString("query"))
                 "fetch_url" -> performFetchUrl(args.optString("url"))
+                "get_time" -> agy.toolkit.syncAndGetTime(args.optBoolean("sync", true))
                 in BrowserRelayClient.BROWSER_TOOL_NAMES -> agy.toolkit.browserRelay.executeTool(name, args)
+                in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> agy.toolkit.multimodal.executeTool(name, args)
+                in SensesToolkit.SENSES_TOOL_NAMES -> agy.toolkit.senses.executeTool(name, args)
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
                     if (rawName.isBlank()) {
@@ -1677,8 +1702,9 @@ class LocalGgufAgent(
                     else true to agy.toolkit.memoryStore.appendDiary(phase, note)
                 }
                 "go_to_sleep" -> {
-                    val mins = args.optInt("minutes", args.optInt("duration_minutes", 60)).coerceIn(1, 12 * 60)
-                    val reason = args.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
+                    val norm = AgenticToolkit.normalizeToolArgs("go_to_sleep", args)
+                    val mins = norm.optInt("minutes", 60).coerceIn(1, 12 * 60)
+                    val reason = norm.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
                     agy.toolkit.memoryStore.enterSleep(durationMinutes = mins, reason = reason)
                     true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
                 }
@@ -1697,8 +1723,9 @@ class LocalGgufAgent(
                     true to agy.toolkit.memoryStore.saveIntentions(text)
                 }
                 "set_next_wakeup" -> {
-                    val mins = args.optInt("minutes", args.optInt("delay_minutes", 10)).coerceIn(1, 12 * 60)
-                    val reason = args.optString("reason", "").trim()
+                    val norm = AgenticToolkit.normalizeToolArgs("set_next_wakeup", args)
+                    val mins = norm.optInt("minutes", 10).coerceIn(1, 12 * 60)
+                    val reason = norm.optString("reason", "").trim()
                     agy.toolkit.memoryStore.scheduleNextWake(mins, reason)
                     true to "Scheduled next autonomous moment in ~${mins}m${if (reason.isNotBlank()) " ($reason)" else ""}."
                 }
@@ -1790,178 +1817,13 @@ class LocalGgufAgent(
         return res
     }
 
-    private fun canonicalToolName(rawName: String): String? {
-        return when (rawName.trim().lowercase()) {
-            "read_file", "view_file", "cat" -> "read_file"
-            "write_file", "create_file", "save_file" -> "write_file"
-            "edit_file", "replace_in_file" -> "edit_file"
-            "list_dir", "list_directory", "list_files", "ls" -> "list_dir"
-            "search_files", "grep", "find_files" -> "search_files"
-            "run_python", "python", "python3", "eval_python", "exec_python" -> "run_python"
-            "run_command", "exec", "shell", "sh", "bash" -> "run_command"
-            "device_info", "device_status", "get_device_status" -> "device_info"
-            "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
-            "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
-            "list_tabs", "browser_tabs", "get_tabs" -> "list_tabs"
-            "read_page", "get_page", "page_info", "current_page", "browser_read_page" -> "read_page"
-            "click_element", "click", "browser_click" -> "click_element"
-            "type_text", "type", "fill", "browser_type" -> "type_text"
-            "scroll_page", "scroll", "browser_scroll" -> "scroll_page"
-            "navigate", "goto", "open_tab_url", "browser_navigate" -> "navigate"
-            "query_dom", "query_selector", "dom_query" -> "query_dom"
-            "inspect_dom", "dom_inspect" -> "inspect_dom"
-            "edit_dom", "dom_edit", "modify_dom" -> "edit_dom"
-            "undo_dom", "dom_undo" -> "undo_dom"
-            "inject_css", "add_css", "css_inject" -> "inject_css"
-            "read_skill", "load_skill", "use_skill" -> "read_skill"
-            "write_skill", "create_skill", "save_skill" -> "write_skill"
-            "read_man", "man", "manual", "manpage", "tool_help" -> "read_man"
-            "install_tool", "add_tool", "register_tool", "install_package" -> "install_tool"
-            "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
-            "propose_learning" -> "propose_learning"
-            "remember_memory", "save_memory", "remember" -> "remember_memory"
-            "recall_memory", "search_memory", "recall" -> "recall_memory"
-            "append_diary", "write_diary", "diary" -> "append_diary"
-            "go_to_sleep", "sleep", "take_nap", "nap", "rest" -> "go_to_sleep"
-            "send_message_to_user", "message_user", "reach_out", "ping_user" -> "send_message_to_user"
-            "update_intentions", "set_intentions", "intentions", "set_goals" -> "update_intentions"
-            "set_next_wakeup", "schedule_wakeup", "wake_in" -> "set_next_wakeup"
-            "update_plan", "update_steps", "plan_steps" -> "update_plan"
-            "update_focus", "set_focus", "focus" -> "update_focus"
-            else -> null
-        }
-    }
+    private fun canonicalToolName(rawName: String): String? = AgenticToolkit.canonicalToolName(rawName)
 
-    private fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject {
-        val norm = JSONObject()
-        val keys = rawArgs.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            norm.put(k, rawArgs.get(k))
-        }
-        fun firstStr(vararg candidates: String): String {
-            for (c in candidates) {
-                val v = rawArgs.optString(c, "").trim()
-                if (v.isNotEmpty() && v != "null") return v
-            }
-            return ""
-        }
-        when (name) {
-            "list_dir" -> {
-                var p = firstStr("path", "dir", "directory", "folder", "filepath", "file")
-                if (p == "." || p == "./" || p == "~" || p.equals("workspace", ignoreCase = true) || p.equals("/workspace", ignoreCase = true) || p.equals("/workspace/", ignoreCase = true) || p.equals("root", ignoreCase = true)) {
-                    p = ""
-                }
-                norm.put("path", p)
-            }
-            "read_file", "write_file", "edit_file" -> {
-                val p = firstStr("path", "file", "filepath", "file_path", "filename", "name")
-                if (p.isNotEmpty()) norm.put("path", p)
-                if (name == "write_file") {
-                    val c = firstStr("content", "text", "body", "code", "data")
-                    if (c.isNotEmpty() || !norm.has("content")) norm.put("content", c)
-                } else if (name == "edit_file") {
-                    val t = firstStr("target", "old", "old_text", "search", "find")
-                    val r = firstStr("replacement", "new", "new_text", "replace")
-                    if (t.isNotEmpty()) norm.put("target", t)
-                    if (r.isNotEmpty() || !norm.has("replacement")) norm.put("replacement", r)
-                }
-            }
-            "search_files" -> {
-                val q = firstStr("query", "pattern", "term", "search", "text")
-                if (q.isNotEmpty()) norm.put("query", q)
-            }
-            "run_python" -> {
-                val code = firstStr("code", "script", "python", "source", "command")
-                if (code.isNotEmpty()) norm.put("code", code)
-            }
-            "run_command" -> {
-                val c = firstStr("command", "cmd", "shell", "script", "code")
-                if (c.isNotEmpty()) norm.put("command", c)
-            }
-            "device_info" -> {}
-            "web_search" -> {
-                val q = firstStr("query", "q", "search", "term", "topic")
-                if (q.isNotEmpty()) norm.put("query", q)
-            }
-            "fetch_url" -> {
-                val u = firstStr("url", "link", "href", "uri", "path")
-                if (u.isNotEmpty()) norm.put("url", u)
-            }
-            "read_skill" -> {
-                val n = firstStr("name", "skill", "skill_name")
-                if (n.isNotEmpty()) norm.put("name", n)
-            }
-            "write_skill" -> {
-                val n = firstStr("name", "skill", "skill_name", "title")
-                val d = firstStr("description", "desc", "summary")
-                val ins = firstStr("instructions", "content", "body", "markdown", "steps")
-                if (n.isNotEmpty()) norm.put("name", n)
-                if (d.isNotEmpty()) norm.put("description", d)
-                if (ins.isNotEmpty()) norm.put("instructions", ins)
-            }
-            "read_man" -> {
-                val n = firstStr("name", "tool", "command", "package", "topic")
-                if (n.isNotEmpty()) norm.put("name", n)
-            }
-            "install_tool" -> {
-                val n = firstStr("name", "tool", "package", "pkg")
-                val k = firstStr("kind", "type", "method")
-                val s = firstStr("source", "code", "command", "package", "url", "script")
-                val d = firstStr("description", "desc", "summary")
-                val u = firstStr("usage", "synopsis", "help")
-                if (n.isNotEmpty()) norm.put("name", n)
-                if (k.isNotEmpty()) norm.put("kind", k)
-                if (s.isNotEmpty()) norm.put("source", s)
-                if (d.isNotEmpty()) norm.put("description", d)
-                if (u.isNotEmpty()) norm.put("usage", u)
-            }
-            "run_tool" -> {
-                val n = firstStr("name", "tool", "command")
-                val a = firstStr("args", "arguments", "flags", "input")
-                if (n.isNotEmpty()) norm.put("name", n)
-                if (a.isNotEmpty()) norm.put("args", a)
-            }
-        }
-        return norm
-    }
+    private fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject =
+        AgenticToolkit.normalizeToolArgs(name, rawArgs)
 
-    private fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean {
-        val badPathLiterals = setOf(
-            "path", "<path>", "<file>", "<filepath>", "<file_path>", "<existing_file>",
-            "filepath", "file_path", "tool_name"
-        )
-        val badCmdLiterals = setOf(
-            "command", "<command>", "<cmd>", "<sh_or_python3_cmd>", "<shell or python3 command>"
-        )
-        return when (name) {
-            "read_file", "write_file", "edit_file" -> {
-                val p = normArgs.optString("path", "").trim().lowercase()
-                p.isBlank() || p in badPathLiterals
-            }
-            "run_python" -> {
-                val c = normArgs.optString("code", "").trim().lowercase()
-                c.isBlank() || c == "code" || c == "<code>" || c == "<python>" || c == "python" || c == "python3"
-            }
-            "run_command" -> {
-                val c = normArgs.optString("command", "").trim().lowercase()
-                c.isBlank() || c in badCmdLiterals
-            }
-            "search_files", "web_search" -> {
-                val q = normArgs.optString("query", "").trim().lowercase()
-                q.isBlank() || q == "query" || q == "<query>" || q == "<text>" || q == "<pattern>"
-            }
-            "fetch_url" -> {
-                val u = normArgs.optString("url", "").trim().lowercase()
-                u.isBlank() || u == "url" || u == "<url>"
-            }
-            "install_tool", "run_tool" -> {
-                val n = normArgs.optString("name", "").trim().lowercase()
-                n.isBlank() || n == "name" || n == "<name>" || n == "tool_name"
-            }
-            else -> false
-        }
-    }
+    private fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean =
+        AgenticToolkit.isPlaceholderToolCall(name, normArgs)
 
     private fun sanitizeJsonControlChars(raw: String): String {
         val sb = StringBuilder(raw.length + 16)
@@ -2018,6 +1880,9 @@ class LocalGgufAgent(
     }
 
     private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
+        val shared = AgenticToolkit.parseFallbackToolCalls(text, allowBareJson)
+        if (shared.isNotEmpty()) return shared
+
         val out = mutableListOf<Pair<String, JSONObject>>()
         fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
             try {
@@ -2053,7 +1918,7 @@ class LocalGgufAgent(
                             when (canonical) {
                                 "run_python" -> JSONObject().put("code", s)
                                 "run_command" -> JSONObject().put("command", s)
-                                "search_files", "web_search" -> JSONObject().put("query", s)
+                                "search_files", "web_search", "recall_memory" -> JSONObject().put("query", s)
                                 "fetch_url" -> JSONObject().put("url", s)
                                 else -> JSONObject().put("path", s)
                             }
@@ -2064,272 +1929,39 @@ class LocalGgufAgent(
                         val keys = obj.keys()
                         while (keys.hasNext()) {
                             val k = keys.next()
-                            if (k !in setOf("name", "tool", "function", "id", "type")) {
-                                flat.put(k, obj.get(k))
-                            }
+                            if (k !in setOf("name", "tool", "function", "id", "type")) flat.put(k, obj.get(k))
                         }
                         flat
                     }
                 }
                 val normArgs = normalizeToolArgs(canonical, rawArgs)
-                if (!isPlaceholderToolCall(canonical, normArgs)) {
-                    out.add(canonical to normArgs)
-                }
+                if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
             } catch (_: Exception) {}
         }
 
-        val prefixedRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|run_tool|invoke_tool|exec_tool|propose_learning|update_plan)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
-        )
-        fun extractPrefixedToolCalls(segment: String) {
-            for (pm in prefixedRegex.findAll(segment)) {
-                val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
-                val rest = segment.substring(pm.range.last + 1)
-                val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
-                try {
-                    val argsObj = JSONObject(sanitizeJsonControlChars(jsonStr))
-                    val normArgs = normalizeToolArgs(canonical, argsObj)
-                    if (!isPlaceholderToolCall(canonical, normArgs)) {
-                        out.add(canonical to normArgs)
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        val pyCallRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|run_tool|invoke_tool|exec_tool|propose_learning|update_plan)\\b\\s*\\("
-        )
-        fun extractPythonicToolCalls(segment: String) {
-            for (pm in pyCallRegex.findAll(segment)) {
-                val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
-                val openIdx = pm.range.last
-                var j = openIdx + 1
-                var depth = 1
-                var inQuote: String? = null
-                var esc = false
-                while (j < segment.length && depth > 0) {
-                    val c = segment[j]
-                    if (inQuote != null) {
-                        if (inQuote.length == 3) {
-                            if (segment.startsWith(inQuote, j)) {
-                                inQuote = null
-                                j += 3
-                                continue
-                            }
-                        } else if (esc) {
-                            esc = false
-                        } else if (c == '\\') {
-                            esc = true
-                        } else if (c == inQuote[0]) {
-                            inQuote = null
-                        }
-                    } else {
-                        if (segment.startsWith("\"\"\"", j)) {
-                            inQuote = "\"\"\""
-                            j += 3
-                            continue
-                        } else if (segment.startsWith("'''", j)) {
-                            inQuote = "'''"
-                            j += 3
-                            continue
-                        }
-                        when (c) {
-                            '"', '\'' -> inQuote = c.toString()
-                            '(' -> depth++
-                            ')' -> depth--
-                        }
-                    }
-                    j++
-                }
-                if (depth != 0) continue
-                val inner = segment.substring(openIdx + 1, j - 1).trim()
-                if (inner.startsWith("{")) continue // already handled by prefixed JSON extractor
-
-                // Split top-level comma arguments (respecting triple-quoted strings too)
-                val parts = mutableListOf<String>()
-                val curPart = StringBuilder()
-                inQuote = null
-                esc = false
-                var parenDepth = 0
-                var k = 0
-                while (k < inner.length) {
-                    val ch = inner[k]
-                    if (inQuote != null) {
-                        if (inQuote.length == 3 && inner.startsWith(inQuote, k)) {
-                            curPart.append(inQuote)
-                            inQuote = null
-                            k += 3
-                            continue
-                        }
-                        curPart.append(ch)
-                        if (inQuote.length == 1) {
-                            if (esc) esc = false
-                            else if (ch == '\\') esc = true
-                            else if (ch == inQuote[0]) inQuote = null
-                        }
-                    } else if (inner.startsWith("\"\"\"", k)) {
-                        inQuote = "\"\"\""
-                        curPart.append("\"\"\"")
-                        k += 3
-                        continue
-                    } else if (inner.startsWith("'''", k)) {
-                        inQuote = "'''"
-                        curPart.append("'''")
-                        k += 3
-                        continue
-                    } else {
-                        when (ch) {
-                            '"', '\'' -> {
-                                inQuote = ch.toString()
-                                curPart.append(ch)
-                            }
-                            '(' -> { parenDepth++; curPart.append(ch) }
-                            ')' -> { if (parenDepth > 0) parenDepth--; curPart.append(ch) }
-                            ',' -> if (parenDepth == 0) {
-                                parts.add(curPart.toString().trim())
-                                curPart.clear()
-                            } else {
-                                curPart.append(ch)
-                            }
-                            else -> curPart.append(ch)
-                        }
-                    }
-                    k++
-                }
-                if (curPart.isNotEmpty()) parts.add(curPart.toString().trim())
-
-                fun unquote(rawVal: String): String {
-                    val v = rawVal.trim()
-                    if (v.length >= 6 && ((v.startsWith("\"\"\"") && v.endsWith("\"\"\"")) || (v.startsWith("'''") && v.endsWith("'''")))) {
-                        return v.substring(3, v.length - 3)
-                    }
-                    if (v.length >= 2 && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
-                        return v.substring(1, v.length - 1)
-                            .replace("\\\"", "\"")
-                            .replace("\\'", "'")
-                            .replace("\\n", "\n")
-                            .replace("\\\\", "\\")
-                    }
-                    return v
-                }
-
-                val argsObj = JSONObject()
-                val positional = mutableListOf<String>()
-                for (p in parts) {
-                    if (p.isBlank()) continue
-                    val eqIdx = p.indexOf('=')
-                    if (eqIdx > 0 && p.substring(0, eqIdx).trim().matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))) {
-                        val k = p.substring(0, eqIdx).trim()
-                        val v = unquote(p.substring(eqIdx + 1))
-                        argsObj.put(k, v)
-                    } else {
-                        positional.add(unquote(p))
-                    }
-                }
-                when (canonical) {
-                    "list_dir" -> if (!argsObj.has("path")) argsObj.put("path", positional.firstOrNull() ?: "")
-                    "read_file" -> if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
-                    "write_file" -> {
-                        if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
-                        if (positional.size >= 2 && !argsObj.has("content")) argsObj.put("content", positional[1])
-                    }
-                    "edit_file" -> {
-                        if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
-                        if (positional.size >= 2 && !argsObj.has("target")) argsObj.put("target", positional[1])
-                        if (positional.size >= 3 && !argsObj.has("replacement")) argsObj.put("replacement", positional[2])
-                    }
-                    "search_files" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
-                    "run_python" -> if (positional.isNotEmpty() && !argsObj.has("code")) argsObj.put("code", positional[0])
-                    "run_command" -> if (positional.isNotEmpty() && !argsObj.has("command")) argsObj.put("command", positional[0])
-                    "device_info" -> {}
-                    "web_search" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
-                    "fetch_url" -> if (positional.isNotEmpty() && !argsObj.has("url")) argsObj.put("url", positional[0])
-                    "read_skill" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
-                    "read_man" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
-                    "install_tool" -> {
-                        if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
-                        if (positional.size >= 2 && !argsObj.has("source")) argsObj.put("source", positional[1])
-                    }
-                    "run_tool" -> {
-                        if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
-                        if (positional.size >= 2 && !argsObj.has("args")) argsObj.put("args", positional[1])
-                    }
-                    "write_skill" -> {
-                        if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
-                        if (positional.size >= 2 && !argsObj.has("description")) argsObj.put("description", positional[1])
-                        if (positional.size >= 3 && !argsObj.has("instructions")) argsObj.put("instructions", positional[2])
-                    }
-                }
-                val normArgs = normalizeToolArgs(canonical, argsObj)
-                if (!isPlaceholderToolCall(canonical, normArgs)) {
-                    out.add(canonical to normArgs)
-                }
-            }
-        }
-
-        // 0. Native raw-code tags: <write_file path="...">...</write_file> & <edit_file path="...">...</edit_file>
-        val codeTagCalls = ConversationalHarness.parseCodeTagCalls(text)
-        for ((n, a) in codeTagCalls) {
-            val normArgs = normalizeToolArgs(n, a)
-            if (!isPlaceholderToolCall(n, normArgs)) {
-                out.add(n to normArgs)
-            }
-        }
-        if (out.isNotEmpty()) return out
-
-        // 1. Standard or unclosed <tool_call>{...}(</tool_call>)?
+        // Recover truncated JSON inside <tool_call> or fenced blocks when the token budget cut off closing braces
         val xmlSegmentRegex = Regex("<tool_call>([\\s\\S]*?)(?:</tool_call>|$)")
         for (m in xmlSegmentRegex.findAll(text)) {
-            val inner = m.groupValues[1]
-            val prevCount = out.size
-            for (jsonStr in extractBalancedJsonObjects(inner)) {
-                tryAddJson(jsonStr, inferFromArgs = true)
-            }
-            if (out.size == prevCount) {
-                tryAddJson(inner, inferFromArgs = true)
-            }
-            if (out.size == prevCount) {
-                tryRepairTruncatedJson(inner)?.let { tryAddJson(it, inferFromArgs = true) }
-            }
-            if (out.size == prevCount) extractPrefixedToolCalls(inner)
-            if (out.size == prevCount) extractPythonicToolCalls(inner)
+            val repaired = tryRepairTruncatedJson(m.groupValues[1]) ?: continue
+            tryAddJson(repaired, inferFromArgs = true)
         }
         if (out.isNotEmpty()) return out
 
-        // 2. Fenced ```tool_call or ```json blocks (also catches `tool_name: {...}` or Pythonic calls inside fences)
-        val fencedRegex = Regex("```(?:tool_call|json|python)?\\s*([\\s\\S]*?)```")
+        val fencedRegex = Regex("```(?:tool_call|json|python)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
         for (m in fencedRegex.findAll(text)) {
-            val inner = m.groupValues[1]
-            val prevCount = out.size
-            for (jsonStr in extractBalancedJsonObjects(inner)) {
-                tryAddJson(jsonStr, inferFromArgs = true)
-            }
-            if (out.size == prevCount) {
-                tryRepairTruncatedJson(inner)?.let { tryAddJson(it, inferFromArgs = true) }
-            }
-            if (out.size == prevCount) extractPrefixedToolCalls(inner)
-            if (out.size == prevCount) extractPythonicToolCalls(inner)
+            val repaired = tryRepairTruncatedJson(m.groupValues[1]) ?: continue
+            tryAddJson(repaired, inferFromArgs = true)
         }
         if (out.isNotEmpty()) return out
 
-        // 3. Prefixed `tool_name: {...}`, Pythonic `tool_name(...)`, standalone JSON, or single bash fence when tools were requested
         if (allowBareJson) {
-            extractPrefixedToolCalls(text)
-            if (out.isNotEmpty()) return out
-            extractPythonicToolCalls(text)
-            if (out.isNotEmpty()) return out
-            for (jsonStr in extractBalancedJsonObjects(text)) {
-                tryAddJson(jsonStr, inferFromArgs = false)
-            }
-            if (out.isEmpty()) {
-                val pyMatch = Regex("```(?:python3?|py)\\s*\\n([\\s\\S]{1,800}?)```", RegexOption.IGNORE_CASE).find(text)
-                if (pyMatch != null) {
-                    val code = pyMatch.groupValues[1].trim()
-                    if (code.isNotBlank() && !code.contains("<tool_call>")) {
-                        val normArgs = normalizeToolArgs("run_python", JSONObject().put("code", code))
-                        if (!isPlaceholderToolCall("run_python", normArgs)) {
-                            out.add("run_python" to normArgs)
-                        }
+            val pyMatch = Regex("```(?:python3?|py)\\s*\\n([\\s\\S]{1,800}?)```", RegexOption.IGNORE_CASE).find(text)
+            if (pyMatch != null) {
+                val code = pyMatch.groupValues[1].trim()
+                if (code.isNotBlank() && !code.contains("<tool_call>")) {
+                    val normArgs = normalizeToolArgs("run_python", JSONObject().put("code", code))
+                    if (!isPlaceholderToolCall("run_python", normArgs)) {
+                        out.add("run_python" to normArgs)
                     }
                 }
             }
@@ -2608,7 +2240,8 @@ class LocalGgufAgent(
             }
         }
         val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
-        val needsTools = intentPlan.needsTools
+        // Autonomous moments are open-ended agency: the full toolset is always offered there
+        val needsTools = intentPlan.needsTools || autonomousMode
         val isToolListQuestion = intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
         val isRuntimeCapabilityQuestion = intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
         val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
@@ -2692,6 +2325,8 @@ class LocalGgufAgent(
         val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat)
         var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = toolDefinitions()
+        // Casual chat still gets the self-directed agency subset (sleep, pacing, memory, diary, intentions)
+        val agencyToolsDef = AgenticToolkit.filterToolDefinitions(toolsDef, AgenticToolkit.AGENCY_TOOL_NAMES)
         var finalReply = ""
         var replyEmitted = false
         val seenToolCalls = HashSet<String>()
@@ -3315,9 +2950,14 @@ class LocalGgufAgent(
                     put("model", gguf.loadedModelName ?: "local-gguf")
                     put("conversation_id", cid)
                     put("messages", msgs)
-                    if (!compat && needsTools && !forcePlainText && !isPureCapabilitiesQuestion) {
-                        put("tools", toolsDef)
-                        put("tool_choice", "auto")
+                    if (!compat && !forcePlainText && !isPureCapabilitiesQuestion) {
+                        if (needsTools) {
+                            put("tools", toolsDef)
+                            put("tool_choice", "auto")
+                        } else if (agencyToolsDef.length() > 0) {
+                            put("tools", agencyToolsDef)
+                            put("tool_choice", "auto")
+                        }
                     }
                     val stepTemp = when {
                         isCodeWritePrefill -> if (autoFixCount > 0) 0.42 else 0.25
@@ -3433,15 +3073,19 @@ class LocalGgufAgent(
                             callsToRun.add(Triple(callId, canonical, normArgs))
                         }
                     }
-                } else if (
-                    contentText.contains("<write_file", ignoreCase = true) ||
-                    contentText.contains("<edit_file", ignoreCase = true) ||
-                    contentText.contains("<tool_call>") ||
-                    contentText.contains("```") ||
-                    needsTools
-                ) {
-                    parseFallbackToolCalls(contentText, allowBareJson = needsTools).forEachIndexed { idx, (n, a) ->
-                        callsToRun.add(Triple("xml_${step}_$idx", n, a))
+                } else {
+                    val hasInlineAgencyCall = AgenticToolkit.AGENCY_CALL_IN_TEXT_REGEX.containsMatchIn(contentText)
+                    if (
+                        contentText.contains("<write_file", ignoreCase = true) ||
+                        contentText.contains("<edit_file", ignoreCase = true) ||
+                        contentText.contains("<tool_call>") ||
+                        contentText.contains("```") ||
+                        needsTools ||
+                        hasInlineAgencyCall
+                    ) {
+                        parseFallbackToolCalls(contentText, allowBareJson = needsTools || hasInlineAgencyCall).forEachIndexed { idx, (n, a) ->
+                            callsToRun.add(Triple("xml_${step}_$idx", n, a))
+                        }
                     }
                 }
             }
@@ -3492,7 +3136,7 @@ class LocalGgufAgent(
                 if (isToolListQuestion) {
                     val toolMentions = listOf(
                         "read_file", "write_file", "edit_file", "list_dir", "search_files",
-                        "run_python", "run_command", "device_info", "web_search", "fetch_url",
+                        "run_python", "run_command", "device_info", "web_search", "fetch_url", "get_time",
                         "read_skill", "write_skill", "propose_learning"
                     ).count { stripped.contains(it, ignoreCase = true) }
                     if (toolMentions < 3) {
@@ -3540,7 +3184,7 @@ class LocalGgufAgent(
 
             appendAssistantToolCalls(freshCalls)
 
-            val readOnlyTools = setOf("read_file", "list_dir", "search_files", "device_info", "web_search", "fetch_url", "read_skill")
+            val readOnlyTools = setOf("read_file", "list_dir", "search_files", "device_info", "web_search", "fetch_url", "get_time", "read_skill")
             val readBatch = freshCalls.filter { it.second in readOnlyTools }
             val precomputedReads: Map<String, Pair<Boolean, String>> =
                 if (readBatch.size >= 2 && !isCancelled()) {
@@ -3555,7 +3199,12 @@ class LocalGgufAgent(
                 if (isCancelled()) break
                 if (fnName == "update_focus") {
                     val focus = argsObj.optString("focus", argsObj.optString("label", "")).trim()
-                    if (focus.isNotBlank()) startFocusPhase(focus)
+                    if (focus.isNotBlank()) {
+                        startFocusPhase(focus)
+                        agy.toolkit.memoryStore.updateMindState { st ->
+                            if (st.phase == "SLEEPING") st else st.copy(currentFocus = focus.take(100))
+                        }
+                    }
                     appendToolResult(callId, fnName, JSONObject(), true, "Focus updated.", "")
                     continue
                 }
@@ -3750,6 +3399,7 @@ class LocalGgufAgent(
 
         closeActivePhase()
         planFinalize()
+        finalReply = ConversationalHarness.normalizeLegibleFormatting(finalReply)
         return JSONObject().apply {
             put("reply", finalReply)
             put("conversationId", cid)

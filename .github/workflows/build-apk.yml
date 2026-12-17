@@ -224,8 +224,10 @@ jobs:
           python3 -m pip install --no-deps --target /tmp/py-stage/site-packages pip certifi
           cp /tmp/py-stage/site-packages/certifi/cacert.pem /tmp/py-stage/cacert.pem
           find /tmp/py-stage/site-packages -name "__pycache__" -type d -exec rm -rf {} +
+          rm -rf /tmp/py-stage/lib/python3.14/site-packages
+          ln -sfn ../../site-packages /tmp/py-stage/lib/python3.14/site-packages
 
-          (cd /tmp/py-stage && zip -qr "$GITHUB_WORKSPACE/app/src/main/assets/python-stdlib.zip" .)
+          (cd /tmp/py-stage && zip -qry "$GITHUB_WORKSPACE/app/src/main/assets/python-stdlib.zip" .)
           ls -lh app/src/main/assets/python-stdlib.zip
 
       - name: Cache native ARM64 Arch C binaries (busybox, curl, zstd, sqlite3, jq)
@@ -408,15 +410,15 @@ jobs:
           path: |
             app/src/main/jniLibs/arm64-v8a/libproot.so
             app/src/main/jniLibs/arm64-v8a/libproot_loader.so
-          key: proot-arm64-v1
+          key: proot-arm64-v2
 
       - name: Build native Android ARM64 Bionic proot + loader
         if: steps.proot-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3 pkg-config
-          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/proot-build /tmp/talloc-stage
+          sudo apt-get install -y -qq python3 pkg-config binutils
+          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/proot-build /tmp/talloc-stage /tmp/proot-loader-stage
 
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -464,19 +466,24 @@ jobs:
             make -j"$(nproc)" >/dev/null
             make install >/dev/null
             "$AR_BIN" rcu /tmp/talloc-stage/lib/libtalloc.a bin/default/talloc*.o
+            rm -f /tmp/talloc-stage/lib/libtalloc.so*
           )
 
           # 2. Build Termux proot + unbundled loader for Android ARM64 Bionic
           git clone --depth 1 https://github.com/termux/proot.git /tmp/proot-build/proot
           (
             cd /tmp/proot-build/proot
+            export CC="$CC_BIN"
+            export LD="$CC_BIN"
+            export AR="$AR_BIN"
+            export STRIP="$STRIP_BIN"
+            export OBJCOPY="$OBJCOPY_BIN"
+            export OBJDUMP="$OBJDUMP_BIN"
             export PROOT_UNBUNDLE_LOADER=/tmp/proot-loader-stage
-            make -j"$(nproc)" -C src \
-              CC="$CC_BIN" LD="$CC_BIN" AR="$AR_BIN" STRIP="$STRIP_BIN" \
-              OBJCOPY="$OBJCOPY_BIN" OBJDUMP="$OBJDUMP_BIN" \
-              CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -DARG_MAX=131072 -DVERSION=\\\"5.1.107\\\" -DPROOT_UNBUNDLE_LOADER=\\\"/tmp/proot-loader-stage\\\" -I. -I/tmp/talloc-stage/include" \
-              CFLAGS="-Wall -Wextra -O2 -Wno-implicit-function-declaration" \
-              LDFLAGS="/tmp/talloc-stage/lib/libtalloc.a -Wl,-z,noexecstack"
+            export CPPFLAGS="-DARG_MAX=131072 -I/tmp/talloc-stage/include"
+            export CFLAGS="-O2 -Wno-implicit-function-declaration"
+            export LDFLAGS="-L/tmp/talloc-stage/lib"
+            make -j"$(nproc)" -C src
             "$STRIP_BIN" src/proot
             cp src/proot "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libproot.so"
             "$STRIP_BIN" src/loader/loader
@@ -484,6 +491,19 @@ jobs:
           )
           chmod 755 app/src/main/jniLibs/arm64-v8a/libproot.so app/src/main/jniLibs/arm64-v8a/libproot_loader.so
           file app/src/main/jniLibs/arm64-v8a/libproot.so app/src/main/jniLibs/arm64-v8a/libproot_loader.so
+          readelf -d app/src/main/jniLibs/arm64-v8a/libproot.so | grep NEEDED || true
+          if readelf -d app/src/main/jniLibs/arm64-v8a/libproot.so | grep -q "libtalloc"; then
+            echo "ERROR: libproot.so must link libtalloc.a statically!" >&2
+            exit 1
+          fi
+          readelf -l app/src/main/jniLibs/arm64-v8a/libproot_loader.so | grep -q "LOAD" || {
+            echo "ERROR: libproot_loader.so missing PT_LOAD segment!" >&2
+            exit 1
+          }
+          if readelf -l app/src/main/jniLibs/arm64-v8a/libproot_loader.so | grep -q "INTERP"; then
+            echo "ERROR: libproot_loader.so must be statically linked without PT_INTERP!" >&2
+            exit 1
+          fi
 
       - name: Cache native Android ARM64 ffmpeg + ffprobe
         id: ffmpeg-cache

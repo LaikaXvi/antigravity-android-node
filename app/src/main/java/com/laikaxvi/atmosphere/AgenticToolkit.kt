@@ -44,6 +44,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     val terminal = ProotTerminalEmulator(agy, extTools)
     val browserRelay = BrowserRelayClient(agy.appContext)
     val multimodal = MultimodalGenerator(agy.appContext, agy.workspaceDir)
+    val senses = SensesToolkit(agy.appContext, agy.workspaceDir)
     val memoryStore = AgentMemoryStore(agy.workspaceDir)
     @Volatile var proactiveMessageHandler: ((message: String) -> Pair<Boolean, String>)? = null
 
@@ -75,11 +76,756 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "generate_image", "generate_audio", "generate_video",
+            "inspect_image", "edit_image", "speak", "transcribe_audio", "train_voice",
             "read_skill", "write_skill", "propose_learning",
             "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
             "send_message_to_user", "update_intentions", "set_next_wakeup",
             "update_plan", "update_steps", "update_focus"
         )
+
+        /**
+         * Self-directed agency tools that stay callable on EVERY turn (including casual chat where the
+         * full workspace toolset is withheld), so choices like resting are real actions, not just words.
+         */
+        val AGENCY_TOOL_NAMES = setOf(
+            "go_to_sleep", "set_next_wakeup", "remember_memory", "recall_memory",
+            "append_diary", "update_intentions", "get_time"
+        )
+
+        /** Returns only the OpenAI-style tool definitions whose function name is in [names]. */
+        fun filterToolDefinitions(defs: JSONArray, names: Set<String>): JSONArray {
+            val out = JSONArray()
+            for (i in 0 until defs.length()) {
+                val d = defs.optJSONObject(i) ?: continue
+                val n = d.optJSONObject("function")?.optString("name") ?: d.optString("name")
+                if (n in names) out.put(d)
+            }
+            return out
+        }
+
+        val AGENCY_CALL_IN_TEXT_REGEX = Regex(
+            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user)\\s*(?::|=|\\()"
+        )
+
+        private val PREFIXED_TOOL_REGEX = Regex(
+            "(?i)\\b(" +
+                "read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|" +
+                "list_dir|list_directory|list_files|ls|search_files|grep|find_files|" +
+                "run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|" +
+                "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
+                "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
+                "read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|" +
+                "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|focus|" +
+                "go_to_sleep|sleep|take_nap|nap|rest|set_next_wakeup|schedule_wakeup|next_wakeup|wake_in|" +
+                "remember_memory|save_memory|memorize|recall_memory|search_memory|get_memory|" +
+                "append_diary|write_diary|diary|update_intentions|set_intentions|save_intentions|set_goals|" +
+                "send_message_to_user|message_user|ping_user|reach_out|" +
+                "generate_image|create_image|draw_image|make_image|text_to_image|" +
+                "generate_audio|create_audio|generate_speech|generate_music|generate_video|create_video|" +
+                "inspect_image|analyze_image|analyse_image|describe_image|view_image|look_at_image|" +
+                "edit_image|modify_image|transform_image|filter_image|" +
+                "speak|say|tts|text_to_speech|transcribe_audio|transcribe|listen|stt|speech_to_text|" +
+                "train_voice|learn_voice|voice_train|clone_voice" +
+            ")\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
+        )
+
+        /**
+         * Matches explicit function-style calls (`tool_name(...)`). Short single-word English aliases
+         * like `sleep(`, `rest(`, `nap(`, `focus(`, `say(`, `listen(` are excluded here unless
+         * formatted with `{...}` (matched by [PREFIXED_TOOL_REGEX]) to avoid false positives in prose.
+         */
+        private val PYTHONIC_TOOL_REGEX = Regex(
+            "(?i)\\b(" +
+                "read_file|view_file|write_file|create_file|save_file|edit_file|replace_in_file|" +
+                "list_dir|list_directory|list_files|search_files|find_files|" +
+                "run_python|eval_python|exec_python|run_command|" +
+                "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
+                "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
+                "read_man|manpage|install_tool|add_tool|register_tool|install_package|" +
+                "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|" +
+                "go_to_sleep|take_nap|set_next_wakeup|schedule_wakeup|next_wakeup|" +
+                "remember_memory|save_memory|recall_memory|search_memory|get_memory|" +
+                "append_diary|write_diary|update_intentions|set_intentions|save_intentions|" +
+                "send_message_to_user|message_user|ping_user|reach_out|" +
+                "generate_image|generate_audio|generate_video|" +
+                "inspect_image|analyze_image|describe_image|view_image|edit_image|modify_image|transform_image|" +
+                "transcribe_audio|speech_to_text|train_voice|clone_voice|voice_train|learn_voice|speak" +
+            ")\\b\\s*\\("
+        )
+
+        fun canonicalToolName(rawName: String): String? {
+            val cleaned = rawName.trim()
+                .substringAfterLast(':')
+                .substringAfterLast('.')
+                .substringAfterLast('/')
+                .substringBefore('(')
+                .trim()
+                .lowercase()
+            return when (cleaned) {
+                "read_file", "view_file", "cat" -> "read_file"
+                "write_file", "create_file", "save_file" -> "write_file"
+                "edit_file", "replace_in_file" -> "edit_file"
+                "list_dir", "list_directory", "list_files", "ls" -> "list_dir"
+                "search_files", "grep", "find_files" -> "search_files"
+                "run_python", "python", "python3", "eval_python", "exec_python" -> "run_python"
+                "run_command", "exec", "shell", "sh", "bash" -> "run_command"
+                "device_info", "device_status", "get_device_status" -> "device_info"
+                "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
+                "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
+                "get_time", "sync_clock", "sync_time", "clock", "time", "current_time" -> "get_time"
+                "list_tabs", "browser_tabs", "get_tabs" -> "list_tabs"
+                "read_page", "get_page", "page_info", "current_page", "browser_read_page" -> "read_page"
+                "click_element", "click", "browser_click" -> "click_element"
+                "type_text", "type", "fill", "browser_type" -> "type_text"
+                "scroll_page", "scroll", "browser_scroll" -> "scroll_page"
+                "navigate", "goto", "open_tab_url", "browser_navigate" -> "navigate"
+                "query_dom", "query_selector", "dom_query" -> "query_dom"
+                "inspect_dom", "dom_inspect" -> "inspect_dom"
+                "edit_dom", "dom_edit", "modify_dom" -> "edit_dom"
+                "undo_dom", "dom_undo" -> "undo_dom"
+                "inject_css", "add_css", "css_inject" -> "inject_css"
+                "generate_image", "create_image", "draw_image", "make_image", "text_to_image" -> "generate_image"
+                "generate_audio", "create_audio", "generate_speech", "generate_music" -> "generate_audio"
+                "generate_video", "create_video", "text_to_video" -> "generate_video"
+                "read_skill", "load_skill", "use_skill" -> "read_skill"
+                "write_skill", "create_skill", "save_skill" -> "write_skill"
+                "read_man", "man", "manual", "manpage", "tool_help" -> "read_man"
+                "install_tool", "add_tool", "register_tool", "install_package" -> "install_tool"
+                "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
+                "propose_learning" -> "propose_learning"
+                "remember_memory", "save_memory", "remember", "memorize" -> "remember_memory"
+                "recall_memory", "search_memory", "recall", "get_memory" -> "recall_memory"
+                "append_diary", "write_diary", "diary" -> "append_diary"
+                "go_to_sleep", "sleep", "take_nap", "take_a_nap", "nap", "rest" -> "go_to_sleep"
+                "send_message_to_user", "message_user", "reach_out", "ping_user" -> "send_message_to_user"
+                "update_intentions", "set_intentions", "save_intentions", "intentions", "set_goals" -> "update_intentions"
+                "set_next_wakeup", "schedule_wakeup", "next_wakeup", "wake_in" -> "set_next_wakeup"
+                "update_plan", "update_steps", "plan_steps" -> "update_plan"
+                "update_focus", "set_focus", "focus" -> "update_focus"
+                else -> SensesToolkit.canonicalAlias(cleaned)
+            }
+        }
+
+        private fun parseDurationMinutes(rawArgs: JSONObject): Int? {
+            for (k in listOf("minutes", "duration_minutes", "delay_minutes", "duration", "mins", "time")) {
+                if (!rawArgs.has(k) || rawArgs.isNull(k)) continue
+                val v = rawArgs.opt(k)
+                when (v) {
+                    is Number -> return v.toInt().coerceIn(1, 12 * 60)
+                    is String -> {
+                        val s = v.trim().lowercase()
+                        val num = Regex("\\d+(?:\\.\\d+)?").find(s)?.value?.toDoubleOrNull()
+                        if (num != null) {
+                            val mult = if (s.contains("hour") || Regex("\\d\\s*h\\b").containsMatchIn(s)) 60.0 else 1.0
+                            return (num * mult).toInt().coerceIn(1, 12 * 60)
+                        }
+                    }
+                }
+            }
+            if (rawArgs.has("hours") && !rawArgs.isNull("hours")) {
+                val hrs = rawArgs.optDouble("hours", -1.0)
+                if (hrs > 0.0) return (hrs * 60.0).toInt().coerceIn(1, 12 * 60)
+            }
+            return null
+        }
+
+        fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject {
+            val norm = JSONObject()
+            val keys = rawArgs.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                norm.put(k, rawArgs.get(k))
+            }
+            fun firstStr(vararg candidates: String): String {
+                for (c in candidates) {
+                    val v = rawArgs.optString(c, "").trim()
+                    if (v.isNotEmpty() && v != "null") return v
+                }
+                return ""
+            }
+            when (name) {
+                "list_dir" -> {
+                    var p = firstStr("path", "dir", "directory", "folder", "filepath", "file")
+                    if (p == "." || p == "./" || p == "~" || p.equals("workspace", ignoreCase = true) || p.equals("/workspace", ignoreCase = true) || p.equals("/workspace/", ignoreCase = true) || p.equals("root", ignoreCase = true)) {
+                        p = ""
+                    }
+                    norm.put("path", p)
+                }
+                "read_file" -> {
+                    val p = firstStr("path", "file", "filepath", "file_path", "filename")
+                    if (p.isNotEmpty()) norm.put("path", p)
+                }
+                "write_file" -> {
+                    val p = firstStr("path", "file", "filepath", "file_path", "filename")
+                    val c = firstStr("content", "code", "text", "body", "data")
+                    if (p.isNotEmpty()) norm.put("path", p)
+                    if (c.isNotEmpty()) norm.put("content", c)
+                }
+                "edit_file" -> {
+                    val p = firstStr("path", "file", "filepath", "file_path", "filename")
+                    val t = firstStr("target", "old_text", "old", "find")
+                    val r = firstStr("replacement", "new_text", "new", "replace")
+                    if (p.isNotEmpty()) norm.put("path", p)
+                    if (t.isNotEmpty()) norm.put("target", t)
+                    if (r.isNotEmpty()) norm.put("replacement", r)
+                }
+                "search_files" -> {
+                    val q = firstStr("query", "pattern", "text", "search", "q")
+                    if (q.isNotEmpty()) norm.put("query", q)
+                }
+                "run_python" -> {
+                    val c = firstStr("code", "script", "python", "source", "command")
+                    if (c.isNotEmpty()) norm.put("code", c)
+                }
+                "run_command" -> {
+                    val c = firstStr("command", "cmd", "shell", "script", "code")
+                    if (c.isNotEmpty()) norm.put("command", c)
+                }
+                "device_info" -> {}
+                "web_search" -> {
+                    val q = firstStr("query", "q", "search", "term", "topic")
+                    if (q.isNotEmpty()) norm.put("query", q)
+                }
+                "fetch_url" -> {
+                    val u = firstStr("url", "link", "href", "uri", "path")
+                    if (u.isNotEmpty()) norm.put("url", u)
+                }
+                "read_skill" -> {
+                    val n = firstStr("name", "skill", "skill_name")
+                    if (n.isNotEmpty()) norm.put("name", n)
+                }
+                "write_skill" -> {
+                    val n = firstStr("name", "skill_name", "title")
+                    val d = firstStr("description", "desc", "summary")
+                    val ins = firstStr("instructions", "content", "body", "markdown", "steps")
+                    if (n.isNotEmpty()) norm.put("name", n)
+                    if (d.isNotEmpty()) norm.put("description", d)
+                    if (ins.isNotEmpty()) norm.put("instructions", ins)
+                }
+                "read_man" -> {
+                    val n = firstStr("name", "tool", "command", "package", "topic")
+                    if (n.isNotEmpty()) norm.put("name", n)
+                }
+                "install_tool" -> {
+                    val n = firstStr("name", "tool", "package", "pkg")
+                    val k = firstStr("kind", "type", "method")
+                    val s = firstStr("source", "command", "package", "url", "script")
+                    val c = firstStr("code", "script")
+                    val d = firstStr("description", "desc", "summary")
+                    val u = firstStr("usage", "synopsis", "help")
+                    if (n.isNotEmpty()) norm.put("name", n)
+                    if (k.isNotEmpty()) norm.put("kind", k)
+                    if (s.isNotEmpty()) norm.put("source", s)
+                    if (c.isNotEmpty()) norm.put("code", c)
+                    if (d.isNotEmpty()) norm.put("description", d)
+                    if (u.isNotEmpty()) norm.put("usage", u)
+                }
+                "run_tool" -> {
+                    val n = firstStr("name", "tool", "command")
+                    val a = firstStr("args", "arguments", "flags", "input")
+                    if (n.isNotEmpty()) norm.put("name", n)
+                    if (a.isNotEmpty()) norm.put("args", a)
+                }
+                "go_to_sleep", "set_next_wakeup" -> {
+                    parseDurationMinutes(rawArgs)?.let { norm.put("minutes", it) }
+                    val r = firstStr("reason", "note", "why", "message")
+                    if (r.isNotEmpty()) norm.put("reason", r)
+                }
+                "remember_memory" -> {
+                    val cat = firstStr("category", "tag", "topic", "type")
+                    val content = firstStr("content", "note", "text", "memory", "fact", "value")
+                    if (cat.isNotEmpty()) norm.put("category", cat)
+                    if (content.isNotEmpty()) norm.put("content", content)
+                }
+                "recall_memory" -> {
+                    val q = firstStr("query", "topic", "search", "q", "keyword")
+                    if (q.isNotEmpty()) norm.put("query", q)
+                }
+                "append_diary" -> {
+                    val note = firstStr("note", "content", "text", "entry")
+                    val ph = firstStr("phase", "tag")
+                    if (note.isNotEmpty()) norm.put("note", note)
+                    if (ph.isNotEmpty()) norm.put("phase", ph)
+                }
+                "update_intentions" -> {
+                    val text = firstStr("intentions", "content", "goals", "notes", "text")
+                    if (text.isNotEmpty() || !norm.has("intentions")) norm.put("intentions", text)
+                }
+                "send_message_to_user" -> {
+                    val msg = firstStr("message", "text", "content", "msg")
+                    if (msg.isNotEmpty()) norm.put("message", msg)
+                }
+                "update_focus" -> {
+                    val f = firstStr("focus", "label", "status", "title")
+                    if (f.isNotEmpty()) norm.put("focus", f)
+                }
+                "speak" -> {
+                    val t = firstStr("text", "message", "content")
+                    if (t.isNotEmpty()) norm.put("text", t)
+                }
+                "inspect_image", "edit_image", "transcribe_audio" -> {
+                    val p = firstStr("path", "image_path", "audio_path", "file", "filepath", "file_path", "input")
+                    if (p.isNotEmpty()) norm.put("path", p)
+                    if (name == "inspect_image") {
+                        val q = firstStr("question", "prompt", "query")
+                        if (q.isNotEmpty()) norm.put("question", q)
+                    } else if (name == "edit_image") {
+                        val pr = firstStr("prompt", "instruction")
+                        val fl = firstStr("filter")
+                        val op = firstStr("operation", "op")
+                        val outP = firstStr("output_path", "out", "output", "dest")
+                        if (pr.isNotEmpty()) norm.put("prompt", pr)
+                        if (fl.isNotEmpty()) norm.put("filter", fl)
+                        if (op.isNotEmpty()) norm.put("operation", op)
+                        if (outP.isNotEmpty()) norm.put("output_path", outP)
+                    }
+                }
+                "train_voice" -> {
+                    val p = firstStr("path", "clip", "file")
+                    val n = firstStr("name", "voice_name")
+                    if (p.isNotEmpty()) norm.put("path", p)
+                    if (n.isNotEmpty()) norm.put("name", n)
+                }
+                "generate_image", "generate_audio", "generate_video" -> {
+                    val pr = firstStr("prompt", "description", "text")
+                    val tx = firstStr("text", "prompt")
+                    val outP = firstStr("output_path", "path", "out")
+                    if (pr.isNotEmpty()) norm.put("prompt", pr)
+                    if (name == "generate_audio" && tx.isNotEmpty()) norm.put("text", tx)
+                    if (outP.isNotEmpty()) norm.put("output_path", outP)
+                }
+            }
+            return norm
+        }
+
+        fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean {
+            val badPathLiterals = setOf("path", "<path>", "<file>", "<filepath>", "<file_path>", "<existing_file>", "filepath", "file_path", "tool_name")
+            val badCmdLiterals = setOf("command", "<command>", "<cmd>", "<sh_or_python3_cmd>", "<shell or python3 command>")
+            return when (name) {
+                "read_file", "write_file", "edit_file", "inspect_image", "transcribe_audio" -> {
+                    val p = normArgs.optString("path", "").trim().lowercase()
+                    p.isBlank() || p in badPathLiterals
+                }
+                "run_python" -> {
+                    val c = normArgs.optString("code", "").trim().lowercase()
+                    c.isBlank() || c == "code" || c == "<code>" || c == "<python>" || c == "python" || c == "python3"
+                }
+                "run_command" -> {
+                    val c = normArgs.optString("command", "").trim().lowercase()
+                    c.isBlank() || c in badCmdLiterals
+                }
+                "search_files", "web_search" -> {
+                    val q = normArgs.optString("query", "").trim().lowercase()
+                    q.isBlank() || q == "query" || q == "<query>" || q == "<text>" || q == "<pattern>"
+                }
+                "fetch_url" -> {
+                    val u = normArgs.optString("url", "").trim().lowercase()
+                    u.isBlank() || u == "url" || u == "<url>"
+                }
+                "install_tool", "run_tool" -> {
+                    val n = normArgs.optString("name", "").trim().lowercase()
+                    n.isBlank() || n == "name" || n == "<name>" || n == "tool_name"
+                }
+                "speak" -> normArgs.optString("text", "").isBlank()
+                "remember_memory" -> normArgs.optString("content", "").isBlank()
+                "append_diary" -> normArgs.optString("note", "").isBlank()
+                "send_message_to_user" -> normArgs.optString("message", "").isBlank()
+                else -> false
+            }
+        }
+
+        fun sanitizeJsonControlChars(raw: String): String {
+            val sb = StringBuilder(raw.length + 16)
+            var inStr = false
+            var esc = false
+            for (c in raw) {
+                if (inStr) {
+                    if (esc) { sb.append(c); esc = false }
+                    else when (c) {
+                        '\\' -> { sb.append(c); esc = true }
+                        '"' -> { sb.append(c); inStr = false }
+                        '\n' -> sb.append("\\n")
+                        '\r' -> sb.append("\\r")
+                        '\t' -> sb.append("\\t")
+                        else -> sb.append(c)
+                    }
+                } else {
+                    if (c == '"') inStr = true
+                    sb.append(c)
+                }
+            }
+            return sb.toString()
+        }
+
+        fun extractBalancedJsonObjects(segment: String): List<String> {
+            val res = mutableListOf<String>()
+            var i = 0
+            while (i < segment.length) {
+                if (segment[i] == '{') {
+                    var depth = 0
+                    var inStr = false
+                    var esc = false
+                    val start = i
+                    var j = i
+                    while (j < segment.length) {
+                        val c = segment[j]
+                        if (inStr) {
+                            if (esc) esc = false
+                            else if (c == '\\') esc = true
+                            else if (c == '"') inStr = false
+                        } else {
+                            if (c == '"') inStr = true
+                            else if (c == '{') depth++
+                            else if (c == '}') {
+                                depth--
+                                if (depth == 0) {
+                                    res.add(segment.substring(start, j + 1))
+                                    i = j
+                                    break
+                                }
+                            }
+                        }
+                        j++
+                    }
+                }
+                i++
+            }
+            return res
+        }
+
+        fun extractPythonicCalls(segment: String, out: MutableList<Pair<String, JSONObject>>) {
+            for (pm in PYTHONIC_TOOL_REGEX.findAll(segment)) {
+                val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
+                val openIdx = pm.range.last
+                var j = openIdx + 1
+                var depth = 1
+                var inQuote: String? = null
+                var esc = false
+                while (j < segment.length && depth > 0) {
+                    val c = segment[j]
+                    if (inQuote != null) {
+                        if (inQuote.length == 3) {
+                            if (segment.startsWith(inQuote, j)) {
+                                inQuote = null
+                                j += 3
+                                continue
+                            }
+                        } else if (esc) {
+                            esc = false
+                        } else if (c == '\\') {
+                            esc = true
+                        } else if (c == inQuote[0]) {
+                            inQuote = null
+                        }
+                    } else {
+                        if (segment.startsWith("\"\"\"", j)) {
+                            inQuote = "\"\"\""
+                            j += 3
+                            continue
+                        } else if (segment.startsWith("'''", j)) {
+                            inQuote = "'''"
+                            j += 3
+                            continue
+                        }
+                        when (c) {
+                            '"', '\'' -> inQuote = c.toString()
+                            '(' -> depth++
+                            ')' -> depth--
+                        }
+                    }
+                    j++
+                }
+                if (depth != 0) continue
+                val inner = segment.substring(openIdx + 1, j - 1).trim()
+                if (inner.startsWith("{")) continue // handled by JSON extractor
+
+                val parts = mutableListOf<String>()
+                val curPart = StringBuilder()
+                inQuote = null
+                esc = false
+                var parenDepth = 0
+                var k = 0
+                while (k < inner.length) {
+                    val ch = inner[k]
+                    if (inQuote != null) {
+                        if (inQuote.length == 3 && inner.startsWith(inQuote, k)) {
+                            curPart.append(inQuote)
+                            inQuote = null
+                            k += 3
+                            continue
+                        }
+                        curPart.append(ch)
+                        if (inQuote.length == 1) {
+                            if (esc) esc = false
+                            else if (ch == '\\') esc = true
+                            else if (ch == inQuote[0]) inQuote = null
+                        }
+                    } else if (inner.startsWith("\"\"\"", k)) {
+                        inQuote = "\"\"\""
+                        curPart.append("\"\"\"")
+                        k += 3
+                        continue
+                    } else if (inner.startsWith("'''", k)) {
+                        inQuote = "'''"
+                        curPart.append("'''")
+                        k += 3
+                        continue
+                    } else {
+                        when (ch) {
+                            '"', '\'' -> { inQuote = ch.toString(); curPart.append(ch) }
+                            '(' -> { parenDepth++; curPart.append(ch) }
+                            ')' -> { if (parenDepth > 0) parenDepth--; curPart.append(ch) }
+                            ',' -> if (parenDepth == 0) {
+                                parts.add(curPart.toString().trim())
+                                curPart.clear()
+                            } else {
+                                curPart.append(ch)
+                            }
+                            else -> curPart.append(ch)
+                        }
+                    }
+                    k++
+                }
+                if (curPart.isNotEmpty()) parts.add(curPart.toString().trim())
+
+                fun unquote(rawVal: String): String {
+                    val v = rawVal.trim()
+                    if (v.length >= 6 && ((v.startsWith("\"\"\"") && v.endsWith("\"\"\"")) || (v.startsWith("'''") && v.endsWith("'''")))) {
+                        return v.substring(3, v.length - 3)
+                    }
+                    if (v.length >= 2 && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
+                        return v.substring(1, v.length - 1)
+                            .replace("\\\"", "\"")
+                            .replace("\\'", "'")
+                            .replace("\\n", "\n")
+                            .replace("\\\\", "\\")
+                    }
+                    return v
+                }
+
+                val argsObj = JSONObject()
+                val positional = mutableListOf<String>()
+                for (p in parts) {
+                    if (p.isBlank()) continue
+                    val eqIdx = p.indexOf('=')
+                    if (eqIdx > 0 && p.substring(0, eqIdx).trim().matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))) {
+                        val key = p.substring(0, eqIdx).trim()
+                        val value = unquote(p.substring(eqIdx + 1))
+                        argsObj.put(key, value)
+                    } else {
+                        positional.add(unquote(p))
+                    }
+                }
+                mapPositionalToolArgs(canonical, positional, argsObj)
+                val normArgs = normalizeToolArgs(canonical, argsObj)
+                if (!isPlaceholderToolCall(canonical, normArgs)) {
+                    out.add(canonical to normArgs)
+                }
+            }
+        }
+
+        fun mapPositionalToolArgs(canonical: String, positional: List<String>, argsObj: JSONObject) {
+            when (canonical) {
+                "list_dir" -> if (!argsObj.has("path")) argsObj.put("path", positional.firstOrNull() ?: "")
+                "read_file" -> if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
+                "write_file" -> {
+                    if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
+                    if (positional.size >= 2 && !argsObj.has("content")) argsObj.put("content", positional[1])
+                }
+                "edit_file" -> {
+                    if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
+                    if (positional.size >= 2 && !argsObj.has("target")) argsObj.put("target", positional[1])
+                    if (positional.size >= 3 && !argsObj.has("replacement")) argsObj.put("replacement", positional[2])
+                }
+                "search_files" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
+                "run_python" -> if (positional.isNotEmpty() && !argsObj.has("code")) argsObj.put("code", positional[0])
+                "run_command" -> if (positional.isNotEmpty() && !argsObj.has("command")) argsObj.put("command", positional[0])
+                "device_info" -> {}
+                "web_search" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
+                "fetch_url" -> if (positional.isNotEmpty() && !argsObj.has("url")) argsObj.put("url", positional[0])
+                "read_skill" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                "read_man" -> if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                "install_tool" -> {
+                    if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                    if (positional.size >= 2 && !argsObj.has("source")) argsObj.put("source", positional[1])
+                }
+                "run_tool" -> {
+                    if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                    if (positional.size >= 2 && !argsObj.has("args")) argsObj.put("args", positional[1])
+                }
+                "write_skill" -> {
+                    if (positional.isNotEmpty() && !argsObj.has("name")) argsObj.put("name", positional[0])
+                    if (positional.size >= 2 && !argsObj.has("description")) argsObj.put("description", positional[1])
+                    if (positional.size >= 3 && !argsObj.has("instructions")) argsObj.put("instructions", positional[2])
+                }
+                "go_to_sleep", "set_next_wakeup" -> {
+                    if (positional.isNotEmpty()) {
+                        val p0 = positional[0].trim()
+                        val leadNum = Regex("^\\s*(\\d+)").find(p0)?.groupValues?.get(1)?.toIntOrNull()
+                        if (leadNum != null) {
+                            if (!argsObj.has("minutes")) {
+                                val mult = if (p0.contains("hour", ignoreCase = true) || Regex("^\\s*\\d+\\s*h\\b", RegexOption.IGNORE_CASE).containsMatchIn(p0)) 60 else 1
+                                argsObj.put("minutes", (leadNum * mult).coerceIn(1, 12 * 60))
+                            }
+                            if (positional.size >= 2 && !argsObj.has("reason")) argsObj.put("reason", positional[1])
+                        } else if (!argsObj.has("reason")) {
+                            argsObj.put("reason", p0)
+                        }
+                    }
+                }
+                "remember_memory" -> {
+                    if (positional.size >= 2) {
+                        if (!argsObj.has("category")) argsObj.put("category", positional[0])
+                        if (!argsObj.has("content")) argsObj.put("content", positional[1])
+                    } else if (positional.size == 1 && !argsObj.has("content")) {
+                        argsObj.put("content", positional[0])
+                    }
+                }
+                "recall_memory" -> if (positional.isNotEmpty() && !argsObj.has("query")) argsObj.put("query", positional[0])
+                "append_diary" -> if (positional.isNotEmpty() && !argsObj.has("note")) argsObj.put("note", positional[0])
+                "update_intentions" -> if (positional.isNotEmpty() && !argsObj.has("intentions")) argsObj.put("intentions", positional[0])
+                "send_message_to_user" -> if (positional.isNotEmpty() && !argsObj.has("message")) argsObj.put("message", positional[0])
+                "update_focus" -> if (positional.isNotEmpty() && !argsObj.has("focus")) argsObj.put("focus", positional[0])
+                "speak" -> if (positional.isNotEmpty() && !argsObj.has("text")) argsObj.put("text", positional[0])
+                "inspect_image" -> {
+                    if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
+                    if (positional.size >= 2 && !argsObj.has("question")) argsObj.put("question", positional[1])
+                }
+                "transcribe_audio" -> if (positional.isNotEmpty() && !argsObj.has("path")) argsObj.put("path", positional[0])
+            }
+        }
+
+        fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
+            val out = mutableListOf<Pair<String, JSONObject>>()
+            fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
+                try {
+                    val obj = try { JSONObject(sanitizeJsonControlChars(raw.trim())) } catch (_: Exception) {
+                        ConversationalHarness.repairMalformedToolJson(raw) ?: return
+                    }
+                    val rawName = obj.optString("name", "").ifBlank { obj.optString("tool", "") }.ifBlank { obj.optString("function", "") }.trim()
+                    val canonical = canonicalToolName(rawName) ?: if (inferFromArgs && rawName.isBlank()) {
+                        when {
+                            obj.has("url") && !obj.has("path") -> "fetch_url"
+                            obj.has("code") && !obj.has("path") -> "run_python"
+                            obj.has("command") -> "run_command"
+                            obj.has("query") && !obj.has("path") -> "search_files"
+                            obj.has("target") && obj.has("replacement") -> "edit_file"
+                            obj.has("path") && obj.has("content") -> "write_file"
+                            else -> null
+                        }
+                    } else null
+                    if (canonical == null) return
+
+                    val rawArgs = when (val argVal = obj.opt("arguments") ?: obj.opt("args")) {
+                        is JSONObject -> argVal
+                        is String -> {
+                            val s = argVal.trim()
+                            if (s.startsWith("{")) {
+                                try { JSONObject(sanitizeJsonControlChars(s)) } catch (_: Exception) { JSONObject() }
+                            } else if (s.isNotEmpty()) {
+                                when (canonical) {
+                                    "run_python" -> JSONObject().put("code", s)
+                                    "run_command" -> JSONObject().put("command", s)
+                                    "search_files", "web_search", "recall_memory" -> JSONObject().put("query", s)
+                                    "fetch_url" -> JSONObject().put("url", s)
+                                    "remember_memory" -> JSONObject().put("content", s)
+                                    "append_diary" -> JSONObject().put("note", s)
+                                    "update_intentions" -> JSONObject().put("intentions", s)
+                                    "send_message_to_user" -> JSONObject().put("message", s)
+                                    "speak" -> JSONObject().put("text", s)
+                                    "update_focus" -> JSONObject().put("focus", s)
+                                    "go_to_sleep", "set_next_wakeup" -> {
+                                        val mins = Regex("^\\s*(\\d+)").find(s)?.groupValues?.get(1)?.toIntOrNull()
+                                        if (mins != null) JSONObject().put("minutes", mins) else JSONObject().put("reason", s)
+                                    }
+                                    else -> JSONObject().put("path", s)
+                                }
+                            } else JSONObject()
+                        }
+                        else -> {
+                            val flat = JSONObject()
+                            val keys = obj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                if (k !in setOf("name", "tool", "function", "id", "type")) flat.put(k, obj.get(k))
+                            }
+                            flat
+                        }
+                    }
+                    val normArgs = normalizeToolArgs(canonical, rawArgs)
+                    if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
+                } catch (_: Exception) {}
+            }
+
+            val tagCalls = ConversationalHarness.parseCodeTagCalls(text)
+            for ((tagTool, tagArgs) in tagCalls) {
+                val normArgs = normalizeToolArgs(tagTool, tagArgs)
+                if (!isPlaceholderToolCall(tagTool, normArgs)) out.add(tagTool to normArgs)
+            }
+            if (out.isNotEmpty()) return out
+
+            val tcRegex = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*(?:</tool_call>|$)")
+            for (m in tcRegex.findAll(text)) {
+                val inner = m.groupValues[1].trim()
+                val prevCount = out.size
+                val objs = extractBalancedJsonObjects(inner)
+                if (objs.isNotEmpty()) objs.forEach { tryAddJson(it) }
+                else {
+                    val repaired = ConversationalHarness.repairMalformedToolJson(inner)
+                    if (repaired != null) tryAddJson(repaired.toString())
+                }
+                if (out.size == prevCount) extractPythonicCalls(inner, out)
+            }
+            if (out.isNotEmpty()) return out
+
+            val fencedRegex = Regex("```(tool_call|json|python)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+            for (fm in fencedRegex.findAll(text)) {
+                val tag = fm.groupValues[1].trim().lowercase()
+                val inner = fm.groupValues[2].trim()
+                val prevCount = out.size
+                val objs = extractBalancedJsonObjects(inner)
+                if (objs.isNotEmpty()) objs.forEach { tryAddJson(it, inferFromArgs = true) }
+                else if (inner.startsWith("{")) {
+                    val repaired = ConversationalHarness.repairMalformedToolJson(inner)
+                    if (repaired != null) tryAddJson(repaired.toString(), inferFromArgs = true)
+                }
+                if (out.size == prevCount) {
+                    for (pm in PREFIXED_TOOL_REGEX.findAll(inner)) {
+                        val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
+                        val rest = inner.substring(pm.range.last + 1)
+                        val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
+                        try {
+                            val argsObj = JSONObject(sanitizeJsonControlChars(jsonStr))
+                            val normArgs = normalizeToolArgs(canonical, argsObj)
+                            if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
+                        } catch (_: Exception) {}
+                    }
+                }
+                if (out.size == prevCount && (tag == "tool_call" || tag == "json" || tag.isEmpty() || (tag == "python" && inner.lines().size <= 4))) {
+                    extractPythonicCalls(inner, out)
+                }
+            }
+            if (out.isNotEmpty()) return out
+
+            for (pm in PREFIXED_TOOL_REGEX.findAll(text)) {
+                val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
+                val rest = text.substring(pm.range.last + 1)
+                val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
+                try {
+                    val argsObj = JSONObject(sanitizeJsonControlChars(jsonStr))
+                    val normArgs = normalizeToolArgs(canonical, argsObj)
+                    if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
+                } catch (_: Exception) {}
+            }
+            if (out.isNotEmpty()) return out
+
+            if (allowBareJson) {
+                extractPythonicCalls(text, out)
+                if (out.isNotEmpty()) return out
+                for (jsonStr in extractBalancedJsonObjects(text)) tryAddJson(jsonStr, inferFromArgs = true)
+            }
+            return out
+        }
 
         private val ANSI_CSI_OSC_RE =
             Regex("\\x1B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-Z\\\\-_])")
@@ -276,7 +1022,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` installs `pkg` (unified Arch `aarch64` + `pip` fallback), `pip`, `script`, `cli`, `url` (`aarch64`-validated), or `mcp` tools; `run_tool(name, args)` runs any registered tool inside `proot`.\n")
             append("- Registered tools: ").append(extBrief).append("\n")
             append("- Browser & DOM Tools (via Slideout Extension, also available in shell via `ag-browser <tool> '<json>'`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate` — use these whenever the user asks about the webpage they are viewing or requests live DOM/CSS edits.\n")
-            append("- Multimodal Generation Tools: `generate_image(prompt, output_path, width, height)`, `generate_audio(text, mode, output_path, duration_sec)`, and `generate_video(prompt, output_path, duration_sec)` — save generated PNG/WAV/MP4 files directly into `/workspace/` so chat UIs display or play them inline.\n")
+            append("- Multimodal Generation Tools: `generate_image(prompt, output_path, width, height)`, `generate_audio(text, mode, output_path, duration_sec)`, and `generate_video(prompt, output_path, duration_sec)` — save generated PNG/WAV/MP4 files directly into `/workspace/` so chat UIs display or play them inline. `generate_audio` speech uses your trained voice.\n")
+            append("- Senses (sight, voice, hearing):\n").append(SensesToolkit.PROMPT_BULLETS).append("\n")
             append("- MCP Servers & ADB Tools: Discovered MCP servers: ").append(listMcpServersBrief()).append(". Call stdio MCP servers via `run_command` (e.g. `python3 /workspace/tools/mcp/android_device/server.py` JSON-RPC `tools/list` / `tools/call`) or register new MCP servers with `install_tool(name, kind=\"mcp\", source=...)` and invoke them with `run_tool`. For ADB tasks (`adb devices`, `adb connect <ip:port>`, `adb shell`, `adb install`, `adb logcat`), run `adb` directly via `run_command` (if `adb` is missing, install it first with `pkg -Sy --noconfirm android-tools`). Use `android_device` MCP and `device_info` for local phone telemetry, clipboard, and notifications.\n")
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
@@ -298,7 +1045,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -911,6 +1658,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("generate_image", "Generate an image from a text prompt and save it into /workspace/ as a PNG.", mapOf("prompt" to ("string" to "Detailed visual prompt"), "output_path" to ("string" to "Optional workspace relative path (e.g. trex.png)"), "width" to ("integer" to "Optional width (256-1536)"), "height" to ("integer" to "Optional height (256-1536)")), listOf("prompt")))
             put(fn("generate_audio", "Generate speech (TTS) or synthesized music/SFX audio and save it into /workspace/ as a playable WAV.", mapOf("text" to ("string" to "Spoken text for speech mode or sound description for music/sfx"), "mode" to ("string" to "speech | music | sfx"), "output_path" to ("string" to "Optional workspace relative path (e.g. clip.wav)"), "duration_sec" to ("number" to "Duration in seconds for music/sfx (1-20)")), listOf("text")))
             put(fn("generate_video", "Generate an animated MP4 video from a prompt and save it into /workspace/.", mapOf("prompt" to ("string" to "Visual scene prompt"), "output_path" to ("string" to "Optional workspace relative path (e.g. clip.mp4)"), "duration_sec" to ("number" to "Duration in seconds (2-12)"), "width" to ("integer" to "Optional width"), "height" to ("integer" to "Optional height")), listOf("prompt")))
+            senses.toolDefinitions().forEach { put(it) }
             put(fn("read_skill", "Read and activate an installed Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
@@ -1015,6 +1763,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "send_message_to_user" -> "Messaging user…"
             "update_intentions" -> "Updating personal intentions…"
             "set_next_wakeup" -> "Setting next wakeup…"
+            in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
             else -> "Running $name…"
         }
     }
@@ -1033,14 +1782,16 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     }
 
     fun buildSubprocessEnv(env: MutableMap<String, String>) {
+        val pyScriptsBin = agy.pythonRuntime.scriptsBinDir
         val pySiteBin = File(agy.pythonRuntime.sitePackages, "bin").apply { mkdirs() }
         val agentBin = File(agy.workspaceDir, ".agents/bin").apply { mkdirs() }
         env["HOME"] = agy.homeDir.absolutePath
         env["TMPDIR"] = agy.tmpDir.absolutePath
         env["PATH"] = listOf(
             agy.binDir.absolutePath,
-            pySiteBin.absolutePath,
             agentBin.absolutePath,
+            pyScriptsBin.absolutePath,
+            pySiteBin.absolutePath,
             extTools.pkgBinDir.absolutePath,
             env["PATH"] ?: "/system/bin:/system/xbin"
         ).joinToString(":")
@@ -1401,11 +2152,14 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         "    print(f'{type(e).__name__}: {e.msg} (line {e.lineno})')\n" +
                         "    print('    ' + (e.text or '').rstrip())\n" +
                         "    sys.exit(1)\n"
-                    val pyExec = if (terminal.isProotAvailable()) {
-                        if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
-                    } else pyBin.absolutePath
+                    val pyExec = if (terminal.isProotAvailable()) "/usr/local/bin/python3" else pyBin.absolutePath
+                    val pyPathArg = if (terminal.isProotAvailable() && f.parentFile?.absolutePath == agy.tmpDir.absolutePath) {
+                        "/tmp/${f.name}"
+                    } else {
+                        f.absolutePath
+                    }
                     val (ok, out) = runSubprocess(
-                        listOf(pyExec, "-B", "-c", checkCode, f.absolutePath),
+                        listOf(pyExec, "-B", "-c", checkCode, pyPathArg),
                         timeoutSec = 8L,
                         isCancelled = isCancelled
                     )
@@ -1450,8 +2204,11 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         if (bin.isBlank()) return false
         val candidates = listOf(
             File(agy.binDir, bin),
+            File(agy.pythonRuntime.scriptsBinDir, bin),
             File(agy.pythonRuntime.sitePackages, "bin/$bin"),
             File(agy.workspaceDir, ".agents/bin/$bin"),
+            File(terminal.rootfsDir, "usr/local/bin/$bin"),
+            File(terminal.rootfsDir, "usr/bin/$bin"),
             File("/system/bin/$bin"),
             File("/system/xbin/$bin")
         )
@@ -1586,15 +2343,14 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     if (nonCommentLines.size == 1 && Regex("^(['\"]).*\\1$|^pass$").matches(nonCommentLines[0])) {
                         return false to "Python snippet '${nonCommentLines[0]}' is a no-op literal. Provide real Python code (e.g. print(...))."
                     }
+                    val useProot = terminal.isProotAvailable()
                     val pyBin = agy.pythonRuntime.pythonBin
-                    if (!pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
+                    if (!useProot && !pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
                     val scriptFile = File(agy.tmpDir, "agy_py_${UUID.randomUUID().toString().take(8)}.py")
                     scriptFile.writeText(code, Charsets.UTF_8)
                     try {
-                        val pyExec = if (terminal.isProotAvailable()) {
-                            if (File(terminal.rootfsDir, "usr/bin/python3").exists()) "/usr/bin/python3" else "/usr/local/bin/python3"
-                        } else pyBin.absolutePath
-                        val pyScriptArg = if (terminal.isProotAvailable()) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
+                        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
+                        val pyScriptArg = if (useProot) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
                         val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 60L, isCancelled = isCancelled)
                         val lowerOut = rawOut.lowercase()
                         val hadSubcmdError = ok && (
@@ -1677,6 +2433,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "get_time" -> syncAndGetTime(args.optBoolean("sync", true))
                 in BrowserRelayClient.BROWSER_TOOL_NAMES -> browserRelay.executeTool(name, args)
                 in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> multimodal.executeTool(name, args)
+                in SensesToolkit.SENSES_TOOL_NAMES -> senses.executeTool(name, args)
                 "read_skill" -> {
                     val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
                     if (rawName.isBlank()) {
@@ -1738,8 +2495,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     else true to memoryStore.appendDiary(phase, note)
                 }
                 "go_to_sleep" -> {
-                    val mins = args.optInt("minutes", args.optInt("duration_minutes", 60)).coerceIn(1, 12 * 60)
-                    val reason = args.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
+                    val norm = Companion.normalizeToolArgs("go_to_sleep", args)
+                    val mins = norm.optInt("minutes", 60).coerceIn(1, 12 * 60)
+                    val reason = norm.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
                     memoryStore.enterSleep(durationMinutes = mins, reason = reason)
                     true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
                 }
@@ -1758,10 +2516,20 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     true to memoryStore.saveIntentions(text)
                 }
                 "set_next_wakeup" -> {
-                    val mins = args.optInt("minutes", args.optInt("delay_minutes", 10)).coerceIn(1, 12 * 60)
-                    val reason = args.optString("reason", "").trim()
+                    val norm = Companion.normalizeToolArgs("set_next_wakeup", args)
+                    val mins = norm.optInt("minutes", 10).coerceIn(1, 12 * 60)
+                    val reason = norm.optString("reason", "").trim()
                     memoryStore.scheduleNextWake(mins, reason)
                     true to "Scheduled next autonomous moment in ~${mins}m${if (reason.isNotBlank()) " ($reason)" else ""}."
+                }
+                "update_focus" -> {
+                    val focus = args.optString("focus", args.optString("label", "")).trim()
+                    if (focus.isNotBlank()) {
+                        memoryStore.updateMindState { st ->
+                            if (st.phase == "SLEEPING") st else st.copy(currentFocus = focus.take(100))
+                        }
+                    }
+                    true to "Focus updated."
                 }
                 else -> false to "Unknown tool: $name"
             }
@@ -1813,58 +2581,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return 200 to JSONObject().put("ok", true).put("proposal", prop).put("promotedPath", promotedPath)
     }
 
-    fun canonicalToolName(rawName: String): String? {
-        val cleaned = rawName.trim()
-            .substringAfterLast(':')
-            .substringAfterLast('.')
-            .substringAfterLast('/')
-            .substringBefore('(')
-            .trim()
-            .lowercase()
-        return when (cleaned) {
-            "read_file", "view_file", "cat" -> "read_file"
-            "write_file", "create_file", "save_file" -> "write_file"
-            "edit_file", "replace_in_file" -> "edit_file"
-            "list_dir", "list_directory", "list_files", "ls" -> "list_dir"
-            "search_files", "grep", "find_files" -> "search_files"
-            "run_python", "python", "python3", "eval_python", "exec_python" -> "run_python"
-            "run_command", "exec", "shell", "sh", "bash" -> "run_command"
-            "device_info", "device_status", "get_device_status" -> "device_info"
-            "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
-            "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
-            "get_time", "sync_clock", "sync_time", "clock", "time", "current_time" -> "get_time"
-            "list_tabs", "browser_tabs", "get_tabs" -> "list_tabs"
-            "read_page", "get_page", "page_info", "current_page", "browser_read_page" -> "read_page"
-            "click_element", "click", "browser_click" -> "click_element"
-            "type_text", "type", "fill", "browser_type" -> "type_text"
-            "scroll_page", "scroll", "browser_scroll" -> "scroll_page"
-            "navigate", "goto", "open_tab_url", "browser_navigate" -> "navigate"
-            "query_dom", "query_selector", "dom_query" -> "query_dom"
-            "inspect_dom", "dom_inspect" -> "inspect_dom"
-            "edit_dom", "dom_edit", "modify_dom" -> "edit_dom"
-            "undo_dom", "dom_undo" -> "undo_dom"
-            "inject_css", "add_css", "css_inject" -> "inject_css"
-            "generate_image", "create_image", "draw_image", "make_image", "text_to_image" -> "generate_image"
-            "generate_audio", "create_audio", "text_to_speech", "tts", "generate_speech", "generate_music" -> "generate_audio"
-            "generate_video", "create_video", "text_to_video" -> "generate_video"
-            "read_skill", "load_skill", "use_skill" -> "read_skill"
-            "write_skill", "create_skill", "save_skill" -> "write_skill"
-            "read_man", "man", "manual", "manpage", "tool_help" -> "read_man"
-            "install_tool", "add_tool", "register_tool", "install_package" -> "install_tool"
-            "run_tool", "invoke_tool", "exec_tool" -> "run_tool"
-            "propose_learning" -> "propose_learning"
-            "remember_memory", "save_memory", "remember" -> "remember_memory"
-            "recall_memory", "search_memory", "recall" -> "recall_memory"
-            "append_diary", "write_diary", "diary" -> "append_diary"
-            "go_to_sleep", "sleep", "take_nap", "nap", "rest" -> "go_to_sleep"
-            "send_message_to_user", "message_user", "reach_out", "ping_user" -> "send_message_to_user"
-            "update_intentions", "set_intentions", "intentions", "set_goals" -> "update_intentions"
-            "set_next_wakeup", "schedule_wakeup", "wake_in" -> "set_next_wakeup"
-            "update_plan", "update_steps", "plan_steps" -> "update_plan"
-            "update_focus", "set_focus", "focus" -> "update_focus"
-            else -> null
-        }
-    }
+    fun canonicalToolName(rawName: String): String? = Companion.canonicalToolName(rawName)
 
     /** Attaches workspace-relative path and diff line-count metadata onto a completed tool event JSON. */
     fun attachToolEditMeta(toolObj: JSONObject, fnName: String, argsObj: JSONObject, output: String) {
@@ -1882,287 +2599,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }
     }
 
-    fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject {
-        val norm = JSONObject()
-        val keys = rawArgs.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            norm.put(k, rawArgs.get(k))
-        }
-        fun firstStr(vararg candidates: String): String {
-            for (c in candidates) {
-                val v = rawArgs.optString(c, "").trim()
-                if (v.isNotEmpty() && v != "null") return v
-            }
-            return ""
-        }
-        when (name) {
-            "list_dir" -> {
-                var p = firstStr("path", "dir", "directory", "folder", "filepath", "file")
-                if (p == "." || p == "./" || p == "~" || p.equals("workspace", ignoreCase = true) || p.equals("/workspace", ignoreCase = true) || p.equals("/workspace/", ignoreCase = true) || p.equals("root", ignoreCase = true)) {
-                    p = ""
-                }
-                norm.put("path", p)
-            }
-            "read_file" -> {
-                val p = firstStr("path", "file", "filepath", "file_path", "filename")
-                if (p.isNotEmpty()) norm.put("path", p)
-            }
-            "write_file" -> {
-                val p = firstStr("path", "file", "filepath", "file_path", "filename")
-                val c = firstStr("content", "code", "text", "body", "data")
-                if (p.isNotEmpty()) norm.put("path", p)
-                if (c.isNotEmpty()) norm.put("content", c)
-            }
-            "edit_file" -> {
-                val p = firstStr("path", "file", "filepath", "file_path", "filename")
-                val t = firstStr("target", "old_text", "old", "find")
-                val r = firstStr("replacement", "new_text", "new", "replace")
-                if (p.isNotEmpty()) norm.put("path", p)
-                if (t.isNotEmpty()) norm.put("target", t)
-                if (r.isNotEmpty()) norm.put("replacement", r)
-            }
-            "search_files" -> {
-                val q = firstStr("query", "pattern", "text", "search", "q")
-                if (q.isNotEmpty()) norm.put("query", q)
-            }
-            "run_python" -> {
-                val c = firstStr("code", "script", "python", "source", "command")
-                if (c.isNotEmpty()) norm.put("code", c)
-            }
-            "run_command" -> {
-                val c = firstStr("command", "cmd", "shell", "script", "code")
-                if (c.isNotEmpty()) norm.put("command", c)
-            }
-            "device_info" -> {}
-            "web_search" -> {
-                val q = firstStr("query", "q", "search", "term", "topic")
-                if (q.isNotEmpty()) norm.put("query", q)
-            }
-            "fetch_url" -> {
-                val u = firstStr("url", "link", "href", "uri", "path")
-                if (u.isNotEmpty()) norm.put("url", u)
-            }
-            "read_skill" -> {
-                val n = firstStr("name", "skill", "skill_name")
-                if (n.isNotEmpty()) norm.put("name", n)
-            }
-            "write_skill" -> {
-                val n = firstStr("name", "skill_name", "title")
-                val d = firstStr("description", "desc", "summary")
-                val ins = firstStr("instructions", "content", "body", "markdown", "steps")
-                if (n.isNotEmpty()) norm.put("name", n)
-                if (d.isNotEmpty()) norm.put("description", d)
-                if (ins.isNotEmpty()) norm.put("instructions", ins)
-            }
-            "read_man" -> {
-                val n = firstStr("name", "tool", "command", "package", "topic")
-                if (n.isNotEmpty()) norm.put("name", n)
-            }
-            "install_tool" -> {
-                val n = firstStr("name", "tool", "package", "pkg")
-                val k = firstStr("kind", "type", "method")
-                val s = firstStr("source", "command", "package", "url", "script")
-                val c = firstStr("code", "script")
-                val d = firstStr("description", "desc", "summary")
-                val u = firstStr("usage", "synopsis", "help")
-                if (n.isNotEmpty()) norm.put("name", n)
-                if (k.isNotEmpty()) norm.put("kind", k)
-                if (s.isNotEmpty()) norm.put("source", s)
-                if (c.isNotEmpty()) norm.put("code", c)
-                if (d.isNotEmpty()) norm.put("description", d)
-                if (u.isNotEmpty()) norm.put("usage", u)
-            }
-            "run_tool" -> {
-                val n = firstStr("name", "tool", "command")
-                val a = firstStr("args", "arguments", "flags", "input")
-                if (n.isNotEmpty()) norm.put("name", n)
-                if (a.isNotEmpty()) norm.put("args", a)
-            }
-        }
-        return norm
-    }
+    fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject = Companion.normalizeToolArgs(name, rawArgs)
 
-    fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean {
-        val badPathLiterals = setOf("path", "<path>", "<file>", "<filepath>", "<file_path>", "<existing_file>", "filepath", "file_path", "tool_name")
-        val badCmdLiterals = setOf("command", "<command>", "<cmd>", "<sh_or_python3_cmd>", "<shell or python3 command>")
-        return when (name) {
-            "read_file", "write_file", "edit_file" -> {
-                val p = normArgs.optString("path", "").trim().lowercase()
-                p.isBlank() || p in badPathLiterals
-            }
-            "run_python" -> {
-                val c = normArgs.optString("code", "").trim().lowercase()
-                c.isBlank() || c == "code" || c == "<code>" || c == "<python>" || c == "python" || c == "python3"
-            }
-            "run_command" -> {
-                val c = normArgs.optString("command", "").trim().lowercase()
-                c.isBlank() || c in badCmdLiterals
-            }
-            "search_files", "web_search" -> {
-                val q = normArgs.optString("query", "").trim().lowercase()
-                q.isBlank() || q == "query" || q == "<query>" || q == "<text>" || q == "<pattern>"
-            }
-            "fetch_url" -> {
-                val u = normArgs.optString("url", "").trim().lowercase()
-                u.isBlank() || u == "url" || u == "<url>"
-            }
-            "install_tool", "run_tool" -> {
-                val n = normArgs.optString("name", "").trim().lowercase()
-                n.isBlank() || n == "name" || n == "<name>" || n == "tool_name"
-            }
-            else -> false
-        }
-    }
+    fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean = Companion.isPlaceholderToolCall(name, normArgs)
 
-    private fun sanitizeJsonControlChars(raw: String): String {
-        val sb = StringBuilder(raw.length + 16)
-        var inStr = false
-        var esc = false
-        for (c in raw) {
-            if (inStr) {
-                if (esc) { sb.append(c); esc = false }
-                else when (c) {
-                    '\\' -> { sb.append(c); esc = true }
-                    '"' -> { sb.append(c); inStr = false }
-                    '\n' -> sb.append("\\n")
-                    '\r' -> sb.append("\\r")
-                    '\t' -> sb.append("\\t")
-                    else -> sb.append(c)
-                }
-            } else {
-                if (c == '"') inStr = true
-                sb.append(c)
-            }
-        }
-        return sb.toString()
-    }
-
-    private fun extractBalancedJsonObjects(segment: String): List<String> {
-        val res = mutableListOf<String>()
-        var i = 0
-        while (i < segment.length) {
-            if (segment[i] == '{') {
-                var depth = 0
-                var inStr = false
-                var esc = false
-                val start = i
-                var j = i
-                while (j < segment.length) {
-                    val c = segment[j]
-                    if (inStr) {
-                        if (esc) esc = false
-                        else if (c == '\\') esc = true
-                        else if (c == '"') inStr = false
-                    } else {
-                        if (c == '"') inStr = true
-                        else if (c == '{') depth++
-                        else if (c == '}') {
-                            depth--
-                            if (depth == 0) {
-                                res.add(segment.substring(start, j + 1))
-                                i = j
-                                break
-                            }
-                        }
-                    }
-                    j++
-                }
-            }
-            i++
-        }
-        return res
-    }
-
-    fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
-        val out = mutableListOf<Pair<String, JSONObject>>()
-        fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
-            try {
-                val obj = try { JSONObject(sanitizeJsonControlChars(raw.trim())) } catch (_: Exception) {
-                    ConversationalHarness.repairMalformedToolJson(raw) ?: return
-                }
-                val rawName = obj.optString("name", "").ifBlank { obj.optString("tool", "") }.ifBlank { obj.optString("function", "") }.trim()
-                val canonical = canonicalToolName(rawName) ?: if (inferFromArgs && rawName.isBlank()) {
-                    when {
-                        obj.has("url") && !obj.has("path") -> "fetch_url"
-                        obj.has("code") && !obj.has("path") -> "run_python"
-                        obj.has("command") -> "run_command"
-                        obj.has("query") && !obj.has("path") -> "search_files"
-                        obj.has("target") && obj.has("replacement") -> "edit_file"
-                        obj.has("path") && obj.has("content") -> "write_file"
-                        else -> null
-                    }
-                } else null
-                if (canonical == null) return
-
-                val rawArgs = when (val argVal = obj.opt("arguments") ?: obj.opt("args")) {
-                    is JSONObject -> argVal
-                    is String -> {
-                        val s = argVal.trim()
-                        if (s.startsWith("{")) {
-                            try { JSONObject(sanitizeJsonControlChars(s)) } catch (_: Exception) { JSONObject() }
-                        } else if (s.isNotEmpty()) {
-                            when (canonical) {
-                                "run_python" -> JSONObject().put("code", s)
-                                "run_command" -> JSONObject().put("command", s)
-                                "search_files", "web_search" -> JSONObject().put("query", s)
-                                "fetch_url" -> JSONObject().put("url", s)
-                                else -> JSONObject().put("path", s)
-                            }
-                        } else JSONObject()
-                    }
-                    else -> {
-                        val flat = JSONObject()
-                        val keys = obj.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            if (k !in setOf("name", "tool", "function", "id", "type")) flat.put(k, obj.get(k))
-                        }
-                        flat
-                    }
-                }
-                val normArgs = normalizeToolArgs(canonical, rawArgs)
-                if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
-            } catch (_: Exception) {}
-        }
-
-        val tagCalls = ConversationalHarness.parseCodeTagCalls(text)
-        for ((tagTool, tagArgs) in tagCalls) {
-            val normArgs = normalizeToolArgs(tagTool, tagArgs)
-            if (!isPlaceholderToolCall(tagTool, normArgs)) out.add(tagTool to normArgs)
-        }
-        if (out.isNotEmpty()) return out
-
-        val tcRegex = Regex("<tool_call>\\s*([\\s\\S]*?)\\s*(?:</tool_call>|$)")
-        for (m in tcRegex.findAll(text)) {
-            val inner = m.groupValues[1].trim()
-            val objs = extractBalancedJsonObjects(inner)
-            if (objs.isNotEmpty()) objs.forEach { tryAddJson(it) }
-            else {
-                val repaired = ConversationalHarness.repairMalformedToolJson(inner)
-                if (repaired != null) tryAddJson(repaired.toString())
-            }
-        }
-        if (out.isNotEmpty()) return out
-
-        val prefixedRegex = Regex(
-            "(?i)\\b(read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|list_dir|list_directory|list_files|ls|search_files|grep|find_files|run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|run_tool|invoke_tool|exec_tool|propose_learning|update_plan)\\b\\s*(?::|=|\\(|)\\s*(?=\\{)"
-        )
-        for (pm in prefixedRegex.findAll(text)) {
-            val canonical = canonicalToolName(pm.groupValues[1]) ?: continue
-            val rest = text.substring(pm.range.last + 1)
-            val jsonStr = extractBalancedJsonObjects(rest).firstOrNull() ?: continue
-            try {
-                val argsObj = JSONObject(sanitizeJsonControlChars(jsonStr))
-                val normArgs = normalizeToolArgs(canonical, argsObj)
-                if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
-            } catch (_: Exception) {}
-        }
-        if (out.isNotEmpty()) return out
-
-        if (allowBareJson) {
-            for (jsonStr in extractBalancedJsonObjects(text)) tryAddJson(jsonStr, inferFromArgs = true)
-        }
-        return out
-    }
+    fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> =
+        Companion.parseFallbackToolCalls(text, allowBareJson)
 }

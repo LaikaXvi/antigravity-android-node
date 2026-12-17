@@ -397,18 +397,23 @@ class AblAgent(
                                 callsToRun.add(Triple(callId, canonical, normArgs))
                             }
                         }
-                    } else if (
-                        contentText.contains("<write_file", ignoreCase = true) ||
-                        contentText.contains("<edit_file", ignoreCase = true) ||
-                        contentText.contains("<tool_call>") ||
-                        contentText.contains("```")
-                    ) {
-                        toolkit.parseFallbackToolCalls(contentText, allowBareJson = false).forEachIndexed { idx, (n, a) ->
-                            callsToRun.add(Triple("xml_${step}_$idx", n, a))
-                        }
-                    } else if (contentText.isBlank() && turnRes.reasoning.isNotBlank()) {
-                        toolkit.parseFallbackToolCalls(turnRes.reasoning, allowBareJson = false).forEachIndexed { idx, (n, a) ->
-                            callsToRun.add(Triple("rsn_${step}_$idx", n, a))
+                    } else {
+                        val hasInlineAgencyCall = AgenticToolkit.AGENCY_CALL_IN_TEXT_REGEX.containsMatchIn(contentText)
+                        if (
+                            contentText.contains("<write_file", ignoreCase = true) ||
+                            contentText.contains("<edit_file", ignoreCase = true) ||
+                            contentText.contains("<tool_call>") ||
+                            contentText.contains("```") ||
+                            hasInlineAgencyCall
+                        ) {
+                            toolkit.parseFallbackToolCalls(contentText, allowBareJson = hasInlineAgencyCall).forEachIndexed { idx, (n, a) ->
+                                callsToRun.add(Triple("xml_${step}_$idx", n, a))
+                            }
+                        } else if (contentText.isBlank() && turnRes.reasoning.isNotBlank()) {
+                            val hasReasoningAgency = AgenticToolkit.AGENCY_CALL_IN_TEXT_REGEX.containsMatchIn(turnRes.reasoning)
+                            toolkit.parseFallbackToolCalls(turnRes.reasoning, allowBareJson = hasReasoningAgency).forEachIndexed { idx, (n, a) ->
+                                callsToRun.add(Triple("rsn_${step}_$idx", n, a))
+                            }
                         }
                     }
                 }
@@ -477,7 +482,12 @@ class AblAgent(
                     if (isCancelled()) break
                     if (fnName == "update_focus") {
                         val focus = argsObj.optString("focus", argsObj.optString("label", "")).trim()
-                        if (focus.isNotBlank()) startFocusPhase(focus)
+                        if (focus.isNotBlank()) {
+                            startFocusPhase(focus)
+                            toolkit.memoryStore.updateMindState { st ->
+                                if (st.phase == "SLEEPING") st else st.copy(currentFocus = focus.take(100))
+                            }
+                        }
                         appendToolResult(callId, fnName, argsObj, true, "Focus updated.")
                         continue
                     }

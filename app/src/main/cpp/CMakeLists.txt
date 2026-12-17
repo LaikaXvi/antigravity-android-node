@@ -10,6 +10,6 @@ set_target_properties(py3 PROPERTIES
     OUTPUT_NAME "py3"
     PREFIX "lib"
     SUFFIX ".so"
+    LINK_FLAGS "-pie -Wl,-z,origin -Wl,-rpath,'$ORIGIN' -Wl,--enable-new-dtags"
 )
 target_link_libraries(py3 dl)
-target_link_options(py3 PRIVATE -pie)

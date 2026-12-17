@@ -4,6 +4,10 @@ import android.system.Os
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,11 +49,15 @@ class ProotTerminalEmulator(
         }
     }
 
-    /** True when a real Arch Linux ARM (aarch64) glibc rootfs with bash and pacman is installed. */
-    fun isRealRootfsInstalled(): Boolean =
-        File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1").exists() &&
+    /** True when a real Arch Linux ARM (aarch64) glibc rootfs with merged-usr linker, bash, and pacman is installed. */
+    fun isRealRootfsInstalled(): Boolean {
+        if (!File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1").exists()) return false
+        ensureMergedUsrLinkerSymlinks(rootfsDir)
+        return isElfBinary(File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1")) &&
+            isElfBinary(File(rootfsDir, "lib/ld-linux-aarch64.so.1")) &&
             isElfBinary(File(rootfsDir, "usr/bin/pacman")) &&
             File(rootfsDir, "usr/bin/bash").exists()
+    }
 
     private val bootstrapLock = Any()
 
@@ -241,11 +249,7 @@ class ProotTerminalEmulator(
                 return false
             }
 
-            if (rootfsDir.exists()) rootfsDir.deleteRecursively()
-            if (!stageDir.renameTo(rootfsDir)) {
-                stageDir.copyRecursively(rootfsDir, overwrite = true)
-                stageDir.deleteRecursively()
-            }
+            promoteStagedRootfs(stageDir, rootfsDir)
             for (shimName in listOf("pkg", "pacman", "pacman-key")) {
                 val f = File(extTools.agentBinDir, shimName)
                 if (f.exists()) f.delete()
@@ -515,74 +519,16 @@ class ProotTerminalEmulator(
         val localPip3 = File(localBin, "pip3")
         val localPip = File(localBin, "pip")
         val hasBundledPy = File(nativeDirQuick, "libpy3.so").exists()
+        val pyHomeAbs = agy.pythonRuntime.pythonHome.absolutePath
         val pySiteAbs = agy.pythonRuntime.sitePackages.absolutePath
+        val wrappers = buildPythonAndPipWrappers(nativeAbs, pyHomeAbs, pySiteAbs, pyCaAbs)
         if (hasBundledPy) {
-            val pyHomeAbs = agy.pythonRuntime.pythonHome.absolutePath
-            val pyLibAbs = File(agy.pythonRuntime.pythonHome, "lib/python3.14").absolutePath
-            val pyDynAbs = agy.pythonRuntime.dynloadDir.absolutePath
-            val agyPyWrapper = buildString {
-                append("#!/bin/sh\n")
-                append("export PYTHONHOME=\"$pyHomeAbs\"\n")
-                append("export PYTHONPATH=\"$pyLibAbs:$pyDynAbs:$pySiteAbs\"\n")
-                append("export PIP_TARGET=\"$pySiteAbs\"\n")
-                append("export PIP_DISABLE_PIP_VERSION_CHECK=1\n")
-                append("if [ -f \"/etc/ssl/certs/ca-certificates.crt\" ]; then\n")
-                append("  export SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
-                append("  export REQUESTS_CA_BUNDLE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
-                append("elif [ -f \"$pyCaAbs\" ]; then\n")
-                append("  export SSL_CERT_FILE=\"$pyCaAbs\"\n")
-                append("  export REQUESTS_CA_BUNDLE=\"$pyCaAbs\"\n")
-                append("fi\n")
-                append("export LD_LIBRARY_PATH=\"$nativeAbs:/opt/agy-native\"\n")
-                append("exec \"$nativeAbs/libpy3.so\" \"\$@\"\n")
-            }
-            // Smart python3 launcher: prefers healthy Arch /usr/bin/python3 (with clean glibc env),
-            // and transparently falls back to bundled agy-python3 if Arch Python is absent or has broken _ssl.
-            val smartPyWrapper = buildString {
-                append("#!/bin/sh\n")
-                append("if [ -x /usr/bin/python3 ]; then\n")
-                append("  unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH\n")
-                append("  if /usr/bin/python3 -c \"import ssl\" >/dev/null 2>&1; then\n")
-                append("    exec /usr/bin/python3 \"\$@\"\n")
-                append("  fi\n")
-                append("fi\n")
-                append("exec /usr/local/bin/agy-python3 \"\$@\"\n")
-            }
-            // Smart pip launcher: uses healthy Arch pip (with PEP 668 override) when available,
-            // otherwise installs via bundled agy-python3 and auto-shims console scripts into /workspace/.agents/bin.
-            val smartPipWrapper = buildString {
-                append("#!/bin/sh\n")
-                append("if [ -x /usr/bin/python3 ]; then\n")
-                append("  unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH\n")
-                append("  if /usr/bin/python3 -c \"import ssl, pip\" >/dev/null 2>&1; then\n")
-                append("    export PIP_BREAK_SYSTEM_PACKAGES=1\n")
-                append("    exec /usr/bin/python3 -m pip \"\$@\"\n")
-                append("  fi\n")
-                append("fi\n")
-                append("/usr/local/bin/agy-python3 -m pip \"\$@\"\n")
-                append("RC=\$?\n")
-                append("if [ \"\$RC\" -eq 0 ] && [ -d \"$pySiteAbs/bin\" ]; then\n")
-                append("  mkdir -p /workspace/.agents/bin\n")
-                append("  for f in \"$pySiteAbs/bin\"/*; do\n")
-                append("    [ -f \"\$f\" ] || continue\n")
-                append("    bn=\$(basename \"\$f\")\n")
-                append("    case \"\$bn\" in pip|pip3|pip3.*|python|python3|__pycache__) continue ;; esac\n")
-                append("    printf '#!/bin/sh\\nexec /usr/local/bin/agy-python3 \"%s\" \"\$@\"\\n' \"\$f\" > \"/workspace/.agents/bin/\$bn\"\n")
-                append("    chmod 755 \"/workspace/.agents/bin/\$bn\" 2>/dev/null || true\n")
-                append("    if [ -e \"/usr/bin/\$bn\" ]; then\n")
-                append("      printf '#!/bin/sh\\nexec /usr/local/bin/agy-python3 \"%s\" \"\$@\"\\n' \"\$f\" > \"/usr/local/bin/\$bn\"\n")
-                append("      chmod 755 \"/usr/local/bin/\$bn\" 2>/dev/null || true\n")
-                append("    fi\n")
-                append("  done\n")
-                append("fi\n")
-                append("exit \$RC\n")
-            }
             try {
-                writeExecWrapper(localAgyPy3, agyPyWrapper)
-                writeExecWrapper(localPy3, smartPyWrapper)
+                wrappers["agy-python3"]?.let { writeExecWrapper(localAgyPy3, it) }
+                wrappers["python3"]?.let { writeExecWrapper(localPy3, it) }
                 localPy.delete()
                 Os.symlink("/usr/local/bin/python3", localPy.absolutePath)
-                writeExecWrapper(localPip, smartPipWrapper)
+                wrappers["pip"]?.let { writeExecWrapper(localPip, it) }
                 localPip3.delete()
                 Os.symlink("/usr/local/bin/pip", localPip3.absolutePath)
             } catch (_: Exception) {}
@@ -602,7 +548,8 @@ class ProotTerminalEmulator(
         )
         val localPacman = File(localBin, "pacman")
         if (realRoot) {
-            try { localPacman.delete() } catch (_: Exception) {}
+            wrappers["pacman"]?.let { writeExecWrapper(localPacman, it) }
+            ensureMergedUsrLinkerSymlinks(rootfsDir)
             patchPacmanForProot(rootfsDir)
             return
         } else {
@@ -681,7 +628,7 @@ class ProotTerminalEmulator(
         }
 
         // Install pip wrapper inside pre-bootstrap rootfs `/usr/bin/`
-        writeExecWrapper(File(usrBin, "pip"), "#!/bin/sh\nexec /usr/local/bin/python3 -m pip \"\$@\"\n")
+        writeExecWrapper(File(usrBin, "pip"), "#!/bin/sh\nexec /usr/local/bin/pip \"\$@\"\n")
         safeSymlink("/usr/bin/pip", File(usrBin, "pip3"), overwrite = true)
 
         // Install ag-browser helper so agy CLI / shell agents can invoke browser & DOM tools
@@ -747,24 +694,29 @@ class ProotTerminalEmulator(
 
         // Never leak Android Bionic PYTHONHOME/PYTHONPATH/PIP_TARGET into the Arch glibc shell;
         // /usr/local/bin/agy-python3 sets those cleanly inside its own isolated wrapper.
+        val pyScriptsBin = agy.pythonRuntime.scriptsBinDir.absolutePath
+        val pySiteBin = "${agy.pythonRuntime.sitePackages.absolutePath}/bin"
         env["PYTHON_SITE"] = agy.pythonRuntime.sitePackages.absolutePath
+        env["PIP_CACHE_DIR"] = agy.pythonRuntime.pipCacheDir.absolutePath
         env["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
         env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
         if (!realRoot) {
             agy.pythonRuntime.applyEnv(env)
             env.remove("LD_LIBRARY_PATH")
+            env.remove("PIP_TARGET")
         }
         if (realRoot) {
             env.remove("PYTHONHOME")
             env.remove("PYTHONPATH")
             env.remove("PIP_TARGET")
-            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin:/workspace/.agents/bin:${agy.pythonRuntime.sitePackages.absolutePath}/bin:/opt/agy-native"
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin:/workspace/.agents/bin:$pyScriptsBin:$pySiteBin:/opt/agy-native"
             env["MANPATH"] = "/usr/share/man:/workspace/.agents/man"
             env["PYTHON_BIN"] = "/usr/local/bin/python3"
             if (caPath.isNotBlank()) {
                 env["SSL_CERT_FILE"] = caPath
                 env["REQUESTS_CA_BUNDLE"] = caPath
                 env["CURL_CA_BUNDLE"] = caPath
+                env["PIP_CERT"] = caPath
             }
             extTools.applyEnvFile(env, insideProot = true)
             env.remove("LD_LIBRARY_PATH")
@@ -779,7 +731,8 @@ class ProotTerminalEmulator(
             "/usr/bin",
             "/bin",
             "/workspace/.agents/bin",
-            "${agy.pythonRuntime.sitePackages.absolutePath}/bin",
+            pyScriptsBin,
+            pySiteBin,
             "/opt/agy-native",
             "/system/bin",
             "/system/xbin"
@@ -790,9 +743,11 @@ class ProotTerminalEmulator(
             env["SSL_CERT_FILE"] = caPath
             env["REQUESTS_CA_BUNDLE"] = caPath
             env["CURL_CA_BUNDLE"] = caPath
+            env["PIP_CERT"] = caPath
         }
         extTools.applyEnvFile(env, insideProot = true)
         env.remove("LD_LIBRARY_PATH")
+        env.remove("PIP_TARGET")
         return env
     }
 
@@ -1262,6 +1217,308 @@ class ProotTerminalEmulator(
         }
 
         /**
+         * Ensures a merged-`/usr` Arch Linux ARM rootfs always resolves guest `PT_INTERP = /lib/ld-linux-aarch64.so.1`
+         * (as well as `/lib64`, `/sbin`, `/bin/sh`, and `/bin/bash`) without dereferencing symlinks.
+         */
+        fun ensureMergedUsrLinkerSymlinks(rootfsDir: File): Boolean {
+            return try {
+                val usrLibDir = File(rootfsDir, "usr/lib")
+                val usrLd = File(usrLibDir, "ld-linux-aarch64.so.1")
+                if (!Files.exists(usrLd.toPath(), LinkOption.NOFOLLOW_LINKS) && !usrLd.exists()) return false
+
+                fun ensureDirSymlinkOrFallback(
+                    linkName: String,
+                    relTarget: String,
+                    fallbackSubpath: Pair<String, String>? = null
+                ) {
+                    val linkFile = File(rootfsDir, linkName)
+                    val linkPath = linkFile.toPath()
+                    if (Files.isSymbolicLink(linkPath)) {
+                        val cur = try { Files.readSymbolicLink(linkPath).toString() } catch (_: Exception) { "" }
+                        if (cur == relTarget || cur == "/$relTarget") return
+                        Files.deleteIfExists(linkPath)
+                    } else if (Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)) {
+                        if (linkFile.isDirectory && (linkFile.list()?.isEmpty() == true)) {
+                            linkFile.delete()
+                        } else {
+                            if (fallbackSubpath != null) {
+                                val subFile = File(linkFile, fallbackSubpath.first)
+                                val subPath = subFile.toPath()
+                                if (!Files.exists(subPath, LinkOption.NOFOLLOW_LINKS) && !subFile.exists()) {
+                                    try {
+                                        Files.createSymbolicLink(subPath, Paths.get(fallbackSubpath.second))
+                                    } catch (_: Throwable) {
+                                        try {
+                                            Os.symlink(File(rootfsDir, "$relTarget/${fallbackSubpath.first}").absolutePath, subFile.absolutePath)
+                                        } catch (_: Exception) {}
+                                    }
+                                }
+                            }
+                            return
+                        }
+                    }
+                    try {
+                        Files.createSymbolicLink(linkPath, Paths.get(relTarget))
+                    } catch (_: Throwable) {
+                        try { Os.symlink(File(rootfsDir, relTarget).absolutePath, linkFile.absolutePath) } catch (_: Exception) {}
+                    }
+                }
+
+                ensureDirSymlinkOrFallback("lib", "usr/lib", "ld-linux-aarch64.so.1" to "../usr/lib/ld-linux-aarch64.so.1")
+                ensureDirSymlinkOrFallback("lib64", "usr/lib", "ld-linux-aarch64.so.1" to "../usr/lib/ld-linux-aarch64.so.1")
+                ensureDirSymlinkOrFallback("sbin", "usr/bin")
+
+                val usrBash = File(rootfsDir, "usr/bin/bash")
+                if (Files.exists(usrBash.toPath(), LinkOption.NOFOLLOW_LINKS) || usrBash.exists()) {
+                    val binFile = File(rootfsDir, "bin")
+                    val binPath = binFile.toPath()
+                    if (Files.exists(binPath, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(binPath) && binFile.isDirectory) {
+                        for (shName in listOf("bash", "sh")) {
+                            val f = File(binFile, shName)
+                            val p = f.toPath()
+                            val curTarget = if (Files.isSymbolicLink(p)) {
+                                try { Files.readSymbolicLink(p).toString() } catch (_: Exception) { "" }
+                            } else ""
+                            if ((!Files.exists(p, LinkOption.NOFOLLOW_LINKS) && !f.exists()) || curTarget.contains("system/bin") || curTarget.contains("libbusybox")) {
+                                try { Files.deleteIfExists(p) } catch (_: Exception) {}
+                                try {
+                                    Files.createSymbolicLink(p, Paths.get("../usr/bin/bash"))
+                                } catch (_: Throwable) {
+                                    try { Os.symlink(usrBash.absolutePath, f.absolutePath) } catch (_: Exception) {}
+                                }
+                            }
+                        }
+                    } else {
+                        ensureDirSymlinkOrFallback("bin", "usr/bin")
+                    }
+                }
+                val libLd = File(rootfsDir, "lib/ld-linux-aarch64.so.1")
+                Files.exists(libLd.toPath(), LinkOption.NOFOLLOW_LINKS) || libLd.exists()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
+         * Promotes [stageDir] into [rootfsDir] while keeping [rootfsDir]'s own directory inode intact
+         * (preserving live `/workspace`, `/home`, `/tmp`, `/dev`, `/proc`, `/sys`, `/opt`) and recreating
+         * all relative or dangling symlinks via [Files] with [LinkOption.NOFOLLOW_LINKS].
+         */
+        fun promoteStagedRootfs(stageDir: File, rootfsDir: File) {
+            val preserveMountDirs = setOf("workspace", "home", "tmp", "dev", "proc", "sys", "opt")
+            fun deleteNoFollow(p: java.nio.file.Path) {
+                if (Files.isSymbolicLink(p) || !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(p)
+                    return
+                }
+                Files.newDirectoryStream(p).use { ds ->
+                    for (child in ds) deleteNoFollow(child)
+                }
+                Files.deleteIfExists(p)
+            }
+            rootfsDir.mkdirs()
+            rootfsDir.listFiles()?.forEach { child ->
+                if (child.name !in preserveMountDirs) {
+                    try { deleteNoFollow(child.toPath()) } catch (_: Exception) {}
+                }
+            }
+            fun mergeTree(srcDir: File, dstDir: File) {
+                dstDir.mkdirs()
+                val children = srcDir.listFiles() ?: return
+                for (srcChild in children) {
+                    val dstChild = File(dstDir, srcChild.name)
+                    val srcPath = srcChild.toPath()
+                    val dstPath = dstChild.toPath()
+                    if (Files.isSymbolicLink(srcPath)) {
+                        try { deleteNoFollow(dstPath) } catch (_: Exception) {}
+                        val target = Files.readSymbolicLink(srcPath)
+                        try {
+                            Files.createSymbolicLink(dstPath, target)
+                        } catch (_: Throwable) {
+                            try { Os.symlink(target.toString(), dstChild.absolutePath) } catch (_: Exception) {}
+                        }
+                    } else if (Files.isDirectory(srcPath, LinkOption.NOFOLLOW_LINKS)) {
+                        if (Files.isSymbolicLink(dstPath)) Files.deleteIfExists(dstPath)
+                        mergeTree(srcChild, dstChild)
+                    } else {
+                        if (Files.isSymbolicLink(dstPath) || Files.isDirectory(dstPath, LinkOption.NOFOLLOW_LINKS)) {
+                            try { deleteNoFollow(dstPath) } catch (_: Exception) {}
+                        }
+                        try {
+                            Files.move(srcPath, dstPath, StandardCopyOption.REPLACE_EXISTING)
+                        } catch (_: Exception) {
+                            val exec = try { srcChild.canExecute() } catch (_: Exception) { false }
+                            Files.copy(srcPath, dstPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+                            if (exec) try { dstChild.setExecutable(true, false) } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+            mergeTree(stageDir, rootfsDir)
+            ensureMergedUsrLinkerSymlinks(rootfsDir)
+            try { deleteNoFollow(stageDir.toPath()) } catch (_: Exception) {}
+        }
+
+        /**
+         * Builds the cohesive inside-proot POSIX wrappers (`agy-python3`, `python3`, `pip`, `pacman`)
+         * eliminating Bionic/glibc ABI mixing, `PIP_TARGET` collisions, split-brain pip vs python3,
+         * and uninitialized pacman sync databases or stale lockfiles.
+         */
+        fun buildPythonAndPipWrappers(
+            nativeAbs: String,
+            pyHomeAbs: String,
+            pySiteAbs: String,
+            pyCaAbs: String
+        ): Map<String, String> {
+            val agyPython3 = buildString {
+                append("#!/bin/sh\n")
+                append("unset PIP_TARGET\n")
+                append("export PYTHONHOME=\"$pyHomeAbs\"\n")
+                append("export PYTHONPATH=\"$pySiteAbs:$pyHomeAbs/lib/python3.14:$pyHomeAbs/lib/python3.14/lib-dynload\"\n")
+                append("export PYTHON_SITE=\"$pySiteAbs\"\n")
+                append("export PIP_CACHE_DIR=\"$pyHomeAbs/pip-cache\"\n")
+                append("export PIP_DISABLE_PIP_VERSION_CHECK=1\n")
+                append("if [ -f \"/etc/ssl/certs/ca-certificates.crt\" ]; then\n")
+                append("  export SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
+                append("  export REQUESTS_CA_BUNDLE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
+                append("  export PIP_CERT=\"/etc/ssl/certs/ca-certificates.crt\"\n")
+                append("elif [ -f \"$pyCaAbs\" ]; then\n")
+                append("  export SSL_CERT_FILE=\"$pyCaAbs\"\n")
+                append("  export REQUESTS_CA_BUNDLE=\"$pyCaAbs\"\n")
+                append("  export PIP_CERT=\"$pyCaAbs\"\n")
+                append("fi\n")
+                append("export LD_LIBRARY_PATH=\"$nativeAbs:/opt/agy-native\"\n")
+                append("exec \"$nativeAbs/libpy3.so\" \"\$@\"\n")
+            }
+
+            val smartPython3 = buildString {
+                append("#!/bin/sh\n")
+                append("if [ -x /usr/bin/python3 ] && [ -e /lib/ld-linux-aarch64.so.1 ]; then\n")
+                append("  unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH LD_PRELOAD\n")
+                append("  PY_STAMP=\$(stat -c '%Y:%s' /usr/bin/python3 /usr/lib/libssl.so* 2>/dev/null | tr '\\n' ';')\n")
+                append("  CACHE_FILE=\"/var/cache/agy_arch_py_ok\"\n")
+                append("  _pth_ok=0\n")
+                append("  for _sp in /usr/lib/python3.*/site-packages; do\n")
+                append("    [ -f \"\$_sp/zz_agy_fallback.pth\" ] && _pth_ok=1\n")
+                append("  done\n")
+                append("  if [ \"\$_pth_ok\" -eq 1 ] && [ -n \"\$PY_STAMP\" ] && [ -f \"\$CACHE_FILE\" ] && [ \"\$(cat \"\$CACHE_FILE\" 2>/dev/null)\" = \"\$PY_STAMP\" ]; then\n")
+                append("    exec /usr/bin/python3 \"\$@\"\n")
+                append("  fi\n")
+                append("  if /usr/bin/python3 -c \"import ssl, pip\" >/dev/null 2>&1; then\n")
+                append("    for _sp in /usr/lib/python3.*/site-packages; do\n")
+                append("      [ -d \"\$_sp\" ] && printf '%s\\n' \"$pySiteAbs\" > \"\$_sp/zz_agy_fallback.pth\" 2>/dev/null || true\n")
+                append("    done\n")
+                append("    mkdir -p /var/cache 2>/dev/null || true\n")
+                append("    [ -n \"\$PY_STAMP\" ] && printf '%s' \"\$PY_STAMP\" > \"\$CACHE_FILE\" 2>/dev/null || true\n")
+                append("    exec /usr/bin/python3 \"\$@\"\n")
+                append("  fi\n")
+                append("  rm -f \"\$CACHE_FILE\" 2>/dev/null || true\n")
+                append("fi\n")
+                append("exec /usr/local/bin/agy-python3 \"\$@\"\n")
+            }
+
+            val smartPip = buildString {
+                append("#!/bin/sh\n")
+                append("write_pth() {\n")
+                append("  for _sp in /usr/lib/python3.*/site-packages; do\n")
+                append("    [ -d \"\$_sp\" ] && printf '%s\\n' \"$pySiteAbs\" > \"\$_sp/zz_agy_fallback.pth\" 2>/dev/null || true\n")
+                append("  done\n")
+                append("}\n")
+                append("shim_agy_scripts() {\n")
+                append("  for _bdir in \"$pyHomeAbs/bin\" \"$pySiteAbs/bin\"; do\n")
+                append("    [ -d \"\$_bdir\" ] || continue\n")
+                append("    mkdir -p /workspace/.agents/bin /usr/local/bin 2>/dev/null || true\n")
+                append("    for _f in \"\$_bdir\"/*; do\n")
+                append("      [ -f \"\$_f\" ] || continue\n")
+                append("      _bn=\$(basename \"\$_f\")\n")
+                append("      case \"\$_bn\" in\n")
+                append("        pip|pip3|pip3.*|python|python3|python3.*|agy-python3|pkg|pacman|sh|bash|__pycache__) continue ;;\n")
+                append("      esac\n")
+                append("      printf '#!/bin/sh\\nexec /usr/local/bin/agy-python3 \"%s\" \"\$@\"\\n' \"\$_f\" > \"/workspace/.agents/bin/\$_bn\"\n")
+                append("      chmod 755 \"/workspace/.agents/bin/\$_bn\" 2>/dev/null || true\n")
+                append("      if [ -e \"/usr/bin/\$_bn\" ] || [ ! -e \"/usr/local/bin/\$_bn\" ] || grep -q \"agy-python3\" \"/usr/local/bin/\$_bn\" 2>/dev/null; then\n")
+                append("        printf '#!/bin/sh\\nexec /usr/local/bin/agy-python3 \"%s\" \"\$@\"\\n' \"\$_f\" > \"/usr/local/bin/\$_bn\"\n")
+                append("        chmod 755 \"/usr/local/bin/\$_bn\" 2>/dev/null || true\n")
+                append("      fi\n")
+                append("    done\n")
+                append("  done\n")
+                append("}\n")
+                append("if [ -x /usr/bin/python3 ] && [ -e /lib/ld-linux-aarch64.so.1 ]; then\n")
+                append("  unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH LD_PRELOAD\n")
+                append("  if /usr/bin/python3 -c \"import ssl\" >/dev/null 2>&1; then\n")
+                append("    if ! /usr/bin/python3 -c \"import pip\" >/dev/null 2>&1 && [ -x /usr/local/bin/pkg ]; then\n")
+                append("      /usr/local/bin/pkg --bootstrap-arch-python >/dev/null 2>&1 || true\n")
+                append("    fi\n")
+                append("    if /usr/bin/python3 -c \"import ssl, pip\" >/dev/null 2>&1; then\n")
+                append("      write_pth\n")
+                append("      export PIP_BREAK_SYSTEM_PACKAGES=1\n")
+                append("      exec /usr/bin/python3 -m pip \"\$@\"\n")
+                append("    fi\n")
+                append("  fi\n")
+                append("fi\n")
+                append("/usr/local/bin/agy-python3 -m pip \"\$@\"\n")
+                append("RC=\$?\n")
+                append("if [ \"\$RC\" -eq 0 ]; then\n")
+                append("  shim_agy_scripts\n")
+                append("  exit 0\n")
+                append("fi\n")
+                append("IS_INSTALL=0\n")
+                append("for _a in \"\$@\"; do\n")
+                append("  [ \"\$_a\" = \"install\" ] && IS_INSTALL=1 && break\n")
+                append("done\n")
+                append("if [ \"\$IS_INSTALL\" -eq 1 ] && [ -e /lib/ld-linux-aarch64.so.1 ] && [ -x /usr/local/bin/pkg ]; then\n")
+                append("  echo \"[pip] Retrying with Arch glibc Python for native wheel / build support…\"\n")
+                append("  if /usr/local/bin/pkg --bootstrap-arch-python; then\n")
+                append("    unset PYTHONHOME PYTHONPATH PIP_TARGET LD_LIBRARY_PATH LD_PRELOAD\n")
+                append("    if /usr/bin/python3 -c \"import ssl, pip\" >/dev/null 2>&1; then\n")
+                append("      write_pth\n")
+                append("      export PIP_BREAK_SYSTEM_PACKAGES=1\n")
+                append("      exec /usr/bin/python3 -m pip \"\$@\"\n")
+                append("    fi\n")
+                append("  fi\n")
+                append("fi\n")
+                append("exit \$RC\n")
+            }
+
+            val pacmanWrapper = buildString {
+                append("#!/bin/sh\n")
+                append("unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH PIP_TARGET\n")
+                append("if [ -f /var/lib/pacman/db.lck ]; then\n")
+                append("  _pac_running=0\n")
+                append("  for _c in /proc/[0-9]*/comm; do\n")
+                append("    read -r _cn < \"\$_c\" 2>/dev/null || continue\n")
+                append("    [ \"\$_cn\" = \"pacman\" ] && _pac_running=1 && break\n")
+                append("  done\n")
+                append("  [ \"\$_pac_running\" -eq 0 ] && rm -f /var/lib/pacman/db.lck 2>/dev/null || true\n")
+                append("fi\n")
+                append("NEED_SYNC=0\n")
+                append("if [ ! -f /var/lib/pacman/sync/core.db ]; then\n")
+                append("  for _a in \"\$@\"; do\n")
+                append("    case \"\$_a\" in\n")
+                append("      -S*)\n")
+                append("        case \"\$_a\" in\n")
+                append("          *y*) ;;\n")
+                append("          *) NEED_SYNC=1 ;;\n")
+                append("        esac\n")
+                append("        ;;\n")
+                append("    esac\n")
+                append("  done\n")
+                append("fi\n")
+                append("if [ \"\$NEED_SYNC\" -eq 1 ]; then\n")
+                append("  /usr/bin/pacman -Sy --noconfirm >/dev/null 2>&1 || true\n")
+                append("fi\n")
+                append("exec /usr/bin/pacman \"\$@\"\n")
+            }
+
+            return mapOf(
+                "agy-python3" to agyPython3,
+                "python3" to smartPython3,
+                "pip" to smartPip,
+                "pacman" to pacmanWrapper
+            )
+        }
+
+        /**
          * Patches `/etc/pacman.conf` and `/etc/pacman.d/mirrorlist` inside [rootfsDir] so pacman 7+
          * works reliably inside Android `proot` without Landlock sandbox crashes, `DownloadUser`
          * permission errors, `CheckSpace` false positives, or broken `gpg-agent` signature loops.
@@ -1346,7 +1603,7 @@ class ProotTerminalEmulator(
 
         internal val UNIFIED_PKG_PY = """
             #!/usr/bin/env python3
-            import io, json, lzma, os, re, shutil, ssl, struct, subprocess, sys, tarfile, urllib.request, urllib.error, zipfile
+            import glob, io, json, lzma, os, re, shutil, ssl, struct, subprocess, sys, tarfile, urllib.request, urllib.error, zipfile
 
             WS = os.environ.get("AGY_WORKSPACE", "/workspace")
             AGENT_BIN = os.path.join(WS, ".agents", "bin")
@@ -1356,13 +1613,33 @@ class ProotTerminalEmulator(
             BRIDGE_TOKEN = os.environ.get("AGY_BRIDGE_TOKEN", "")
             PACMAN_BIN = "/usr/bin/pacman"
             LD_AARCH64 = "/usr/lib/ld-linux-aarch64.so.1"
+            LD_LIB = "/lib/ld-linux-aarch64.so.1"
             LOCK_FILE = "/var/lib/pacman/db.lck"
 
             def log(msg):
                 print(f"[pkg] {msg}", flush=True)
 
+            def ensure_merged_usr_linker():
+                if not os.path.exists(LD_AARCH64):
+                    return False
+                if not os.path.lexists("/lib"):
+                    try:
+                        os.symlink("usr/lib", "/lib")
+                    except Exception:
+                        pass
+                elif os.path.isdir("/lib") and not os.path.exists(LD_LIB):
+                    try:
+                        if os.path.lexists(LD_LIB):
+                            os.unlink(LD_LIB)
+                        os.symlink("../usr/lib/ld-linux-aarch64.so.1", LD_LIB)
+                    except Exception:
+                        pass
+                return os.path.exists(LD_LIB)
+
             def is_real_arch_ready():
-                return os.path.isfile(PACMAN_BIN) and os.path.exists(LD_AARCH64)
+                if not (os.path.isfile(PACMAN_BIN) and os.path.exists(LD_AARCH64) and os.path.isfile("/usr/bin/bash")):
+                    return False
+                return ensure_merged_usr_linker()
 
             def trigger_bridge_bootstrap(force=False):
                 if not BRIDGE_URL:
@@ -1488,7 +1765,7 @@ class ProotTerminalEmulator(
 
             def clean_arch_env():
                 env = os.environ.copy()
-                for k in ("PYTHONHOME", "PYTHONPATH", "PIP_TARGET", "LD_LIBRARY_PATH"):
+                for k in ("PYTHONHOME", "PYTHONPATH", "PIP_TARGET", "LD_LIBRARY_PATH", "LD_PRELOAD"):
                     env.pop(k, None)
                 return env
 
@@ -1504,6 +1781,18 @@ class ProotTerminalEmulator(
                     timeout=15,
                 )
                 return p.returncode == 0, (p.stdout or "").strip()
+
+            def write_agy_pth():
+                py_site = os.environ.get("PYTHON_SITE", "").strip()
+                if not py_site or not os.path.isdir(py_site):
+                    return
+                for sp in glob.glob("/usr/lib/python3.*/site-packages"):
+                    if os.path.isdir(sp):
+                        try:
+                            with open(os.path.join(sp, "zz_agy_fallback.pth"), "w", encoding="utf-8") as pf:
+                                pf.write(py_site + "\n")
+                        except Exception:
+                            pass
 
             def run_pacman(pac_args):
                 patch_pacman_conf()
@@ -1546,6 +1835,12 @@ class ProotTerminalEmulator(
                         subprocess.run(["/usr/bin/update-ca-trust"], env=clean_arch_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
                     except Exception:
                         pass
+                write_agy_pth()
+                try:
+                    if os.path.exists("/var/cache/agy_arch_py_ok"):
+                        os.remove("/var/cache/agy_arch_py_ok")
+                except Exception:
+                    pass
                 ok, info = check_arch_python_ssl()
                 if ok:
                     log(f"Arch Python SSL healed: {info}")
@@ -1553,39 +1848,76 @@ class ProotTerminalEmulator(
                     log(f"Arch Python SSL still degraded after sync: {info}")
                 return ok, out
 
+            def bootstrap_arch_python():
+                if not ensure_arch_ready():
+                    return 1, "Arch rootfs not available"
+                log("Provisioning Arch Linux ARM Python + pip (openssl, ca-certificates, python, python-pip)…")
+                rc, out = run_pacman(["-Syu", "--noconfirm", "--needed", "openssl", "ca-certificates", "python", "python-pip"])
+                if os.path.isfile("/usr/bin/update-ca-trust"):
+                    try:
+                        subprocess.run(["/usr/bin/update-ca-trust"], env=clean_arch_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                    except Exception:
+                        pass
+                write_agy_pth()
+                try:
+                    if os.path.exists("/var/cache/agy_arch_py_ok"):
+                        os.remove("/var/cache/agy_arch_py_ok")
+                except Exception:
+                    pass
+                if os.path.isfile("/usr/bin/python3"):
+                    p = subprocess.run(
+                        ["/usr/bin/python3", "-c", "import ssl, pip; print(ssl.OPENSSL_VERSION)"],
+                        env=clean_arch_env(),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=15,
+                    )
+                    if p.returncode == 0:
+                        log("Arch glibc Python + pip ready: " + (p.stdout or "").strip())
+                        return 0, out
+                return (rc if rc != 0 else 1), out
+
             def expose_agy_pip_scripts(prefer_local_bin=False):
-                py_site = os.environ.get("PYTHON_SITE", "")
+                py_site = os.environ.get("PYTHON_SITE", "").strip()
                 if not py_site:
                     return []
-                s_bin = os.path.join(py_site, "bin")
-                if not os.path.isdir(s_bin):
-                    return []
+                py_home = os.path.dirname(py_site)
+                bin_dirs = [os.path.join(py_home, "bin"), os.path.join(py_site, "bin")]
                 os.makedirs(AGENT_BIN, exist_ok=True)
                 exposed = []
-                skip = {"pip", "pip3", "python", "python3", "__pycache__"}
-                for fn in sorted(os.listdir(s_bin)):
-                    if fn in skip or fn.startswith("pip3."):
+                skip = {"pip", "pip3", "python", "python3", "agy-python3", "pkg", "pacman", "sh", "bash", "__pycache__"}
+                for s_bin in bin_dirs:
+                    if not os.path.isdir(s_bin):
                         continue
-                    fp = os.path.join(s_bin, fn)
-                    if not os.path.isfile(fp):
-                        continue
-                    wrapper = f"#!/bin/sh\nexec /usr/local/bin/agy-python3 \"{fp}\" \"${'$'}@\"\n"
-                    targets = [os.path.join(AGENT_BIN, fn)]
-                    if prefer_local_bin or os.path.exists(os.path.join("/usr/bin", fn)):
-                        targets.append(os.path.join("/usr/local/bin", fn))
-                    for dst in targets:
-                        try:
-                            with open(dst, "w", encoding="utf-8") as wf:
-                                wf.write(wrapper)
-                            os.chmod(dst, 0o755)
-                        except Exception:
-                            pass
-                    exposed.append(fn)
+                    for fn in sorted(os.listdir(s_bin)):
+                        if fn in skip or fn.startswith(("pip3.", "python3.")):
+                            continue
+                        fp = os.path.join(s_bin, fn)
+                        if not os.path.isfile(fp):
+                            continue
+                        wrapper = f"#!/bin/sh\nexec /usr/local/bin/agy-python3 \"{fp}\" \"${'$'}@\"\n"
+                        targets = [os.path.join(AGENT_BIN, fn)]
+                        local_dst = os.path.join("/usr/local/bin", fn)
+                        if prefer_local_bin or os.path.exists(os.path.join("/usr/bin", fn)) or not os.path.exists(local_dst):
+                            targets.append(local_dst)
+                        for dst in targets:
+                            try:
+                                with open(dst, "w", encoding="utf-8") as wf:
+                                    wf.write(wrapper)
+                                os.chmod(dst, 0o755)
+                            except Exception:
+                                pass
+                        if fn not in exposed:
+                            exposed.append(fn)
                 return exposed
 
             def pip_fallback(pkgs, prefer_local_bin=True):
-                py = "/usr/local/bin/agy-python3" if os.path.isfile("/usr/local/bin/agy-python3") else "/usr/local/bin/python3"
-                cmd = [py, "-m", "pip", "install", "--prefer-binary", "--no-input", "--upgrade"] + pkgs
+                if os.path.isfile("/usr/local/bin/pip"):
+                    cmd = ["/usr/local/bin/pip", "install", "--prefer-binary", "--no-input", "--upgrade"] + pkgs
+                else:
+                    py = "/usr/local/bin/agy-python3" if os.path.isfile("/usr/local/bin/agy-python3") else "/usr/local/bin/python3"
+                    cmd = [py, "-m", "pip", "install", "--prefer-binary", "--no-input", "--upgrade"] + pkgs
                 p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 if p.returncode == 0:
                     exposed = expose_agy_pip_scripts(prefer_local_bin=prefer_local_bin)
@@ -1635,6 +1967,7 @@ class ProotTerminalEmulator(
                 # Always use full -Syu (NEVER partial -Sy) so core libs like openssl/glibc/python stay ABI-compatible.
                 rc, out = run_pacman(["-Syu", "--noconfirm", "--needed"] + pkgs)
                 if rc == 0:
+                    write_agy_pth()
                     # Post-install ABI verification: verify Arch python _ssl + installed CLI binaries
                     post_ok, post_info = check_arch_python_ssl()
                     if not post_ok:
@@ -1662,12 +1995,12 @@ class ProotTerminalEmulator(
                     return 0
                 if "target not found" in out.lower():
                     missing = re.findall(r"target not found:\s*([^\s]+)", out, flags=re.I) or pkgs
-                    log(f"Not in Arch repos ({', '.join(missing)}); installing via bundled Python 3.14 pip…")
+                    log(f"Not in Arch repos ({', '.join(missing)}); installing via unified Python pip…")
                     prc, pout = pip_fallback(missing, prefer_local_bin=True)
                     print(pout.strip())
                     return prc
-                # If Arch pacman failed (e.g. mirror outage or broken lib), try bundled pip fallback before giving up
-                log("Pacman install failed; attempting isolated bundled Python 3.14 pip fallback…")
+                # If Arch pacman failed (e.g. mirror outage or broken lib), try pip fallback before giving up
+                log("Pacman install failed; attempting unified Python pip fallback…")
                 prc, pout = pip_fallback(pkgs, prefer_local_bin=True)
                 if prc == 0:
                     print(pout.strip())
@@ -1758,7 +2091,7 @@ class ProotTerminalEmulator(
                     heal_arch_python_ssl()
                     py_ok, py_info = check_arch_python_ssl()
                 print(f"Arch Linux ARM rootfs: {'READY (bash + glibc + pacman)' if is_real_arch_ready() else 'NOT INSTALLED'}")
-                print(f"Dynamic linker (aarch64): {'OK' if os.path.exists(LD_AARCH64) else 'MISSING'}")
+                print(f"Dynamic linker (/usr/lib & /lib aarch64): {'OK' if (os.path.exists(LD_AARCH64) and os.path.exists(LD_LIB)) else 'MISSING'}")
                 print(f"Arch Python SSL: {'OK (' + py_info + ')' if py_ok else 'MISMATCH (' + py_info + ')'}")
                 print(f"pacman.conf DisableSandbox: {'OK' if os.path.isfile('/etc/pacman.conf') and 'DisableSandbox' in open('/etc/pacman.conf').read() else 'MISSING'}")
                 print(f"Stale pacman lock: {'REMOVED/NONE' if not os.path.exists(LOCK_FILE) else 'PRESENT'}")
@@ -1780,10 +2113,16 @@ class ProotTerminalEmulator(
                     print("  pkg list                   List installed packages")
                     print("  pkg update | upgrade       Sync repos / upgrade system")
                     print("  pkg install-url <n> <url>  Install archive/binary from URL with aarch64 ELF validation")
+                    print("  pkg --bootstrap-arch-python Install Arch glibc python + python-pip for native wheels")
                     print("  pkg doctor | repair        Self-diagnose and repair proot, pacman, and .agents/bin")
                     return 0
                 cmd = argv[0]
                 rest = argv[1:]
+                if cmd in ("--bootstrap-arch-python", "bootstrap-arch-python"):
+                    rc, out = bootstrap_arch_python()
+                    if out.strip():
+                        print(out.strip())
+                    return rc
                 # Support pacman-style flags directly (`pkg -Sy --noconfirm ffmpeg`)
                 if cmd.startswith("-"):
                     flags = [a for a in argv if a.startswith("-")]
