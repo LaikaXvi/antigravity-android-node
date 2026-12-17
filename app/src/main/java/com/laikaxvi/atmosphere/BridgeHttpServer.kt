@@ -197,11 +197,29 @@ class BridgeHttpServer(
             }
 
             if (path == "/health" && method == "GET") {
+                val mindState = agy.toolkit.memoryStore.loadMindState()
+                val (bgCount, bgTitle) = agy.toolkit.backgroundTasks.activeSummary()
+                val statusLabel = when {
+                    agy.isBusy -> if (mindState.currentFocus.isNotBlank()) "Working: ${mindState.currentFocus}" else "Thinking…"
+                    bgCount > 0 -> "Running ${bgCount} task${if (bgCount > 1) "s" else ""}: $bgTitle"
+                    mindState.phase == "SLEEPING" -> "Sleeping"
+                    mindState.phase == "RESTING" -> "Resting"
+                    mindState.wakingUpUntilMs > System.currentTimeMillis() -> "Waking gently"
+                    mindState.phase != "IDLE" && mindState.currentFocus.isNotBlank() -> mindState.currentFocus
+                    mindState.currentFocus.isNotBlank() -> mindState.currentFocus
+                    else -> "Ready"
+                }
                 val json = JSONObject().apply {
                     put("ok", true)
                     put("backend", "agy-android-node")
                     put("nodeId", convStore.nodeId)
                     put("nodeTag", convStore.nodeTag)
+                    put("nodeName", convStore.nodeTag.ifBlank { android.os.Build.MODEL ?: "Android World" })
+                    put("agentStatus", statusLabel)
+                    put("currentFocus", mindState.currentFocus)
+                    put("phase", mindState.phase)
+                    put("activeTaskCount", bgCount)
+                    put("activeTaskTitle", bgTitle)
                     put("warm", agy.isWarm())
                     put("busy", agy.isBusy)
                     put("conversationId", agy.conversationId)
@@ -209,6 +227,11 @@ class BridgeHttpServer(
                     put("uptimeSec", SystemClock.elapsedRealtime() / 1000)
                 }
                 writeJson(out, 200, json)
+                return
+            }
+
+            if (path == "/tasks" && method == "GET") {
+                writeJson(out, 200, JSONObject().put("ok", true).put("tasks", agy.toolkit.backgroundTasks.listTasks()))
                 return
             }
 

@@ -46,6 +46,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     val multimodal = MultimodalGenerator(agy.appContext, agy.workspaceDir)
     val senses = SensesToolkit(agy.appContext, agy.workspaceDir)
     val memoryStore = AgentMemoryStore(agy.workspaceDir)
+    val backgroundTasks = BackgroundTaskManager(agy.workspaceDir) { title, status, summary ->
+        memoryStore.appendDiary("TASK", "Child task '$title' $status: $summary")
+    }
     @Volatile var proactiveMessageHandler: ((message: String) -> Pair<Boolean, String>)? = null
 
     init {
@@ -72,7 +75,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "read_file", "view_file", "write_file", "edit_file",
             "list_dir", "search_files", "run_python", "run_command", "device_info",
             "read_man", "install_tool", "run_tool",
-            "web_search", "fetch_url", "get_time",
+            "web_search", "fetch_url", "get_time", "spawn_task", "task_status", "list_tasks", "cancel_task",
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "generate_image", "generate_audio", "generate_video",
@@ -173,6 +176,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
                 "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
                 "get_time", "sync_clock", "sync_time", "clock", "time", "current_time" -> "get_time"
+            "spawn_task", "run_background", "background_task", "spawn_process", "bg_task" -> "spawn_task"
+            "task_status", "get_task", "check_task" -> "task_status"
+            "list_tasks", "bg_tasks" -> "list_tasks"
+            "cancel_task", "stop_task", "kill_task" -> "cancel_task"
                 "list_tabs", "browser_tabs", "get_tabs" -> "list_tabs"
                 "read_page", "get_page", "page_info", "current_page", "browser_read_page" -> "read_page"
                 "click_element", "click", "browser_click" -> "click_element"
@@ -1045,7 +1052,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -1644,6 +1651,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
             put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
             put(fn("get_time", "Built-in clock: read the current local & UTC date/time and optionally sync against an internet time header.", mapOf("sync" to ("boolean" to "Optional: true (default) to sync clock over the internet"))))
+            put(fn("spawn_task", "Spawn an asynchronous child-process or background worker task so long work runs without blocking the main conversation.", mapOf("title" to ("string" to "Short human-readable task title"), "command" to ("string" to "Shell command or Python snippet to run asynchronously"), "mode" to ("string" to "Optional: 'shell' (default) or 'python'")), listOf("title", "command")))
+            put(fn("task_status", "Check status and recent output of a spawned background task.", mapOf("task_id" to ("string" to "Task ID returned by spawn_task")), listOf("task_id")))
+            put(fn("list_tasks", "List recent and active background child-process tasks.", emptyMap()))
+            put(fn("cancel_task", "Cancel a running background task.", mapOf("task_id" to ("string" to "Task ID to cancel")), listOf("task_id")))
             put(fn("list_tabs", "List open supported browser tabs (title, url, tabId, active) from the paired Slideout extension.", emptyMap()))
             put(fn("read_page", "Read the current active browser tab's URL, title, visible text, and interactive elements.", mapOf("tab_id" to ("integer" to "Optional tabId from list_tabs"))))
             put(fn("query_dom", "Query DOM elements on the active browser tab by CSS selector.", mapOf("selector" to ("string" to "CSS selector"), "limit" to ("integer" to "Max elements to return")), listOf("selector")))
@@ -1749,6 +1760,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "device_info" -> "Checking device info…"
             "web_search" -> "Searching the web…"
             "get_time" -> "Syncing clock…"
+            "spawn_task" -> "Spawning background task…"
+            "task_status" -> "Checking background task…"
+            "list_tasks" -> "Listing background tasks…"
+            "cancel_task" -> "Cancelling background task…"
             "fetch_url" -> "Reading web page…"
             "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
@@ -2443,6 +2458,30 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "web_search" -> performWebSearch(args.optString("query"))
                 "fetch_url" -> performFetchUrl(args.optString("url"))
                 "get_time" -> syncAndGetTime(args.optBoolean("sync", true))
+                "spawn_task" -> {
+                    val title = args.optString("title").trim()
+                    val cmd = args.optString("command").trim()
+                    val mode = args.optString("mode", "shell").trim().lowercase()
+                    if (cmd.isBlank()) {
+                        false to "command is required"
+                    } else if (mode == "python" || mode == "py") {
+                        val res = backgroundTasks.spawnWorkerTask(title.ifBlank { "Python task" }) {
+                            val (_, out) = executeTool("run_python", JSONObject().put("code", cmd))
+                            out
+                        }
+                        true to res.toString(2)
+                    } else {
+                        val res = backgroundTasks.spawnShellTask(title, cmd)
+                        true to res.toString(2)
+                    }
+                }
+                "task_status" -> {
+                    val tid = args.optString("task_id").trim()
+                    val t = backgroundTasks.getTask(tid)
+                    if (t == null) false to "Task not found: $tid" else true to t.toString(2)
+                }
+                "list_tasks" -> true to backgroundTasks.listTasks().toString(2)
+                "cancel_task" -> true to backgroundTasks.cancelTask(args.optString("task_id")).toString(2)
                 in BrowserRelayClient.BROWSER_TOOL_NAMES -> browserRelay.executeTool(name, args)
                 in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> multimodal.executeTool(name, args)
                 in SensesToolkit.SENSES_TOOL_NAMES -> senses.executeTool(name, args)

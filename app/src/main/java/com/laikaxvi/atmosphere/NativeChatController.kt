@@ -337,6 +337,7 @@ class NativeChatController(
     // Root views
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var topConvTitle: TextView
+    private lateinit var topWorldStatusTv: TextView
     private lateinit var topDot: View
     private lateinit var topNodeLabel: TextView
     private lateinit var emptyStateLayout: LinearLayout
@@ -1647,16 +1648,30 @@ class NativeChatController(
         brandBtn.addView(BrandMarkView(19, palette.accent).apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         })
+        val brandTextCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
         topConvTitle = TextView(activity).apply {
             text = "Atmosphere"
             typeface = uiTypeface
             setTextColor(palette.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(uiTypeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        brandBtn.addView(topConvTitle)
+        topWorldStatusTv = TextView(activity).apply {
+            text = "Local World · Ready"
+            typeface = firaTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        brandTextCol.addView(topConvTitle)
+        brandTextCol.addView(topWorldStatusTv)
+        brandBtn.addView(brandTextCol)
         bar.addView(brandBtn)
 
         val newChatBtn = TextView(activity).apply {
@@ -8079,6 +8094,36 @@ class NativeChatController(
             if (bat >= 0) "Local · $bat%" else "Local"
         } else {
             "Stopped"
+        }
+        if (::topWorldStatusTv.isInitialized) {
+            val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+                NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+            val worldName = if (isRemote) {
+                val ep = NodeForegroundService.getRemoteEndpoint(activity)
+                    .removePrefix("https://").removePrefix("http://").substringBefore("/")
+                "Remote (${ep.take(18)})"
+            } else {
+                val tag = NodeForegroundService.liveRuntime?.server?.convStore?.nodeTag?.takeIf { it.isNotBlank() }
+                tag ?: "Local World"
+            }
+            val rt = NodeForegroundService.liveRuntime
+            val mind = rt?.server?.agy?.toolkit?.memoryStore?.loadMindState()
+            val (bgCount, bgTitle) = rt?.server?.agy?.toolkit?.backgroundTasks?.activeSummary() ?: (0 to "")
+            val statusStr = when {
+                turnInFlight -> {
+                    val f = mind?.currentFocus?.takeIf { it.isNotBlank() }
+                    if (f != null) "Working: $f" else "Thinking…"
+                }
+                bgCount > 0 -> "Running ${bgCount} task${if (bgCount > 1) "s" else ""}: $bgTitle"
+                mind?.phase == "SLEEPING" -> "Sleeping"
+                mind?.phase == "RESTING" -> "Resting"
+                (mind?.wakingUpUntilMs ?: 0L) > System.currentTimeMillis() -> "Waking gently"
+                !mind?.currentFocus.isNullOrBlank() -> mind!!.currentFocus
+                running || isRemote -> "Ready"
+                else -> "Offline"
+            }
+            topWorldStatusTv.text = "$worldName · $statusStr"
+            topWorldStatusTv.setTextColor(if (turnInFlight || bgCount > 0) palette.accent else palette.muted)
         }
     }
 
