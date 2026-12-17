@@ -562,7 +562,7 @@ class AutonomousMindLoop(
     }
 
     private fun sanitizeOutreachMessage(raw: String): String {
-        val cleaned = ConversationalHarness.normalizeLegibleFormatting(
+        val rawNorm = ConversationalHarness.normalizeLegibleFormatting(
             ConversationalHarness.stripToolsUsedLines(raw)
                 .lines()
                 .filterNot { Regex("^\\s*(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
@@ -570,6 +570,16 @@ class AutonomousMindLoop(
                 .replace(Regex("^\\s*OUTREACH\\s*:\\s*", RegexOption.IGNORE_CASE), "")
                 .trim()
         )
+        // Strip markdown formatting so autonomous messages read as plain, normal chat messages
+        val cleaned = rawNorm
+            .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s+"), "")
+            .replace(Regex("(?m)^\\s*>\\s?"), "")
+            .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
+            .replace(Regex("__([^_]+)__"), "$1")
+            .replace(Regex("`([^`]+)`"), "$1")
+            .replace(Regex("(?m)^\\s*[-*_]{3,}\\s*$"), "")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
         if (cleaned.length < 2) return ""
         if (cleaned.equals("SKIP", ignoreCase = true) || cleaned.startsWith("SKIP\n", ignoreCase = true)) return ""
         if (cleaned.startsWith("(") || cleaned.startsWith("Local GGUF error:") || cleaned.startsWith("Abliteration.ai API error")) return ""

@@ -8315,6 +8315,9 @@ class NativeChatController(
             val wasNearBottom = !preserveScrollIfFar || messages.isEmpty() ||
                 (lm != null && lm.findLastVisibleItemPosition() >= messages.size - 2)
             activeConversationId = cid
+        NodeForegroundService.liveRuntime?.server?.mindLoop?.let { ml ->
+            bgExec.submit { ml.recordUserActivity(cid) }
+        }
             activeCustomTitle = if (hasCustom) title else null
             topConvTitle.text = title
             lastSyncedSignature = sig
@@ -9193,9 +9196,11 @@ class NativeChatController(
                 setTextColor(bubbleFg)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setLineSpacing(dp(3).toFloat(), 1.0f)
+                gravity = Gravity.END
                 setTextIsSelectable(true)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 background = bubbleBg
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 maxWidth = (activity.resources.displayMetrics.widthPixels * 0.86f).toInt()
             }
             val ts = TextView(activity).apply {
@@ -9231,7 +9236,7 @@ class NativeChatController(
             val card = LinearLayout(activity).apply {
                 tag = "card"
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 background = cardBg
             }
@@ -9244,7 +9249,8 @@ class NativeChatController(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setLineSpacing(dp(4).toFloat(), 1.0f)
                 setTextIsSelectable(true)
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                maxWidth = maxW - dp(28)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(4)
                 }
             }
@@ -9255,7 +9261,7 @@ class NativeChatController(
                 tag = "mediaCol"
                 orientation = LinearLayout.VERTICAL
                 visibility = View.GONE
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(6)
                 }
             }
@@ -9268,7 +9274,7 @@ class NativeChatController(
                 gravity = Gravity.CENTER_VERTICAL
                 isClickable = true
                 isFocusable = true
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(2)
                 }
                 setPadding(0, dp(2), 0, dp(2))
