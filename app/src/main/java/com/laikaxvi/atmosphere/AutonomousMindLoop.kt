@@ -320,7 +320,7 @@ class AutonomousMindLoop(
             state = curState,
             intentions = memoryStore.loadIntentions(800),
             recentDiary = memoryStore.recentDiaryEntries(3, 500),
-            memories = memoryStore.loadLongTermMemory(900),
+            memories = memoryStore.loadMemoryText(900),
             nowMs = now
         )
         memoryStore.updateMindState { st ->

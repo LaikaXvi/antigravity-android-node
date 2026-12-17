@@ -2030,7 +2030,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             state = state,
             intentions = memoryStore.loadIntentions(700),
             recentDiary = memoryStore.recentDiaryEntries(3, 500),
-            memories = memoryStore.loadLongTermMemory(900),
+            memories = memoryStore.loadMemoryText(900),
             nowMs = nowSyncedMs()
         ).promptBlock
     }
