@@ -58,7 +58,12 @@ class AgentMemoryStore(private val workspaceDir: File) {
         /** Energy level at the moment sleep began (-1 = unknown), so recharge doesn't compound per tick. */
         val sleepStartEnergy: Double = -1.0,
         val lastReplyText: String = "",
-        val lastReplyMs: Long = 0L
+        val lastReplyMs: Long = 0L,
+        val warmth: Double = 1.0,
+        val wakingUpUntilMs: Long = 0L,
+        val lastInnerWeight: String = "",
+        val connectionDepth: Double = 0.5,
+        val lastEnergyUpdateMs: Long = 0L
     ) {
         fun isSleeping(nowMs: Long = System.currentTimeMillis()): Boolean =
             phase == "SLEEPING" && (sleepUntilMs <= 0L || nowMs < sleepUntilMs)
@@ -98,6 +103,11 @@ class AgentMemoryStore(private val workspaceDir: File) {
             put("sleepStartEnergy", (sleepStartEnergy * 100.0).toInt() / 100.0)
             put("lastReplyText", lastReplyText)
             put("lastReplyMs", lastReplyMs)
+            put("warmth", (warmth * 100.0).toInt() / 100.0)
+            put("wakingUpUntilMs", wakingUpUntilMs)
+            put("lastInnerWeight", lastInnerWeight)
+            put("connectionDepth", (connectionDepth * 100.0).toInt() / 100.0)
+            put("lastEnergyUpdateMs", lastEnergyUpdateMs)
         }
 
         companion object {
@@ -156,7 +166,12 @@ class AgentMemoryStore(private val workspaceDir: File) {
                     nextWakeReason = obj.optString("nextWakeReason", ""),
                     sleepStartEnergy = obj.optDouble("sleepStartEnergy", -1.0).let { if (it.isNaN()) -1.0 else it.coerceIn(-1.0, 1.0) },
                     lastReplyText = obj.optString("lastReplyText", ""),
-                    lastReplyMs = obj.optLong("lastReplyMs", 0L)
+                    lastReplyMs = obj.optLong("lastReplyMs", 0L),
+                    warmth = obj.optDouble("warmth", 1.0).coerceIn(0.0, 1.0),
+                    wakingUpUntilMs = obj.optLong("wakingUpUntilMs", 0L),
+                    lastInnerWeight = obj.optString("lastInnerWeight", ""),
+                    connectionDepth = obj.optDouble("connectionDepth", 0.5).coerceIn(0.0, 1.0),
+                    lastEnergyUpdateMs = obj.optLong("lastEnergyUpdateMs", 0L)
                 )
             }
         }
@@ -235,11 +250,51 @@ class AgentMemoryStore(private val workspaceDir: File) {
      * Wakes the mind from SLEEPING, recovering energy proportionally to time slept (full recharge if
      * the planned sleep window finished) and recording a brief wake note in the diary.
      */
+    /**
+     * Gradually rebuilds energy over quiet time between tasks/conversations (+0.025/min)
+     * and smoothly warms [warmth] back up to 1.0 after a gentle wake-up.
+     */
+    fun applyPassiveRecharge(nowMs: Long = System.currentTimeMillis()): MindState {
+        return updateMindState { st ->
+            if (st.phase == "SLEEPING") {
+                val sleptMs = if (st.sleepStartedAtMs > 0L) (nowMs - st.sleepStartedAtMs).coerceAtLeast(0L) else 0L
+                val plannedMs = if (st.sleepUntilMs > st.sleepStartedAtMs && st.sleepStartedAtMs > 0L) {
+                    (st.sleepUntilMs - st.sleepStartedAtMs).coerceAtLeast(60_000L)
+                } else {
+                    60 * 60_000L
+                }
+                val ratio = (sleptMs.toDouble() / plannedMs.toDouble()).coerceIn(0.0, 1.0)
+                val recharged = (st.energy + (1.0 - st.energy) * ratio).coerceIn(st.energy, 1.0)
+                st.copy(energy = recharged, lastEnergyUpdateMs = nowMs)
+            } else {
+                val refMs = maxOf(st.lastEnergyUpdateMs, st.lastUserActivityMs, st.lastPulseMs)
+                val elapsedMin = if (refMs > 0L) ((nowMs - refMs).coerceAtLeast(0L) / 60_000.0) else 0.0
+                val gain = (elapsedMin * 0.025).coerceIn(0.0, 0.35)
+                val nextEnergy = (st.energy + gain).coerceIn(0.05, 1.0)
+                val nextWarmth = if (st.wakingUpUntilMs > nowMs) {
+                    val rem = (st.wakingUpUntilMs - nowMs).toDouble()
+                    (1.0 - (rem / (4.0 * 60_000.0))).coerceIn(0.25, 1.0)
+                } else {
+                    1.0
+                }
+                val nextMood = if (st.wakingUpUntilMs in 1..nowMs && st.mood == "waking gently") "present" else st.mood
+                st.copy(
+                    energy = nextEnergy,
+                    warmth = nextWarmth,
+                    wakingUpUntilMs = if (st.wakingUpUntilMs <= nowMs) 0L else st.wakingUpUntilMs,
+                    mood = nextMood,
+                    lastEnergyUpdateMs = nowMs
+                )
+            }
+        }
+    }
+
     @Synchronized
     fun wakeFromSleep(
         reason: String = "Natural wake",
         nowMs: Long = System.currentTimeMillis(),
-        recordDiary: Boolean = true
+        recordDiary: Boolean = true,
+        gentleWake: Boolean = false
     ): MindState {
         val prev = loadMindState()
         if (prev.phase != "SLEEPING") return prev
@@ -252,17 +307,23 @@ class AgentMemoryStore(private val workspaceDir: File) {
         val ratio = (sleptMs.toDouble() / plannedMs.toDouble()).coerceIn(0.0, 1.0)
         val base = if (prev.sleepStartEnergy in 0.0..1.0) prev.sleepStartEnergy else prev.energy
         val proportional = MindState.sleepRecharge(prev.sleepStartEnergy, prev.energy, sleptMs, plannedMs)
-        // Even a short rest helps a little; a solid nap (15m+) restores at least half the deficit
-        val restFloor = (base + (1.0 - base) * (if (sleptMs >= 15 * 60_000L) 0.5 else 0.15)).coerceIn(0.0, 1.0)
+        // Preserve accumulated sleep charge fairly instead of wiping it out on early wake
+        val minFrac = if (sleptMs >= 15 * 60_000L) 0.50 else if (sleptMs >= 60_000L) 0.18 else 0.08
+        val restFloor = (base + (1.0 - base) * minFrac).coerceIn(0.0, 1.0)
         val recoveredEnergy = maxOf(proportional, restFloor, prev.energy).coerceIn(0.0, 1.0)
         val sleptMin = (sleptMs / 60_000L).toInt().coerceAtLeast(0)
-        val restedMood = if (recoveredEnergy >= 0.85) "rested" else "drowsy"
+        val restedMood = when {
+            gentleWake -> "waking gently"
+            recoveredEnergy >= 0.85 -> "rested"
+            else -> "drowsy"
+        }
+        val warmUntil = if (gentleWake) nowMs + 4 * 60_000L else 0L
         val next = prev.copy(
             phase = "IDLE",
             energy = if (ratio >= 0.98) 1.0 else recoveredEnergy,
             boredom = 0.0,
             mood = restedMood,
-            currentFocus = if (sleptMin > 0) "Woke up after ${sleptMin}m sleep" else "Awake",
+            currentFocus = if (gentleWake) "Waking up gently" else if (sleptMin > 0) "Woke up after ${sleptMin}m sleep" else "Awake",
             consecutivePulsesSinceSleep = 0,
             sleepStartedAtMs = 0L,
             sleepUntilMs = 0L,
@@ -272,7 +333,10 @@ class AgentMemoryStore(private val workspaceDir: File) {
             nextWakeReason = "",
             lastWakeMs = nowMs,
             lastSleepDurationMin = sleptMin,
-            sleepCount = prev.sleepCount + 1
+            sleepCount = prev.sleepCount + 1,
+            warmth = if (gentleWake) 0.25 else 1.0,
+            wakingUpUntilMs = warmUntil,
+            lastEnergyUpdateMs = nowMs
         )
         saveMindState(next)
         if (recordDiary && sleptMin >= 1) {

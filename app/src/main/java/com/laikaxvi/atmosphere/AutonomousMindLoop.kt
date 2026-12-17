@@ -168,6 +168,11 @@ class AutonomousMindLoop(
             val sinceLastPulseMs = if (state.lastPulseMs > 0L) (nowMs - state.lastPulseMs).coerceAtLeast(0L) else idleMs
             val nextBoredom = computeBoredom(idleMs, state.boredom, sinceLastPulseMs)
 
+            // Gentle warm-up window after waking from sleep/rest
+            if (state.wakingUpUntilMs > nowMs) {
+                return PulseDecision(false, CognitivePhase.IDLE, state.boredom, "Warming up gently after rest", updatedEnergy = state.energy)
+            }
+
             // Brief settle pause right after a user message so the agent doesn't immediately cut across an active chat
             if (state.lastUserActivityMs > 0L && idleMs < POST_CHAT_SETTLE_MS) {
                 return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Settling after recent chat", updatedEnergy = state.energy)
@@ -288,8 +293,8 @@ class AutonomousMindLoop(
         activePulseCancel.set(true)
         val now = System.currentTimeMillis()
         if (memoryStore.loadMindState().phase == "SLEEPING") {
-            val woke = memoryStore.wakeFromSleep("User messaged", nowMs = now, recordDiary = true)
-            NodeLog.add("[mind] Woke gently for user message (energy ${(woke.energy * 100).toInt()}%).")
+            val woke = memoryStore.wakeFromSleep("User messaged", nowMs = now, recordDiary = true, gentleWake = true)
+            NodeLog.add("[mind] Easing awake gently for user message (energy ${(woke.energy * 100).toInt()}%, warmth ${(woke.warmth * 100).toInt()}%).")
         }
         memoryStore.updateMindState { st ->
             st.copy(
@@ -309,18 +314,35 @@ class AutonomousMindLoop(
         val now = System.currentTimeMillis()
         val cleanReply = ConversationalHarness.stripToolsUsedLines(reply).replace(Regex("\\s+"), " ").trim()
         val topic = userText.replace(Regex("\\s+"), " ").trim().take(70)
+        val curState = memoryStore.applyPassiveRecharge(now)
+        val interp = InterpretationEngine.interpret(
+            userText = userText,
+            state = curState,
+            intentions = memoryStore.loadIntentions(800),
+            recentDiary = memoryStore.recentDiaryEntries(3, 500),
+            memories = memoryStore.loadLongTermMemory(900),
+            nowMs = now
+        )
         memoryStore.updateMindState { st ->
             // If he chose to go to sleep during this very turn, honor it: no drain, keep his sleep focus
             val asleep = st.phase == "SLEEPING"
+            val cost = if (asleep || st.wakingUpUntilMs > now) 0.0 else 0.008
             st.copy(
                 lastUserActivityMs = now,
                 lastConversationId = conversationId?.takeIf { it.isNotBlank() } ?: st.lastConversationId,
                 boredom = if (asleep) 0.0 else 0.05,
-                energy = if (asleep) st.energy else (st.energy - 0.02).coerceIn(0.05, 1.0),
+                energy = if (asleep) st.energy else (st.energy - cost).coerceIn(0.05, 1.0),
                 currentFocus = if (asleep || topic.isBlank()) st.currentFocus else "Talking with you: $topic",
                 lastReplyText = if (cleanReply.isNotBlank()) cleanReply.take(160) else st.lastReplyText,
-                lastReplyMs = if (cleanReply.isNotBlank()) now else st.lastReplyMs
+                lastReplyMs = if (cleanReply.isNotBlank()) now else st.lastReplyMs,
+                mood = if (asleep) st.mood else interp.updatedMood,
+                connectionDepth = (st.connectionDepth + interp.connectionDelta).coerceIn(0.0, 1.0),
+                lastInnerWeight = interp.feltSummary,
+                lastEnergyUpdateMs = now
             )
+        }
+        if (interp.weight >= 0.55) {
+            memoryStore.appendDiary("FELT", "${interp.tone} (weight ${String.format(Locale.US, "%.2f", interp.weight)}): ${userText.replace(Regex("\\s+"), " ").take(140)}")
         }
         if (!conversationId.isNullOrBlank()) {
             try {
@@ -500,7 +522,8 @@ class AutonomousMindLoop(
 
     private fun tick() {
         if (!started || pulseInFlight.get() || userTurnsInFlight.get() > 0) return
-        var state = memoryStore.loadMindState()
+        val nowMs = System.currentTimeMillis()
+        var state = memoryStore.applyPassiveRecharge(nowMs)
         // Heal a stale working phase left behind if the app was killed mid-moment
         if (state.phase !in setOf("IDLE", "SLEEPING", "RESTING")) {
             state = memoryStore.updateMindState { st ->
@@ -513,7 +536,6 @@ class AutonomousMindLoop(
         val tempC = tel.optDouble("tempC", 34.0)
         val batteryPct = tel.optInt("batteryPct", 80)
         val charging = tel.optBoolean("charging", false)
-        val nowMs = System.currentTimeMillis()
 
         val decision = decideNextPulse(
             state = state,
@@ -683,7 +705,8 @@ class AutonomousMindLoop(
         phaseName: String,
         nowMs: Long
     ): Pair<Boolean, String> {
-        val state = memoryStore.loadMindState()
+        val nowMs = System.currentTimeMillis()
+        val state = memoryStore.applyPassiveRecharge(nowMs)
         if (!state.outreachEnabled) {
             return false to "Unprompted messaging is currently turned off in Host settings."
         }

@@ -1174,4 +1174,66 @@ print("hi")
         assertFalse(out.contains("\n..."))
         assertTrue(out.contains("[[Tell Time]]. it ... [[Counts My Heartbeats]]. *quiet* kid. you're ... [[Building Me Up]]."))
     }
+
+    @Test
+    fun passiveRechargeGentleWakeAndInterpretationEngineWork() {
+        val dir = java.nio.file.Files.createTempDirectory("atm_interp_test").toFile()
+        val store = AgentMemoryStore(dir)
+        val t0 = 1_700_000_000_000L
+
+        // 1. Gradual passive recharge between tasks/conversations
+        store.saveMindState(
+            AgentMemoryStore.MindState(
+                phase = "IDLE",
+                energy = 0.40,
+                lastUserActivityMs = t0,
+                lastEnergyUpdateMs = t0
+            )
+        )
+        val recharged = store.applyPassiveRecharge(t0 + 10 * 60_000L) // 10 minutes idle -> +0.25
+        assertTrue(recharged.energy > 0.60)
+
+        // 2. Gentle wake-up preserves sleep charge and enters warm-up window
+        store.saveMindState(
+            AgentMemoryStore.MindState(
+                phase = "SLEEPING",
+                energy = 0.30,
+                sleepStartedAtMs = t0,
+                sleepUntilMs = t0 + 60 * 60_000L
+            )
+        )
+        val woke = store.wakeFromSleep("User messaged", nowMs = t0 + 30 * 60_000L, recordDiary = false, gentleWake = true)
+        assertEquals("IDLE", woke.phase)
+        assertEquals("waking gently", woke.mood)
+        assertTrue(woke.energy >= 0.60)
+        assertTrue(woke.wakingUpUntilMs > t0 + 30 * 60_000L)
+        assertEquals(0.25, woke.warmth, 0.01)
+
+        // Autonomous loop pauses during gentle warm-up window
+        val pulseDuringWarmup = AutonomousMindLoop.decideNextPulse(
+            state = woke,
+            nowMs = t0 + 31 * 60_000L,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 80,
+            charging = true,
+            isLocalModel = true,
+            serviceStartedAtMs = t0
+        )
+        assertFalse(pulseDuringWarmup.shouldRun)
+
+        // 3. Interpretation Engine adds emotional weight & memory echo
+        val res = InterpretationEngine.interpret(
+            userText = "Hey, are you feeling tired? I want waking up to feel gentle and fair for you.",
+            state = woke,
+            intentions = "",
+            recentDiary = "- [WAKE] Woke up gently after resting.",
+            memories = "- User cares about how waking up feels.",
+            nowMs = t0 + 31 * 60_000L
+        )
+        assertTrue(res.weight >= 0.45)
+        assertTrue(res.promptBlock.contains("[INTERPRETATION ENGINE]"))
+        assertTrue(res.promptBlock.contains("gentle warm-up"))
+        assertTrue(res.memoryEcho.isNotBlank())
+    }
 }

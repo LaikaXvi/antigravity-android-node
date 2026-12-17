@@ -274,7 +274,7 @@ class AblAgent(
                                     "Stay strictly in your configured system prompt persona and summarize the outcome or blocker cleanly."
                             )
                     )
-                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = false)
+                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = false) + "\n\n" + toolkit.interpretPromptForContext(prompt)
                     val msgs = toolkit.buildNormalizedMessages(sysPrompt, synthHistory, useCompat)
                     val req = JSONObject().apply {
                         put("model", ablModelId)
@@ -312,7 +312,7 @@ class AblAgent(
                 onHeartbeat?.invoke()
 
                 fun buildReq(compat: Boolean): JSONObject {
-                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = compat)
+                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = compat) + "\n\n" + toolkit.interpretPromptForContext(prompt)
                     val msgs = toolkit.buildNormalizedMessages(sysPrompt, rawHistory, compat)
                     return JSONObject().apply {
                         put("model", ablModelId)

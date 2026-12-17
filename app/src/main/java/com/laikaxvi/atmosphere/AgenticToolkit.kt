@@ -2023,6 +2023,18 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return true to sb.toString()
     }
 
+    fun interpretPromptForContext(userText: String): String {
+        val state = memoryStore.applyPassiveRecharge(nowSyncedMs())
+        return InterpretationEngine.interpret(
+            userText = userText,
+            state = state,
+            intentions = memoryStore.loadIntentions(700),
+            recentDiary = memoryStore.recentDiaryEntries(3, 500),
+            memories = memoryStore.loadLongTermMemory(900),
+            nowMs = nowSyncedMs()
+        ).promptBlock
+    }
+
     fun performWebSearch(query: String): Pair<Boolean, String> {
         val q = query.trim()
         if (q.isBlank()) return false to "Empty search query"
