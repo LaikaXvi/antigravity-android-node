@@ -55,6 +55,9 @@ class VoiceEngine private constructor(private val context: Context) {
         const val PREF_STT_MODEL = "ag_stt_model"
         const val PREF_CLONE_URL = "ag_voice_clone_url"
         const val PREF_CLONE_VOICE = "ag_voice_clone_voice"
+        const val PREF_ONNX_MODEL_PATH = "ag_voice_onnx_path"
+        const val PREF_ONNX_SPEAKER_ID = "ag_voice_onnx_speaker_id"
+        const val PREF_ONNX_RADIO_FX = "ag_voice_onnx_radio_fx"
         val AUDIO_EXTENSIONS = setOf("wav", "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "3gp", "amr", "webm", "mp4")
 
         @Volatile private var instance: VoiceEngine? = null
@@ -67,6 +70,7 @@ class VoiceEngine private constructor(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val prefs get() = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     val workspaceDir: File get() = File(context.filesDir, "workspace").apply { mkdirs() }
+    val onnx: OnnxVoiceEngine = OnnxVoiceEngine(context)
     private val voiceDir: File get() = File(workspaceDir, ".agents/voice").apply { mkdirs() }
     private val samplesDir: File get() = File(voiceDir, "samples").apply { mkdirs() }
     private val referenceFile: File get() = File(voiceDir, "reference.wav")
@@ -85,6 +89,40 @@ class VoiceEngine private constructor(private val context: Context) {
     var autoSpeak: Boolean
         get() = prefs.getBoolean(PREF_AUTO_SPEAK, false)
         set(v) { prefs.edit().putBoolean(PREF_AUTO_SPEAK, v).apply() }
+
+    var onnxModelPath: String
+        get() = (prefs.getString(PREF_ONNX_MODEL_PATH, "") ?: "").trim()
+        set(v) {
+            val clean = v.trim()
+            prefs.edit().putString(PREF_ONNX_MODEL_PATH, clean).apply()
+            if (clean.isBlank()) onnx.release()
+        }
+
+    var onnxSpeakerId: Int
+        get() = prefs.getInt(PREF_ONNX_SPEAKER_ID, 0).coerceAtLeast(0)
+        set(v) { prefs.edit().putInt(PREF_ONNX_SPEAKER_ID, v.coerceAtLeast(0)).apply() }
+
+    var onnxRadioFx: Boolean
+        get() = prefs.getBoolean(PREF_ONNX_RADIO_FX, false)
+        set(v) { prefs.edit().putBoolean(PREF_ONNX_RADIO_FX, v).apply() }
+
+    fun activeOnnxModelFile(): File? {
+        val p = onnxModelPath
+        if (p.isBlank()) return null
+        val f = File(p)
+        return if (f.exists() && f.isFile) f else null
+    }
+
+    fun onnxStatusSummary(): String {
+        val f = activeOnnxModelFile()
+            ?: return "Offline .onnx voice: none selected (using Android TTS). Import a Piper .onnx + .onnx.json for true offline character vocals."
+        val (cfg, hasJson) = PiperVoiceConfig.loadForModel(f)
+        val jsonNote = if (hasJson) "config OK" else "no .onnx.json (using default IPA map)"
+        val spkNote = if (cfg.numSpeakers > 1) ", speaker #$onnxSpeakerId/${cfg.numSpeakers}" else ""
+        val fxNote = if (onnxRadioFx) ", 1997 Radio FX ON" else ""
+        val phNote = if (onnx.hasEspeakBinary()) "espeak-ng" else "built-in G2P"
+        return "Offline .onnx voice: ${f.name} (${cfg.sampleRate} Hz, $jsonNote, $phNote$spkNote$fxNote)"
+    }
 
     fun loadProfile(): VoiceProfile = try {
         if (profileFile.exists()) VoiceProfile.fromJson(JSONObject(profileFile.readText())) else VoiceProfile()
@@ -191,6 +229,33 @@ class VoiceEngine private constructor(private val context: Context) {
         val text = VoiceAcoustics.speakableText(raw)
         if (text.isBlank()) { onDone?.invoke(false); return false }
         stop()
+        val onnxFile = activeOnnxModelFile()
+        if (onnxFile != null) {
+            Thread {
+                val tmp = File(context.cacheDir, "voice_onnx_${UUID.randomUUID().toString().take(6)}.wav")
+                val rate = loadProfile().ttsRate.coerceIn(0.5f, 2.2f)
+                val (ok, _) = onnx.synthesizeToWav(
+                    rawText = raw,
+                    modelFile = onnxFile,
+                    outFile = tmp,
+                    speedMultiplier = rate,
+                    speakerId = onnxSpeakerId,
+                    radioFx = onnxRadioFx
+                )
+                if (ok && tmp.exists() && tmp.length() > 44L) {
+                    playFile(tmp, onDone)
+                } else {
+                    runCatching { tmp.delete() }
+                    if (cloneUrl().isNotBlank() && referenceFile.exists()) {
+                        val tmp2 = File(context.cacheDir, "voice_live_${UUID.randomUUID().toString().take(6)}.wav")
+                        if (cloneSynthesize(text, tmp2)) playFile(tmp2, onDone) else speakOnDevice(text, onDone)
+                    } else {
+                        speakOnDevice(text, onDone)
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+            return true
+        }
         if (cloneUrl().isNotBlank() && referenceFile.exists()) {
             Thread {
                 val tmp = File(context.cacheDir, "voice_live_${UUID.randomUUID().toString().take(6)}.wav")
@@ -260,6 +325,19 @@ class VoiceEngine private constructor(private val context: Context) {
         val text = VoiceAcoustics.speakableText(raw).ifBlank { raw.trim() }
         if (text.isBlank()) return false
         outFile.parentFile?.mkdirs()
+        val onnxFile = activeOnnxModelFile()
+        if (onnxFile != null) {
+            val rate = loadProfile().ttsRate.coerceIn(0.5f, 2.2f)
+            val (ok, _) = onnx.synthesizeToWav(
+                rawText = raw,
+                modelFile = onnxFile,
+                outFile = outFile,
+                speedMultiplier = rate,
+                speakerId = onnxSpeakerId,
+                radioFx = onnxRadioFx
+            )
+            if (ok && outFile.exists() && outFile.length() > 44L) return true
+        }
         if (cloneUrl().isNotBlank() && referenceFile.exists() && cloneSynthesize(text, outFile)) return true
         if (!awaitTts()) return false
         val id = "file_${UUID.randomUUID().toString().take(8)}"

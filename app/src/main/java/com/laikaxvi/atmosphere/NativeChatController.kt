@@ -97,7 +97,8 @@ class NativeChatController(
     private val onRequestStorageAccess: () -> Unit,
     private val onToggleNodeService: () -> Unit,
     private val onPickVoiceClips: ((List<File>) -> Unit) -> Unit = {},
-    private val onImportToWorkspace: (File, () -> Unit) -> Unit = { _, _ -> }
+    private val onImportToWorkspace: (File, () -> Unit) -> Unit = { _, _ -> },
+    private val onPickOnnxVoice: ((File?) -> Unit) -> Unit = {}
 ) {
 
     data class Palette(
@@ -3886,13 +3887,103 @@ class NativeChatController(
             setPadding(dp(8), dp(7), dp(8), dp(7))
             background = roundedBg(palette.bg, 8, palette.border, 1)
         }
+        val onnxSpeakerBtn = uiBtn("Speaker #0") {}
         fun refreshProfile() {
             val p = voice.loadProfile()
             val samples = voice.sampleFiles().size
-            profileTv.text = p.describe() + if (samples > 0) "\nStored clips: $samples" else "\nNo training clips yet."
+            val onnxSummary = voice.onnxStatusSummary()
+            profileTv.text = onnxSummary + "\n" + p.describe() + if (samples > 0) "\nStored clips: $samples" else "\nNo training clips yet."
+            val activeOnnx = voice.activeOnnxModelFile()
+            val numSpk = if (activeOnnx != null) PiperVoiceConfig.loadForModel(activeOnnx).first.numSpeakers else 1
+            onnxSpeakerBtn.visibility = if (numSpk > 1) View.VISIBLE else View.GONE
+            onnxSpeakerBtn.text = "Speaker #${voice.onnxSpeakerId} / $numSpk"
         }
         refreshProfile()
         card.addView(fullWidth(profileTv, 8))
+
+        card.addView(note("Local offline .onnx voice (Piper VITS): import a .onnx model + its matching .onnx.json config (or drop them in workspace/models/voice/) to speak 100% offline with true character vocals."))
+        val rowOnnx = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        rowOnnx.addView(uiBtn("Import .onnx + .json", primary = true) {
+            onPickOnnxVoice { importedOnnx ->
+                if (importedOnnx != null) {
+                    voice.onnxModelPath = importedOnnx.absolutePath
+                    voice.onnxSpeakerId = 0
+                    refreshProfile()
+                    voice.speak("Testing, testing. Now's your chance to hear my offline voice!")
+                } else {
+                    refreshProfile()
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        rowOnnx.addView(uiBtn("Select .onnx Voice") {
+            bgExec.submit {
+                val found = voice.onnx.discoverModels()
+                mainHandler.post {
+                    val activePath = voice.onnxModelPath
+                    val labels = mutableListOf<String>()
+                    labels.add((if (activePath.isBlank()) "✓ " else "") + "None (Use Android TTS)")
+                    for (m in found) {
+                        val mark = if (m.onnxFile.absolutePath == activePath) "✓ " else ""
+                        val cfgTag = if (m.configFile != null) "json" else "no json"
+                        labels.add("$mark${m.displayName}  (${fbFormatSize(m.sizeBytes)}, ${m.config.sampleRate}Hz, $cfgTag)")
+                    }
+                    AlertDialog.Builder(activity)
+                        .setTitle(if (found.isEmpty()) "No .onnx voices found yet" else "Offline .onnx Voice")
+                        .setItems(labels.toTypedArray()) { _, which ->
+                            if (which == 0) {
+                                voice.onnxModelPath = ""
+                                voice.onnxSpeakerId = 0
+                                refreshProfile()
+                                Toast.makeText(activity, "Switched to Android TTS", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val chosen = found[which - 1]
+                                voice.onnxModelPath = chosen.onnxFile.absolutePath
+                                voice.onnxSpeakerId = 0
+                                refreshProfile()
+                                Toast.makeText(activity, "Active .onnx voice: ${chosen.displayName}", Toast.LENGTH_SHORT).show()
+                                voice.speak("Testing, testing. How do I sound now?")
+                            }
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        card.addView(fullWidth(rowOnnx, 6))
+
+        onnxSpeakerBtn.setOnClickListener {
+            val f = voice.activeOnnxModelFile() ?: return@setOnClickListener
+            val (cfg, _) = PiperVoiceConfig.loadForModel(f)
+            val count = cfg.numSpeakers.coerceAtLeast(1)
+            val byId = cfg.speakerIdMap.entries.associate { it.value to it.key }
+            val items = (0 until count).map { id ->
+                val nm = byId[id]
+                val mark = if (id == voice.onnxSpeakerId) "✓ " else ""
+                if (!nm.isNullOrBlank()) "$mark#$id — $nm" else "$mark Speaker #$id"
+            }.toTypedArray()
+            AlertDialog.Builder(activity)
+                .setTitle("ONNX Speaker ID")
+                .setItems(items) { _, which ->
+                    voice.onnxSpeakerId = which
+                    refreshProfile()
+                    voice.speak("Testing speaker number $which.")
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        card.addView(fullWidth(onnxSpeakerBtn, 6))
+
+        card.addView(CheckBox(activity).apply {
+            text = "1997 Radio / Salesman FX on .onnx voice"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isChecked = voice.onnxRadioFx
+            setOnCheckedChangeListener { _, on ->
+                voice.onnxRadioFx = on
+                refreshProfile()
+            }
+        })
 
         card.addView(CheckBox(activity).apply {
             text = "Speak replies aloud automatically"
@@ -6426,6 +6517,21 @@ class NativeChatController(
                     }
                 }
                 container.addView(trainBtn)
+            }
+            if (f.name.endsWith(".onnx", ignoreCase = true)) {
+                val useOnnxBtn = uiBtn("Use as Offline Voice (.onnx)", primary = true) {
+                    dlgRef()?.dismiss()
+                    val voice = VoiceEngine.shared(activity)
+                    voice.onnxModelPath = f.absolutePath
+                    voice.onnxSpeakerId = 0
+                    Toast.makeText(activity, "Active offline voice: ${f.name}", Toast.LENGTH_LONG).show()
+                    voice.speak("Testing, testing. How do I sound now?")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(6)
+                    }
+                }
+                container.addView(useOnnxBtn)
             }
         }
         when (cat) {

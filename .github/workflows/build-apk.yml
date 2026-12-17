@@ -571,6 +571,58 @@ jobs:
           }
           readelf -d app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep NEEDED || true
 
+      - name: Cache native Android ARM64 espeak-ng + data
+        id: espeak-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/jniLibs/arm64-v8a/libespeak_ng.so
+            app/src/main/assets/espeak-ng-data.zip
+          key: espeak-ng-arm64-v1-1.52.0
+
+      - name: Build native Android ARM64 Bionic espeak-ng + espeak-ng-data
+        if: steps.espeak-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          BUILD_ROOT="/tmp/espeak-ng-build"
+          rm -rf "$BUILD_ROOT" && mkdir -p "$BUILD_ROOT"
+          curl -fSL "https://github.com/espeak-ng/espeak-ng/archive/refs/tags/1.52.0.tar.gz" -o "$BUILD_ROOT/espeak.tar.gz"
+          tar -xzf "$BUILD_ROOT/espeak.tar.gz" -C "$BUILD_ROOT" --strip-components=1
+
+          # 1. Host build to compile espeak-ng-data dictionaries
+          cmake -S "$BUILD_ROOT" -B "$BUILD_ROOT/build-host" \
+            -DBUILD_SHARED_LIBS=OFF -DUSE_ASYNC=OFF -DUSE_MBROLA=OFF \
+            -DUSE_LIBSONIC=OFF -DUSE_LIBPCAUDIO=OFF -DUSE_KLATT=OFF -DUSE_SPEECHPLAYER=OFF \
+            -DEXTRA_cmn=OFF -DEXTRA_ru=OFF >/dev/null
+          cmake --build "$BUILD_ROOT/build-host" -j"$(nproc)" --target espeak-ng data >/dev/null
+          (cd "$BUILD_ROOT/build-host" && zip -qr "$GITHUB_WORKSPACE/app/src/main/assets/espeak-ng-data.zip" espeak-ng-data)
+
+          # 2. Android arm64-v8a Bionic PIE executable
+          cmake -S "$BUILD_ROOT" -B "$BUILD_ROOT/build-android" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DBUILD_SHARED_LIBS=OFF -DUSE_ASYNC=OFF -DUSE_MBROLA=OFF \
+            -DUSE_LIBSONIC=OFF -DUSE_LIBPCAUDIO=OFF -DUSE_KLATT=OFF -DUSE_SPEECHPLAYER=OFF \
+            -DEXTRA_cmn=OFF -DEXTRA_ru=OFF >/dev/null
+          cmake --build "$BUILD_ROOT/build-android" -j"$(nproc)" --target espeak-ng-bin >/dev/null
+          "$STRIP_BIN" "$BUILD_ROOT/build-android/src/espeak-ng"
+          cp "$BUILD_ROOT/build-android/src/espeak-ng" app/src/main/jniLibs/arm64-v8a/libespeak_ng.so
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libespeak_ng.so
+          file app/src/main/jniLibs/arm64-v8a/libespeak_ng.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libespeak_ng.so app/src/main/assets/espeak-ng-data.zip
+          readelf -h app/src/main/jniLibs/arm64-v8a/libespeak_ng.so | grep -q "DYN" || {
+            echo "ERROR: libespeak_ng.so must be PIE (ET_DYN) for Android!" >&2
+            exit 1
+          }
+          readelf -d app/src/main/jniLibs/arm64-v8a/libespeak_ng.so | grep NEEDED || true
+
       - name: Restore persistent debug keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}

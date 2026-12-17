@@ -85,6 +85,14 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty() && dir != null) importFilesToDirectory(uris, dir, cb)
     }
 
+    private var onOnnxVoiceImported: ((File?) -> Unit)? = null
+
+    private val onnxVoicePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        val cb = onOnnxVoiceImported
+        onOnnxVoiceImported = null
+        if (uris.isNotEmpty()) importOnnxVoiceFiles(uris, cb)
+    }
+
     private fun loadProfileAvatar(uri: Uri) {
         consoleExec.submit {
             try {
@@ -216,6 +224,41 @@ class MainActivity : AppCompatActivity() {
             }
             if (imported.isNotEmpty()) {
                 runOnUiThread { onDone?.invoke(imported) }
+            }
+        }
+    }
+
+    private fun importOnnxVoiceFiles(uris: List<Uri>, onDone: ((File?) -> Unit)?) {
+        consoleExec.submit {
+            val voiceModelsDir = File(File(filesDir, "workspace"), "models/voice").apply { mkdirs() }
+            var importedOnnx: File? = null
+            var count = 0
+            for (uri in uris) {
+                try {
+                    val rawName = resolveDisplayName(uri)
+                    val safeName = rawName.replace('/', '_').replace('\\', '_').ifBlank { "voice_${System.currentTimeMillis()}.onnx" }
+                    val target = File(voiceModelsDir, safeName)
+                    streamUriToFile(uri, target, maxBytes = 250L * 1024L * 1024L)
+                    if (target.name.endsWith(".onnx", ignoreCase = true)) {
+                        importedOnnx = target
+                    }
+                    count++
+                } catch (e: Exception) {
+                    NodeLog.add("ONNX voice import error: ${e.message}")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, e.message ?: "Failed to import ONNX voice", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            if (count > 0) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (importedOnnx != null) "Imported ${importedOnnx.name}" else "Imported $count voice config file(s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onDone?.invoke(importedOnnx)
+                }
             }
         }
     }
@@ -470,6 +513,15 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: Exception) {
                     pendingImportTargetDir = null
                     onWorkspaceFilesImported = null
+                    Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onPickOnnxVoice = { onImported ->
+                try {
+                    onOnnxVoiceImported = onImported
+                    onnxVoicePicker.launch(arrayOf("*/*"))
+                } catch (e: Exception) {
+                    onOnnxVoiceImported = null
                     Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
