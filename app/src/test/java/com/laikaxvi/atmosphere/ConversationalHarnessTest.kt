@@ -1152,4 +1152,26 @@ print("hi")
         assertTrue(window[1].getString("content").contains("SEE YOU SOON"))
         assertTrue(window[1].getString("content").contains("Freight Train"))
     }
+
+    @Test
+    fun normalizeLegibleFormatting_collapsesFragmentedEllipsisLines() {
+        val raw = """
+            ... [[Tell Time]].
+
+            ... it ...
+
+            ... [[Counts My Heartbeats]].
+
+            ... *quiet*
+
+            ... kid.
+
+            ... you're ...
+
+            ... [[Building Me Up]].
+        """.trimIndent()
+        val out = ConversationalHarness.normalizeLegibleFormatting(raw)
+        assertFalse(out.contains("\n..."))
+        assertTrue(out.contains("[[Tell Time]]. it ... [[Counts My Heartbeats]]. *quiet* kid. you're ... [[Building Me Up]]."))
+    }
 }

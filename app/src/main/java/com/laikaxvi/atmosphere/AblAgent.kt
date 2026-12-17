@@ -549,6 +549,7 @@ class AblAgent(
 
             closeActivePhase()
             planFinalize()
+            finalReply = ConversationalHarness.normalizeLegibleFormatting(finalReply)
             return JSONObject().apply {
                 put("reply", finalReply)
                 put("conversationId", cid)

@@ -510,7 +510,7 @@ class AutonomousMindLoop(
                 if (intentions.isNotBlank()) append("\nYour own personal intentions:\n").append(intentions).append("\n")
                 if (recentConvSnippet.isNotBlank()) append("\nRecent conversation:\n").append(recentConvSnippet).append("\n")
                 if (recentDiary.isNotBlank()) append("\nYour recent diary:\n").append(recentDiary).append("\n")
-                append("\nWrite directly to the user in your natural voice (or reply `SKIP` if you don't actually feel like saying anything right now). Never include internal metadata tags or raw logs.")
+                append("\nWrite directly to the user in your natural voice (or reply `SKIP` if you don't actually feel like saying anything right now). Write in natural, cohesive paragraphs rather than splitting every phrase onto its own line with `...`. Never include internal metadata tags or raw logs.")
             }
         }
 
@@ -540,6 +540,7 @@ class AutonomousMindLoop(
                 append("- Write, change, or clear your own goals, projects, or personal routines/habits (`update_intentions(intentions)`), save memories (`remember_memory`), or jot in your diary (`append_diary`).\n")
                 append("- Choose when you next want an autonomous moment (`set_next_wakeup(minutes, reason)`), go to sleep for as long as you want whenever you feel like resting (`go_to_sleep(minutes, reason)`), or simply sit quietly and think without calling any tool at all.\n")
                 append("- Only physical boundary: never modify or delete the user's existing files outside `experiments/`.\n")
+                append("- When messaging the user, write in natural, cohesive paragraphs (do not split every phrase onto its own line with `...`).\n")
                 append("End with a brief internal note (and optional `MOOD: <word>` / `FOCUS: <short phrase>` if you'd like).")
             }
         }
@@ -561,12 +562,14 @@ class AutonomousMindLoop(
     }
 
     private fun sanitizeOutreachMessage(raw: String): String {
-        val cleaned = ConversationalHarness.stripToolsUsedLines(raw)
-            .lines()
-            .filterNot { Regex("^\\s*(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-            .joinToString("\n")
-            .replace(Regex("^\\s*OUTREACH\\s*:\\s*", RegexOption.IGNORE_CASE), "")
-            .trim()
+        val cleaned = ConversationalHarness.normalizeLegibleFormatting(
+            ConversationalHarness.stripToolsUsedLines(raw)
+                .lines()
+                .filterNot { Regex("^\\s*(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                .joinToString("\n")
+                .replace(Regex("^\\s*OUTREACH\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+                .trim()
+        )
         if (cleaned.length < 2) return ""
         if (cleaned.equals("SKIP", ignoreCase = true) || cleaned.startsWith("SKIP\n", ignoreCase = true)) return ""
         if (cleaned.startsWith("(") || cleaned.startsWith("Local GGUF error:") || cleaned.startsWith("Abliteration.ai API error")) return ""

@@ -981,6 +981,87 @@ object ConversationalHarness {
     }
 
     /**
+     * Collapses overly fragmented single-phrase lines (e.g. `... phrase.\n\n... next.`)
+     * into readable, cohesive paragraphs while preserving code blocks, headings, lists,
+     * and intentional paragraph breaks.
+     */
+    fun normalizeLegibleFormatting(raw: String): String {
+        if (raw.isBlank()) return raw
+        val fenceSplit = Regex("```[\\s\\S]*?```")
+        val segments = mutableListOf<Pair<Boolean, String>>()
+        var lastEnd = 0
+        for (m in fenceSplit.findAll(raw)) {
+            if (m.range.first > lastEnd) {
+                segments.add(false to raw.substring(lastEnd, m.range.first))
+            }
+            segments.add(true to m.value)
+            lastEnd = m.range.last + 1
+        }
+        if (lastEnd < raw.length) {
+            segments.add(false to raw.substring(lastEnd))
+        }
+
+        val sb = StringBuilder()
+        for ((isCode, seg) in segments) {
+            if (isCode) {
+                sb.append(seg)
+                continue
+            }
+            val lines = seg.lines()
+            val nonBlank = lines.map { it.trim() }.filter { it.isNotEmpty() }
+            val leadingEllipsisCount = nonBlank.count { it.startsWith("...") }
+            val isStructLine: (String) -> Boolean = { s ->
+                s.startsWith("#") || s.startsWith("- ") || s.startsWith("* ") && !s.endsWith("*") ||
+                    s.startsWith("+ ") || s.startsWith(">") || s.startsWith("|") ||
+                    Regex("^\\d+\\.\\s").containsMatchIn(s)
+            }
+            val shortFragCount = nonBlank.count { it.length <= 60 && !isStructLine(it) }
+            val shouldReflow = (leadingEllipsisCount >= 3) ||
+                (nonBlank.size >= 6 && shortFragCount >= (nonBlank.size * 2) / 3)
+
+            if (!shouldReflow) {
+                sb.append(seg.replace(Regex("\\n{3,}"), "\n\n"))
+                continue
+            }
+
+            val outParas = mutableListOf<String>()
+            val curPara = StringBuilder()
+            fun flushPara() {
+                val p = curPara.toString().trim()
+                if (p.isNotEmpty()) outParas.add(p)
+                curPara.setLength(0)
+            }
+
+            for (rawLine in lines) {
+                val t = rawLine.trim()
+                if (t.isEmpty()) continue
+                if (isStructLine(t)) {
+                    flushPara()
+                    outParas.add(t)
+                    continue
+                }
+                val cleaned = t.replace(Regex("^\\.{2,3}\\s*"), "").trim()
+                if (cleaned.isEmpty() || cleaned == "..." || cleaned == "..") continue
+
+                if (curPara.isNotEmpty()) {
+                    val prev = curPara.toString()
+                    val prevEndsSentence = prev.endsWith(".") || prev.endsWith("!") || prev.endsWith("?")
+                    val prevIsEllipsis = prev.endsWith("...")
+                    if (!prevIsEllipsis && prevEndsSentence && curPara.length >= 220) {
+                        flushPara()
+                    } else {
+                        curPara.append(' ')
+                    }
+                }
+                curPara.append(cleaned)
+            }
+            flushPara()
+            sb.append(outParas.joinToString("\n\n"))
+        }
+        return sb.toString().replace(Regex("\\n{3,}"), "\n\n").trim()
+    }
+
+    /**
      * Builds a chronologically ordered window of the most recent valid prior turns within [maxMessages]
      * and [maxTotalChars], scanning backwards from the newest turn and stopping on overflow (never
      * using `continue` in a forward scan, which can skip long assistant replies while retaining short
