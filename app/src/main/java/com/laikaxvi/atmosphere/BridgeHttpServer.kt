@@ -214,7 +214,9 @@ class BridgeHttpServer(
                     put("backend", "agy-android-node")
                     put("nodeId", convStore.nodeId)
                     put("nodeTag", convStore.nodeTag)
-                    put("nodeName", convStore.nodeTag.ifBlank { android.os.Build.MODEL ?: "Android World" })
+                    val friendlyName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+                        .ifBlank { "Android World" }
+                    put("nodeName", friendlyName)
                     put("agentStatus", statusLabel)
                     put("currentFocus", mindState.currentFocus)
                     put("phase", mindState.phase)

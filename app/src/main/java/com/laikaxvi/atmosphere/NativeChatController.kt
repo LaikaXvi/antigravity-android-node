@@ -391,6 +391,10 @@ class NativeChatController(
     }
 
     private var tsTickCount = 0
+    @Volatile private var remoteFriendlyName: String = ""
+    @Volatile private var remoteOnline: Boolean = false
+    @Volatile private var lastRemoteHealthPollMs: Long = 0L
+    @Volatile private var remoteAgentStatusText: String = ""
     private val telemetryTicker = object : Runnable {
         override fun run() {
             refreshTopNodePill()
@@ -1662,7 +1666,7 @@ class NativeChatController(
             ellipsize = TextUtils.TruncateAt.END
         }
         topWorldStatusTv = TextView(activity).apply {
-            text = "Local World · Ready"
+            text = "Ready"
             typeface = firaTypeface
             setTextColor(palette.muted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
@@ -8089,23 +8093,62 @@ class NativeChatController(
         val tel = hardware.getTelemetry()
         val bat = tel.optInt("batteryPct", -1)
         val running = NodeForegroundService.isRunning
-        topDot.background = roundedBg(if (running) palette.ok else palette.danger, 999)
-        topNodeLabel.text = if (running) {
-            if (bat >= 0) "Local · $bat%" else "Local"
+        val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+            NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+
+        if (isRemote) {
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastRemoteHealthPollMs >= 6000L) {
+                lastRemoteHealthPollMs = nowMs
+                val base = NodeForegroundService.getRemoteEndpoint(activity).removeSuffix("/chat").removeSuffix("/")
+                val tok = NodeForegroundService.getRemoteToken(activity)
+                bgExec.submit {
+                    try {
+                        val conn = (java.net.URL("$base/health").openConnection() as java.net.HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 3500
+                            readTimeout = 3500
+                            if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
+                        }
+                        val code = conn.responseCode
+                        if (code in 200..299) {
+                            val obj = JSONObject(conn.inputStream.bufferedReader().readText())
+                            val fn = obj.optString("nodeName")
+                                .ifBlank { obj.optString("name") }
+                                .ifBlank { obj.optString("deviceName") }
+                            if (fn.isNotBlank()) remoteFriendlyName = fn
+                            val ast = obj.optString("agentStatus")
+                            if (ast.isNotBlank()) remoteAgentStatusText = ast
+                            remoteOnline = true
+                        } else {
+                            remoteOnline = false
+                        }
+                    } catch (_: Exception) {
+                        remoteOnline = false
+                    }
+                    mainHandler.post { applyTopBarLabels(bat, running, isRemote = true) }
+                }
+            }
+        }
+        applyTopBarLabels(bat, running, isRemote)
+    }
+
+    private fun applyTopBarLabels(bat: Int, running: Boolean, isRemote: Boolean) {
+        if (isRemote) {
+            val epFallback = NodeForegroundService.getRemoteEndpoint(activity)
+                .removePrefix("https://").removePrefix("http://").substringBefore("/").take(18)
+            val displayName = remoteFriendlyName.ifBlank { epFallback.ifBlank { "Remote" } }
+            topDot.background = roundedBg(if (remoteOnline) palette.ok else palette.danger, 999)
+            topNodeLabel.text = displayName
         } else {
-            "Stopped"
+            topDot.background = roundedBg(if (running) palette.ok else palette.danger, 999)
+            topNodeLabel.text = if (running) {
+                if (bat >= 0) "Local · $bat%" else "Local"
+            } else {
+                "Stopped"
+            }
         }
         if (::topWorldStatusTv.isInitialized) {
-            val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
-                NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
-            val worldName = if (isRemote) {
-                val ep = NodeForegroundService.getRemoteEndpoint(activity)
-                    .removePrefix("https://").removePrefix("http://").substringBefore("/")
-                "Remote (${ep.take(18)})"
-            } else {
-                val tag = NodeForegroundService.liveRuntime?.server?.convStore?.nodeTag?.takeIf { it.isNotBlank() }
-                tag ?: "Local World"
-            }
             val rt = NodeForegroundService.liveRuntime
             val mind = rt?.agy?.toolkit?.memoryStore?.loadMindState()
             val (bgCount, bgTitle) = rt?.agy?.toolkit?.backgroundTasks?.activeSummary() ?: (0 to "")
@@ -8114,15 +8157,16 @@ class NativeChatController(
                     val f = mind?.currentFocus?.takeIf { it.isNotBlank() }
                     if (f != null) "Working: $f" else "Thinking…"
                 }
+                isRemote -> remoteAgentStatusText.ifBlank { if (remoteOnline) "Ready" else "Offline" }
                 bgCount > 0 -> "Running ${bgCount} task${if (bgCount > 1) "s" else ""}: $bgTitle"
                 mind?.phase == "SLEEPING" -> "Sleeping"
                 mind?.phase == "RESTING" -> "Resting"
                 (mind?.wakingUpUntilMs ?: 0L) > System.currentTimeMillis() -> "Waking gently"
                 !mind?.currentFocus.isNullOrBlank() -> mind!!.currentFocus
-                running || isRemote -> "Ready"
+                running -> "Ready"
                 else -> "Offline"
             }
-            topWorldStatusTv.text = "$worldName · $statusStr"
+            topWorldStatusTv.text = statusStr
             topWorldStatusTv.setTextColor(if (turnInFlight || bgCount > 0) palette.accent else palette.muted)
         }
     }
