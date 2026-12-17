@@ -71,7 +71,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "read_file", "view_file", "write_file", "edit_file",
             "list_dir", "search_files", "run_python", "run_command", "device_info",
             "read_man", "install_tool", "run_tool",
-            "web_search", "fetch_url",
+            "web_search", "fetch_url", "get_time",
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
             "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
             "generate_image", "generate_audio", "generate_video",
@@ -298,7 +298,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -896,6 +896,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
             put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
             put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
+            put(fn("get_time", "Built-in clock: read the current local & UTC date/time and optionally sync against an internet time header.", mapOf("sync" to ("boolean" to "Optional: true (default) to sync clock over the internet"))))
             put(fn("list_tabs", "List open supported browser tabs (title, url, tabId, active) from the paired Slideout extension.", emptyMap()))
             put(fn("read_page", "Read the current active browser tab's URL, title, visible text, and interactive elements.", mapOf("tab_id" to ("integer" to "Optional tabId from list_tabs"))))
             put(fn("query_dom", "Query DOM elements on the active browser tab by CSS selector.", mapOf("selector" to ("string" to "CSS selector"), "limit" to ("integer" to "Max elements to return")), listOf("selector")))
@@ -999,6 +1000,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "run_command" -> "Running ${args.optString("command").trim().take(34)}…"
             "device_info" -> "Checking device info…"
             "web_search" -> "Searching the web…"
+            "get_time" -> "Syncing clock…"
             "fetch_url" -> "Reading web page…"
             "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
             "write_skill" -> "Writing skill ${args.optString("name")}…"
@@ -1223,6 +1225,51 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             .replace(Regex("[ \\t\\r]+"), " ")
             .replace(Regex("\\n\\s*\\n+"), "\n")
             .trim()
+    }
+
+    @Volatile var clockOffsetMs: Long = 0L
+    @Volatile var lastClockSyncMs: Long = 0L
+
+    fun nowSyncedMs(): Long = System.currentTimeMillis() + clockOffsetMs
+
+    fun syncAndGetTime(sync: Boolean = true): Pair<Boolean, String> {
+        var syncSource = "device"
+        var syncErr: String? = null
+        if (sync) {
+            for (probeUrl in listOf("https://www.google.com", "https://cloudflare.com")) {
+                try {
+                    val conn = (java.net.URL(probeUrl).openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "HEAD"
+                        connectTimeout = 3500
+                        readTimeout = 3500
+                        instanceFollowRedirects = false
+                    }
+                    conn.connect()
+                    val serverDateMs = conn.date
+                    conn.disconnect()
+                    if (serverDateMs > 1_700_000_000_000L) {
+                        clockOffsetMs = serverDateMs - System.currentTimeMillis()
+                        lastClockSyncMs = System.currentTimeMillis()
+                        syncSource = probeUrl.removePrefix("https://")
+                        syncErr = null
+                        break
+                    }
+                } catch (e: Exception) {
+                    syncErr = e.message
+                }
+            }
+        }
+        val nowMs = nowSyncedMs()
+        val localFmt = java.text.SimpleDateFormat("EEEE, yyyy-MM-dd h:mm:ss a z", java.util.Locale.US)
+        val utcFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        val sb = StringBuilder()
+        sb.append("Local time: ").append(localFmt.format(java.util.Date(nowMs))).append("\n")
+        sb.append("UTC time: ").append(utcFmt.format(java.util.Date(nowMs))).append("\n")
+        sb.append("Epoch ms: ").append(nowMs).append("\n")
+        sb.append("Clock sync: ").append(if (syncSource != "device") "synced via $syncSource (offset ${clockOffsetMs}ms)" else "device clock (${syncErr ?: "offline"})")
+        return true to sb.toString()
     }
 
     fun performWebSearch(query: String): Pair<Boolean, String> {
@@ -1627,6 +1674,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 }
                 "web_search" -> performWebSearch(args.optString("query"))
                 "fetch_url" -> performFetchUrl(args.optString("url"))
+                "get_time" -> syncAndGetTime(args.optBoolean("sync", true))
                 in BrowserRelayClient.BROWSER_TOOL_NAMES -> browserRelay.executeTool(name, args)
                 in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> multimodal.executeTool(name, args)
                 "read_skill" -> {
@@ -1784,6 +1832,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "device_info", "device_status", "get_device_status" -> "device_info"
             "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
             "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
+            "get_time", "sync_clock", "sync_time", "clock", "time", "current_time" -> "get_time"
             "list_tabs", "browser_tabs", "get_tabs" -> "list_tabs"
             "read_page", "get_page", "page_info", "current_page", "browser_read_page" -> "read_page"
             "click_element", "click", "browser_click" -> "click_element"

@@ -384,11 +384,19 @@ class NativeChatController(
         reportLocalTyping(false)
     }
 
+    private var tsTickCount = 0
     private val telemetryTicker = object : Runnable {
         override fun run() {
             refreshTopNodePill()
             if (turnInFlight && streamingMsgIndex in messages.indices) {
                 chatAdapter.notifyItemChanged(streamingMsgIndex, PAYLOAD_STATUS)
+            }
+            tsTickCount++
+            if (tsTickCount >= 10) {
+                tsTickCount = 0
+                if (messages.isNotEmpty()) {
+                    chatAdapter.notifyItemRangeChanged(0, messages.size, PAYLOAD_TS)
+                }
             }
             pollLiveGroupChatAndTyping()
             mainHandler.postDelayed(this, 1500L)
@@ -398,6 +406,7 @@ class NativeChatController(
     companion object {
         private const val PAYLOAD_DELTA = "delta"
         private const val PAYLOAD_STATUS = "status"
+        private const val PAYLOAD_TS = "ts"
     }
 
     private fun dp(v: Int): Int =
@@ -8589,6 +8598,7 @@ class NativeChatController(
             val obj = JSONObject()
                 .put("role", m.role)
                 .put("content", m.content)
+            if (m.createdAt > 0L) obj.put("createdAt", m.createdAt)
             if (m.senderId.isNotBlank()) obj.put("senderId", m.senderId)
             if (m.senderName.isNotBlank()) obj.put("senderName", m.senderName)
             if (m.senderColor.isNotBlank()) obj.put("senderColor", m.senderColor)
@@ -9014,13 +9024,20 @@ class NativeChatController(
     }
 
     private fun formatRelativeAge(ts: Long): String {
-        val diffSec = maxOf(0L, (System.currentTimeMillis() - ts) / 1000L)
-        return when {
+        val safeTs = if (ts > 0L) ts else System.currentTimeMillis()
+        val diffSec = maxOf(0L, (System.currentTimeMillis() - safeTs) / 1000L)
+        val rel = when {
             diffSec < 10 -> "Just now"
             diffSec < 60 -> "${diffSec}s ago"
             diffSec < 3600 -> "${diffSec / 60}m ago"
             diffSec < 86400 -> "${diffSec / 3600}h ago"
             else -> "${diffSec / 86400}d ago"
+        }
+        return try {
+            val clock = java.text.SimpleDateFormat("h:mm a", java.util.Locale.US).format(java.util.Date(safeTs))
+            "$clock · $rel"
+        } catch (_: Exception) {
+            rel
         }
     }
 
@@ -9379,6 +9396,11 @@ class NativeChatController(
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
             val msg = messages[position]
+            if (payloads.contains(PAYLOAD_TS)) {
+                if (holder is UserVH) holder.ts.text = formatRelativeAge(msg.createdAt)
+                else if (holder is AssistantVH) holder.ts.text = formatRelativeAge(msg.createdAt)
+                return
+            }
             if (holder is UserVH) {
                 val me = currentSenderInfo()
                 val isPeer = msg.senderId.isNotBlank() && msg.senderId != me.id
@@ -9405,6 +9427,7 @@ class NativeChatController(
                 val rDp = bubbleCornerDp()
 
                 holder.row.gravity = if (isPeer) Gravity.START else Gravity.END
+                holder.body.gravity = if (isPeer) Gravity.START else Gravity.END
                 holder.senderRow.visibility = View.VISIBLE
                 holder.senderName.text = displayLabel
                 holder.senderName.setTextColor(accentInt)

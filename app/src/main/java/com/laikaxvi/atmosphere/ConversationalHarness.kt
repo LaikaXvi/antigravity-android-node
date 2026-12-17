@@ -1099,6 +1099,13 @@ object ConversationalHarness {
             }
             val role = pm.optString("role")
             val rawContent = pm.optString("content").trim()
+            val msgTs = pm.optLong("createdAt", pm.optLong("startedAt", 0L))
+            val tsTag = if (msgTs > 0L) {
+                try {
+                    val fmt = java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US)
+                    "[${fmt.format(java.util.Date(msgTs))}] "
+                } catch (_: Exception) { "" }
+            } else ""
             if (role == "user") {
                 if (rawContent.isBlank() || rawContent == "…" || rawContent.startsWith("null[From ")) {
                     i++
@@ -1114,7 +1121,7 @@ object ConversationalHarness {
                         continue
                     }
                 }
-                valid.add("user" to rawContent)
+                valid.add("user" to (tsTag + rawContent))
             } else if (role == "assistant") {
                 if (!isBadAssistantContent(rawContent)) {
                     val cleaned = stripToolsUsedLines(assistantCleaner(rawContent))
@@ -1126,7 +1133,7 @@ object ConversationalHarness {
                         else -> ""
                     }
                     if (combined.isNotBlank()) {
-                        valid.add("assistant" to combined)
+                        valid.add("assistant" to (tsTag + combined))
                     }
                 }
             }
@@ -1135,7 +1142,7 @@ object ConversationalHarness {
 
         // Drop dangling trailing prior user messages (unless explicitly from another group sender)
         // so old prompts never merge into the new user turn.
-        while (valid.isNotEmpty() && valid.last().first == "user" && !valid.last().second.startsWith("[From ")) {
+        while (valid.isNotEmpty() && valid.last().first == "user" && !valid.last().second.contains("[From ")) {
             valid.removeAt(valid.lastIndex)
         }
         if (valid.isEmpty()) return emptyList()
