@@ -378,7 +378,7 @@ class NativeChatController(
     private val consoleListener: (AgyConsoleHandler.Line) -> Unit = { line ->
         mainHandler.post {
             consoleLines.add(line)
-            if (consoleLines.size > 400) consoleLines.removeAt(0)
+            if (consoleLines.size > 2500) consoleLines.removeAt(0)
             consoleAdapter?.notifyDataSetChanged()
             consoleRecycler?.let { rv ->
                 if (consoleLines.isNotEmpty()) rv.scrollToPosition(consoleLines.size - 1)

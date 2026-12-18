@@ -6,7 +6,7 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 object NodeLog {
-    private const val MAX_LINES = 200
+    private const val MAX_LINES = 2000
     private val lines = ArrayDeque<String>(MAX_LINES)
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)

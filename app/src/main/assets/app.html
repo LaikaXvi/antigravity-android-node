@@ -4744,7 +4744,7 @@
         div.className = "cline" + (cls ? " " + cls : "");
         div.innerHTML = html;
         linesEl.appendChild(div);
-        while (linesEl.childNodes.length > 300) linesEl.removeChild(linesEl.firstChild);
+        while (linesEl.childNodes.length > 2500) linesEl.removeChild(linesEl.firstChild);
         consoleOut.scrollTop = consoleOut.scrollHeight;
       };
 

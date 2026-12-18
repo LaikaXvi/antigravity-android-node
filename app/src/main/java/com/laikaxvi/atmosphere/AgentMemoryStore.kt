@@ -486,14 +486,14 @@ class AgentMemoryStore(private val workspaceDir: File) {
 
     @Synchronized
     fun appendDiary(phase: String, summary: String): String {
-        val clean = summary.trim().replace(Regex("\\s+"), " ").take(420)
+        val clean = summary.trim().replace(Regex("\\s+"), " ").take(4000)
         if (clean.isBlank()) return "Skipped empty diary note."
         val cleanPhase = phase.trim().uppercase(Locale.US).ifBlank { "NOTE" }.take(20)
         return try {
             agentsDir.mkdirs()
             val existing = if (diaryFile.exists()) diaryFile.readText(Charsets.UTF_8) else ""
             val line = "- [${timestampNow()}] [$cleanPhase] $clean\n"
-            val allLines = (existing + line).lines().filter { it.isNotBlank() }.takeLast(60)
+            val allLines = (existing + line).lines().filter { it.isNotBlank() }.takeLast(120)
             diaryFile.writeText(allLines.joinToString("\n") + "\n", Charsets.UTF_8)
             "Recorded diary note [$cleanPhase]."
         } catch (e: Exception) {

@@ -764,7 +764,7 @@ class AutonomousMindLoop(
                 currentFocus = if (st.phase == "SLEEPING") st.currentFocus else "Messaged you: ${preview.take(72)}"
             )
         }
-        NodeLog.add("[mind] Delivered self-initiated message to conv=$finalCid: ${msg.replace(Regex("\\s+"), " ").take(100)}")
+        NodeLog.add("[mind] Delivered self-initiated message to conv=$finalCid:\n$msg")
         return true to "Delivered your message to the conversation ($finalCid) and notified the user."
     }
 
@@ -901,10 +901,19 @@ class AutonomousMindLoop(
             val parsedSleep = Regex("(?im)^\\s*SLEEP\\s*:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()
             val parsedOutreach = Regex("(?im)^\\s*OUTREACH\\s*:\\s*(.+)$").find(reply)?.groupValues?.get(1)?.trim()
 
-            val summaryLine = reply
+            val fullThought = reply
                 .lines()
+                .filter { line ->
+                    val t = line.trim()
+                    t.isNotBlank() && !Regex("^(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP|OUTREACH)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(t)
+                }
+                .joinToString("\n")
+                .trim()
+
+            val summaryLine = fullThought
+                .lineSequence()
                 .map { it.trim() }
-                .firstOrNull { it.isNotBlank() && !Regex("^(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP|OUTREACH)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                .firstOrNull { it.isNotBlank() }
                 .orEmpty()
                 .take(220)
 
@@ -919,8 +928,8 @@ class AutonomousMindLoop(
                 }
             } else null
 
-            if (!wroteDiaryTool && !calledSleepTool && !calledMessageTool && summaryLine.isNotBlank() && !summaryLine.startsWith("(")) {
-                memoryStore.appendDiary(if (didHeavyWork) "CREATE" else "THOUGHT", summaryLine)
+            if (!wroteDiaryTool && !calledSleepTool && !calledMessageTool && fullThought.isNotBlank() && !fullThought.startsWith("(")) {
+                memoryStore.appendDiary(if (didHeavyWork) "CREATE" else "THOUGHT", fullThought)
             }
 
             // Gentle energy expenditure so continuous multi-cycle work doesn't artificially exhaust the loop in a few ticks
@@ -988,7 +997,12 @@ class AutonomousMindLoop(
             }
 
             val durSec = ((System.currentTimeMillis() - t0) / 1000L).coerceAtLeast(1L)
-            NodeLog.add("[mind] Autonomous moment (${phase.name}) done in ${durSec}s: ${summaryLine.ifBlank { "quiet" }.take(120)}")
+            val thoughtLog = fullThought.ifBlank { "quiet" }
+            if (thoughtLog.contains("\n") || thoughtLog.length > 120) {
+                NodeLog.add("[mind] Autonomous moment (${phase.name}) done in ${durSec}s:\n$thoughtLog")
+            } else {
+                NodeLog.add("[mind] Autonomous moment (${phase.name}) done in ${durSec}s: $thoughtLog")
+            }
         } catch (e: Exception) {
             NodeLog.add("[mind] Autonomous moment (${phase.name}) error: ${e.message}")
             memoryStore.updateMindState { st ->

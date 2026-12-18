@@ -10,7 +10,7 @@ object AgyConsoleHandler {
 
     data class Line(val html: String, val cssClass: String = "", val plain: String = "")
 
-    private const val MAX_LINES = 300
+    private const val MAX_LINES = 2500
     private val buffer = ArrayDeque<Line>(MAX_LINES)
     private val listeners = CopyOnWriteArrayList<(Line) -> Unit>()
     private var lastCleanText = ""
@@ -30,7 +30,7 @@ object AgyConsoleHandler {
         if (plain.contains("https://")) return false
         val m = logPrefixRegex.matchEntire(plain)
         val tagLow = m?.groupValues?.get(2)?.lowercase().orEmpty()
-        if (tagLow == "[tool]" || tagLow == "[python]" || tagLow == "[sh]" || tagLow == "[web]") return false
+        if (tagLow == "[mind]" || tagLow == "[tool]" || tagLow == "[python]" || tagLow == "[sh]" || tagLow == "[web]") return false
         if (boxBorderOnly.matches(plain)) return true
         if (blockOrBoxChars.findAll(plain).count() >= 3) return true
         // Strip leading [HH:MM:SS] [tag] before checking ASCII-art ratio
@@ -46,11 +46,22 @@ object AgyConsoleHandler {
         val stripped = oscSeq.replace(nonSgrCsi.replace(raw, ""), "")
             .replace("\r\n", "\n")
             .replace("\r", "\n")
+        val headerMatch = logPrefixRegex.matchEntire(sgrSeq.replace(stripped.lineSequence().firstOrNull().orEmpty(), "").trim())
+        val inheritedPrefix = if (headerMatch != null && headerMatch.groupValues[2].equals("[mind]", ignoreCase = true)) {
+            "${headerMatch.groupValues[1]} [mind] "
+        } else {
+            ""
+        }
 
-        for (piece in stripped.split("\n")) {
+        for ((idx, rawPiece) in stripped.split("\n").withIndex()) {
+            val piece = if (idx > 0 && inheritedPrefix.isNotEmpty() && rawPiece.isNotBlank() && !logPrefixRegex.matches(sgrSeq.replace(rawPiece, "").trim())) {
+                "$inheritedPrefix  $rawPiece"
+            } else {
+                rawPiece
+            }
             val plain = sgrSeq.replace(piece, "").trim()
             if (plain.isEmpty()) continue
-            if (isNoisyLine(plain)) continue
+            if (inheritedPrefix.isEmpty() && isNoisyLine(plain)) continue
             val dedupKey = logPrefixRegex.matchEntire(plain)?.let {
                 "${it.groupValues[2]} ${it.groupValues[3]}".trim()
             } ?: plain
