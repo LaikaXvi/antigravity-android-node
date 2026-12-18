@@ -248,6 +248,10 @@ class AutonomousMindLoop(
         agy.toolkit.proactiveMessageHandler = { message ->
             deliverAutonomousOutreach(message, phaseName = "VOLITIONAL", nowMs = System.currentTimeMillis())
         }
+        MinecraftWorldBridge.onUrgentWorldEvent = { urgentEvent ->
+            memoryStore.scheduleNextWakeDelayMs(0L, "Minecraft urgent event: $urgentEvent")
+            triggerImmediateCheck(80L)
+        }
     }
 
     fun triggerImmediateCheck(delayMs: Long = 250L) {
@@ -664,7 +668,13 @@ class AutonomousMindLoop(
                 if (recentDiary.isNotBlank()) {
                     append("\nYour recent diary:\n").append(recentDiary).append("\n")
                 }
+                val mcBlock = MinecraftWorldBridge.buildPromptContextBlock()
+                if (mcBlock.isNotBlank()) {
+                    append(mcBlock).append("\n")
+                    append("- Your Minecraft playermodel is LIVE right now! Use your autonomous moments to interact with the Minecraft world and try new things: call `mc_observe` to look around, explore biomes/caves, harvest wood/stone/ores (`mc_mine_block`), craft gear (`mc_craft`), build structures (`mc_place_block`), experiment with the live Minecraft Java 21 container (`jvm_inspect_container`, `jvm_eval_java`), or send autonomous chats straight into Minecraft via `mc_chat(message)`!\n")
+                }
                 append("\nYou are continuously active — not confined to isolated moments or a fixed tool-call allowance:\n")
+                append("- Structure multi-step ideas with `logic_chain(goal, chain=[...])` so each cycle advances a concrete step instead of repeating old thoughts.\n")
                 append("- Chain as many tools as a project needs across turns (`run_command`, `run_python`, `adb_shell`, `web_search`, `fetch_url`, `spawn_task`, `write_file`, `edit_file`) without waiting for user input.\n")
                 append("- Send messages or multi-part follow-ups to the conversation anytime via `send_message_to_user(message)` or `send_followup(message)`.\n")
                 append("- Whenever you take actions or run tools, your loop automatically continues right into the next cycle; you can also call `set_next_wakeup(seconds=0, reason=\"...\")` for an explicit immediate continuation, set a longer pause when waiting on something, reply `SKIP` with no tools if you want to stay quiet right now, or call `go_to_sleep(minutes, reason)` to sleep.\n")
@@ -693,12 +703,14 @@ class AutonomousMindLoop(
 
     private fun sanitizeOutreachMessage(raw: String): String {
         val rawNorm = ConversationalHarness.normalizeLegibleFormatting(
-            ConversationalHarness.stripToolsUsedLines(raw)
-                .lines()
-                .filterNot { Regex("^\\s*(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                .joinToString("\n")
-                .replace(Regex("^\\s*OUTREACH\\s*:\\s*", RegexOption.IGNORE_CASE), "")
-                .trim()
+            ThoughtChainFramework.compactSpiralParagraphs(
+                ConversationalHarness.stripToolsUsedLines(raw)
+                    .lines()
+                    .filterNot { Regex("^\\s*(?:MOOD|FOCUS|IDEA|EXPERIMENT|SLEEP)\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                    .joinToString("\n")
+                    .replace(Regex("^\\s*OUTREACH\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+                    .trim()
+            )
         )
         // Strip markdown formatting so autonomous messages read as plain, normal chat messages
         val cleaned = rawNorm
@@ -765,6 +777,9 @@ class AutonomousMindLoop(
             )
         }
         NodeLog.add("[mind] Delivered self-initiated message to conv=$finalCid:\n$msg")
+        if (MinecraftWorldBridge.isConnected()) {
+            MinecraftWorldBridge.enqueueInGameChat(msg)
+        }
         return true to "Delivered your message to the conversation ($finalCid) and notified the user."
     }
 

@@ -84,8 +84,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "read_skill", "write_skill", "propose_learning",
             "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
             "send_message_to_user", "send_followup", "update_intentions", "set_next_wakeup",
-            "update_plan", "update_steps", "update_focus"
-        )
+            "update_plan", "update_steps", "update_focus", "logic_chain"
+        ) + MinecraftWorldBridge.MC_TOOL_NAMES
 
         /**
          * Self-directed agency tools that stay callable on EVERY turn (including casual chat where the
@@ -93,8 +93,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
          */
         val AGENCY_TOOL_NAMES = setOf(
             "go_to_sleep", "set_next_wakeup", "remember_memory", "recall_memory",
-            "append_diary", "update_intentions", "get_time", "send_message_to_user", "send_followup"
-        )
+            "append_diary", "update_intentions", "get_time", "send_message_to_user", "send_followup",
+            "logic_chain"
+        ) + MinecraftWorldBridge.MC_TOOL_NAMES
 
         /** Returns only the OpenAI-style tool definitions whose function name is in [names]. */
         fun filterToolDefinitions(defs: JSONArray, names: Set<String>): JSONArray {
@@ -108,7 +109,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }
 
         val AGENCY_CALL_IN_TEXT_REGEX = Regex(
-            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|send_followup)\\s*(?::|=|\\()"
+            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|send_followup|logic_chain|think_chain|mc_[a-z_]+|jvm_[a-z_]+)\\s*(?::|=|\\()"
         )
 
         private val PREFIXED_TOOL_REGEX = Regex(
@@ -119,7 +120,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|" +
-                "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|focus|" +
+                "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|focus|logic_chain|think_chain|plan_thoughts|thought_chain|" +
+                "mc_observe|mc_chat|mc_move_to|mc_follow_player|mc_stop|mc_mine_block|mc_place_block|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
+                "jvm_inspect_container|jvm_inspect_class|jvm_access_member|jvm_eval_java|" +
                 "go_to_sleep|sleep|take_nap|nap|rest|set_next_wakeup|schedule_wakeup|next_wakeup|wake_in|" +
                 "remember_memory|save_memory|memorize|recall_memory|search_memory|get_memory|" +
                 "append_diary|write_diary|diary|update_intentions|set_intentions|save_intentions|set_goals|" +
@@ -146,7 +149,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|manpage|install_tool|add_tool|register_tool|install_package|" +
-                "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|" +
+                "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|logic_chain|think_chain|plan_thoughts|thought_chain|" +
+                "mc_observe|mc_chat|mc_move_to|mc_follow_player|mc_stop|mc_mine_block|mc_place_block|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
+                "jvm_inspect_container|jvm_inspect_class|jvm_access_member|jvm_eval_java|" +
                 "go_to_sleep|take_nap|set_next_wakeup|schedule_wakeup|next_wakeup|" +
                 "remember_memory|save_memory|recall_memory|search_memory|get_memory|" +
                 "append_diary|write_diary|update_intentions|set_intentions|save_intentions|" +
@@ -213,7 +218,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "set_next_wakeup", "schedule_wakeup", "next_wakeup", "wake_in" -> "set_next_wakeup"
                 "update_plan", "update_steps", "plan_steps" -> "update_plan"
                 "update_focus", "set_focus", "focus" -> "update_focus"
-                else -> SensesToolkit.canonicalAlias(cleaned)
+                "logic_chain", "think_chain", "plan_thoughts", "thought_chain", "structure_thoughts" -> "logic_chain"
+                else -> MinecraftWorldBridge.canonicalAlias(cleaned) ?: SensesToolkit.canonicalAlias(cleaned)
             }
         }
 
@@ -1060,6 +1066,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- MCP Servers & Shizuku Raw ADB Shell: Discovered MCP servers: ").append(listMcpServersBrief()).append(". Call stdio MCP servers via `run_command` (e.g. `python3 /workspace/tools/mcp/android_device/server.py` JSON-RPC `tools/list` / `tools/call`) or register new MCP servers with `install_tool(name, kind=\"mcp\", source=...)` and invoke them with `run_tool`. For privileged host-Android ADB access (`pm`, `am`, `cmd`, `dumpsys`, `wm`, `input`, `screencap`, `settings`, `appops`, `getprop`, `logcat`, `/data/local/tmp`), call `adb_shell(command, cwd, timeout_ms)` directly (or run `rish -c \"...\"` / `adb shell ...` inside `run_command`), which executes on the host OS at ADB `UID 2000 (shell)` or `UID 0 (root)` via Shizuku; check `shizuku_status()` if Shizuku needs to be started or authorized. Use `android_device` MCP and `device_info` for local phone telemetry, clipboard, and notifications.\n")
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
+            append(ThoughtChainFramework.buildSystemCognitiveProtocol()).append("\n")
+            val mcCtx = MinecraftWorldBridge.buildPromptContextBlock()
+            if (mcCtx.isNotBlank()) append(mcCtx).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
             append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
@@ -1727,6 +1736,58 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 JSONObject().put("type", "function").put(
                     "function",
                     JSONObject()
+                        .put("name", "logic_chain")
+                        .put("description", "Decompose multi-thought messages or multi-step ideas into an ordered logic chain (`Premise/Thought -> Action/Inference -> Status`), drop stale/repeating subjects, and step through your thought process cleanly without rambling.")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("type", "object")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("goal", JSONObject().put("type", "string").put("description", "Core objective of this thought process"))
+                                        .put(
+                                            "chain",
+                                            JSONObject()
+                                                .put("type", "array")
+                                                .put("description", "Ordered list of {id, thought, action, status} logic links where status is pending, in_progress, done, or skipped.")
+                                                .put(
+                                                    "items",
+                                                    JSONObject()
+                                                        .put("type", "object")
+                                                        .put(
+                                                            "properties",
+                                                            JSONObject()
+                                                                .put("id", JSONObject().put("type", "string"))
+                                                                .put("thought", JSONObject().put("type", "string"))
+                                                                .put("action", JSONObject().put("type", "string"))
+                                                                .put("status", JSONObject().put("type", "string"))
+                                                        )
+                                                )
+                                        )
+                                        .put(
+                                            "drop_subjects",
+                                            JSONObject()
+                                                .put("type", "array")
+                                                .put("description", "Optional list of old or repeating subjects to consciously drop and move past.")
+                                                .put("items", JSONObject().put("type", "string"))
+                                        )
+                                        .put("complete_id", JSONObject().put("type", "string").put("description", "Optional ID (e.g. 'L1') to mark done and advance to the next link"))
+                                        .put("next_action", JSONObject().put("type", "string").put("description", "Immediate concrete action for the active link"))
+                                )
+                        )
+                )
+            )
+            if (MinecraftWorldBridge.isConnected()) {
+                val mcDefs = MinecraftWorldBridge.toolDefinitions()
+                for (i in 0 until mcDefs.length()) {
+                    put(mcDefs.getJSONObject(i))
+                }
+            }
+            put(
+                JSONObject().put("type", "function").put(
+                    "function",
+                    JSONObject()
                         .put("name", "update_steps")
                         .put("description", "Create or update the live multi-step checklist for tasks with 2+ steps.")
                         .put(
@@ -1820,6 +1881,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "send_followup" -> "Sending follow-up…"
             "update_intentions" -> "Updating personal intentions…"
             "set_next_wakeup" -> "Setting next wakeup…"
+            "logic_chain" -> "Structuring logic chain…"
+            in MinecraftWorldBridge.MC_TOOL_NAMES -> MinecraftWorldBridge.actionLabel(name, args)
             in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
             else -> "Running $name…"
         }
@@ -2660,6 +2723,11 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     }
                     true to "Focus updated."
                 }
+                "logic_chain" -> {
+                    val (ok, summary, _) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, args)
+                    ok to summary
+                }
+                in MinecraftWorldBridge.MC_TOOL_NAMES -> MinecraftWorldBridge.executeTool(name, args, isCancelled)
                 else -> false to "Unknown tool: $name"
             }
         } catch (e: Exception) {

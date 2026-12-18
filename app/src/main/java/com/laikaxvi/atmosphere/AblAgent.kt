@@ -22,6 +22,7 @@ class AblAgent(
 ) {
     private val toolkit: AgenticToolkit get() = agy.toolkit
     private val compatModeModels = ConcurrentHashMap<String, Boolean>()
+    private val noPenaltyModels = ConcurrentHashMap<String, Boolean>()
 
     fun runTurn(
         prompt: String,
@@ -206,12 +207,20 @@ class AblAgent(
                 )
             } else ""
 
+            val cognitiveScaffold = ThoughtChainFramework.buildTurnCognitiveScaffold(
+                cleanUserText = cleanUserText,
+                priorMessages = priorMessages,
+                workspaceDir = agy.workspaceDir,
+                autonomousMode = autonomousMode
+            )
+
             val effectiveUserPrompt = buildString {
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
-                append(prompt.take(3000))
+                append(prompt.take(16000))
                 if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) append("\n\n").append(intentPlan.taskGuidance)
+                if (cognitiveScaffold.isNotBlank()) append("\n\n").append(cognitiveScaffold)
             }
             rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
@@ -313,7 +322,7 @@ class AblAgent(
                 onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
                 onHeartbeat?.invoke()
 
-                fun buildReq(compat: Boolean): JSONObject {
+                fun buildReq(compat: Boolean, includePenalties: Boolean = !(noPenaltyModels[modelSpec] ?: false)): JSONObject {
                     val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = compat) + "\n\n" + toolkit.interpretPromptForContext(prompt)
                     val msgs = toolkit.buildNormalizedMessages(sysPrompt, rawHistory, compat)
                     return JSONObject().apply {
@@ -323,9 +332,13 @@ class AblAgent(
                             put("tools", toolsDef)
                             put("tool_choice", "auto")
                         }
-                        put("temperature", if (toolsLog.length() > 0) 0.35 else 0.55)
-                        put("top_p", 0.95)
-                        put("max_tokens", 16384)
+                        put("temperature", if (toolsLog.length() > 0) 0.35 else 0.48)
+                        put("top_p", 0.92)
+                        if (includePenalties) {
+                            put("presence_penalty", 0.35)
+                            put("frequency_penalty", 0.30)
+                        }
+                        put("max_tokens", 4096)
                         if (compat) {
                             put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                         }
@@ -346,6 +359,25 @@ class AblAgent(
                         onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
                     ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
+                    }
+                    val penaltyRejection = !(noPenaltyModels[modelSpec] ?: false) &&
+                        (res.httpCode == 400 || res.httpCode == 422) &&
+                        res.errorText.contains("penalty", ignoreCase = true)
+                    if (penaltyRejection) {
+                        noPenaltyModels[modelSpec] = true
+                        res = toolkit.callChatCompletionsStream(
+                            reqBody = buildReq(useCompat, includePenalties = false),
+                            endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
+                            bearerToken = gguf.ablApiKey,
+                            isCancelled = isCancelled,
+                            onHeartbeat = onHeartbeat,
+                            holdAllProseDeltas = useCompat && !isPureCapabilitiesQuestion,
+                            stopOnCompleteToolCall = useCompat && !isPureCapabilitiesQuestion,
+                            bufferAllProse = false,
+                            onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
+                        ) { tok ->
+                            onEvent(JSONObject().put("delta", tok))
+                        }
                     }
                     val toolRejection = !useCompat && (
                         res.httpCode == 400 ||
@@ -464,7 +496,7 @@ class AblAgent(
                     val isRepeatedFailingExec = c.second in setOf("run_command", "adb_shell", "run_python", "run_tool") &&
                         (failedCmdCounts[sig] ?: 0) >= 3
                     if (isRepeatedFailingExec) continue
-                    if (c.second in setOf("update_plan", "update_steps", "update_focus", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") || sig !in seenToolCalls) {
+                    if (c.second in (setOf("update_plan", "update_steps", "update_focus", "logic_chain", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") + MinecraftWorldBridge.MC_TOOL_NAMES) || sig !in seenToolCalls) {
                         seenToolCalls.add(sig)
                         uniqueCalls.add(c)
                     }
@@ -506,6 +538,21 @@ class AblAgent(
                             }
                         }
                         appendToolResult(callId, fnName, argsObj, true, "Focus updated.")
+                        continue
+                    }
+                    if (fnName == "logic_chain") {
+                        val (okChain, summaryChain, uiSteps) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, argsObj)
+                        if (uiSteps.length() > 0) {
+                            planSteps.clear()
+                            for (i in 0 until uiSteps.length()) {
+                                val item = uiSteps.optJSONObject(i) ?: continue
+                                val title = item.optString("title", "").trim()
+                                val st = item.optString("status", "pending")
+                                if (title.isNotBlank()) planSteps.add(arrayOf(title, st, if (st == "done" || st == "skipped") "1" else "0"))
+                            }
+                            emitPlan()
+                        }
+                        appendToolResult(callId, fnName, argsObj, okChain, summaryChain)
                         continue
                     }
                     if (fnName == "update_plan") {
@@ -592,7 +639,9 @@ class AblAgent(
 
             closeActivePhase()
             planFinalize()
-            finalReply = ConversationalHarness.normalizeLegibleFormatting(finalReply)
+            finalReply = ConversationalHarness.normalizeLegibleFormatting(
+                ThoughtChainFramework.compactSpiralParagraphs(finalReply)
+            )
             return JSONObject().apply {
                 put("reply", finalReply)
                 put("conversationId", cid)

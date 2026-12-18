@@ -1067,6 +1067,21 @@ class BridgeHttpServer(
                         agy.closeProcess(preserveConversation = true)
                         writeJson(out, 200, JSONObject().put("ok", true).put("reloaded", true))
                     }
+                    path == "/mc/status" && method == "GET" -> {
+                        writeJson(out, 200, MinecraftWorldBridge.getStatusJson())
+                    }
+                    (path == "/mc/sync" || path == "/mc/poll") && method == "POST" -> {
+                        val reqObj = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
+                        writeJson(out, 200, MinecraftWorldBridge.handleSync(reqObj))
+                    }
+                    path == "/mc/result" && method == "POST" -> {
+                        val reqObj = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
+                        writeJson(out, 200, MinecraftWorldBridge.handleResult(reqObj))
+                    }
+                    path == "/mc/event" && method == "POST" -> {
+                        val reqObj = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
+                        writeJson(out, 200, MinecraftWorldBridge.handleEvent(reqObj))
+                    }
                     path == "/chat" && method == "POST" -> {
                         handleChat(out, headers, bodyStr, headersSent)
                     }
@@ -1788,7 +1803,14 @@ class BridgeHttpServer(
         headersSent: AtomicBoolean
     ) {
         val body = JSONObject(bodyStr)
-        val messages = body.optJSONArray("messages")
+        var messages = body.optJSONArray("messages")
+        if ((messages == null || messages.length() == 0) && body.optString("prompt", "").isNotBlank()) {
+            messages = JSONArray().put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("content", body.optString("prompt"))
+            )
+        }
         if (messages == null || messages.length() == 0) {
             writeJson(out, 400, JSONObject().put("ok", false).put("error", "No messages provided"))
             return
@@ -1846,7 +1868,19 @@ class BridgeHttpServer(
         val explicitGroup = body.optBoolean("isGroup", false)
         val isGroup = true
         val triggerAgent = body.optBoolean("triggerAgent", true)
-        val model = body.optString("model").takeIf { it.isNotBlank() }
+        val explicitModel = body.optString("model").takeIf { it.isNotBlank() }
+        val model = explicitModel ?: run {
+            val activeFromMind = mindLoop.getStatusJson().optString("activeBackend", "").trim()
+            when {
+                activeFromMind.isNotEmpty() -> activeFromMind
+                localGguf.isAblConfigured() -> {
+                    val m = localGguf.ablModels.firstOrNull()?.takeIf { it.isNotBlank() } ?: "abliterated-model"
+                    "abl:$m"
+                }
+                localGguf.isRunning() && !localGguf.loadedModelName.isNullOrBlank() -> "gguf:${localGguf.loadedModelName}"
+                else -> null
+            }
+        }
         val reqCid = body.optString("conversationId").takeIf { it.isNotBlank() }
         val wantsSse = (headers["accept"] ?: "").contains("text/event-stream", ignoreCase = true)
 

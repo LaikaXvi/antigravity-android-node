@@ -2318,12 +2318,21 @@ class LocalGgufAgent(
                 "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), remember_memory, recall_memory, append_diary, read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             else -> buildString {
+                val cognitiveScaffold = ThoughtChainFramework.buildTurnCognitiveScaffold(
+                    cleanUserText = cleanUserText,
+                    priorMessages = priorMessages,
+                    workspaceDir = agy.workspaceDir,
+                    autonomousMode = autonomousMode
+                )
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
-                append(prompt.take(2200))
+                append(prompt.take(6000))
                 if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) {
                     append("\n\n").append(intentPlan.taskGuidance)
+                }
+                if (cognitiveScaffold.isNotBlank()) {
+                    append("\n\n").append(cognitiveScaffold)
                 }
             }
         }
@@ -3195,7 +3204,9 @@ class LocalGgufAgent(
                 continue
             }
 
-            val freshCalls = callsToRun.filter { (_, n, a) -> seenToolCalls.add("$n:${a}") }
+            val repeatableTools = setOf("logic_chain", "update_plan", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup") +
+                MinecraftWorldBridge.MC_TOOL_NAMES
+            val freshCalls = callsToRun.filter { (_, n, a) -> n in repeatableTools || seenToolCalls.add("$n:${a}") }
             if (freshCalls.isEmpty()) {
                 if (toolsLog.length() > 0) {
                     // Repeating an identical action adds nothing: finish with what actually happened
@@ -3232,6 +3243,20 @@ class LocalGgufAgent(
                         }
                     }
                     appendToolResult(callId, fnName, JSONObject(), true, "Focus updated.", "")
+                    continue
+                }
+                if (fnName == "logic_chain") {
+                    val (okChain, summaryChain, uiSteps) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, argsObj)
+                    if (uiSteps.length() > 0) {
+                        planSteps.clear()
+                        for (i in 0 until uiSteps.length()) {
+                            val o = uiSteps.optJSONObject(i) ?: continue
+                            val st = o.optString("status", "pending")
+                            planSteps.add(arrayOf(o.optString("title"), st, if (st == "done" || st == "skipped") "1" else "0"))
+                        }
+                        emitPlan()
+                    }
+                    appendToolResult(callId, fnName, JSONObject(), okChain, summaryChain, "")
                     continue
                 }
                 if (fnName == "update_plan") {
@@ -3425,7 +3450,9 @@ class LocalGgufAgent(
 
         closeActivePhase()
         planFinalize()
-        finalReply = ConversationalHarness.normalizeLegibleFormatting(finalReply)
+        finalReply = ConversationalHarness.normalizeLegibleFormatting(
+            ThoughtChainFramework.compactSpiralParagraphs(finalReply)
+        )
         return JSONObject().apply {
             put("reply", finalReply)
             put("conversationId", cid)
