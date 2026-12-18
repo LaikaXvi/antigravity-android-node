@@ -176,12 +176,12 @@ class CloudflareTunnelManager(private val context: Context) {
                     }
 
                     if (isWarmupPass) {
-                        // Safety cap so the initial warmup refresh never stalls longer than 5s
+                        // Safety cap so the initial warmup refresh never stalls longer than 3s
                         warmupRefreshTask = watchdogExec.schedule({
                             if (wantedRunning && sessionSeq.get() == mySession && proc === started) {
                                 triggerWarmupRecycle()
                             }
-                        }, 5, TimeUnit.SECONDS)
+                        }, 3, TimeUnit.SECONDS)
                     }
 
                     fun publishLive(candidate: String, verifiedLabel: Boolean) {
@@ -211,12 +211,6 @@ class CloudflareTunnelManager(private val context: Context) {
                             return
                         }
                         if (!verificationStarted.compareAndSet(false, true)) return
-
-                        // Notify early once Cloudflare edge registers at least one active connection so
-                        // paired Slideout clients can discover the rotated endpoint immediately after an APK update.
-                        if (candidate.startsWith("https://")) {
-                            try { onCandidateRegistered?.invoke(candidate) } catch (_: Exception) {}
-                        }
 
                         // When screen is off / Doze is active (or we already did a verification recycle),
                         // publish directly after edge registration so Doze-throttled probes never loop-kill cloudflared.

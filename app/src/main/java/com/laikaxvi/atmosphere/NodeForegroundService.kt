@@ -58,6 +58,13 @@ class NodeForegroundService : Service() {
         @Volatile var tunnelStatus: String = "stopped"
             private set
 
+        @Volatile var startRequestedAtMs: Long = 0L
+            private set
+
+        fun markStartRequested() {
+            startRequestedAtMs = System.currentTimeMillis()
+        }
+
         private val tunnelListeners = java.util.concurrent.CopyOnWriteArraySet<(String?, String) -> Unit>()
 
         fun addTunnelListener(listener: (String?, String) -> Unit) {
@@ -68,9 +75,13 @@ class NodeForegroundService : Service() {
             tunnelListeners.remove(listener)
         }
 
-        fun isTunnelStarting(): Boolean =
-            isRunning && currentTunnelUrl.isNullOrBlank() &&
-                tunnelStatus in setOf("starting", "refreshing", "verifying")
+        fun isTunnelStarting(): Boolean {
+            if (!currentTunnelUrl.isNullOrBlank()) return false
+            if (tunnelStatus == "error") return false
+            if (isRunning && tunnelStatus in setOf("starting", "refreshing", "verifying")) return true
+            val sinceReq = System.currentTimeMillis() - startRequestedAtMs
+            return sinceReq in 0..10_000L
+        }
 
         private fun notifyTunnelChanged(url: String?, status: String) {
             currentTunnelUrl = url
@@ -270,9 +281,10 @@ class NodeForegroundService : Service() {
                     NodeLog.add("[power] Tip: tap Battery Exempt in Host Node settings for unrestricted screen-off reliability.")
                 }
             } catch (_: Exception) {}
-            // Start tunnel directly without double-tunnel warmup stall; CloudflareTunnelManager
-            // automatically recycles once only if health verification actually fails.
-            startTunnel(refreshOnFirstStart = false)
+            // Always refresh the Quick Tunnel once on cold start so Android's initial endpoint
+            // routes reliably and never publishes an unverified cold-boot URL to paired clients.
+            val hasNamed = getCloudflareToken(this).isNotBlank()
+            startTunnel(refreshOnFirstStart = !hasNamed)
         } else {
             server?.ensureListening()
         }
@@ -404,12 +416,7 @@ class NodeForegroundService : Service() {
             PORT,
             cfToken,
             cfHost,
-            refreshOnFirstStart = refreshOnFirstStart,
-            onCandidateRegistered = { candidateUrl ->
-                if (candidateUrl.startsWith("https://")) {
-                    publishBeaconAsync(candidateUrl, logIfChanged = true)
-                }
-            }
+            refreshOnFirstStart = refreshOnFirstStart
         ) { url, status ->
             notifyTunnelChanged(url, status)
             refreshNotification()

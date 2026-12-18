@@ -2820,9 +2820,11 @@ class NativeChatController(
         }
         var currentShortCode = ""
         var currentShortUrl = ""
+        var currentShortForEndpoint = ""
         var shortPairReqSeq = 0
         fun fetchShortPair(force: Boolean) {
             val reqId = ++shortPairReqSeq
+            val (targetEp, _, _) = currentShareTuple()
             shortCodeTv.text = "……"
             shortUrlTv.text = if (NodeForegroundService.isTunnelStarting()) {
                 "Refreshing tunnel & generating code…"
@@ -2831,11 +2833,13 @@ class NativeChatController(
             }
             mainAct?.requestShortPairNative("active", force) { code, sUrl, err ->
                 if (reqId != shortPairReqSeq) return@requestShortPairNative
+                val (resolvedEp, _, _) = currentShareTuple()
                 if (code.isNotBlank()) {
                     currentShortCode = code
                     currentShortUrl = sUrl
+                    currentShortForEndpoint = resolvedEp.ifBlank { targetEp }
                     shortCodeTv.text = code
-                    shortUrlTv.text = if (sUrl.isNotBlank()) sUrl else "Code expires in 15m"
+                    shortUrlTv.text = if (sUrl.isNotBlank()) sUrl else "Ready to pair"
                 } else {
                     shortCodeTv.text = "—"
                     shortUrlTv.text = err ?: "Short link unavailable (use QR / atmpair://)"
@@ -2885,8 +2889,19 @@ class NativeChatController(
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         shareCard.addView(qrIv)
+        var lastRenderedQrEp = ""
         fun updateQrFor(ep: String, tok: String) {
-            val pUrl = PairingHelper.buildPairUrl(ep, tok, "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" })
+            if (ep.isBlank() || tok.isBlank() || ep == lastRenderedQrEp) return
+            lastRenderedQrEp = ep
+            val isRemote = NodeForegroundService.getTargetMode(activity) == "remote" &&
+                NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
+            val lan = if (!isRemote) NodeForegroundService.reachableLanEndpoint() else null
+            val pUrl = PairingHelper.buildPairUrl(
+                ep,
+                tok,
+                "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" },
+                lan
+            )
             bgExec.submit {
                 val png = try { PairingHelper.generateQrPngBytes(pUrl, sizePx = 420, margin = 2) } catch (_: Exception) { null }
                 val bmp = if (png != null) BitmapFactory.decodeByteArray(png, 0, png.size) else null
@@ -3041,6 +3056,34 @@ class NativeChatController(
         }
         srvCard.addView(endpointCopyTv)
         col.addView(srvCard)
+
+        val hostTabTunnelListener: (String?, String) -> Unit = { url, st ->
+            mainHandler.post {
+                val ep = NodeForegroundService.currentEndpoint()
+                endpointCopyTv.text = when (st) {
+                    "refreshing" -> "Tunnel: Refreshing endpoint…"
+                    "starting" -> "Tunnel: Starting…"
+                    "verifying" -> "Tunnel: Verifying reachability…"
+                    else -> "Endpoint (tap to copy): $ep"
+                }
+                val (curEp, curTok, _) = currentShareTuple()
+                val maskedTok = if (curTok.length > 8) curTok.take(4) + "••••" + curTok.takeLast(4) else "••••"
+                shareMetaTv.text = "Endpoint: $curEp\nToken: $maskedTok"
+                if (curEp.startsWith("https://") || !NodeForegroundService.isTunnelStarting()) {
+                    updateQrFor(curEp, curTok)
+                }
+                if (st == "live" && !url.isNullOrBlank() && curEp != currentShortForEndpoint) {
+                    fetchShortPair(true)
+                }
+            }
+        }
+        NodeForegroundService.addTunnelListener(hostTabTunnelListener)
+        col.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                NodeForegroundService.removeTunnelListener(hostTabTunnelListener)
+            }
+        })
 
         // 2a. Shizuku Raw-Access ADB Shell (UID 2000 / UID 0 privileged backend)
         val shzMgr = NodeForegroundService.liveRuntime?.agy?.toolkit?.shizukuShell ?: ShizukuShellManager(activity.applicationContext)

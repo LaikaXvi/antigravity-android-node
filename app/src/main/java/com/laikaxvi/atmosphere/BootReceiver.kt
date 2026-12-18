@@ -11,6 +11,7 @@ class BootReceiver : BroadcastReceiver() {
         if (shouldAutoStartService(action)) {
             try {
                 NodeLog.add("[boot] Starting NodeForegroundService on $action")
+                NodeForegroundService.markStartRequested()
                 ContextCompat.startForegroundService(
                     context,
                     Intent(context, NodeForegroundService::class.java)

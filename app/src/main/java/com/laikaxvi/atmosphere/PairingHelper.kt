@@ -76,9 +76,14 @@ object PairingHelper {
         return "$base/pair#${encodePayload(endpointUrl, token, name, lanUrl)}"
     }
 
-    fun buildShareText(endpointUrl: String, token: String, label: String = "Atmosphere"): String {
-        val code = buildPairCode(endpointUrl, token, label)
-        val url = buildPairUrl(endpointUrl, token, label)
+    fun buildShareText(
+        endpointUrl: String,
+        token: String,
+        label: String = "Atmosphere",
+        lanUrl: String? = null
+    ): String {
+        val code = buildPairCode(endpointUrl, token, label, lanUrl)
+        val url = buildPairUrl(endpointUrl, token, label, lanUrl)
         return buildString {
             append(label).append(" — Quick Pair\n")
             append(code).append("\n\n")
@@ -162,25 +167,29 @@ object PairingHelper {
 
     /**
      * Generates a <= 6 character typable pairing code & short link (e.g. `k7m4p9` / `spoo.me/k7m4p9`)
-     * backed by a 15-minute pairing ticket on the Active World.
-     * Works with free Quick Tunnels (*.trycloudflare.com), Named Tunnels, and LAN Wi-Fi URLs.
+     * backed by a self-contained `/pair#<base64>` payload so Slideout & Android clients decode
+     * `{ url, token, name, lanUrl }` 100% offline after expanding the short code (zero extra fetch
+     * to `*.trycloudflare.com/p/<ticket>` that could fail during DNS propagation or tunnel rotation).
      */
     fun createShortPairLink(
         endpointUrl: String,
         token: String,
         label: String = "Atmosphere",
-        isLocalNode: Boolean = false
+        isLocalNode: Boolean = false,
+        lanUrl: String? = null
     ): ShortPairResult {
-        val targetUrl = mintTicketOrFallbackUrl(endpointUrl, token, label, isLocalNode)
-        val encoded = URLEncoder.encode(targetUrl, "UTF-8")
+        val effectiveLan = lanUrl ?: if (isLocalNode) NodeForegroundService.reachableLanEndpoint() else null
+        val pairUrl = buildPairUrl(endpointUrl, token, label, effectiveLan)
+        val pairCode = buildPairCode(endpointUrl, token, label, effectiveLan)
+        val encoded = URLEncoder.encode(pairUrl, "UTF-8")
         val preferredCode = generateCleanCode6()
 
         val isPrivateHost = Regex(
             "^https?://(127\\.0\\.0\\.1|localhost|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)",
             RegexOption.IGNORE_CASE
-        ).containsMatchIn(targetUrl)
+        ).containsMatchIn(endpointUrl)
 
-        // 1. Primary: spoo.me (accepts *.trycloudflare.com & public domains, <= 6-char clickable short link)
+        // 1. Primary: spoo.me (preserves full /pair#<base64> fragment for instant offline decode!)
         if (!isPrivateHost) {
             for (alias in listOf(preferredCode, "")) {
                 try {
@@ -196,13 +205,13 @@ object PairingHelper {
                         val shortUrl = JSONObject(body).optString("short_url").trim()
                         val slug = shortUrl.substringAfterLast('/').trim()
                         if (shortUrl.contains("spoo.me/") && slug.length in 1..6) {
-                            // Best-effort mirror to ntfy.sh so Slideout still resolves even if spoo.me rate-limits
+                            // Mirror self-contained atmpair:// payload to ntfy.sh as instant backup
                             try {
                                 httpRequest(
                                     "https://ntfy.sh/atmpair-${slug.lowercase()}",
                                     method = "POST",
                                     headers = mapOf("X-Cache" to "yes"),
-                                    body = targetUrl,
+                                    body = pairCode,
                                     contentType = "text/plain; charset=utf-8",
                                     timeoutMs = 5_000
                                 )
@@ -218,17 +227,17 @@ object PairingHelper {
             }
         }
 
-        // 2. Universal fallback: ntfy.sh rendezvous (works for Quick Tunnels, Named Tunnels, AND LAN Wi-Fi IPs)
+        // 2. Universal fallback: ntfy.sh rendezvous with self-contained atmpair:// payload
         try {
             val (code, _) = httpRequest(
                 "https://ntfy.sh/atmpair-$preferredCode",
                 method = "POST",
                 headers = mapOf("X-Cache" to "yes"),
-                body = targetUrl,
+                body = pairCode,
                 contentType = "text/plain; charset=utf-8"
             )
             if (code in 200..299) {
-                val hint = if (isPrivateHost) "Same Wi-Fi code · type $preferredCode" else "Type code $preferredCode (15 min)"
+                val hint = if (isPrivateHost) "Same Wi-Fi code · type $preferredCode" else "Type code $preferredCode"
                 return ShortPairResult(
                     code = preferredCode,
                     shortUrl = hint,
@@ -237,9 +246,10 @@ object PairingHelper {
             }
         } catch (_: Exception) {}
 
-        // 3. Secondary fallback: dpaste.org (valid expire value is 3600s, no domain blacklist)
+        // 3. Secondary fallback: dpaste.org with self-contained atmpair:// payload
+        val encodedCode = URLEncoder.encode(pairCode, "UTF-8")
         try {
-            val form = "content=$encoded&expires=3600&format=url"
+            val form = "content=$encodedCode&expires=3600&format=url"
             val (code, body) = httpRequest(
                 "https://dpaste.org/api/",
                 method = "POST",

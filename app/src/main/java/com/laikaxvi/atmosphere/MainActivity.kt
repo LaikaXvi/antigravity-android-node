@@ -471,6 +471,7 @@ class MainActivity : AppCompatActivity() {
 
         // Auto-start the node service so the chat UI works immediately on open
         if (!NodeForegroundService.isRunning) {
+            NodeForegroundService.markStartRequested()
             ContextCompat.startForegroundService(
                 this,
                 Intent(this, NodeForegroundService::class.java)
@@ -560,6 +561,7 @@ class MainActivity : AppCompatActivity() {
                 action = NodeForegroundService.ACTION_STOP
             })
         } else {
+            NodeForegroundService.markStartRequested()
             ContextCompat.startForegroundService(
                 this,
                 Intent(this, NodeForegroundService::class.java)
@@ -743,8 +745,9 @@ class MainActivity : AppCompatActivity() {
         val isRemoteActive = targetMode == "remote" && remoteEp.isNotBlank()
 
         val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" }
-        val localPairUrl = PairingHelper.buildPairUrl(localEp, localTok, deviceLabel)
-        val localPairCode = PairingHelper.buildPairCode(localEp, localTok, deviceLabel)
+        val localLan = NodeForegroundService.reachableLanEndpoint()
+        val localPairUrl = PairingHelper.buildPairUrl(localEp, localTok, deviceLabel, localLan)
+        val localPairCode = PairingHelper.buildPairCode(localEp, localTok, deviceLabel, localLan)
         val localQr = getOrBuildQr(localPairUrl)
 
         val remotePairUrl = if (remoteEp.isNotBlank()) PairingHelper.buildPairUrl(remoteEp, remoteTok, "Atmosphere") else ""
@@ -940,14 +943,26 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread { onResult("", "", "World Endpoint not ready yet") }
                     return@submit
                 }
+                if (isLocalTarget && ep.startsWith("http://127.0.0.1")) {
+                    runOnUiThread { onResult("", "", "Waiting for Cloudflare tunnel or Wi-Fi…") }
+                    return@submit
+                }
                 val cacheKey = "$ep|$tok"
                 val cached = if (!forceRefresh) shortPairCache[cacheKey] else null
                 if (cached != null && System.currentTimeMillis() - cached.createdAtMs < 12 * 60_000L) {
                     runOnUiThread { onResult(cached.result.code, cached.result.shortUrl, null) }
                     return@submit
                 }
-                val res = PairingHelper.createShortPairLink(ep, tok, label, isLocalNode = isLocalTarget)
-                shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
+                val res = PairingHelper.createShortPairLink(
+                    ep,
+                    tok,
+                    label,
+                    isLocalNode = isLocalTarget,
+                    lanUrl = if (isLocalTarget) NodeForegroundService.reachableLanEndpoint() else null
+                )
+                if (!ep.startsWith("http://127.0.0.1")) {
+                    shortPairCache[cacheKey] = CachedShortPair(res, System.currentTimeMillis())
+                }
                 runOnUiThread { onResult(res.code, res.shortUrl, null) }
             } catch (e: Exception) {
                 runOnUiThread { onResult("", "", e.message ?: "Short link unavailable") }
@@ -1106,13 +1121,17 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun copyPairCodeScoped(scope: String) {
             val (ep, tok, label) = resolveNodeForScope(scope)
-            copyText(PairingHelper.buildPairCode(ep, tok, label), "Copied atmpair:// code")
+            val isLocal = scope == "local" || (scope != "remote" && (NodeForegroundService.getTargetMode(this@MainActivity) != "remote" || NodeForegroundService.getRemoteEndpoint(this@MainActivity).isBlank()))
+            val lan = if (isLocal) NodeForegroundService.reachableLanEndpoint() else null
+            copyText(PairingHelper.buildPairCode(ep, tok, label, lan), "Copied atmpair:// code")
         }
 
         @JavascriptInterface
         fun copyPairUrlScoped(scope: String) {
             val (ep, tok, label) = resolveNodeForScope(scope)
-            copyText(PairingHelper.buildPairUrl(ep, tok, label), "Copied /pair# link")
+            val isLocal = scope == "local" || (scope != "remote" && (NodeForegroundService.getTargetMode(this@MainActivity) != "remote" || NodeForegroundService.getRemoteEndpoint(this@MainActivity).isBlank()))
+            val lan = if (isLocal) NodeForegroundService.reachableLanEndpoint() else null
+            copyText(PairingHelper.buildPairUrl(ep, tok, label, lan), "Copied /pair# link")
         }
 
         @JavascriptInterface

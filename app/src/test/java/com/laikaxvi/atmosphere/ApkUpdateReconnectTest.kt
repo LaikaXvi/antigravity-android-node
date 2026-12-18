@@ -84,4 +84,24 @@ class ApkUpdateReconnectTest {
             )
         )
     }
+
+    @Test
+    fun offlinePairUrlAndCodeCarryTokenAndLanFallbackWithoutNetworkFetch() {
+        val ep = "https://steady-robot-world-now.trycloudflare.com/chat"
+        val tok = "persistent-token-xyz"
+        val lan = "http://192.168.1.77:8766/chat"
+        val pairUrl = PairingHelper.buildPairUrl(ep, tok, "Spamton World", lan)
+        val pairCode = PairingHelper.buildPairCode(ep, tok, "Spamton World", lan)
+
+        assertTrue(pairUrl.startsWith("https://steady-robot-world-now.trycloudflare.com/pair#"))
+        assertTrue(pairCode.startsWith("atmpair://"))
+        assertEquals(ep to tok, PairingHelper.parsePairingString(pairUrl))
+        assertEquals(ep to tok, PairingHelper.parsePairingString(pairCode))
+
+        val frag = pairUrl.substringAfter("#")
+        val decodedJson = JSONObject(String(java.util.Base64.getUrlDecoder().decode(frag), Charsets.UTF_8))
+        assertEquals(ep, decodedJson.optString("url"))
+        assertEquals(tok, decodedJson.optString("token"))
+        assertEquals(lan, decodedJson.optString("lanUrl"))
+    }
 }
