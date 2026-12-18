@@ -196,7 +196,11 @@ class NodeConversationStore(baseDir: File) {
             for (u in list.take(50)) arr.put(u)
             val tmp = File(usersFile.parentFile, "${usersFile.name}.tmp")
             tmp.writeText(arr.toString(), Charsets.UTF_8)
-            tmp.renameTo(usersFile)
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                usersFile.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
         } catch (e: Exception) {
             NodeLog.add("[users] Save warning: ${e.message}")
         }
@@ -204,8 +208,23 @@ class NodeConversationStore(baseDir: File) {
 
     fun upsertUser(sender: SenderInfo, overwriteAvatar: Boolean = false): JSONObject {
         val now = System.currentTimeMillis()
+        val senderBase = sender.name.substringBefore("#").trim()
         synchronized(lock) {
             val list = loadUsersLocked()
+            // Scrub any stale cross-account poisoned username duplicates on different user IDs
+            if (senderBase.isNotBlank() && !senderBase.equals("Client", ignoreCase = true)) {
+                for (other in list) {
+                    val otherId = other.optString("id")
+                    if (otherId.isNotBlank() && otherId != sender.id) {
+                        val otherBase = other.optString("name").substringBefore("#").trim()
+                        if (otherBase.equals(senderBase, ignoreCase = true)) {
+                            val otherTag = other.optString("tag").takeIf { Regex("^\\d{4}$").matches(it) }
+                                ?: (kotlin.math.abs(otherId.hashCode()) % 10000).toString().padStart(4, '0')
+                            other.put("name", "Client#$otherTag")
+                        }
+                    }
+                }
+            }
             val existing = list.firstOrNull { it.optString("id") == sender.id }
             val obj = if (existing != null) {
                 existing.put("name", sender.name)

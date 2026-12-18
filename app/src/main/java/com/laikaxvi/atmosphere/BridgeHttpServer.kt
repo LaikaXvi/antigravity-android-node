@@ -866,8 +866,48 @@ class BridgeHttpServer(
                         }
                         writeJson(out, code, resp)
                     }
+                    path == "/auth/check-username" && method == "GET" -> {
+                        val candidate = query["username"].orEmpty().trim()
+                        val excludeId = query["excludeId"].orEmpty().trim()
+                        val available = accountStore.isUsernameAvailable(candidate, excludeId)
+                        writeJson(
+                            out,
+                            200,
+                            JSONObject()
+                                .put("ok", true)
+                                .put("available", available)
+                        )
+                    }
+                    path == "/auth/firebase-sync" && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val sessionTok = headers["x-atmosphere-session"]
+                            ?.takeIf { it.isNotBlank() }
+                            ?: body.optString("idToken")
+                        val hasAvatarField = body.has("avatar")
+                        val (code, resp) = accountStore.syncFirebaseAccount(
+                            idTokenRaw = sessionTok,
+                            requestedUsername = body.optString("username"),
+                            strictClaim = body.optBoolean("strictClaim", false),
+                            preferredColor = body.optString("color"),
+                            preferredAvatar = if (hasAvatarField) body.optString("avatar", "") else null,
+                            settingsPatch = body.optJSONObject("settings")
+                        )
+                        if (code == 200) {
+                            resp.optJSONObject("account")?.let { acc ->
+                                convStore.parseSender(
+                                    JSONObject()
+                                        .put("id", acc.optString("id"))
+                                        .put("tag", acc.optString("tag"))
+                                        .put("name", acc.optString("displayName"))
+                                        .put("color", acc.optString("color"))
+                                        .put("avatar", acc.optString("avatar"))
+                                )?.let { convStore.upsertUser(it, overwriteAvatar = hasAvatarField) }
+                            }
+                        }
+                        writeJson(out, code, resp)
+                    }
                     path == "/auth/me" && method == "GET" -> {
-                        val sessionTok = headers["X-Atmosphere-Session"]
+                        val sessionTok = headers["x-atmosphere-session"]
                         val acc = accountStore.getSessionAccount(sessionTok)
                         if (acc == null) {
                             writeJson(out, 401, JSONObject().put("ok", false).put("error", "Not signed in"))
@@ -876,12 +916,12 @@ class BridgeHttpServer(
                         }
                     }
                     path == "/auth/logout" && method == "POST" -> {
-                        val sessionTok = headers["X-Atmosphere-Session"]
+                        val sessionTok = headers["x-atmosphere-session"]
                         accountStore.logout(sessionTok)
                         writeJson(out, 200, JSONObject().put("ok", true))
                     }
                     path == "/auth/settings" && method == "POST" -> {
-                        val sessionTok = headers["X-Atmosphere-Session"]
+                        val sessionTok = headers["x-atmosphere-session"]
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val hasAvatarField = body.has("avatar")
                         val (code, resp) = accountStore.updateSettings(
@@ -908,7 +948,7 @@ class BridgeHttpServer(
                         writeJson(out, 200, JSONObject().put("ok", true).put("accounts", accountStore.listAccounts()))
                     }
                     path == "/auth/role" && method == "POST" -> {
-                        val sessionTok = headers["X-Atmosphere-Session"]
+                        val sessionTok = headers["x-atmosphere-session"]
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val (code, resp) = accountStore.setAccountRole(
                             actorSessionToken = sessionTok,
@@ -970,7 +1010,7 @@ class BridgeHttpServer(
                         }
                     }
                     path.startsWith("/users/") && method == "DELETE" -> {
-                        val sessionTok = headers["X-Atmosphere-Session"]
+                        val sessionTok = headers["x-atmosphere-session"]
                         if (!accountStore.hasPermission(sessionTok, "manage_users")) {
                             writeJson(
                                 out,

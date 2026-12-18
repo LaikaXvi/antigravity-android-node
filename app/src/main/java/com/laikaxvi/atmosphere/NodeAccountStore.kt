@@ -48,6 +48,53 @@ class NodeAccountStore(baseDir: File) {
 
     private fun tagFor(seed: String): String = (abs(seed.hashCode()) % 10000).toString().padStart(4, '0')
 
+    private fun allocateUniqueTagLocked(seed: String, accounts: List<JSONObject>, excludeId: String = ""): String {
+        val taken = accounts
+            .filter { it.optString("id") != excludeId }
+            .mapNotNull { it.optString("tag").takeIf { t -> Regex("^\\d{4}$").matches(t) } }
+            .toSet()
+        val base = abs(seed.hashCode()) % 10000
+        for (offset in 0 until 10000) {
+            val cand = ((base + offset) % 10000).toString().padStart(4, '0')
+            if (cand !in taken) return cand
+        }
+        return tagFor(seed)
+    }
+
+    private fun deriveUniqueFallbackUsernameLocked(
+        rawBase: String,
+        uid: String,
+        tag: String,
+        accounts: List<JSONObject>
+    ): String {
+        val takenLower = accounts
+            .filter { it.optString("id") != uid }
+            .mapNotNull { cleanUsername(it.optString("username")).lowercase().takeIf { u -> u.isNotEmpty() } }
+            .toSet()
+        val base = cleanUsername(rawBase).ifBlank { "Client" }
+        if (base.lowercase() !in takenLower && !base.equals("Client", ignoreCase = true)) return base
+        val taggedCandidate = cleanUsername("${base.take(22)}_$tag")
+        if (taggedCandidate.lowercase() !in takenLower) return taggedCandidate
+        var suffix = 2
+        while (suffix < 9999) {
+            val cand = cleanUsername("${base.take(21)}_$suffix")
+            if (cand.lowercase() !in takenLower) return cand
+            suffix++
+        }
+        return cleanUsername("User_${uid.takeLast(6)}")
+    }
+
+    fun isUsernameAvailable(rawUsername: String, excludeAccountId: String = ""): Boolean {
+        val cleaned = cleanUsername(rawUsername)
+        if (cleaned.length < 2) return false
+        synchronized(lock) {
+            return loadAccountsLocked().none {
+                it.optString("id") != excludeAccountId &&
+                    cleanUsername(it.optString("username")).equals(cleaned, ignoreCase = true)
+            }
+        }
+    }
+
     private fun cleanUsername(raw: String): String =
         raw.trim().replace(Regex("#\\d{4}$"), "").trim().take(27)
 
@@ -93,7 +140,11 @@ class NodeAccountStore(baseDir: File) {
             for (a in list) arr.put(a)
             val tmp = File(accountsFile.parentFile, "${accountsFile.name}.tmp")
             tmp.writeText(arr.toString(), Charsets.UTF_8)
-            tmp.renameTo(accountsFile)
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                accountsFile.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
         } catch (e: Exception) {
             NodeLog.add("[auth] Save accounts warning: ${e.message}")
         }
@@ -112,7 +163,11 @@ class NodeAccountStore(baseDir: File) {
         try {
             val tmp = File(sessionsFile.parentFile, "${sessionsFile.name}.tmp")
             tmp.writeText(obj.toString(), Charsets.UTF_8)
-            tmp.renameTo(sessionsFile)
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                sessionsFile.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
         } catch (e: Exception) {
             NodeLog.add("[auth] Save sessions warning: ${e.message}")
         }
@@ -141,6 +196,7 @@ class NodeAccountStore(baseDir: File) {
             put("tag", tag)
             put("username", username)
             put("displayName", "$username#$tag")
+            put("usernameLocked", acc.optBoolean("usernameLocked", true))
             put("email", acc.optString("email", ""))
             put("color", acc.optString("color", colorFor(acc.optString("id"))))
             put("avatar", acc.optString("avatar", ""))
@@ -204,7 +260,16 @@ class NodeAccountStore(baseDir: File) {
             val id = preferredClientId.trim().take(48).ifBlank {
                 "cli_" + UUID.randomUUID().toString().replace("-", "").take(10)
             }
-            val tag = if (Regex("^\\d{4}$").matches(preferredTag.trim())) preferredTag.trim() else tagFor(id)
+            if (accounts.any { it.optString("id") == id }) {
+                return 409 to JSONObject().put("ok", false).put("error", "Account identifier already exists.")
+            }
+            val requestedTag = preferredTag.trim()
+            val tagTaken = accounts.any { it.optString("tag") == requestedTag }
+            val tag = if (Regex("^\\d{4}$").matches(requestedTag) && !tagTaken) {
+                requestedTag
+            } else {
+                allocateUniqueTagLocked(id, accounts, id)
+            }
             val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(preferredColor.trim())) preferredColor.trim() else colorFor(id)
             val avatar = cleanAvatar(preferredAvatar)
             val salt = randomHex(16)
@@ -214,6 +279,7 @@ class NodeAccountStore(baseDir: File) {
                 put("id", id)
                 put("tag", tag)
                 put("username", username)
+                put("usernameLocked", true)
                 put("email", cleanEmail)
                 put("color", color)
                 put("avatar", avatar)
@@ -270,6 +336,225 @@ class NodeAccountStore(baseDir: File) {
         }
     }
 
+    /**
+     * Binds or updates an external (Firebase Auth) account keyed strictly by its immutable `uid`,
+     * enforcing 1-to-1 uniqueness of `id`, `username` (case-insensitive), and 4-digit `tag` across
+     * all accounts on this node so switching accounts can never poison or duplicate another user's identity.
+     */
+    fun bindOrSyncExternalAccount(
+        uidRaw: String,
+        emailRaw: String,
+        authDisplayNameRaw: String = "",
+        requestedUsernameRaw: String = "",
+        strictClaim: Boolean = false,
+        preferredColor: String = "",
+        preferredAvatar: String? = null,
+        settingsPatch: JSONObject? = null,
+        externalRoleHint: String = "",
+        externalGroupsHint: JSONArray? = null
+    ): Pair<Int, JSONObject> {
+        val uid = uidRaw.trim()
+        if (uid.isBlank()) {
+            return 400 to JSONObject().put("ok", false).put("error", "Missing account UID.")
+        }
+        val email = emailRaw.trim().lowercase().take(120)
+        val authTagMatch = Regex("#(\\d{4})$").find(authDisplayNameRaw.trim())?.groupValues?.getOrNull(1).orEmpty()
+        val authUsername = cleanUsername(authDisplayNameRaw)
+        val requestedUsername = cleanUsername(requestedUsernameRaw)
+        val now = System.currentTimeMillis()
+
+        synchronized(lock) {
+            val accounts = loadAccountsLocked()
+            val existing = accounts.firstOrNull { it.optString("id") == uid }
+            val otherTakenNames = accounts
+                .filter { it.optString("id") != uid }
+                .mapNotNull { cleanUsername(it.optString("username")).lowercase().takeIf { n -> n.isNotEmpty() } }
+                .toSet()
+
+            if (strictClaim) {
+                if (requestedUsername.length < 2) {
+                    return 400 to JSONObject().put("ok", false).put("error", "Username must be at least 2 characters.")
+                }
+                if (existing != null && existing.optBoolean("usernameLocked", false) &&
+                    !cleanUsername(existing.optString("username")).equals(requestedUsername, ignoreCase = true)
+                ) {
+                    return 409 to JSONObject().put("ok", false).put("error", "This account already has a permanent static username.")
+                }
+                if (requestedUsername.lowercase() in otherTakenNames) {
+                    return 409 to JSONObject().put("ok", false).put("error", "Username \"$requestedUsername\" is already claimed by another account.")
+                }
+            }
+
+            if (email.isNotEmpty() && accounts.any { it.optString("id") != uid && it.optString("email").equals(email, ignoreCase = true) }) {
+                return 409 to JSONObject().put("ok", false).put("error", "An account with email \"$email\" is already bound to a different UID.")
+            }
+
+            val acc = if (existing != null) {
+                val curTag = existing.optString("tag").takeIf { t ->
+                    Regex("^\\d{4}$").matches(t) && accounts.none { it.optString("id") != uid && it.optString("tag") == t }
+                } ?: allocateUniqueTagLocked(authTagMatch.ifBlank { uid }, accounts, uid)
+                existing.put("tag", curTag)
+                if (email.isNotEmpty()) existing.put("email", email)
+
+                val wasLocked = existing.optBoolean("usernameLocked", false)
+                val curName = cleanUsername(existing.optString("username"))
+                val curCollides = curName.isBlank() || curName.lowercase() in otherTakenNames
+                when {
+                    strictClaim && (!wasLocked || curCollides) -> {
+                        existing.put("username", requestedUsername)
+                        existing.put("usernameLocked", true)
+                    }
+                    !wasLocked && authUsername.length >= 2 && authUsername.lowercase() !in otherTakenNames -> {
+                        existing.put("username", authUsername)
+                        existing.put("usernameLocked", true)
+                    }
+                    curCollides -> {
+                        val candidate = authUsername.takeIf { it.length >= 2 && it.lowercase() !in otherTakenNames }
+                            ?: requestedUsername.takeIf { it.length >= 2 && it.lowercase() !in otherTakenNames }
+                            ?: deriveUniqueFallbackUsernameLocked(email.substringBefore("@"), uid, curTag, accounts)
+                        existing.put("username", candidate)
+                        existing.put("usernameLocked", authUsername.length >= 2 && candidate.equals(authUsername, ignoreCase = true))
+                    }
+                }
+
+                if (Regex("^#[0-9a-fA-F]{6}$").matches(preferredColor.trim())) {
+                    existing.put("color", preferredColor.trim())
+                }
+                if (preferredAvatar != null) {
+                    existing.put("avatar", cleanAvatar(preferredAvatar))
+                }
+                if (externalRoleHint in validRoles && existing.optString("role") != "owner") {
+                    existing.put("role", externalRoleHint)
+                }
+                if (externalGroupsHint != null && externalGroupsHint.length() > 0) {
+                    existing.put("groups", externalGroupsHint)
+                }
+                if (settingsPatch != null) {
+                    val merged = existing.optJSONObject("settings") ?: JSONObject()
+                    val keys = settingsPatch.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        merged.put(k, settingsPatch.get(k))
+                    }
+                    existing.put("settings", merged)
+                }
+                existing.put("lastLoginAt", now)
+                existing
+            } else {
+                val isFirst = accounts.isEmpty()
+                val role = when {
+                    externalRoleHint in validRoles -> externalRoleHint
+                    isFirst -> "developer"
+                    else -> "member"
+                }
+                val groups = externalGroupsHint?.takeIf { it.length() > 0 }
+                    ?: JSONArray().put(if (role == "developer" || role == "owner") "developers" else "members")
+                val preferredTag = authTagMatch.takeIf { t ->
+                    Regex("^\\d{4}$").matches(t) && accounts.none { it.optString("tag") == t }
+                }
+                val tag = preferredTag ?: allocateUniqueTagLocked(uid, accounts, uid)
+
+                val chosenValid = when {
+                    strictClaim -> requestedUsername
+                    authUsername.length >= 2 && authUsername.lowercase() !in otherTakenNames -> authUsername
+                    requestedUsername.length >= 2 && requestedUsername.lowercase() !in otherTakenNames -> requestedUsername
+                    else -> ""
+                }
+                val finalUsername = chosenValid.ifBlank {
+                    deriveUniqueFallbackUsernameLocked(email.substringBefore("@"), uid, tag, accounts)
+                }
+                val locked = strictClaim || (authUsername.length >= 2 && finalUsername.equals(authUsername, ignoreCase = true))
+                val color = if (Regex("^#[0-9a-fA-F]{6}$").matches(preferredColor.trim())) preferredColor.trim() else colorFor(uid)
+                val avatar = cleanAvatar(preferredAvatar)
+
+                JSONObject().apply {
+                    put("id", uid)
+                    put("tag", tag)
+                    put("username", finalUsername)
+                    put("usernameLocked", locked)
+                    put("email", email)
+                    put("color", color)
+                    put("avatar", avatar)
+                    put("role", role)
+                    put("groups", groups)
+                    put("provider", "firebase")
+                    put("settings", settingsPatch?.let { JSONObject(it.toString()) } ?: JSONObject())
+                    put("createdAt", now)
+                    put("lastLoginAt", now)
+                }.also { accounts.add(it) }
+            }
+
+            saveAccountsLocked(accounts)
+            val sanitized = sanitizeAccount(acc).apply { put("provider", "firebase") }
+            return 200 to JSONObject().apply {
+                put("ok", true)
+                put("account", sanitized)
+            }
+        }
+    }
+
+    private fun lookupFirebaseIdentity(idToken: String): JSONObject? {
+        val lookupUrl = URL("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=$FIREBASE_WEB_API_KEY")
+        val conn = (lookupUrl.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 6000
+            readTimeout = 6000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+        return try {
+            conn.outputStream.use { os ->
+                os.write(JSONObject().put("idToken", idToken).toString().toByteArray(Charsets.UTF_8))
+            }
+            if (conn.responseCode !in 200..299) return null
+            val respText = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            JSONObject(respText).optJSONArray("users")?.optJSONObject(0)
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun syncFirebaseAccount(
+        idTokenRaw: String?,
+        requestedUsername: String = "",
+        strictClaim: Boolean = false,
+        preferredColor: String = "",
+        preferredAvatar: String? = null,
+        settingsPatch: JSONObject? = null
+    ): Pair<Int, JSONObject> {
+        val idToken = idTokenRaw?.trim().orEmpty()
+        if (idToken.isBlank()) {
+            return 401 to JSONObject().put("ok", false).put("error", "Missing Firebase ID token.")
+        }
+        val fbUser = try {
+            lookupFirebaseIdentity(idToken)
+        } catch (e: Exception) {
+            NodeLog.add("[auth] Firebase token lookup failed: ${e.message}")
+            null
+        } ?: return 401 to JSONObject().put("ok", false).put("error", "Invalid or expired Firebase ID token.")
+
+        val uid = fbUser.optString("localId").trim()
+        val email = fbUser.optString("email").trim()
+        val authDisplayName = fbUser.optString("displayName").trim()
+        val (code, resp) = bindOrSyncExternalAccount(
+            uidRaw = uid,
+            emailRaw = email,
+            authDisplayNameRaw = authDisplayName,
+            requestedUsernameRaw = requestedUsername,
+            strictClaim = strictClaim,
+            preferredColor = preferredColor,
+            preferredAvatar = preferredAvatar,
+            settingsPatch = settingsPatch
+        )
+        if (code == 200) {
+            resp.optJSONObject("account")?.let { acc ->
+                firebaseCache[idToken] = CachedFirebaseUser(acc.toString(), System.currentTimeMillis() + 180_000L)
+                if (firebaseCache.size > 64) firebaseCache.clear()
+            }
+        }
+        return code to resp
+    }
+
     private fun verifyFirebaseIdToken(idToken: String): JSONObject? {
         val now = System.currentTimeMillis()
         val cached = firebaseCache[idToken]
@@ -277,85 +562,18 @@ class NodeAccountStore(baseDir: File) {
             return try { JSONObject(cached.accountJson) } catch (_: Exception) { null }
         }
         return try {
-            val lookupUrl = URL("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=$FIREBASE_WEB_API_KEY")
-            val conn = (lookupUrl.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 6000
-                readTimeout = 6000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-            conn.outputStream.use { os ->
-                os.write(JSONObject().put("idToken", idToken).toString().toByteArray(Charsets.UTF_8))
-            }
-            if (conn.responseCode !in 200..299) return null
-            val respText = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            val users = JSONObject(respText).optJSONArray("users") ?: return null
-            val fbUser = users.optJSONObject(0) ?: return null
+            val fbUser = lookupFirebaseIdentity(idToken) ?: return null
             val uid = fbUser.optString("localId").trim()
             if (uid.isBlank()) return null
             val email = fbUser.optString("email").trim()
-            var username = cleanUsername(fbUser.optString("displayName").ifBlank { email.substringBefore("@") })
-            if (username.isBlank()) username = "Client"
-            var tag = tagFor(uid)
-            var color = colorFor(uid)
-            var avatar = ""
-            var role = "member"
-            var groups = JSONArray().put("members")
-
-            // Try reading role/profile from Firestore /users/{uid}
-            try {
-                val fsUrl = URL("https://firestore.googleapis.com/v1/projects/$FIREBASE_PROJECT_ID/databases/(default)/documents/users/$uid")
-                val fsConn = (fsUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 4000
-                    readTimeout = 4000
-                    setRequestProperty("Authorization", "Bearer $idToken")
-                }
-                if (fsConn.responseCode in 200..299) {
-                    val doc = JSONObject(fsConn.inputStream.bufferedReader(Charsets.UTF_8).readText())
-                    val fields = doc.optJSONObject("fields")
-                    if (fields != null) {
-                        val fsRole = fields.optJSONObject("role")?.optString("stringValue")?.trim()?.lowercase().orEmpty()
-                        if (fsRole in validRoles) role = fsRole
-                        val fsName = fields.optJSONObject("username")?.optString("stringValue")?.trim().orEmpty()
-                        if (fsName.isNotBlank()) username = cleanUsername(fsName)
-                        val fsTag = fields.optJSONObject("tag")?.optString("stringValue")?.trim().orEmpty()
-                        if (Regex("^\\d{4}$").matches(fsTag)) tag = fsTag
-                        val fsColor = fields.optJSONObject("color")?.optString("stringValue")?.trim().orEmpty()
-                        if (Regex("^#[0-9a-fA-F]{6}$").matches(fsColor)) color = fsColor
-                        val fsAvatar = fields.optJSONObject("avatar")?.optString("stringValue")?.trim().orEmpty()
-                        if (fsAvatar.isNotBlank()) avatar = cleanAvatar(fsAvatar)
-                        val fsGroups = fields.optJSONObject("groups")?.optJSONObject("arrayValue")?.optJSONArray("values")
-                        if (fsGroups != null && fsGroups.length() > 0) {
-                            val gArr = JSONArray()
-                            for (i in 0 until fsGroups.length()) {
-                                val g = fsGroups.optJSONObject(i)?.optString("stringValue")?.trim().orEmpty()
-                                if (g.isNotBlank()) gArr.put(g)
-                            }
-                            if (gArr.length() > 0) groups = gArr
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                // Firestore optional / not yet enabled; default role=member
-            }
-
-            val perms = JSONArray()
-            for (p in permissionsForRole(role)) perms.put(p)
-            val acc = JSONObject().apply {
-                put("id", uid)
-                put("tag", tag)
-                put("username", username)
-                put("displayName", "$username#$tag")
-                put("email", email)
-                put("color", color)
-                put("avatar", avatar)
-                put("role", role)
-                put("groups", groups)
-                put("permissions", perms)
-                put("provider", "firebase")
-            }
+            val authDisplayName = fbUser.optString("displayName").trim()
+            val (code, resp) = bindOrSyncExternalAccount(
+                uidRaw = uid,
+                emailRaw = email,
+                authDisplayNameRaw = authDisplayName
+            )
+            if (code != 200) return null
+            val acc = resp.optJSONObject("account") ?: return null
             firebaseCache[idToken] = CachedFirebaseUser(acc.toString(), now + 180_000L)
             if (firebaseCache.size > 64) firebaseCache.clear()
             acc
@@ -409,6 +627,14 @@ class NodeAccountStore(baseDir: File) {
     ): Pair<Int, JSONObject> {
         val tok = sessionToken?.trim().orEmpty()
         if (tok.isBlank()) return 401 to JSONObject().put("ok", false).put("error", "Sign in required.")
+        if (!tok.startsWith("agsess_") && tok.count { it == '.' } == 2) {
+            return syncFirebaseAccount(
+                idTokenRaw = tok,
+                preferredColor = newColor,
+                preferredAvatar = newAvatar,
+                settingsPatch = settingsPatch
+            )
+        }
         synchronized(lock) {
             val sessions = loadSessionsLocked()
             val s = sessions.optJSONObject(tok)
