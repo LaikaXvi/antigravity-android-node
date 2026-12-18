@@ -215,6 +215,43 @@ class MindAgencyTest {
         assertTrue("remember_memory should request tools", memPlan.needsTools)
     }
 
+    @Test
+    fun immediateContinuationBypassesPostChatLockoutAndSupportsSubMinuteWake() {
+        val store = tempStore()
+        val now = 5_000_000L
+        // Schedule an immediate (0ms) continuation right after a chat turn
+        store.updateMindState { it.copy(lastUserActivityMs = now - 500L) }
+        val scheduled = store.scheduleNextWakeDelayMs(0L, "continue multi-part work", nowMs = now)
+        assertEquals(now, scheduled.nextWakeAtMs)
+
+        val decision = AutonomousMindLoop.decideNextPulse(
+            state = scheduled,
+            nowMs = now,
+            userTurnActive = false,
+            tempC = 34.0,
+            batteryPct = 80,
+            charging = false,
+            isLocalModel = false
+        )
+        assertTrue("Immediate continuation should run without post-chat settle delay", decision.shouldRun)
+        assertEquals(AutonomousMindLoop.CognitivePhase.VOLITIONAL, decision.phase)
+
+        // Sub-minute `seconds` normalization + `send_followup` parsing
+        val normWake = AgenticToolkit.normalizeToolArgs("set_next_wakeup", JSONObject().put("seconds", 0).put("reason", "next step"))
+        assertEquals(0, normWake.optInt("seconds", -1))
+
+        assertEquals("send_followup", AgenticToolkit.canonicalToolName("send_followup"))
+        assertEquals("send_followup", AgenticToolkit.canonicalToolName("followup_message"))
+        assertTrue("send_followup" in AgenticToolkit.AGENCY_TOOL_NAMES)
+        val fuCalls = AgenticToolkit.parseFallbackToolCalls(
+            "send_followup: {\"message\": \"First half done, continuing now.\"}",
+            allowBareJson = true
+        )
+        assertEquals(1, fuCalls.size)
+        assertEquals("send_followup", fuCalls[0].first)
+        assertEquals("First half done, continuing now.", fuCalls[0].second.optString("message"))
+    }
+
     @Suppress("unused")
     private fun cleanup(dir: File) = dir.deleteRecursively()
 }

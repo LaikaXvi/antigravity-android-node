@@ -448,7 +448,8 @@ class LocalGgufAgent(
         val errorText: String,
         val content: String,
         val toolCalls: JSONArray,
-        val streamedDeltas: Boolean
+        val streamedDeltas: Boolean,
+        val finishReason: String = ""
     )
 
     private fun callLlamaServerStream(
@@ -487,7 +488,8 @@ class LocalGgufAgent(
                     errorText = udsRes.errorText,
                     content = udsRes.content,
                     toolCalls = udsRes.toolCalls,
-                    streamedDeltas = udsRes.streamedDeltas
+                    streamedDeltas = udsRes.streamedDeltas,
+                    finishReason = udsRes.finishReason
                 )
             } catch (e: Exception) {
                 NodeLog.add("[atmosphere-engine] UDS binary IPC fallback to HTTP: ${e.message}")
@@ -513,6 +515,7 @@ class LocalGgufAgent(
         }
 
         val contentBuf = StringBuilder()
+        var finishReasonStr = ""
         val streamPending = StringBuilder()
         val actionOpenTags = listOf("<tool_call>", "<write_file", "<edit_file")
         val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
@@ -631,7 +634,12 @@ class LocalGgufAgent(
                         // Keep verbose engine phase metrics in AGY Console; chat UI stays clean & plain-worded
                     }
 
-                    val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
+                    val choice0 = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    if (!choice0.isNull("finish_reason")) {
+                        val fr = choice0.optString("finish_reason", "").trim()
+                        if (fr.isNotEmpty()) finishReasonStr = fr
+                    }
+                    val delta = choice0.optJSONObject("delta") ?: continue
 
                     val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
                     if (textDelta.isNotEmpty()) {
@@ -734,7 +742,7 @@ class LocalGgufAgent(
                 )
             }
         }
-        return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny)
+        return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny, finishReasonStr)
     }
 
     private fun toolDefinitions(): JSONArray {
@@ -1991,7 +1999,7 @@ class LocalGgufAgent(
         charging: Boolean = false,
         isCancelled: () -> Boolean = { false },
         onHeartbeat: (() -> Unit)? = null,
-        maxSteps: Int = 10,
+        maxSteps: Int = 0,
         autonomousMode: Boolean = false,
         onEvent: (JSONObject) -> Unit
     ): JSONObject {
@@ -2916,8 +2924,10 @@ class LocalGgufAgent(
             }
         }
 
-        for (step in 0 until maxSteps.coerceIn(1, 16)) {
-            if (turnComplete || isCancelled()) break
+        var autoLengthContinuations = 0
+        var stepCounter = 0
+        while (!turnComplete && !isCancelled() && (maxSteps <= 0 || stepCounter < maxSteps)) {
+            val step = stepCounter++
             onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
             onHeartbeat?.invoke()
             if (toolsLog.length() > 0 && !forceToolCallPrefill) planSummaryStart()
@@ -3153,6 +3163,22 @@ class LocalGgufAgent(
                         }
                         stripped = if (stripped.isBlank()) inventory.trim() else "$stripped$inventory"
                     }
+                }
+                if (turnRes.finishReason.equals("length", ignoreCase = true) && stripped.isNotBlank() && autoLengthContinuations < 6) {
+                    autoLengthContinuations++
+                    val segment = ConversationalHarness.normalizeLegibleFormatting(stripped)
+                    if (!turnRes.streamedDeltas) {
+                        onEvent(JSONObject().put("delta", segment))
+                    }
+                    onEvent(JSONObject().put("followup", segment))
+                    rawHistory.add(JSONObject().put("role", "assistant").put("content", segment))
+                    rawHistory.add(
+                        JSONObject().put("role", "user").put(
+                            "content",
+                            "[System: Previous message reached the token limit and was delivered. Continue immediately from where you left off or call any tools you need, without repeating what was already sent.]"
+                        )
+                    )
+                    continue
                 }
                 finalReply = stripped.ifBlank { "(Empty response from local GGUF model)" }
                 if (!turnRes.streamedDeltas) {

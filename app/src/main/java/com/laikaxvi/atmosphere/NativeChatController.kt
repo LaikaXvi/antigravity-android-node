@@ -9679,6 +9679,10 @@ class NativeChatController(
                 }
 
                 val onEventDirect: (JSONObject) -> Unit = { ev ->
+                    val fText = ev.optString("followup", "").trim()
+                    if (fText.isNotEmpty()) {
+                        localRt.server.convStore.appendAutonomousAssistantMessage(cidSnapshot, fText, "FOLLOWUP")
+                    }
                     localRt.server.convStore.updateLiveTurn(turnKey, ev)
                     handleDirectAgentEvent(assistantMsg, ev)
                 }
@@ -9756,25 +9760,66 @@ class NativeChatController(
                 }
                 mainHandler.post {
                     if (!finalCid.isNullOrBlank()) activeConversationId = finalCid
-                    val shown = if (cancelFlag.get() && assistantMsg.content.isBlank()) "(Stopped)" else finalReply.ifBlank { assistantMsg.content }
-                    finishAssistantMessage(assistantMsg, shown, isErr = false)
+                    val targetMsg = messages.getOrNull(streamingMsgIndex) ?: assistantMsg
+                    val shown = if (cancelFlag.get() && targetMsg.content.isBlank()) "(Stopped)" else finalReply.ifBlank { targetMsg.content }
+                    finishAssistantMessage(targetMsg, shown, isErr = false)
                 }
             } catch (e: Exception) {
-                mainHandler.post { finishAssistantMessage(assistantMsg, "Error: ${e.message}", isErr = true) }
+                mainHandler.post {
+                    val targetMsg = messages.getOrNull(streamingMsgIndex) ?: assistantMsg
+                    finishAssistantMessage(targetMsg, "Error: ${e.message}", isErr = true)
+                }
             }
         }
     }
 
-    private fun handleDirectAgentEvent(msg: ChatMsg, ev: JSONObject) {
+    private fun handleDirectAgentEvent(fallbackMsg: ChatMsg, ev: JSONObject) {
         val statusStr = ev.optString("status")
         val phaseObj = ev.optJSONObject("phase")
         val toolObj = ev.optJSONObject("tool")
         val stepsArr = ev.optJSONArray("steps")
         val delta = ev.optString("delta")
+        val followupText = ev.optString("followup")
         val cid = ev.optString("conversationId")
 
         mainHandler.post {
             if (cid.isNotBlank()) activeConversationId = cid
+            val msg = messages.getOrNull(streamingMsgIndex) ?: fallbackMsg
+            if (followupText.isNotBlank()) {
+                val now = System.currentTimeMillis()
+                msg.status = ""
+                msg.completedAt = now
+                msg.durationMs = maxOf(0L, now - msg.startedAt)
+                msg.content = followupText
+                for (p in msg.phases) {
+                    if (p.status == "running") {
+                        p.status = "done"
+                        p.durationMs = maxOf(0L, now - p.startedAt)
+                    }
+                }
+                for (t in msg.tools) {
+                    if (t.status == "running") {
+                        t.status = "done"
+                        t.durationMs = maxOf(0L, now - t.startedAt)
+                    }
+                }
+                val prevIdx = streamingMsgIndex
+                if (prevIdx in messages.indices) {
+                    chatAdapter.notifyItemChanged(prevIdx)
+                }
+                val nextMsg = ChatMsg(
+                    role = "assistant",
+                    content = "",
+                    status = "Continuing…",
+                    createdAt = now,
+                    startedAt = now
+                )
+                messages.add(nextMsg)
+                streamingMsgIndex = messages.size - 1
+                chatAdapter.notifyItemInserted(streamingMsgIndex)
+                chatRecycler.scrollToPosition(streamingMsgIndex)
+                return@post
+            }
             var needsStructUpdate = false
 
             if (statusStr.isNotBlank()) {

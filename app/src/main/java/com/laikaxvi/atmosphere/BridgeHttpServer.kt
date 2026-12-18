@@ -1913,6 +1913,10 @@ class BridgeHttpServer(
                         isCancelled = { disconnected.get() },
                         onHeartbeat = { writeSseRaw(": keepalive\n\n") },
                         onEvent = { ev ->
+                            val fText = ev.optString("followup", "").trim()
+                            if (fText.isNotEmpty()) {
+                                convStore.appendAutonomousAssistantMessage(reqCid, fText, "FOLLOWUP")
+                            }
                             convStore.updateLiveTurn(turnKey, ev)
                             writeSseRaw("data: $ev\n\n")
                         }
@@ -1931,6 +1935,10 @@ class BridgeHttpServer(
                         isCancelled = { disconnected.get() },
                         onHeartbeat = { writeSseRaw(": keepalive\n\n") },
                         onEvent = { ev ->
+                            val fText = ev.optString("followup", "").trim()
+                            if (fText.isNotEmpty()) {
+                                convStore.appendAutonomousAssistantMessage(reqCid, fText, "FOLLOWUP")
+                            }
                             convStore.updateLiveTurn(turnKey, ev)
                             writeSseRaw("data: $ev\n\n")
                         }
@@ -1945,6 +1953,10 @@ class BridgeHttpServer(
                         isCancelled = { disconnected.get() },
                         onHeartbeat = { writeSseRaw(": keepalive\n\n") },
                         onEvent = { ev ->
+                            val fText = ev.optString("followup", "").trim()
+                            if (fText.isNotEmpty()) {
+                                convStore.appendAutonomousAssistantMessage(reqCid, fText, "FOLLOWUP")
+                            }
                             convStore.updateLiveTurn(turnKey, ev)
                             writeSseRaw("data: $ev\n\n")
                         }
@@ -1985,7 +1997,13 @@ class BridgeHttpServer(
                         priorMessages = priorMessages,
                         isCancelled = { false },
                         onHeartbeat = {},
-                        onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                        onEvent = { ev ->
+                            val fText = ev.optString("followup", "").trim()
+                            if (fText.isNotEmpty()) {
+                                convStore.appendAutonomousAssistantMessage(reqCid, fText, "FOLLOWUP")
+                            }
+                            convStore.updateLiveTurn(turnKey, ev)
+                        }
                     )
                 }
                 useLocalGguf -> {
@@ -1996,7 +2014,13 @@ class BridgeHttpServer(
                         priorMessages = priorMessages,
                         isCancelled = { false },
                         onHeartbeat = {},
-                        onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                        onEvent = { ev ->
+                            val fText = ev.optString("followup", "").trim()
+                            if (fText.isNotEmpty()) {
+                                convStore.appendAutonomousAssistantMessage(reqCid, fText, "FOLLOWUP")
+                            }
+                            convStore.updateLiveTurn(turnKey, ev)
+                        }
                     )
                 }
                 else -> {
@@ -2007,7 +2031,13 @@ class BridgeHttpServer(
                         priorMessages = priorMessages,
                         isCancelled = { false },
                         onHeartbeat = {},
-                        onEvent = { ev -> convStore.updateLiveTurn(turnKey, ev) }
+                        onEvent = { ev ->
+                            val fText = ev.optString("followup", "").trim()
+                            if (fText.isNotEmpty()) {
+                                convStore.appendAutonomousAssistantMessage(reqCid, fText, "FOLLOWUP")
+                            }
+                            convStore.updateLiveTurn(turnKey, ev)
+                        }
                     )
                 }
             }

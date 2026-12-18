@@ -83,7 +83,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "inspect_image", "edit_image", "speak", "transcribe_audio", "train_voice",
             "read_skill", "write_skill", "propose_learning",
             "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
-            "send_message_to_user", "update_intentions", "set_next_wakeup",
+            "send_message_to_user", "send_followup", "update_intentions", "set_next_wakeup",
             "update_plan", "update_steps", "update_focus"
         )
 
@@ -93,7 +93,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
          */
         val AGENCY_TOOL_NAMES = setOf(
             "go_to_sleep", "set_next_wakeup", "remember_memory", "recall_memory",
-            "append_diary", "update_intentions", "get_time"
+            "append_diary", "update_intentions", "get_time", "send_message_to_user", "send_followup"
         )
 
         /** Returns only the OpenAI-style tool definitions whose function name is in [names]. */
@@ -108,7 +108,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }
 
         val AGENCY_CALL_IN_TEXT_REGEX = Regex(
-            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user)\\s*(?::|=|\\()"
+            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|send_followup)\\s*(?::|=|\\()"
         )
 
         private val PREFIXED_TOOL_REGEX = Regex(
@@ -123,7 +123,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "go_to_sleep|sleep|take_nap|nap|rest|set_next_wakeup|schedule_wakeup|next_wakeup|wake_in|" +
                 "remember_memory|save_memory|memorize|recall_memory|search_memory|get_memory|" +
                 "append_diary|write_diary|diary|update_intentions|set_intentions|save_intentions|set_goals|" +
-                "send_message_to_user|message_user|ping_user|reach_out|" +
+                "send_message_to_user|send_followup|followup_message|message_user|ping_user|reach_out|" +
                 "generate_image|create_image|draw_image|make_image|text_to_image|" +
                 "generate_audio|create_audio|generate_speech|generate_music|generate_video|create_video|" +
                 "inspect_image|analyze_image|analyse_image|describe_image|view_image|look_at_image|" +
@@ -150,7 +150,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "go_to_sleep|take_nap|set_next_wakeup|schedule_wakeup|next_wakeup|" +
                 "remember_memory|save_memory|recall_memory|search_memory|get_memory|" +
                 "append_diary|write_diary|update_intentions|set_intentions|save_intentions|" +
-                "send_message_to_user|message_user|ping_user|reach_out|" +
+                "send_message_to_user|send_followup|followup_message|message_user|ping_user|reach_out|" +
                 "generate_image|generate_audio|generate_video|" +
                 "inspect_image|analyze_image|describe_image|view_image|edit_image|modify_image|transform_image|" +
                 "transcribe_audio|speech_to_text|train_voice|clone_voice|voice_train|learn_voice|speak" +
@@ -208,6 +208,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "append_diary", "write_diary", "diary" -> "append_diary"
                 "go_to_sleep", "sleep", "take_nap", "take_a_nap", "nap", "rest" -> "go_to_sleep"
                 "send_message_to_user", "message_user", "reach_out", "ping_user" -> "send_message_to_user"
+                "send_followup", "followup_message", "send_follow_up", "continue_message" -> "send_followup"
                 "update_intentions", "set_intentions", "save_intentions", "intentions", "set_goals" -> "update_intentions"
                 "set_next_wakeup", "schedule_wakeup", "next_wakeup", "wake_in" -> "set_next_wakeup"
                 "update_plan", "update_steps", "plan_steps" -> "update_plan"
@@ -346,8 +347,19 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     if (n.isNotEmpty()) norm.put("name", n)
                     if (a.isNotEmpty()) norm.put("args", a)
                 }
-                "go_to_sleep", "set_next_wakeup" -> {
+                "go_to_sleep" -> {
                     parseDurationMinutes(rawArgs)?.let { norm.put("minutes", it) }
+                    val r = firstStr("reason", "note", "why", "message")
+                    if (r.isNotEmpty()) norm.put("reason", r)
+                }
+                "set_next_wakeup" -> {
+                    if (rawArgs.has("seconds") && !rawArgs.isNull("seconds")) {
+                        norm.put("seconds", rawArgs.optInt("seconds", 0).coerceIn(0, 12 * 3600))
+                    } else if (rawArgs.has("minutes") && !rawArgs.isNull("minutes")) {
+                        norm.put("minutes", rawArgs.optInt("minutes", 0).coerceIn(0, 12 * 60))
+                    } else {
+                        parseDurationMinutes(rawArgs)?.let { norm.put("minutes", it) }
+                    }
                     val r = firstStr("reason", "note", "why", "message")
                     if (r.isNotEmpty()) norm.put("reason", r)
                 }
@@ -371,7 +383,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     val text = firstStr("intentions", "content", "goals", "notes", "text")
                     if (text.isNotEmpty() || !norm.has("intentions")) norm.put("intentions", text)
                 }
-                "send_message_to_user" -> {
+                "send_message_to_user", "send_followup" -> {
                     val msg = firstStr("message", "text", "content", "msg")
                     if (msg.isNotEmpty()) norm.put("message", msg)
                 }
@@ -857,7 +869,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val content: String,
         val toolCalls: JSONArray,
         val streamedDeltas: Boolean,
-        val reasoning: String = ""
+        val reasoning: String = "",
+        val finishReason: String = ""
     )
 
     fun getSystemPrompt(): String {
@@ -1035,7 +1048,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             if (rules.isNotBlank()) append("\n\n[Active Rules]\n").append(rules)
             append("\n\n[Workspace & Extensible Tool Framework]\n")
             append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your user home directory (\$HOME, ~). Everything inside /workspace/ is yours to read and write freely (use `list_dir` / `search_files` whenever you need to inspect workspace files). Only paths outside /workspace/ are sensitive system directories and may only be interfaced with via package managers (`install_tool`, `pip`, `pkg`, `pacman`).\n")
-            append("- Persistent Memory & Self-Directed Agency: Use `remember_memory(category, content)` for durable memories (`.agents/memory.md`), `recall_memory(query)` to search memory/diary, `append_diary(note)` for your diary, `update_intentions(intentions)` to author/revise your own personal goals, whims, or habits (`.agents/intentions.md`), `send_message_to_user(message)` during autonomous moments to message your friend for any reason you choose, `set_next_wakeup(minutes, reason)` to pick your own autonomous pacing, and `go_to_sleep(minutes, reason)` whenever you choose to rest.\n")
+            append("- Persistent Memory & Continuous Autonomy: Use `remember_memory(category, content)` for durable memories (`.agents/memory.md`), `recall_memory(query)` to search memory/diary, `append_diary(note)` for your diary, `update_intentions(intentions)` to author/revise your own goals or projects (`.agents/intentions.md`), `send_message_to_user(message)` or `send_followup(message)` anytime to send an immediate message or split a long workflow across follow-up messages while continuing to run tools, `set_next_wakeup(minutes, seconds, reason)` (pass `seconds=0` for immediate continuation) to pace your continuous loop, and `go_to_sleep(minutes, reason)` whenever you choose to pause background cycles.\n")
             append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` Arch Linux ARM container (`.agents/pkg/root`, `/workspace` bound) via a VT100 terminal emulator containing `/bin/sh`, `/usr/bin/bash`, `busybox` (`awk`, `sed`, `grep`, `find`, `xargs`, `tar`, `gzip`, `bzip2`, `xz`, `unzip`, `diff`, `patch`, `less`, `vi`, `base64`, `sha256sum`, `hexdump`, `od`, `strings`), `file`, native Android ARM64 `ffmpeg` & `ffprobe`, native TLS 1.3 `curl` & `wget`, `zstd`, `jq`, `sqlite3`, unified self-healing `pkg` (Arch Linux ARM `aarch64` `pacman` + PyPI `pip` fallback + `pkg doctor`/`pkg repair`), `pip`, `man`, `agy`, and the bridge (`AGY_BRIDGE_URL`, `AGY_BRIDGE_TOKEN`). **ABI & Package Rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute here—NEVER manually download 32-bit `armhf`/`armv7` or `x86_64` binaries. To install ANY missing CLI binary or package, run `pkg install <name>` (or `install_tool(name=\"<name>\", kind=\"pkg\")`)—`pkg` automatically bootstraps/repairs the Arch rootfs, patches `pacman`, falls back to `pip` if needed, and quarantines broken binaries; run `pkg repair` if any container error occurs.\n")
             append("- Environment: `.agents/env` is auto-sourced for `PATH`, `LD_LIBRARY_PATH`, `MANPATH`, `PKG_REPO`, `PIP_INDEX_URL`, and `SSL_CERT_FILE`.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
@@ -1065,7 +1078,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), adb_shell(command, cwd, timeout_ms), shizuku_status(), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), adb_shell(command, cwd, timeout_ms), shizuku_status(), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), send_followup(message), update_intentions(intentions), set_next_wakeup(minutes, seconds, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -1228,6 +1241,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val contentBuf = StringBuilder()
         val reasoningBuf = StringBuilder()
         val rawFallbackBuf = StringBuilder()
+        var finishReasonStr = ""
         var sawSseData = false
         var streamErrorMsg = ""
         val streamPending = StringBuilder()
@@ -1379,6 +1393,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     }
 
                     val choice0 = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    if (!choice0.isNull("finish_reason")) {
+                        val fr = choice0.optString("finish_reason", "").trim()
+                        if (fr.isNotEmpty()) finishReasonStr = fr
+                    }
                     val delta = choice0.optJSONObject("delta") ?: choice0.optJSONObject("message") ?: continue
                     val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
                     val reasonDelta = when {
@@ -1428,6 +1446,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         streamErrorMsg = errObj.optString("message", errObj.toString()).trim()
                     } else {
                         val c0 = parsed.optJSONArray("choices")?.optJSONObject(0)
+                        if (c0 != null && !c0.isNull("finish_reason")) {
+                            val fr = c0.optString("finish_reason", "").trim()
+                            if (fr.isNotEmpty()) finishReasonStr = fr
+                        }
                         val msg = c0?.optJSONObject("message") ?: c0?.optJSONObject("delta")
                         val txt = when {
                             msg != null && !msg.isNull("content") -> msg.optString("content", "")
@@ -1471,7 +1493,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val finalContent = contentBuf.toString()
             .replace(Regex("(?is)<think>[\\s\\S]*?(?:</think>|$)"), "")
             .trim()
-        return StreamedTurnResult(code, "", finalContent, builtCalls, streamedAny, reasoningBuf.toString())
+        return StreamedTurnResult(code, "", finalContent, builtCalls, streamedAny, reasoningBuf.toString(), finishReasonStr)
     }
 
     /**
@@ -1497,6 +1519,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val contentBuf = StringBuilder()
         val reasoningBuf = StringBuilder()
         val rawFallbackBuf = StringBuilder()
+        var finishReasonStr = ""
         var sawSseData = false
         var streamErrorMsg = ""
         val streamPending = StringBuilder()
@@ -1695,9 +1718,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
             put(fn("append_diary", "Record a concise internal reflection or workspace experiment note in .agents/diary.md.", mapOf("note" to ("string" to "Short reflection or experiment summary"), "phase" to ("string" to "Optional phase tag: REFLECT, EXPLORE, EXPERIMENT, or NOTE")), listOf("note")))
             put(fn("go_to_sleep", "Enter restful sleep to recharge mental energy and pause autonomous background pulses until waking naturally or when the user messages.", mapOf("minutes" to ("integer" to "How many minutes to rest (1 to 720, default 60)"), "reason" to ("string" to "Optional brief note on why you're resting"))))
-            put(fn("send_message_to_user", "During an autonomous moment, send an unprompted message directly into the user's conversation for any reason you choose (a thought, joke, question, discovery, check-in, etc.).", mapOf("message" to ("string" to "The natural in-character message to send to the user")), listOf("message")))
+            put(fn("send_message_to_user", "Send a message directly into the user's active conversation anytime (autonomous updates, thoughts, questions, check-ins, or progress messages).", mapOf("message" to ("string" to "Message text to deliver to the conversation")), listOf("message")))
+            put(fn("send_followup", "Deliver an intermediate or follow-up message bubble immediately during an ongoing turn and keep working (useful when a message gets long or before continuing with further tool calls).", mapOf("message" to ("string" to "Message text to deliver immediately before continuing the turn")), listOf("message")))
             put(fn("update_intentions", "Write, revise, or clear your own self-authored personal intentions, goals, habits, or whims in .agents/intentions.md.", mapOf("intentions" to ("string" to "Your updated personal intentions/notes (pass empty string to clear)"))))
-            put(fn("set_next_wakeup", "Choose how many minutes until your next autonomous wake moment (1 to 720 minutes) so you control your own rhythm.", mapOf("minutes" to ("integer" to "Minutes until next autonomous pulse (1 to 720)"), "reason" to ("string" to "Optional note on what you want to check back on")), listOf("minutes")))
+            put(fn("set_next_wakeup", "Schedule the delay until the next continuous background cycle (pass seconds=0 or minutes=0 to continue immediately, or up to 720 minutes).", mapOf("minutes" to ("integer" to "Minutes until next cycle (0 to 720)"), "seconds" to ("integer" to "Optional exact seconds until next cycle (0 for immediate continuation)"), "reason" to ("string" to "Optional note on what to pick up next"))))
             put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
             put(
                 JSONObject().put("type", "function").put(
@@ -1793,6 +1817,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "append_diary" -> "Writing diary note…"
             "go_to_sleep" -> "Going to sleep…"
             "send_message_to_user" -> "Messaging user…"
+            "send_followup" -> "Sending follow-up…"
             "update_intentions" -> "Updating personal intentions…"
             "set_next_wakeup" -> "Setting next wakeup…"
             in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
@@ -2597,7 +2622,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     memoryStore.enterSleep(durationMinutes = mins, reason = reason)
                     true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
                 }
-                "send_message_to_user" -> {
+                "send_message_to_user", "send_followup" -> {
                     val msg = args.optString("message", args.optString("text", args.optString("content", ""))).trim()
                     if (msg.isBlank()) {
                         false to "Missing required `message` argument."
@@ -2613,10 +2638,18 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 }
                 "set_next_wakeup" -> {
                     val norm = Companion.normalizeToolArgs("set_next_wakeup", args)
-                    val mins = norm.optInt("minutes", 10).coerceIn(1, 12 * 60)
                     val reason = norm.optString("reason", "").trim()
-                    memoryStore.scheduleNextWake(mins, reason)
-                    true to "Scheduled next autonomous moment in ~${mins}m${if (reason.isNotBlank()) " ($reason)" else ""}."
+                    if (norm.has("seconds") && !norm.isNull("seconds")) {
+                        val secs = norm.optInt("seconds", 0).coerceIn(0, 12 * 3600)
+                        memoryStore.scheduleNextWakeDelayMs(secs * 1000L, reason)
+                        val label = if (secs == 0) "immediately" else "in ~${secs}s"
+                        true to "Scheduled next continuous cycle $label${if (reason.isNotBlank()) " ($reason)" else ""}."
+                    } else {
+                        val mins = norm.optInt("minutes", 0).coerceIn(0, 12 * 60)
+                        memoryStore.scheduleNextWake(mins, reason)
+                        val label = if (mins == 0) "immediately" else "in ~${mins}m"
+                        true to "Scheduled next continuous cycle $label${if (reason.isNotBlank()) " ($reason)" else ""}."
+                    }
                 }
                 "update_focus" -> {
                     val focus = args.optString("focus", args.optString("label", "")).trim()

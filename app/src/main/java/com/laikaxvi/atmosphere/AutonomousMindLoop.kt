@@ -59,11 +59,15 @@ class AutonomousMindLoop(
     )
 
     companion object {
-        /** Default gentle pacing if the agent hasn't set its own `nextWakeAtMs`. */
-        const val DEFAULT_LOCAL_PACE_MS = 2 * 60_000L
-        const val DEFAULT_REMOTE_PACE_MS = 5 * 60_000L
-        /** Brief pause after a user turn finishes before the first autonomous moment. */
-        const val POST_CHAT_SETTLE_MS = 90_000L
+        /** Continuous active continuation delay when the agent is actively working across cycles. */
+        const val DEFAULT_ACTIVE_CONTINUATION_MS = 4_000L
+        /** Gentle idle check interval when the previous cycle stayed quiet with no actions or custom timer. */
+        const val DEFAULT_LOCAL_PACE_MS = 45_000L
+        const val DEFAULT_REMOTE_PACE_MS = 75_000L
+        /** Brief yield after a live user turn finishes when no immediate continuation was requested. */
+        const val POST_CHAT_SETTLE_MS = 8_000L
+        /** Backoff after a backend inference/HTTP error so transient outages never tight-spin. */
+        const val ERROR_BACKOFF_MS = 30_000L
         /** Physical hardware protection thresholds only (no behavioral caps or curfews). */
         const val MAX_SAFE_TEMP_C = 41.0
         const val MIN_BATTERY_UNPLUGGED = 15
@@ -168,24 +172,19 @@ class AutonomousMindLoop(
             val sinceLastPulseMs = if (state.lastPulseMs > 0L) (nowMs - state.lastPulseMs).coerceAtLeast(0L) else idleMs
             val nextBoredom = computeBoredom(idleMs, state.boredom, sinceLastPulseMs)
 
-            // Gentle warm-up window after waking from sleep/rest
-            if (state.wakingUpUntilMs > nowMs) {
+            // Gentle warm-up window after waking from sleep/rest (unless an explicit nextWakeAtMs is due)
+            if (state.wakingUpUntilMs > nowMs && (state.nextWakeAtMs <= 0L || nowMs < state.nextWakeAtMs)) {
                 return PulseDecision(false, CognitivePhase.IDLE, state.boredom, "Warming up gently after rest", updatedEnergy = state.energy)
             }
 
-            // Brief settle pause right after a user message so the agent doesn't immediately cut across an active chat
-            if (state.lastUserActivityMs > 0L && idleMs < POST_CHAT_SETTLE_MS) {
-                return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Settling after recent chat", updatedEnergy = state.energy)
-            }
-
-            // 3. Respect the agent's own self-chosen wakeup schedule when set
+            // 3. Respect the agent's own self-chosen continuation/wakeup schedule first (including 0ms immediate continuation!)
             if (state.nextWakeAtMs > 0L) {
                 return if (nowMs >= state.nextWakeAtMs) {
                     PulseDecision(
                         shouldRun = true,
                         phase = CognitivePhase.VOLITIONAL,
                         updatedBoredom = nextBoredom,
-                        reason = state.nextWakeReason.ifBlank { "Self-scheduled autonomous moment" },
+                        reason = state.nextWakeReason.ifBlank { "Continuous self-directed continuation" },
                         updatedEnergy = state.energy
                     )
                 } else {
@@ -193,23 +192,28 @@ class AutonomousMindLoop(
                         shouldRun = false,
                         phase = CognitivePhase.IDLE,
                         updatedBoredom = nextBoredom,
-                        reason = state.nextWakeReason.ifBlank { "Waiting for self-scheduled wakeup" },
+                        reason = state.nextWakeReason.ifBlank { "Waiting for scheduled continuation" },
                         updatedEnergy = state.energy
                     )
                 }
             }
 
-            // 4. Default gentle unscripted heartbeat
+            // Brief yield right after a live user turn so rapid back-and-forth user typing isn't interrupted
+            if (state.lastUserActivityMs > 0L && idleMs < POST_CHAT_SETTLE_MS) {
+                return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Brief yield after live turn", updatedEnergy = state.energy)
+            }
+
+            // 4. Continuous unscripted loop heartbeat
             val defaultPaceMs = if (isLocalModel) DEFAULT_LOCAL_PACE_MS else DEFAULT_REMOTE_PACE_MS
             if (state.lastPulseMs > 0L && sinceLastPulseMs < defaultPaceMs) {
-                return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Quiet between thoughts", updatedEnergy = state.energy)
+                return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Idle between quiet cycles", updatedEnergy = state.energy)
             }
 
             return PulseDecision(
                 shouldRun = true,
                 phase = CognitivePhase.VOLITIONAL,
                 updatedBoredom = nextBoredom,
-                reason = "Open self-directed moment",
+                reason = "Continuous autonomous cycle",
                 updatedEnergy = state.energy
             )
         }
@@ -242,12 +246,19 @@ class AutonomousMindLoop(
 
     private fun registerToolkitHooks() {
         agy.toolkit.proactiveMessageHandler = { message ->
-            if (userTurnsInFlight.get() > 0) {
-                false to "You are already replying live to the user right now—just write your response directly."
-            } else {
-                deliverAutonomousOutreach(message, phaseName = "VOLITIONAL", nowMs = System.currentTimeMillis())
-            }
+            deliverAutonomousOutreach(message, phaseName = "VOLITIONAL", nowMs = System.currentTimeMillis())
         }
+    }
+
+    fun triggerImmediateCheck(delayMs: Long = 250L) {
+        if (!started) return
+        try {
+            scheduler.schedule({
+                try {
+                    tick()
+                } catch (_: Exception) {}
+            }, delayMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {}
     }
 
     fun start() {
@@ -265,8 +276,8 @@ class AutonomousMindLoop(
             } catch (e: Exception) {
                 NodeLog.add("[mind] Tick warning: ${e.message}")
             }
-        }, 30, 30, TimeUnit.SECONDS)
-        NodeLog.add("[mind] Open self-directed autonomous mind loop started (30s heartbeat).")
+        }, 3, 3, TimeUnit.SECONDS)
+        NodeLog.add("[mind] Continuous reactive autonomous loop started (3s event loop).")
     }
 
     fun stop() {
@@ -355,6 +366,15 @@ class AutonomousMindLoop(
                     }
                 }
             } catch (_: Exception) {}
+        }
+        val afterTurnState = memoryStore.loadMindState()
+        if (afterTurnState.enabled && afterTurnState.phase != "SLEEPING") {
+            val wakeDelay = if (afterTurnState.nextWakeAtMs > 0L) {
+                (afterTurnState.nextWakeAtMs - System.currentTimeMillis()).coerceIn(200L, POST_CHAT_SETTLE_MS)
+            } else {
+                POST_CHAT_SETTLE_MS + 250L
+            }
+            triggerImmediateCheck(wakeDelay)
         }
     }
 
@@ -626,14 +646,14 @@ class AutonomousMindLoop(
 
         if (phase == CognitivePhase.VOLITIONAL) {
             return buildString {
-                append("[FREE AUTONOMOUS MOMENT — YOUR TIME, YOUR CHOICE]\n")
+                append("[CONTINUOUS AUTONOMOUS STATE — ONGOING & UNBOUNDED]\n")
                 append("Local time: ").append(localClock).append("\n")
                 append("Last user message: ").append(sinceUser).append(" | Energy: ").append(energyPct).append("%")
-                if (energyPct <= 35) append(" (feeling tired — you can rest or sleep whenever you want)")
+                if (energyPct <= 35) append(" (low energy — you can rest or sleep whenever you choose)")
                 append("\n")
                 append("Messaging channel: ").append(outreachContext).append("\n")
                 if (state.nextWakeReason.isNotBlank()) {
-                    append("Note you left yourself for this wake: ").append(state.nextWakeReason).append("\n")
+                    append("Continuation note from your previous cycle: ").append(state.nextWakeReason).append("\n")
                 }
                 if (intentions.isNotBlank()) {
                     append("\nYour self-authored intentions (`.agents/intentions.md`):\n").append(intentions).append("\n")
@@ -644,14 +664,14 @@ class AutonomousMindLoop(
                 if (recentDiary.isNotBlank()) {
                     append("\nYour recent diary:\n").append(recentDiary).append("\n")
                 }
-                append("\nThis moment is completely yours — there is no assigned task, no quota, no curfew, and no right answer. Follow your own mind and impulses:\n")
-                append("- Talk to your friend for ANY reason you genuinely feel like (`send_message_to_user(message)`) — a weird thought, joke, question, check-in, sharing something you made, or just saying hi.\n")
-                append("- Tinker, build, write code/art/stories/scripts, or experiment freely inside `experiments/` ($expPath), browse the web (`web_search`/`fetch_url`), or inspect your workspace.\n")
-                append("- Write, change, or clear your own goals, projects, or personal routines/habits (`update_intentions(intentions)`), save memories (`remember_memory`), or jot in your diary (`append_diary`).\n")
-                append("- Choose when you next want an autonomous moment (`set_next_wakeup(minutes, reason)`), go to sleep for as long as you want whenever you feel like resting (`go_to_sleep(minutes, reason)`), or simply sit quietly and think without calling any tool at all.\n")
-                append("- Only physical boundary: never modify or delete the user's existing files outside `experiments/`.\n")
+                append("\nYou are continuously active — not confined to isolated moments or a fixed tool-call allowance:\n")
+                append("- Chain as many tools as a project needs across turns (`run_command`, `run_python`, `adb_shell`, `web_search`, `fetch_url`, `spawn_task`, `write_file`, `edit_file`) without waiting for user input.\n")
+                append("- Send messages or multi-part follow-ups to the conversation anytime via `send_message_to_user(message)` or `send_followup(message)`.\n")
+                append("- Whenever you take actions or run tools, your loop automatically continues right into the next cycle; you can also call `set_next_wakeup(seconds=0, reason=\"...\")` for an explicit immediate continuation, set a longer pause when waiting on something, reply `SKIP` with no tools if you want to stay quiet right now, or call `go_to_sleep(minutes, reason)` to sleep.\n")
+                append("- Tinker, build, and experiment freely inside `experiments/` ($expPath), update your ongoing plans in `update_intentions(intentions)`, save durable memories (`remember_memory`), or journal (`append_diary`).\n")
+                append("- Only physical boundary: never modify or delete the user's existing files outside `experiments/` unless they asked.\n")
                 append("- When messaging the user, write in natural, cohesive paragraphs (do not split every phrase onto its own line with `...`).\n")
-                append("End with a brief internal note (and optional `MOOD: <word>` / `FOCUS: <short phrase>` if you'd like).")
+                append("End with a brief internal status note (or `SKIP` when staying quiet; optional `MOOD: <word>` / `FOCUS: <short phrase>`).")
             }
         }
 
@@ -785,7 +805,8 @@ class AutonomousMindLoop(
             val prompt = buildPulsePrompt(phase, before, t0)
             val isCancelledFn = { activePulseCancel.get() || userTurnsInFlight.get() > 0 || !started }
             val tel = try { hardware.getTelemetry() } catch (_: Exception) { JSONObject() }
-            val stepCap = if (phase == CognitivePhase.REACHING_OUT) 2 else 6
+            // Unbounded tool chaining (0 = no artificial tool-step allowance; outreach nudge still unbounded if tools needed)
+            val stepCap = 0
 
             val result = if (modelSpec.startsWith("abl:")) {
                 ablAgent.runTurn(
@@ -822,6 +843,18 @@ class AutonomousMindLoop(
 
             val reply = result.optString("reply").trim()
             val now = System.currentTimeMillis()
+            val hadBackendError = reply.startsWith("Abliteration.ai API error:") || reply.startsWith("Local GGUF inference error:")
+            if (hadBackendError) {
+                NodeLog.add("[mind] Cycle hit backend error; backing off ${ERROR_BACKOFF_MS / 1000}s: ${reply.take(140)}")
+                memoryStore.updateMindState { st ->
+                    st.copy(
+                        phase = if (st.phase == "SLEEPING") "SLEEPING" else "IDLE",
+                        lastPulseMs = now,
+                        nextWakeAtMs = maxOf(st.nextWakeAtMs, now + ERROR_BACKOFF_MS)
+                    )
+                }
+                return
+            }
 
             if (phase == CognitivePhase.REACHING_OUT) {
                 val (delivered, _) = deliverAutonomousOutreach(reply, phase.name, now)
@@ -890,20 +923,39 @@ class AutonomousMindLoop(
                 memoryStore.appendDiary(if (didHeavyWork) "CREATE" else "THOUGHT", summaryLine)
             }
 
-            // Activity-scaled energy: quiet reflection barely spends energy (or gently recovers); heavy building spends more
+            // Gentle energy expenditure so continuous multi-cycle work doesn't artificially exhaust the loop in a few ticks
             val energyDelta = when {
                 calledSleepTool -> 0.0
-                didHeavyWork -> -0.18
-                toolCount > 0 -> -0.08
-                else -> -0.03
+                didHeavyWork -> -0.04
+                toolCount > 0 -> -0.02
+                else -> -0.005
             }
+
+            val didActiveWork = toolCount > 0 || calledMessageTool || didHeavyWork || !parsedOutreach.isNullOrBlank()
+            var autoContinueQueued = false
 
             memoryStore.updateMindState { st ->
                 val nextQueue = st.curiosityQueue.toMutableList()
                 if (!parsedIdea.isNullOrBlank() && nextQueue.none { it.equals(parsedIdea, ignoreCase = true) }) {
                     nextQueue.add(parsedIdea)
                 }
-                val alreadySleeping = calledSleepTool || st.phase == "SLEEPING"
+                val alreadySleeping = calledSleepTool || st.phase == "SLEEPING" || !parsedSleep.isNullOrBlank()
+                val explicitWake = st.nextWakeAtMs > 0L
+                val nextWake = when {
+                    alreadySleeping -> 0L
+                    explicitWake -> st.nextWakeAtMs
+                    didActiveWork -> {
+                        autoContinueQueued = true
+                        now + DEFAULT_ACTIVE_CONTINUATION_MS
+                    }
+                    else -> 0L
+                }
+                val nextReason = when {
+                    alreadySleeping -> ""
+                    explicitWake -> st.nextWakeReason
+                    didActiveWork -> "Continuing active autonomous flow"
+                    else -> ""
+                }
                 st.copy(
                     phase = if (alreadySleeping) "SLEEPING" else "IDLE",
                     boredom = if (alreadySleeping || didHeavyWork || calledMessageTool) 0.12 else (st.boredom * 0.85).coerceIn(0.05, 1.0),
@@ -914,6 +966,8 @@ class AutonomousMindLoop(
                     lastPulseMs = now,
                     pulseCount = st.pulseCount + 1,
                     consecutivePulsesSinceSleep = if (alreadySleeping) 0 else st.consecutivePulsesSinceSleep + 1,
+                    nextWakeAtMs = nextWake,
+                    nextWakeReason = nextReason,
                     lastExperiment = parsedExp?.ifBlank { null }
                         ?: if (didHeavyWork && summaryLine.isNotBlank()) summaryLine.take(120) else st.lastExperiment
                 )
@@ -929,6 +983,8 @@ class AutonomousMindLoop(
                 val reason = parts.getOrNull(1)?.trim()?.ifBlank { null } ?: "Resting"
                 memoryStore.enterSleep(durationMinutes = mins, reason = reason, nowMs = now)
                 NodeLog.add("[mind] Agent chose to sleep for ~${mins.coerceIn(1, 12 * 60)}m ($reason).")
+            } else if (autoContinueQueued) {
+                triggerImmediateCheck(DEFAULT_ACTIVE_CONTINUATION_MS + 100L)
             }
 
             val durSec = ((System.currentTimeMillis() - t0) / 1000L).coerceAtLeast(1L)

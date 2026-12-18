@@ -30,7 +30,7 @@ class AblAgent(
         priorMessages: JSONArray? = null,
         isCancelled: () -> Boolean = { false },
         onHeartbeat: (() -> Unit)? = null,
-        maxSteps: Int = 16,
+        maxSteps: Int = 0,
         autonomousMode: Boolean = false,
         onEvent: (JSONObject) -> Unit
     ): JSONObject {
@@ -306,8 +306,10 @@ class AblAgent(
             }
 
             var reasoningOnlyRetries = 0
-            for (step in 0 until maxSteps.coerceIn(1, 20)) {
-                if (isCancelled()) break
+            var autoLengthContinuations = 0
+            var stepCounter = 0
+            while (!isCancelled() && (maxSteps <= 0 || stepCounter < maxSteps)) {
+                val step = stepCounter++
                 onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
                 onHeartbeat?.invoke()
 
@@ -429,6 +431,21 @@ class AblAgent(
                         )
                         continue
                     }
+                    if (turnRes.finishReason.equals("length", ignoreCase = true) && stripped.isNotBlank() && autoLengthContinuations < 8) {
+                        autoLengthContinuations++
+                        val segment = ConversationalHarness.normalizeLegibleFormatting(stripped)
+                        if (!turnRes.streamedDeltas || segment != contentText) {
+                            onEvent(JSONObject().put("delta", segment))
+                        }
+                        onEvent(JSONObject().put("followup", segment))
+                        rawHistory.add(JSONObject().put("role", "assistant").put("content", segment))
+                        rawHistory.add(
+                            JSONObject()
+                                .put("role", "user")
+                                .put("content", "[System: Your message hit the single-turn token boundary and was delivered cleanly. Immediately continue in this follow-up turn — keep writing from where you left off or call any tools you need, without repeating what was already sent.]")
+                        )
+                        continue
+                    }
                     finalReply = stripped.ifBlank {
                         (if (toolsLog.length() > 0) synthesizeFinalReply("no final response was produced after tool calls") else "")
                             .ifBlank { ConversationalHarness.buildCleanToolFallback(toolsLog) }
@@ -444,10 +461,10 @@ class AblAgent(
                 val uniqueCalls = mutableListOf<Triple<String, String, JSONObject>>()
                 for (c in callsToRun) {
                     val sig = "${c.second}:${c.third}"
-                    val isRepeatedFailingExec = c.second in setOf("run_command", "run_python", "run_tool") &&
-                        (failedCmdCounts[sig] ?: 0) >= 2
+                    val isRepeatedFailingExec = c.second in setOf("run_command", "adb_shell", "run_python", "run_tool") &&
+                        (failedCmdCounts[sig] ?: 0) >= 3
                     if (isRepeatedFailingExec) continue
-                    if (c.second in setOf("update_plan", "update_steps", "update_focus", "write_file", "edit_file", "run_command", "run_python", "run_tool", "install_tool") || sig !in seenToolCalls) {
+                    if (c.second in setOf("update_plan", "update_steps", "update_focus", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") || sig !in seenToolCalls) {
                         seenToolCalls.add(sig)
                         uniqueCalls.add(c)
                     }
@@ -520,12 +537,28 @@ class AblAgent(
                         .put("args", argsObj)
                     onEvent(JSONObject().put("tool", toolEntry))
 
-                    val (ok, output) = precomputedReads[callId] ?: toolkit.executeTool(fnName, argsObj, isCancelled)
+                    val (ok, output) = if (fnName == "send_followup") {
+                        val fMsg = ConversationalHarness.normalizeLegibleFormatting(
+                            argsObj.optString("message", argsObj.optString("text", argsObj.optString("content", ""))).trim()
+                        )
+                        if (fMsg.isBlank()) {
+                            false to "Missing required `message` argument."
+                        } else {
+                            if (autonomousMode) {
+                                toolkit.proactiveMessageHandler?.invoke(fMsg)
+                            } else {
+                                onEvent(JSONObject().put("followup", fMsg))
+                            }
+                            true to "Follow-up message delivered; continuing turn."
+                        }
+                    } else {
+                        precomputedReads[callId] ?: toolkit.executeTool(fnName, argsObj, isCancelled)
+                    }
                     val toolMs = maxOf(0L, System.currentTimeMillis() - toolT0)
                     planToolDone(ok)
 
                     val execSig = "$fnName:$argsObj"
-                    if (fnName in setOf("run_command", "run_python", "run_tool")) {
+                    if (fnName in setOf("run_command", "adb_shell", "run_python", "run_tool")) {
                         if (ok) failedCmdCounts.remove(execSig)
                         else failedCmdCounts[execSig] = (failedCmdCounts[execSig] ?: 0) + 1
                     }

@@ -346,7 +346,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
     }
 
     /**
-     * Lets the agent set its own self-paced tempo until its next autonomous moment.
+     * Lets the agent set its own self-paced tempo (including 0ms / sub-minute immediate continuation).
      */
     @Synchronized
     fun scheduleNextWake(
@@ -354,11 +354,21 @@ class AgentMemoryStore(private val workspaceDir: File) {
         reason: String = "",
         nowMs: Long = System.currentTimeMillis()
     ): MindState {
-        val mins = minutesFromNow.coerceIn(1, 12 * 60)
+        val mins = minutesFromNow.coerceIn(0, 12 * 60)
+        return scheduleNextWakeDelayMs(mins * 60_000L, reason, nowMs)
+    }
+
+    @Synchronized
+    fun scheduleNextWakeDelayMs(
+        delayMs: Long,
+        reason: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): MindState {
+        val clampedMs = delayMs.coerceIn(0L, 12L * 3_600_000L)
         val cleanReason = reason.trim().take(120)
         return updateMindState { st ->
             st.copy(
-                nextWakeAtMs = nowMs + mins * 60_000L,
+                nextWakeAtMs = (nowMs + clampedMs).coerceAtLeast(1L),
                 nextWakeReason = cleanReason
             )
         }
