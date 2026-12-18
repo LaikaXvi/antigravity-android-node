@@ -91,6 +91,11 @@ class NodeForegroundService : Service() {
 
         fun lanEndpoint(): String = "http://${getLanIp()}:$PORT/chat"
 
+        fun reachableLanEndpoint(): String? {
+            val ip = getLanIp()
+            return if (ip.isNotBlank() && ip != "127.0.0.1") "http://$ip:$PORT/chat" else null
+        }
+
         fun currentEndpoint(): String {
             val tunnel = currentTunnelUrl
             return if (!tunnel.isNullOrBlank()) "$tunnel/chat" else lanEndpoint()
@@ -176,21 +181,37 @@ class NodeForegroundService : Service() {
         }
 
         fun getLanIp(): String {
+            var fallbackIp: String? = null
             try {
                 val interfaces = NetworkInterface.getNetworkInterfaces()
                 while (interfaces.hasMoreElements()) {
                     val iface = interfaces.nextElement()
                     if (!iface.isUp || iface.isLoopback) continue
+                    val name = iface.name?.lowercase() ?: ""
+                    if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("dummy")) continue
+                    val isPreferredLan =
+                        name.startsWith("wlan") ||
+                            name.startsWith("swlan") ||
+                            name.startsWith("eth") ||
+                            name.startsWith("ap") ||
+                            name.startsWith("rndis") ||
+                            name.startsWith("usb")
                     val addrs = iface.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val addr = addrs.nextElement()
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                            return addr.hostAddress ?: "127.0.0.1"
+                            val ip = addr.hostAddress
+                            if (!ip.isNullOrBlank()) {
+                                if (isPreferredLan) return ip
+                                if (fallbackIp == null && !name.startsWith("rmnet") && !name.startsWith("ccmni")) {
+                                    fallbackIp = ip
+                                }
+                            }
                         }
                     }
                 }
             } catch (_: Exception) {}
-            return "127.0.0.1"
+            return fallbackIp ?: "127.0.0.1"
         }
     }
 
@@ -201,7 +222,9 @@ class NodeForegroundService : Service() {
     @Volatile private var lastNetworkHandle: Long? = null
     private val beaconExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
     @Volatile private var beaconKeepaliveTask: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile private var beaconRetryTask: java.util.concurrent.ScheduledFuture<*>? = null
     @Volatile private var lastBeaconUrl: String? = null
+    @Volatile private var lastBeaconSentAtMs: Long = 0L
     private lateinit var agyManager: AgyProcessManager
     private lateinit var tunnelManager: CloudflareTunnelManager
     private lateinit var hardwareManager: DeviceHardwareManager
@@ -247,8 +270,9 @@ class NodeForegroundService : Service() {
                     NodeLog.add("[power] Tip: tap Battery Exempt in Host Node settings for unrestricted screen-off reliability.")
                 }
             } catch (_: Exception) {}
-            // Always refresh the tunnel on first start so the initial pairing endpoint is valid
-            startTunnel(refreshOnFirstStart = true)
+            // Start tunnel directly without double-tunnel warmup stall; CloudflareTunnelManager
+            // automatically recycles once only if health verification actually fails.
+            startTunnel(refreshOnFirstStart = false)
         } else {
             server?.ensureListening()
         }
@@ -314,15 +338,33 @@ class NodeForegroundService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun publishBeaconAsync(tunnelBaseUrl: String, logIfChanged: Boolean = true) {
+    private fun publishBeaconAsync(tunnelBaseUrl: String, logIfChanged: Boolean = true, attempt: Int = 0) {
         if (!tunnelBaseUrl.startsWith("https://")) return
         val tok = getOrCreateToken(this)
         if (tok.isBlank()) return
+        beaconRetryTask?.cancel(false)
         beaconExecutor.execute {
-            val ok = PairingHelper.publishTunnelBeacon(tunnelBaseUrl, tok)
-            if (ok && logIfChanged && lastBeaconUrl != tunnelBaseUrl) {
-                lastBeaconUrl = tunnelBaseUrl
-                NodeLog.add("[tunnel] Auto-reconnect beacon published for paired clients.")
+            val lanUrl = reachableLanEndpoint()
+            val ok = PairingHelper.publishTunnelBeacon(tunnelBaseUrl, tok, lanUrl)
+            if (ok) {
+                lastBeaconSentAtMs = System.currentTimeMillis()
+                if (logIfChanged && lastBeaconUrl != tunnelBaseUrl) {
+                    lastBeaconUrl = tunnelBaseUrl
+                    NodeLog.add("[tunnel] Auto-reconnect beacon published for paired clients.")
+                } else if (lastBeaconUrl == null) {
+                    lastBeaconUrl = tunnelBaseUrl
+                }
+            } else if (isRunning && attempt < 4) {
+                val delaysMs = longArrayOf(2500L, 6000L, 15000L, 30000L)
+                val delay = delaysMs[attempt.coerceIn(0, delaysMs.lastIndex)]
+                beaconRetryTask = beaconExecutor.schedule({
+                    val active = currentTunnelUrl ?: tunnelBaseUrl
+                    if (isRunning && active.startsWith("https://")) {
+                        publishBeaconAsync(active, logIfChanged = logIfChanged, attempt = attempt + 1)
+                    }
+                }, delay, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } else if (!ok) {
+                NodeLog.add("[tunnel] Beacon publish retry deferred to keepalive loop.")
             }
         }
     }
@@ -333,12 +375,23 @@ class NodeForegroundService : Service() {
             if (!isRunning) return@scheduleWithFixedDelay
             val url = currentTunnelUrl
             if (!url.isNullOrBlank() && tunnelStatus == "live" && url.startsWith("https://")) {
-                val tok = getOrCreateToken(this)
-                if (tok.isNotBlank()) {
-                    PairingHelper.publishTunnelBeacon(url, tok)
+                val now = System.currentTimeMillis()
+                val needsSync = lastBeaconUrl != url || (now - lastBeaconSentAtMs) >= 10 * 60_000L
+                if (needsSync) {
+                    val tok = getOrCreateToken(this)
+                    if (tok.isNotBlank()) {
+                        val ok = PairingHelper.publishTunnelBeacon(url, tok, reachableLanEndpoint())
+                        if (ok) {
+                            lastBeaconSentAtMs = now
+                            if (lastBeaconUrl != url) {
+                                lastBeaconUrl = url
+                                NodeLog.add("[tunnel] Auto-reconnect beacon synced.")
+                            }
+                        }
+                    }
                 }
             }
-        }, 10, 10, java.util.concurrent.TimeUnit.MINUTES)
+        }, 1, 1, java.util.concurrent.TimeUnit.MINUTES)
     }
 
     private fun startTunnel(refreshOnFirstStart: Boolean = false) {
@@ -347,7 +400,17 @@ class NodeForegroundService : Service() {
         notifyTunnelChanged(null, if (refreshOnFirstStart) "refreshing" else "starting")
         refreshNotification()
         startBeaconKeepalive()
-        tunnelManager.start(PORT, cfToken, cfHost, refreshOnFirstStart = refreshOnFirstStart) { url, status ->
+        tunnelManager.start(
+            PORT,
+            cfToken,
+            cfHost,
+            refreshOnFirstStart = refreshOnFirstStart,
+            onCandidateRegistered = { candidateUrl ->
+                if (candidateUrl.startsWith("https://")) {
+                    publishBeaconAsync(candidateUrl, logIfChanged = true)
+                }
+            }
+        ) { url, status ->
             notifyTunnelChanged(url, status)
             refreshNotification()
             if (status == "live" && !url.isNullOrBlank() && url.startsWith("https://")) {
@@ -361,7 +424,10 @@ class NodeForegroundService : Service() {
         liveRuntime = null
         beaconKeepaliveTask?.cancel(false)
         beaconKeepaliveTask = null
+        beaconRetryTask?.cancel(false)
+        beaconRetryTask = null
         lastBeaconUrl = null
+        lastBeaconSentAtMs = 0L
         notifyTunnelChanged(null, "stopped")
         unregisterNetworkMonitor()
         tunnelManager.stop()

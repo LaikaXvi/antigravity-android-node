@@ -231,6 +231,22 @@ class BridgeHttpServer(
                     put("shizukuReady", shzReady)
                     put("shizukuPrivilege", agy.toolkit.shizukuShell.privilegeLabel())
                     put("uptimeSec", SystemClock.elapsedRealtime() / 1000)
+                    val bearer = headers["authorization"]
+                        ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+                        ?.substring(7)
+                        ?.trim()
+                        .orEmpty()
+                    if (token.isNotBlank() && bearer == token) {
+                        put("tunnelStatus", NodeForegroundService.tunnelStatus)
+                        val liveTunnel = NodeForegroundService.currentTunnelUrl
+                            ?.trim()
+                            ?.removeSuffix("/")
+                            ?.takeIf { it.startsWith("https://") }
+                        if (!liveTunnel.isNullOrBlank()) {
+                            put("publicEndpointUrl", if (liveTunnel.endsWith("/chat")) liveTunnel else "$liveTunnel/chat")
+                        }
+                        NodeForegroundService.reachableLanEndpoint()?.let { put("lanEndpointUrl", it) }
+                    }
                 }
                 writeJson(out, 200, json)
                 return
@@ -293,6 +309,7 @@ class BridgeHttpServer(
                 if (left <= 0) pairTickets.remove(tid)
 
                 val ep = NodeForegroundService.currentEndpoint()
+                val lanEp = NodeForegroundService.reachableLanEndpoint()
                 val nodeName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Node" }
                 val wantsJson = (headers["accept"] ?: "").contains("application/json", ignoreCase = true) ||
                     query["format"] == "json"
@@ -302,10 +319,11 @@ class BridgeHttpServer(
                         put("url", ep)
                         put("token", token)
                         put("name", nodeName)
+                        if (!lanEp.isNullOrBlank() && lanEp != ep) put("lanUrl", lanEp)
                     }
                     writeJson(out, 200, json)
                 } else {
-                    val pairCode = PairingHelper.buildPairCode(ep, token, nodeName)
+                    val pairCode = PairingHelper.buildPairCode(ep, token, nodeName, lanEp)
                     val html = """
                         <!doctype html>
                         <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

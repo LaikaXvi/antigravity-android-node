@@ -35,11 +35,22 @@ object PairingHelper {
         repeat(6) { append(CLEAN_ALPHABET[shortRandom.nextInt(CLEAN_ALPHABET.length)]) }
     }
 
-    fun encodePayload(endpointUrl: String, token: String, name: String = "Android Node"): String {
+    fun encodePayload(
+        endpointUrl: String,
+        token: String,
+        name: String = "Android Node",
+        lanUrl: String? = null
+    ): String {
         val json = JSONObject().apply {
             put("url", endpointUrl)
             put("token", token)
             put("name", name)
+            val cleanLan = lanUrl?.trim()?.takeIf {
+                it.startsWith("http://") && !it.startsWith("http://127.0.0.1") && !it.startsWith("http://localhost")
+            }
+            if (cleanLan != null && cleanLan != endpointUrl) {
+                put("lanUrl", cleanLan)
+            }
         }.toString()
         return Base64.encodeToString(
             json.toByteArray(Charsets.UTF_8),
@@ -47,12 +58,22 @@ object PairingHelper {
         )
     }
 
-    fun buildPairCode(endpointUrl: String, token: String, name: String = "Android Node"): String =
-        "atmpair://${encodePayload(endpointUrl, token, name)}"
+    fun buildPairCode(
+        endpointUrl: String,
+        token: String,
+        name: String = "Android Node",
+        lanUrl: String? = null
+    ): String =
+        "atmpair://${encodePayload(endpointUrl, token, name, lanUrl)}"
 
-    fun buildPairUrl(endpointUrl: String, token: String, name: String = "Android Node"): String {
+    fun buildPairUrl(
+        endpointUrl: String,
+        token: String,
+        name: String = "Android Node",
+        lanUrl: String? = null
+    ): String {
         val base = endpointUrl.removeSuffix("/chat").removeSuffix("/")
-        return "$base/pair#${encodePayload(endpointUrl, token, name)}"
+        return "$base/pair#${encodePayload(endpointUrl, token, name, lanUrl)}"
     }
 
     fun buildShareText(endpointUrl: String, token: String, label: String = "Atmosphere"): String {
@@ -527,25 +548,42 @@ object PairingHelper {
         return "atmsync-${digest.take(24)}"
     }
 
-    /**
-     * Publishes the current public endpoint URL signed with HMAC-SHA256(token, "$endpointUrl|$ts")
-     * to the node's private beacon topic on ntfy.sh so paired clients seamlessly recover from 530/1033.
-     */
-    fun publishTunnelBeacon(endpointUrl: String, token: String): Boolean {
+    fun buildSignedBeaconPayload(
+        endpointUrl: String,
+        token: String,
+        lanUrl: String? = null,
+        tsMs: Long = System.currentTimeMillis()
+    ): String? {
         val cleanUrl = endpointUrl.trim().removeSuffix("/")
         val cleanTok = token.trim()
-        if (!cleanUrl.startsWith("https://") || cleanTok.isBlank()) return false
+        if (!cleanUrl.startsWith("https://") || cleanTok.isBlank()) return null
         val finalUrl = if (cleanUrl.endsWith("/chat")) cleanUrl else "$cleanUrl/chat"
+        val sig = hmacSha256Hex(cleanTok, "$finalUrl|$tsMs")
+        val cleanLan = lanUrl?.trim()?.removeSuffix("/")?.takeIf {
+            it.startsWith("http://") && !it.startsWith("http://127.0.0.1") && !it.startsWith("http://localhost")
+        }?.let { if (it.endsWith("/chat")) it else "$it/chat" }
+        return JSONObject().apply {
+            put("v", 1)
+            put("url", finalUrl)
+            put("ts", tsMs)
+            put("sig", sig)
+            if (!cleanLan.isNullOrBlank()) {
+                put("lanUrl", cleanLan)
+                put("lanSig", hmacSha256Hex(cleanTok, "$cleanLan|$tsMs"))
+            }
+        }.toString()
+    }
+
+    /**
+     * Publishes the current public endpoint URL signed with HMAC-SHA256(token, "$endpointUrl|$ts")
+     * (plus optional HMAC-signed LAN fallback URL) to the node's private beacon topic on ntfy.sh
+     * so paired clients seamlessly recover after APK updates or tunnel rotations.
+     */
+    fun publishTunnelBeacon(endpointUrl: String, token: String, lanUrl: String? = null): Boolean {
+        val cleanTok = token.trim()
+        val payload = buildSignedBeaconPayload(endpointUrl, cleanTok, lanUrl) ?: return false
         return try {
             val topic = deriveTunnelBeaconTopic(cleanTok)
-            val ts = System.currentTimeMillis()
-            val sig = hmacSha256Hex(cleanTok, "$finalUrl|$ts")
-            val payload = JSONObject().apply {
-                put("v", 1)
-                put("url", finalUrl)
-                put("ts", ts)
-                put("sig", sig)
-            }.toString()
             val (code, _) = httpRequest(
                 "https://ntfy.sh/$topic",
                 method = "POST",

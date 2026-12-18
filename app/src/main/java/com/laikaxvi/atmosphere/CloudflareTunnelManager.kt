@@ -69,6 +69,7 @@ class CloudflareTunnelManager(private val context: Context) {
         namedToken: String = "",
         customHostname: String = "",
         refreshOnFirstStart: Boolean = false,
+        onCandidateRegistered: ((String) -> Unit)? = null,
         onStateChanged: (String?, String) -> Unit
     ) {
         stop()
@@ -211,6 +212,12 @@ class CloudflareTunnelManager(private val context: Context) {
                         }
                         if (!verificationStarted.compareAndSet(false, true)) return
 
+                        // Notify early once Cloudflare edge registers at least one active connection so
+                        // paired Slideout clients can discover the rotated endpoint immediately after an APK update.
+                        if (candidate.startsWith("https://")) {
+                            try { onCandidateRegistered?.invoke(candidate) } catch (_: Exception) {}
+                        }
+
                         // When screen is off / Doze is active (or we already did a verification recycle),
                         // publish directly after edge registration so Doze-throttled probes never loop-kill cloudflared.
                         if (isScreenOffOrDoze() || verifyRecycles.get() >= 1) {
@@ -234,12 +241,12 @@ class CloudflareTunnelManager(private val context: Context) {
                                     publishLive(candidate, verifiedLabel = false)
                                     return@schedule
                                 }
-                                if (probeHealth("$candidate/health", 6_000)) {
+                                if (probeHealth("$candidate/health", 5_000)) {
                                     verified = true
                                     break
                                 }
                                 if (attempt < 4) {
-                                    try { Thread.sleep(1500L) } catch (_: InterruptedException) { return@schedule }
+                                    try { Thread.sleep(1000L) } catch (_: InterruptedException) { return@schedule }
                                 }
                             }
                             if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
@@ -258,7 +265,7 @@ class CloudflareTunnelManager(private val context: Context) {
                                 // Publish registered tunnel rather than recycle-looping
                                 publishLive(candidate, verifiedLabel = false)
                             }
-                        }, 2000L, TimeUnit.MILLISECONDS)
+                        }, 800L, TimeUnit.MILLISECONDS)
                     }
 
                     BufferedReader(InputStreamReader(started.inputStream, Charsets.UTF_8)).use { r ->

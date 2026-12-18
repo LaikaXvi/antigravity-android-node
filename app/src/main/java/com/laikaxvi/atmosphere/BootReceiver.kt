@@ -7,11 +7,23 @@ import androidx.core.content.ContextCompat
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, NodeForegroundService::class.java)
-            )
+        val action = intent.action ?: return
+        if (shouldAutoStartService(action)) {
+            try {
+                NodeLog.add("[boot] Starting NodeForegroundService on $action")
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, NodeForegroundService::class.java)
+                )
+            } catch (e: Exception) {
+                NodeLog.add("[boot] Auto-start warning ($action): ${e.message}")
+            }
         }
+    }
+
+    companion object {
+        fun shouldAutoStartService(action: String?): Boolean =
+            action == Intent.ACTION_BOOT_COMPLETED ||
+                action == Intent.ACTION_MY_PACKAGE_REPLACED
     }
 }
