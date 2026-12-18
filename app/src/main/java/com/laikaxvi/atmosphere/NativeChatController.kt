@@ -3130,7 +3130,7 @@ class NativeChatController(
             hint = "Raw ADB shell command (UID 2000 / 0)"
             setHintTextColor(palette.muted)
             setTextColor(palette.text)
-            typeface = monoTypeface
+            typeface = firaTypeface
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setSingleLine(true)
             setPadding(dp(9), dp(7), dp(9), dp(7))
@@ -3140,7 +3140,7 @@ class NativeChatController(
         val shzOutTv = TextView(activity).apply {
             text = ""
             visibility = View.GONE
-            typeface = monoTypeface
+            typeface = firaTypeface
             setTextColor(palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextIsSelectable(true)
