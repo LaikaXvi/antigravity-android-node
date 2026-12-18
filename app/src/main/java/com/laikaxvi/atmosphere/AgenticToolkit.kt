@@ -45,6 +45,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     val browserRelay = BrowserRelayClient(agy.appContext)
     val multimodal = MultimodalGenerator(agy.appContext, agy.workspaceDir)
     val senses = SensesToolkit(agy.appContext, agy.workspaceDir)
+    val shizukuShell = ShizukuShellManager(agy.appContext)
     val memoryStore = AgentMemoryStore(agy.workspaceDir)
     val backgroundTasks = BackgroundTaskManager(agy.workspaceDir) { title, status, summary ->
         memoryStore.appendDiary("TASK", "Child task '$title' $status: $summary")
@@ -73,7 +74,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
 
         val KNOWN_TOOLS = setOf(
             "read_file", "view_file", "write_file", "edit_file",
-            "list_dir", "search_files", "run_python", "run_command", "device_info",
+            "list_dir", "search_files", "run_python", "run_command", "adb_shell", "shizuku_status", "device_info",
             "read_man", "install_tool", "run_tool",
             "web_search", "fetch_url", "get_time", "spawn_task", "task_status", "list_tasks", "cancel_task",
             "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
@@ -114,7 +115,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "(?i)\\b(" +
                 "read_file|view_file|cat|write_file|create_file|save_file|edit_file|replace_in_file|" +
                 "list_dir|list_directory|list_files|ls|search_files|grep|find_files|" +
-                "run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|" +
+                "run_python|eval_python|exec_python|run_command|exec|shell|sh|bash|adb_shell|shizuku_shell|raw_shell|adb_exec|rish|shizuku_status|adb_status|" +
                 "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|" +
@@ -141,7 +142,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "(?i)\\b(" +
                 "read_file|view_file|write_file|create_file|save_file|edit_file|replace_in_file|" +
                 "list_dir|list_directory|list_files|search_files|find_files|" +
-                "run_python|eval_python|exec_python|run_command|" +
+                "run_python|eval_python|exec_python|run_command|adb_shell|shizuku_shell|raw_shell|adb_exec|rish|shizuku_status|adb_status|" +
                 "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|manpage|install_tool|add_tool|register_tool|install_package|" +
@@ -172,6 +173,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "search_files", "grep", "find_files" -> "search_files"
                 "run_python", "python", "python3", "eval_python", "exec_python" -> "run_python"
                 "run_command", "exec", "shell", "sh", "bash" -> "run_command"
+                "adb_shell", "shizuku_shell", "raw_shell", "adb_exec", "rish", "adb" -> "adb_shell"
+                "shizuku_status", "adb_status" -> "shizuku_status"
                 "device_info", "device_status", "get_device_status" -> "device_info"
                 "web_search", "search_web", "google", "internet_search", "lookup" -> "web_search"
                 "fetch_url", "read_url", "get_url", "browse", "open_url" -> "fetch_url"
@@ -288,6 +291,16 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     val c = firstStr("command", "cmd", "shell", "script", "code")
                     if (c.isNotEmpty()) norm.put("command", c)
                 }
+                "adb_shell" -> {
+                    val c = firstStr("command", "cmd", "shell", "script")
+                    val cwd = firstStr("cwd", "dir", "directory", "workdir")
+                    if (c.isNotEmpty()) norm.put("command", c)
+                    if (cwd.isNotEmpty()) norm.put("cwd", cwd)
+                    if (rawArgs.has("timeout_ms") && !norm.has("timeoutMs")) {
+                        norm.put("timeoutMs", rawArgs.optLong("timeout_ms", 30_000L))
+                    }
+                }
+                "shizuku_status" -> {}
                 "device_info" -> {}
                 "web_search" -> {
                     val q = firstStr("query", "q", "search", "term", "topic")
@@ -1031,7 +1044,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("- Browser & DOM Tools (via Slideout Extension, also available in shell via `ag-browser <tool> '<json>'`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate` — use these whenever the user asks about the webpage they are viewing or requests live DOM/CSS edits.\n")
             append("- Multimodal Generation Tools: `generate_image(prompt, output_path, width, height)`, `generate_audio(text, mode, output_path, duration_sec)`, and `generate_video(prompt, output_path, duration_sec)` — save generated PNG/WAV/MP4 files directly into `/workspace/` so chat UIs display or play them inline. `generate_audio` speech uses your trained voice.\n")
             append("- Senses (sight, voice, hearing):\n").append(SensesToolkit.PROMPT_BULLETS).append("\n")
-            append("- MCP Servers & ADB Tools: Discovered MCP servers: ").append(listMcpServersBrief()).append(". Call stdio MCP servers via `run_command` (e.g. `python3 /workspace/tools/mcp/android_device/server.py` JSON-RPC `tools/list` / `tools/call`) or register new MCP servers with `install_tool(name, kind=\"mcp\", source=...)` and invoke them with `run_tool`. For ADB tasks (`adb devices`, `adb connect <ip:port>`, `adb shell`, `adb install`, `adb logcat`), run `adb` directly via `run_command` (if `adb` is missing, install it first with `pkg -Sy --noconfirm android-tools`). Use `android_device` MCP and `device_info` for local phone telemetry, clipboard, and notifications.\n")
+            append("- MCP Servers & Shizuku Raw ADB Shell: Discovered MCP servers: ").append(listMcpServersBrief()).append(". Call stdio MCP servers via `run_command` (e.g. `python3 /workspace/tools/mcp/android_device/server.py` JSON-RPC `tools/list` / `tools/call`) or register new MCP servers with `install_tool(name, kind=\"mcp\", source=...)` and invoke them with `run_tool`. For privileged host-Android ADB access (`pm`, `am`, `cmd`, `dumpsys`, `wm`, `input`, `screencap`, `settings`, `appops`, `getprop`, `logcat`, `/data/local/tmp`), call `adb_shell(command, cwd, timeout_ms)` directly (or run `rish -c \"...\"` / `adb shell ...` inside `run_command`), which executes on the host OS at ADB `UID 2000 (shell)` or `UID 0 (root)` via Shizuku; check `shizuku_status()` if Shizuku needs to be started or authorized. Use `android_device` MCP and `device_info` for local phone telemetry, clipboard, and notifications.\n")
             append("- Available man pages: ").append(manNames).append("\n")
             append("- Installed skills: ").append(skillNames).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
@@ -1052,7 +1065,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), adb_shell(command, cwd, timeout_ms), shizuku_status(), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -1647,6 +1660,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("search_files", "Search for a text pattern across workspace files.", mapOf("query" to ("string" to "Substring or regex to search for")), listOf("query")))
             put(fn("run_python", "Execute Python 3.14 code directly using the pre-bundled on-device Python runtime.", mapOf("code" to ("string" to "Python code to execute")), listOf("code")))
             put(fn("run_command", "Execute a non-interactive bundled bash/sh, pip, man, or agy command in the PTY.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
+            put(fn("adb_shell", "Execute a privileged raw-access Android ADB shell command directly on the host OS via Shizuku (UID 2000 shell or UID 0 root, outside proot): pm, am, cmd, dumpsys, wm, input, screencap, settings, appops, getprop, logcat, /data/local/tmp.", mapOf("command" to ("string" to "Raw Android shell command (e.g. 'dumpsys battery' or 'pm list packages -3')"), "cwd" to ("string" to "Optional working directory (default /data/local/tmp)"), "timeout_ms" to ("integer" to "Optional timeout in ms (default 30000)")), listOf("command")))
+            put(fn("shizuku_status", "Inspect Shizuku raw-access ADB shell availability, permission state, privileged UID (2000=adb_shell, 0=root), and SELinux context.", emptyMap()))
             put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
             put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
             put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
@@ -1757,6 +1772,8 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "search_files" -> "Searching ${args.optString("query").take(28)}…"
             "run_python" -> "Running Python…"
             "run_command" -> "Running ${args.optString("command").trim().take(34)}…"
+            "adb_shell" -> "Running ADB shell: ${args.optString("command").trim().take(28)}…"
+            "shizuku_status" -> "Checking Shizuku ADB status…"
             "device_info" -> "Checking device info…"
             "web_search" -> "Searching the web…"
             "get_time" -> "Syncing clock…"
@@ -2414,6 +2431,25 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     }
                     terminal.execShellCommand(cmdStr, timeoutSec = timeoutSec, isCancelled = isCancelled)
                 }
+                "adb_shell" -> {
+                    val norm = Companion.normalizeToolArgs("adb_shell", args)
+                    val cmdStr = norm.optString("command").trim()
+                    if (cmdStr.isBlank()) return false to "Empty command for adb_shell"
+                    val res = shizukuShell.execRaw(norm)
+                    val ok = res.optBoolean("ok", false)
+                    val outText = res.optString("output", "").trimEnd()
+                    if (res.has("error") && outText.isEmpty()) {
+                        false to res.optString("error", "Shizuku ADB execution failed")
+                    } else {
+                        val uidTag = "uid=${res.optInt("uid", -1)}(${res.optString("user", "shell")})"
+                        val code = res.optInt("exitCode", -1)
+                        val body = if (outText.isEmpty()) "(exit code $code, no output)" else outText
+                        ok to "[$uidTag exit=$code]\n$body"
+                    }
+                }
+                "shizuku_status" -> {
+                    true to shizukuShell.getStatusJson().toString(2)
+                }
                 "read_man" -> {
                     extTools.readOrGenerateManPage(args.optString("name").trim()) { cmdArgs, timeoutSec ->
                         runSubprocess(cmdArgs, timeoutSec, isCancelled)
@@ -2450,6 +2486,15 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         append("Storage: ").append(storageLine).append("\n")
                         append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
                         append("Bundled runtimes: bash, sh, ").append(if (pyReady) "python3 (3.14), pip" else "python3 (unavailable)").append(", agy\n")
+                        val shz = shizukuShell.getStatusJson()
+                        append("Shizuku Raw ADB: ").append(
+                            when {
+                                shz.optBoolean("ready") -> "READY (${shz.optString("privilege")} · UID ${shz.optInt("serverUid")})"
+                                shz.optBoolean("binderAlive") -> "RUNNING (permission pending · UID ${shz.optInt("serverUid")})"
+                                shz.optBoolean("installed") -> "INSTALLED (service not started)"
+                                else -> "NOT INSTALLED"
+                            }
+                        ).append("\n")
                         append("Registered tools: ").append(extTools.listInstalledToolsBrief()).append("\n")
                         append("Installed skills: ").append(skillsList)
                     }

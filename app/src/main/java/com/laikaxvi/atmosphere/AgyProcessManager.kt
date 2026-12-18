@@ -117,6 +117,24 @@ class AgyProcessManager(val appContext: Context) {
                         "name": "get_mind_status",
                         "description": "Inspect your current energy %, mood, focus, phase (IDLE/SLEEPING/etc.), and recent diary.",
                         "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "shizuku_status",
+                        "description": "Inspect Shizuku raw-access ADB shell availability, permission state, and privileged UID (2000=adb_shell, 0=root).",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "adb_shell",
+                        "description": "Execute a privileged raw-access Android ADB shell command directly on the host OS via Shizuku (UID 2000 shell or UID 0 root): pm, am, cmd, dumpsys, wm, input, screencap, settings, appops, getprop, logcat.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string", "description": "Raw Android shell command to execute"},
+                                "cwd": {"type": "string", "description": "Optional working directory (default /data/local/tmp)"},
+                                "timeoutMs": {"type": "integer", "description": "Optional timeout in milliseconds (default 30000)"}
+                            },
+                            "required": ["command"]
+                        }
                     }
                 ]
 
@@ -127,7 +145,7 @@ class AgyProcessManager(val appContext: Context) {
                         headers["Content-Type"] = "application/json"
                         data = json.dumps(payload).encode("utf-8")
                     req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
-                    with urllib.request.urlopen(req, timeout=10) as resp:
+                    with urllib.request.urlopen(req, timeout=65) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
                 def call_tool(name, args):
@@ -152,6 +170,14 @@ class AgyProcessManager(val appContext: Context) {
                         return api("POST", "/mind/wake", {"reason": args.get("reason", "Woke up")})
                     if name == "get_mind_status":
                         return api("GET", "/mind/status")
+                    if name == "shizuku_status":
+                        return api("GET", "/shizuku/status")
+                    if name == "adb_shell":
+                        return api("POST", "/shizuku/exec", {
+                            "command": args.get("command", ""),
+                            "cwd": args.get("cwd", ""),
+                            "timeoutMs": int(args.get("timeoutMs", args.get("timeout_ms", 30000)))
+                        })
                     return {"ok": False, "error": f"Unknown tool: {name}"}
 
                 for raw in sys.stdin:

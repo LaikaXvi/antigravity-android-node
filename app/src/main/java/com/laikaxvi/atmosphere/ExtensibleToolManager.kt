@@ -152,7 +152,25 @@ class ExtensibleToolManager(
                 ## SYNOPSIS
                 `device_info({})`
                 ## DESCRIPTION
-                Returns battery, temperature, RAM, storage, workspace path, bundled runtimes, installed tools, and installed skills.
+                Returns battery, temperature, RAM, storage, workspace path, Shizuku Raw ADB status, bundled runtimes, installed tools, and installed skills.
+            """.trimIndent(),
+            "adb_shell" to """
+                # adb_shell(1) — Shizuku Raw-Access Host Android ADB Shell
+                ## SYNOPSIS
+                `adb_shell({"command": "<android_shell_command>", "cwd": "/data/local/tmp", "timeout_ms": 30000})`
+                ## DESCRIPTION
+                Executes raw Android OS commands directly outside `proot` under Shizuku's privileged `UID 2000 (shell)` or `UID 0 (root)` process (`pm`, `am`, `cmd`, `dumpsys`, `wm`, `input`, `screencap`, `settings`, `appops`, `getprop`, `logcat`). Also accessible inside `run_command` via `rish -c "<cmd>"` or `adb shell <cmd>`.
+                ## EXAMPLES
+                - `adb_shell({"command": "id && getprop ro.build.version.release"})`
+                - `adb_shell({"command": "pm list packages -3"})`
+                - `adb_shell({"command": "dumpsys battery"})`
+            """.trimIndent(),
+            "rish" to """
+                # rish(1) — Shizuku Privileged Shell Shim (Inside proot)
+                ## SYNOPSIS
+                `rish -c "<command>"` | `adb shell <command>`
+                ## DESCRIPTION
+                Forwards commands from inside the `proot` container to Atmosphere's host-side `ShizukuRawShellUserService` (`POST /shizuku/exec`) running at ADB `UID 2000 (shell)` or `UID 0 (root)`.
             """.trimIndent(),
             "update_plan" to """
                 # update_plan(1) — Multi-Step Operation Checklist

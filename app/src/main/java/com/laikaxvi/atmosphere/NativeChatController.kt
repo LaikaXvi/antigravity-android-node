@@ -3042,6 +3042,134 @@ class NativeChatController(
         srvCard.addView(endpointCopyTv)
         col.addView(srvCard)
 
+        // 2a. Shizuku Raw-Access ADB Shell (UID 2000 / UID 0 privileged backend)
+        val shzMgr = NodeForegroundService.liveRuntime?.agy?.toolkit?.shizukuShell ?: ShizukuShellManager(activity.applicationContext)
+        val shzCard = settingsCard("Shizuku Raw-Access ADB Shell")
+        val shzStatusTv = TextView(activity).apply {
+            text = "Checking Shizuku binder…"
+            typeface = uiTypeface
+            setTextColor(palette.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        shzCard.addView(shzStatusTv)
+
+        fun refreshShizukuCard() {
+            bgExec.submit {
+                val st = shzMgr.getStatusJson()
+                val ready = st.optBoolean("ready", false)
+                val alive = st.optBoolean("binderAlive", false)
+                val installed = st.optBoolean("installed", false)
+                val uid = st.optInt("serverUid", -1)
+                val priv = st.optString("privilege", "offline")
+                val bound = st.optBoolean("serviceBound", false)
+                val se = st.optString("selinuxContext", "")
+                val summary = buildString {
+                    append("State: ")
+                    when {
+                        ready -> append("ACTIVE · $priv (UID $uid)")
+                        alive -> append("RUNNING · Permission required (UID $uid)")
+                        installed -> append("OFFLINE · Start Shizuku Wireless Debugging")
+                        else -> append("NOT INSTALLED (moe.shizuku.privileged.api)")
+                    }
+                    append("\nUserService: ").append(if (bound) "Bound (IRawShellService)" else if (ready) "On-demand" else "Unbound")
+                    if (se.isNotBlank()) append(" · SELinux: ").append(se)
+                    append("\nAPI: POST /shizuku/exec · /shizuku/session/* · tool: adb_shell · CLI: rish / adb")
+                }
+                mainHandler.post {
+                    shzStatusTv.text = summary
+                    shzStatusTv.setTextColor(if (ready) palette.ok else palette.muted)
+                }
+            }
+        }
+        refreshShizukuCard()
+
+        val shzBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        shzBtnRow.addView(uiBtn("Grant Access", primary = true) {
+            bgExec.submit {
+                val res = shzMgr.requestPermissionBlocking(20_000L)
+                val ok = res.optBoolean("ok", false)
+                val msg = if (ok) {
+                    "Shizuku raw ADB shell authorized (${res.optString("privilege")} · UID ${res.optInt("serverUid")})"
+                } else {
+                    res.optString("error").ifBlank { res.optString("message", "Tap Allow in Shizuku") }
+                }
+                mainHandler.post {
+                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    refreshShizukuCard()
+                }
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = dp(6) } })
+        shzBtnRow.addView(uiBtn("Open Shizuku") {
+            if (!shzMgr.openManagerApp()) {
+                Toast.makeText(activity, "Shizuku app is not installed on this device.", Toast.LENGTH_LONG).show()
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
+        shzBtnRow.addView(uiBtn("Refresh") { refreshShizukuCard() }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.75f) })
+        shzCard.addView(shzBtnRow)
+
+        val shzCmdRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        val shzCmdInput = EditText(activity).apply {
+            setText("id && getprop ro.build.version.release")
+            hint = "Raw ADB shell command (UID 2000 / 0)"
+            setHintTextColor(palette.muted)
+            setTextColor(palette.text)
+            typeface = monoTypeface
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setSingleLine(true)
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        }
+        val shzOutTv = TextView(activity).apply {
+            text = ""
+            visibility = View.GONE
+            typeface = monoTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextIsSelectable(true)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = roundedBg(palette.bg, 8, palette.border, 1)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        shzCmdRow.addView(shzCmdInput)
+        shzCmdRow.addView(uiBtn("Exec", primary = true) {
+            val rawCmd = shzCmdInput.text?.toString()?.trim().orEmpty()
+            if (rawCmd.isEmpty()) return@uiBtn
+            shzOutTv.visibility = View.VISIBLE
+            shzOutTv.text = "Running via Shizuku…"
+            bgExec.submit {
+                val res = shzMgr.execRaw(JSONObject().put("command", rawCmd).put("timeoutMs", 20_000L))
+                val outBody = res.optString("output", "").trimEnd().ifEmpty {
+                    res.optString("error", "(exit=${res.optInt("exitCode", -1)}, no output)")
+                }
+                val header = "[uid=${res.optInt("uid", -1)} exit=${res.optInt("exitCode", -1)} ${res.optLong("durationMs", 0L)}ms]"
+                mainHandler.post {
+                    shzOutTv.text = "$header\n$outBody"
+                    refreshShizukuCard()
+                }
+            }
+        })
+        shzCard.addView(shzCmdRow)
+        shzCard.addView(shzOutTv)
+        col.addView(shzCard)
+
         // 2b. Autonomous Mind & Continuous Memory Controls (live, source-aware status monitor)
         val mindCard = settingsCard("Autonomous Mind & Continuous Memory")
         val mindInfoTv = TextView(activity).apply {

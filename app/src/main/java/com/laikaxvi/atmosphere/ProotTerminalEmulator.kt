@@ -639,6 +639,103 @@ class ProotTerminalEmulator(
                 "ARGS=\"\${2:-{}}\"\n" +
                 "exec /usr/local/bin/python3 -c 'import json,os,sys,urllib.request;u=os.environ.get(\"AGY_BRIDGE_URL\",\"http://127.0.0.1:8766\")+\"/browser/tool\";t=os.environ.get(\"AGY_BRIDGE_TOKEN\",\"\");req=urllib.request.Request(u,data=json.dumps({\"name\":sys.argv[1],\"args\":json.loads(sys.argv[2])}).encode(),headers={\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer \"+t});print(urllib.request.urlopen(req,timeout=20).read().decode())' \"\$TOOL\" \"\$ARGS\"\n"
         )
+
+        // Install `rish` / `shizuku-shell` + local-Shizuku `adb` bridge inside proot so shell agents
+        // can execute raw host-Android ADB commands (UID 2000 shell / UID 0 root) via Shizuku.
+        val rishScript = """
+            #!/usr/local/bin/python3
+            import json, os, sys, urllib.error, urllib.request
+
+            args = sys.argv[1:]
+            if not args:
+                if not sys.stdin.isatty():
+                    cmd = sys.stdin.read()
+                else:
+                    cmd = "id && uname -a"
+            elif args[0] == "-c" and len(args) > 1:
+                cmd = " ".join(args[1:])
+            else:
+                cmd = " ".join(args)
+
+            base = os.environ.get("AGY_BRIDGE_URL", "http://127.0.0.1:8766").rstrip("/")
+            tok = os.environ.get("AGY_BRIDGE_TOKEN", "")
+            payload = json.dumps({"command": cmd, "normalizeAdb": False, "timeoutMs": 60000}).encode("utf-8")
+            req = urllib.request.Request(
+                base + "/shizuku/exec",
+                data=payload,
+                headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=65) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                try:
+                    res = json.loads(e.read().decode("utf-8"))
+                except Exception:
+                    sys.stderr.write(f"rish HTTP {e.code}: {e.reason}\n")
+                    sys.exit(1)
+            except Exception as e:
+                sys.stderr.write(f"rish bridge error: {e}\n")
+                sys.exit(1)
+
+            if res.get("stdout"):
+                sys.stdout.write(res["stdout"])
+                if not res["stdout"].endswith("\n"):
+                    sys.stdout.write("\n")
+            if res.get("stderr"):
+                sys.stderr.write(res["stderr"])
+                if not res["stderr"].endswith("\n"):
+                    sys.stderr.write("\n")
+            if not res.get("stdout") and not res.get("stderr") and res.get("error"):
+                sys.stderr.write(str(res["error"]) + "\n")
+            code = res.get("exitCode", 0 if res.get("ok") else 1)
+            sys.exit(0 if code is None else (code if isinstance(code, int) and code >= 0 else 1))
+        """.trimIndent() + "\n"
+        writeExecWrapper(File(usrBin, "rish"), rishScript)
+        safeSymlink("/usr/bin/rish", File(usrBin, "shizuku-shell"), overwrite = true)
+
+        val adbFile = File(usrBin, "adb")
+        if (!isElfBinary(adbFile)) {
+            val adbShim = """
+                #!/usr/local/bin/python3
+                import json, os, sys, urllib.error, urllib.request
+
+                args = sys.argv[1:]
+                raw = "adb " + " ".join(args) if args else "adb devices"
+                base = os.environ.get("AGY_BRIDGE_URL", "http://127.0.0.1:8766").rstrip("/")
+                tok = os.environ.get("AGY_BRIDGE_TOKEN", "")
+                payload = json.dumps({"command": raw, "normalizeAdb": True, "timeoutMs": 60000}).encode("utf-8")
+                req = urllib.request.Request(
+                    base + "/shizuku/exec",
+                    data=payload,
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=65) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    try:
+                        res = json.loads(e.read().decode("utf-8"))
+                    except Exception:
+                        sys.stderr.write(f"adb (shizuku) HTTP {e.code}: {e.reason}\n")
+                        sys.exit(1)
+                except Exception as e:
+                    sys.stderr.write(f"adb (shizuku) bridge error: {e}\n")
+                    sys.exit(1)
+
+                if res.get("stdout"):
+                    sys.stdout.write(res["stdout"])
+                if res.get("stderr"):
+                    sys.stderr.write(res["stderr"])
+                if not res.get("stdout") and not res.get("stderr") and res.get("error"):
+                    sys.stderr.write(str(res["error"]) + "\n")
+                code = res.get("exitCode", 0 if res.get("ok") else 1)
+                sys.exit(0 if code is None else (code if isinstance(code, int) and code >= 0 else 1))
+            """.trimIndent() + "\n"
+            writeExecWrapper(adbFile, adbShim)
+        }
     }
 
     /**

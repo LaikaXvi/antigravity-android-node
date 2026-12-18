@@ -143,6 +143,7 @@ class BridgeHttpServer(
             try { serverSocket?.close() } catch (_: Exception) {}
             serverSocket = null
         }
+        agy.toolkit.shizukuShell.unbindService(removeDaemon = false)
         agy.closeProcess()
         NodeLog.add("HTTP/SSE bridge stopped.")
     }
@@ -226,6 +227,9 @@ class BridgeHttpServer(
                     put("busy", agy.isBusy)
                     put("conversationId", agy.conversationId)
                     put("supportsHistoryResume", true)
+                    val shzReady = agy.toolkit.shizukuShell.isBinderAlive() && agy.toolkit.shizukuShell.isPermissionGranted()
+                    put("shizukuReady", shzReady)
+                    put("shizukuPrivilege", agy.toolkit.shizukuShell.privilegeLabel())
                     put("uptimeSec", SystemClock.elapsedRealtime() / 1000)
                 }
                 writeJson(out, 200, json)
@@ -459,6 +463,64 @@ class BridgeHttpServer(
                         val force = body.optBoolean("force", false)
                         val res = agy.toolkit.terminal.repairContainer(forceRebootstrap = force)
                         writeJson(out, if (res.optBoolean("ok")) 200 else 500, res)
+                    }
+                    (path == "/shizuku/status" || path == "/adb/status") && method == "GET" -> {
+                        writeJson(out, 200, agy.toolkit.shizukuShell.getStatusJson())
+                    }
+                    (path == "/shizuku/permission" || path == "/adb/permission") && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        if (body.optBoolean("openManager", false)) {
+                            val opened = agy.toolkit.shizukuShell.openManagerApp()
+                            val st = agy.toolkit.shizukuShell.getStatusJson().put("openedManager", opened)
+                            writeJson(out, if (opened) 200 else 404, st)
+                        } else {
+                            val waitMs = body.optLong("waitMs", 15_000L)
+                            val res = agy.toolkit.shizukuShell.requestPermissionBlocking(waitMs)
+                            writeJson(out, if (res.optBoolean("ok")) 200 else 409, res)
+                        }
+                    }
+                    (path == "/shizuku/exec" || path == "/adb/shell") && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val res = agy.toolkit.shizukuShell.execRaw(body)
+                        val httpCode = when {
+                            res.optBoolean("ok") -> 200
+                            res.has("shizuku") -> 503
+                            res.has("exitCode") && res.optInt("exitCode", -1) >= 0 -> 200
+                            else -> 500
+                        }
+                        writeJson(out, httpCode, res)
+                    }
+                    (path == "/shizuku/session/open" || path == "/adb/session/open") && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val res = agy.toolkit.shizukuShell.openSession(body)
+                        writeJson(out, if (res.optBoolean("ok")) 200 else 503, res)
+                    }
+                    (path == "/shizuku/sessions" || path == "/adb/sessions") && method == "GET" -> {
+                        val res = agy.toolkit.shizukuShell.listSessions()
+                        writeJson(out, if (res.optBoolean("ok")) 200 else 503, res)
+                    }
+                    (path == "/shizuku/session/write" || path == "/adb/session/write") && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val res = agy.toolkit.shizukuShell.writeSession(body)
+                        writeJson(out, if (res.optBoolean("ok")) 200 else 400, res)
+                    }
+                    (path == "/shizuku/session/poll" || path == "/adb/session/poll") && (method == "GET" || method == "POST") -> {
+                        val req = if (method == "POST" && bodyStr.isNotBlank()) {
+                            JSONObject(bodyStr)
+                        } else {
+                            JSONObject()
+                                .put("sessionId", query["sessionId"].orEmpty().ifBlank { query["id"].orEmpty() })
+                                .put("since", query["since"]?.toLongOrNull() ?: 0L)
+                                .put("waitMs", query["waitMs"]?.toLongOrNull() ?: 0L)
+                        }
+                        val res = agy.toolkit.shizukuShell.pollSession(req)
+                        writeJson(out, if (res.optBoolean("ok")) 200 else 404, res)
+                    }
+                    (path == "/shizuku/session/close" || path == "/adb/session/close") && method == "POST" -> {
+                        val body = JSONObject(bodyStr.ifBlank { "{}" })
+                        val sid = body.optString("sessionId", body.optString("id", ""))
+                        val res = agy.toolkit.shizukuShell.closeSession(sid)
+                        writeJson(out, if (res.optBoolean("ok")) 200 else 404, res)
                     }
                     path == "/system-prompt" && method == "GET" -> {
                         writeJson(
