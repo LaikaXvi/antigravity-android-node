@@ -395,7 +395,7 @@ class AblAgent(
                         val stepMaxTokens = when {
                             autonomousMode -> 3072
                             pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL -> 1536
-                            pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.FOCUSED_TASK -> 2560
+                            pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 2560
                             else -> 4096
                         }
                         put("max_tokens", stepMaxTokens)
