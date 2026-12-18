@@ -2,11 +2,11 @@ package com.laikaxvi.atmosphere;
 
 interface IRawShellService {
     void destroy() = 16777114;
-    String identityJson();
-    String execJson(String requestJson);
-    String openSessionJson(String requestJson);
-    String writeSessionJson(String requestJson);
-    String pollSessionJson(String requestJson);
-    String closeSessionJson(String sessionId);
-    String listSessionsJson();
+    String identityJson() = 1;
+    String execJson(String requestJson) = 2;
+    String openSessionJson(String requestJson) = 3;
+    String writeSessionJson(String requestJson) = 4;
+    String pollSessionJson(String requestJson) = 5;
+    String closeSessionJson(String sessionId) = 6;
+    String listSessionsJson() = 7;
 }
