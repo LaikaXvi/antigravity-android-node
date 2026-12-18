@@ -316,6 +316,38 @@ class AgyProcessManager(val appContext: Context) {
                 """.trimIndent() + "\n"
             )
             val rulesDir = File(workspaceDir, ".agents/rules").apply { mkdirs() }
+            val ignoreContent = """
+                # Exclude container rootfs, binary model weights, and package caches from workspace searches
+                .agents/pkg/
+                .agents/voice/
+                models/
+                node_modules/
+                __pycache__/
+                *.gguf
+                *.onnx
+                *.safetensors
+                *.tar.gz
+                *.pkg.tar.*
+            """.trimIndent() + "\n"
+            for (ignoreName in listOf(".ignore", ".rgignore")) {
+                val igFile = File(workspaceDir, ignoreName)
+                if (!igFile.exists()) {
+                    igFile.writeText(ignoreContent, Charsets.UTF_8)
+                }
+            }
+            val pacingRuleFile = File(rulesDir, "proportional-effort-and-time.md")
+            pacingRuleFile.writeText(
+                """
+                ---
+                name: proportional-effort-and-time
+                description: Keep interactive turns fast, proportional to the user's prompt, and avoid recursive crawls when checking root files.
+                ---
+                1. Scale your effort strictly to the user's message: answer simple one-sentence remarks, conversational replies, or quick single-file checks directly (0–2 fast tool calls, no extended planning ceremony).
+                2. When looking for a file in the root of the workspace, list the workspace root directly (`list_dir` non-recursive) rather than running deep recursive filesystem searches.
+                3. Respect the user's live wait time (`[Temporal Sense]`): if a turn approaches ~45–60 seconds, wrap up with a concise answer or check-in rather than grinding silently for minutes.
+                """.trimIndent() + "\n",
+                Charsets.UTF_8
+            )
             val shellRuleFile = File(rulesDir, "shell-output-format.md")
             if (!shellRuleFile.exists()) {
                 shellRuleFile.writeText(
@@ -377,8 +409,8 @@ class AgyProcessManager(val appContext: Context) {
 
     companion object {
         private const val EOF_SENTINEL = "\u0000__AGY_EOF__"
-        private const val HEARTBEAT_INTERVAL_SEC = 15L
-        private const val STALL_TIMEOUT_MS = 180_000L
+        private const val HEARTBEAT_INTERVAL_SEC = 5L
+        private const val STALL_TIMEOUT_MS = 90_000L
     }
 
     @Volatile private var proc: Process? = null

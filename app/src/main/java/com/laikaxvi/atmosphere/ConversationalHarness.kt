@@ -163,11 +163,34 @@ object ConversationalHarness {
         }
     }
 
+    /**
+     * Detects conversational remarks or rhetorical complaints about the agent's own latency/state
+     * (e.g. "you're hung searching for a file in the root of your workspace?") that happen to
+     * mention words like "file", "command", or "workspace" without requesting a tool action.
+     */
+    fun isConversationalMetaRemark(cleanUserText: String): Boolean {
+        val t = cleanUserText.trim()
+        if (t.isEmpty() || t.length > 360 || t.contains("```")) return false
+        if (extractExplicitFilename(t) != null || extractPrefetchUrl(t) != null) return false
+        val aboutAgentStallOrPacing = Regex(
+            "\\b(?:you(?:'re|\\s+are|\\s+were|\\s+got)|still)\\s+(?:hung|stuck|stalled|looping|spinning|frozen|grinding|taking\\s+(?:so\\s+long|\\d+\\s+minutes?))\\b|" +
+                "\\bwhy\\s+(?:are|were|did)\\s+you\\s+(?:hung|stuck|stalled|take|taking|lose|losing|spend|spending)\\b|" +
+                "\\b(?:lose|lost|wasting|spent|took)\\s+\\d+\\s+(?:minutes?|mins?|seconds?|secs?)\\s+on\\s+a\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(t)
+        if (!aboutAgentStallOrPacing) return false
+        val hasDirectImperative = Regex(
+            "(?:^|[.!;]\\s*)(?:please\\s+|now\\s+|go\\s+ahead\\s+and\\s+)?(?:search|grep|find|list|ls|read|open|cat|write|create|edit|fix|run|execute|delete|install)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(t)
+        return !hasDirectImperative
+    }
+
     fun promptNeedsTools(prompt: String, priorMessages: JSONArray? = null, activeFile: String? = null): Boolean {
         val clean = prompt.substringAfterLast("[User message]\n")
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
-        if (PURE_CHAT_REGEX.matches(clean)) return false
+        if (PURE_CHAT_REGEX.matches(clean) || isConversationalMetaRemark(clean)) return false
         if (TOOL_WORD_REGEX.containsMatchIn(clean)) return true
         if (EVERYDAY_BUILD_PHRASE_REGEX.containsMatchIn(clean) || EVERYDAY_NEED_CODE_REGEX.containsMatchIn(clean)) return true
         if (!activeFile.isNullOrBlank() && hasConversationalBackReference(clean)) return true
@@ -201,8 +224,8 @@ object ConversationalHarness {
             }
         }
 
-        // 0. Fast-path pure chat greetings & acknowledgements
-        if (PURE_CHAT_REGEX.matches(t)) {
+        // 0. Fast-path pure chat greetings, acknowledgements, & conversational meta-remarks about agent pacing
+        if (PURE_CHAT_REGEX.matches(t) || isConversationalMetaRemark(t)) {
             return IntentPlan(
                 kind = IntentKind.PURE_CHAT,
                 activeFile = activeFile,

@@ -2431,54 +2431,36 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     if (!dir.exists() || !dir.isDirectory) return false to "Directory not found: ${dir.path}"
                     val recursive = args.optBoolean("recursive", false)
                     val maxDepth = args.optInt("max_depth", 3).coerceIn(1, 6)
-                    val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules")
-                    val body = if (!recursive) {
-                        dir.listFiles()?.sortedBy { it.name }?.take(120)?.joinToString("\n") {
-                            val kind = if (it.isDirectory) "[DIR]" else "${it.length()} B"
-                            "${it.name} ($kind)"
-                        } ?: "(empty)"
-                    } else {
-                        val lines = mutableListOf<String>()
-                        fun walk(cur: File, depth: Int) {
-                            if (lines.size >= 200 || depth > maxDepth) return
-                            val children = cur.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: return
-                            for (c in children) {
-                                if (lines.size >= 200) break
-                                if (c.isDirectory && c.name in skipDirs) continue
-                                val rel = try { c.relativeTo(dir).path.replace('\\', '/') } catch (_: Exception) { c.name }
-                                if (c.isDirectory) {
-                                    lines.add("$rel/ [DIR]")
-                                    walk(c, depth + 1)
-                                } else {
-                                    lines.add("$rel (${c.length()} B)")
-                                }
-                            }
-                        }
-                        walk(dir, 1)
-                        if (lines.isEmpty()) "(empty)" else lines.joinToString("\n")
-                    }
+                    val body = WorkspaceFileSearch.listWorkspaceDirectory(
+                        dir = dir,
+                        recursive = recursive,
+                        maxDepth = maxDepth,
+                        maxEntries = 200,
+                        timeoutMs = 2_500L,
+                        isCancelled = isCancelled
+                    )
                     true to "Directory: ${dir.path}\n$body"
                 }
                 "search_files" -> {
-                    val q = args.optString("query").trim()
+                    val q = args.optString("query", args.optString("pattern", "")).trim()
                     if (q.isBlank()) return false to "Empty query"
-                    val hits = mutableListOf<String>()
-                    val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules")
-                    agy.workspaceDir.walkTopDown()
-                        .onEnter { it.name !in skipDirs && (!it.name.startsWith(".") || it.name == ".agents") }
-                        .filter { it.isFile && it.length() < 512 * 1024 }
-                        .forEach { f ->
-                            if (hits.size >= 40) return@forEach
-                            try {
-                                f.readLines(Charsets.UTF_8).forEachIndexed { idx, line ->
-                                    if (hits.size < 40 && line.contains(q, ignoreCase = true)) {
-                                        val rel = f.relativeTo(agy.workspaceDir).path
-                                        hits.add("$rel:${idx + 1}: ${line.trim().take(140)}")
-                                    }
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    true to (if (hits.isEmpty()) "No matches for \"$q\"." else hits.joinToString("\n"))
+                    val rawSubPath = args.optString("path", "").trim()
+                    val targetDir = if (rawSubPath.isNotEmpty()) {
+                        val (resolved, err) = resolveSafeWorkspaceFile(rawSubPath, forWrite = false)
+                        if (resolved == null) return false to (err ?: "Access denied")
+                        resolved
+                    } else {
+                        agy.workspaceDir
+                    }
+                    WorkspaceFileSearch.searchWorkspace(
+                        workspaceRoot = agy.workspaceDir,
+                        rawQuery = q,
+                        targetDir = targetDir,
+                        maxHits = 40,
+                        maxFilesScanned = 1_500,
+                        timeoutMs = 3_500L,
+                        isCancelled = isCancelled
+                    )
                 }
                 "run_python" -> {
                     val code = args.optString("code").trim()

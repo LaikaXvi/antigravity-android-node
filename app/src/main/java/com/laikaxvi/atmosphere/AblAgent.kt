@@ -162,6 +162,7 @@ class AblAgent(
             val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
             val isToolListQuestion = !autonomousMode && intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
             val isRuntimeCapabilityQuestion = !autonomousMode && intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
+            val isMetaRemark = !autonomousMode && ConversationalHarness.isConversationalMetaRemark(cleanUserText)
             val isPureCapabilitiesQuestion = isToolListQuestion || isRuntimeCapabilityQuestion
 
             if (isToolListQuestion && !toolkit.hasCustomSystemPrompt()) {
@@ -242,7 +243,12 @@ class AblAgent(
             rawHistory.add(JSONObject().put("role", "user").put("content", effectiveUserPrompt))
 
             var useCompat = compatModeModels[modelSpec] ?: false
-            val toolsDef = toolkit.toolDefinitions()
+            val fullToolsDef = toolkit.toolDefinitions()
+            val toolsDef = if (isMetaRemark) {
+                AgenticToolkit.filterToolDefinitions(fullToolsDef, AgenticToolkit.AGENCY_TOOL_NAMES)
+            } else {
+                fullToolsDef
+            }
             val seenToolCalls = HashSet<String>()
             val failedCmdCounts = HashMap<String, Int>()
             var finalReply = ""
@@ -386,7 +392,13 @@ class AblAgent(
                             put("presence_penalty", 0.35)
                             put("frequency_penalty", 0.30)
                         }
-                        put("max_tokens", 4096)
+                        val stepMaxTokens = when {
+                            autonomousMode -> 3072
+                            pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL -> 1536
+                            pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.FOCUSED_TASK -> 2560
+                            else -> 4096
+                        }
+                        put("max_tokens", stepMaxTokens)
                         if (compat) {
                             put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                         }

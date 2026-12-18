@@ -22,17 +22,39 @@ class ExtensibleToolManager(
     private val binDir: File,
     private val agyBinary: File
 ) {
+    // Store the 65k-file Arch Linux ARM container outside workspaceDir (`filesDir/arch_pkg`) so
+    // workspace file searches (`find_by_name`, `grep_search`, `search_files`, `list_dir`) never crawl
+    // the OS rootfs or `/dev/fd -> /proc/self/fd` symlinks.
+    private val pkgStorageDir: File = run {
+        val parent = workspaceDir.parentFile
+        val externalPkg = if (parent != null && parent.canWrite()) File(parent, "arch_pkg") else File(workspaceDir, ".agents/pkg")
+        val legacyInWorkspace = File(workspaceDir, ".agents/pkg")
+        if (externalPkg != legacyInWorkspace && legacyInWorkspace.exists() && !externalPkg.exists()) {
+            try {
+                java.nio.file.Files.move(
+                    legacyInWorkspace.toPath(),
+                    externalPkg.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+                NodeLog.add("[pkg] Migrated Arch container out of workspaceDir to ${externalPkg.absolutePath}")
+            } catch (e: Exception) {
+                NodeLog.add("[pkg] Legacy container move fallback: ${e.message}")
+            }
+        }
+        externalPkg.apply { mkdirs() }
+    }
+
     val toolsDir: File get() = File(workspaceDir, ".agents/tools").apply { mkdirs() }
     val manDir: File get() = File(workspaceDir, ".agents/man").apply { mkdirs() }
     val agentBinDir: File get() = File(workspaceDir, ".agents/bin").apply { mkdirs() }
     val envFile: File get() = File(workspaceDir, ".agents/env")
-    val pkgRootDir: File get() = File(workspaceDir, ".agents/pkg/root").apply { mkdirs() }
+    val pkgRootDir: File get() = File(pkgStorageDir, "root").apply { mkdirs() }
     val pkgBinDir: File get() = File(pkgRootDir, "usr/bin").apply { mkdirs() }
     val pkgLibDir: File get() = File(pkgRootDir, "usr/lib").apply { mkdirs() }
-    val pacmanEtcDir: File get() = File(workspaceDir, ".agents/pkg/etc").apply { mkdirs() }
+    val pacmanEtcDir: File get() = File(pkgStorageDir, "etc").apply { mkdirs() }
     val pacmanGnupgDir: File get() = File(pacmanEtcDir, "pacman.d/gnupg").apply { mkdirs() }
-    val pacmanDbDir: File get() = File(workspaceDir, ".agents/pkg/var/lib/pacman").apply { mkdirs() }
-    val pacmanCacheDir: File get() = File(workspaceDir, ".agents/pkg/var/cache/pacman/pkg").apply { mkdirs() }
+    val pacmanDbDir: File get() = File(pkgStorageDir, "var/lib/pacman").apply { mkdirs() }
+    val pacmanCacheDir: File get() = File(pkgStorageDir, "var/cache/pacman/pkg").apply { mkdirs() }
 
     data class ToolManifest(
         val name: String,
@@ -447,12 +469,26 @@ class ExtensibleToolManager(
                     Charsets.UTF_8
                 )
             } else {
-                // Clean up legacy LD_LIBRARY_PATH export that mixed Arch glibc and Android Bionic ABIs
+                // Clean up legacy LD_LIBRARY_PATH export and rewrite any migrated `.agents/pkg` paths
                 try {
+                    val legacyPkgPath = File(workspaceDir, ".agents/pkg").absolutePath
+                    val newPkgPath = pkgStorageDir.absolutePath
                     val lines = envFile.readLines(Charsets.UTF_8)
-                    val filtered = lines.filterNot { it.trim().startsWith("export LD_LIBRARY_PATH=") || it.trim().startsWith("LD_LIBRARY_PATH=") }
-                    if (filtered.size != lines.size) {
-                        envFile.writeText(filtered.joinToString("\n") + "\n", Charsets.UTF_8)
+                    var changed = false
+                    val updated = lines.mapNotNull { line ->
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("export LD_LIBRARY_PATH=") || trimmed.startsWith("LD_LIBRARY_PATH=")) {
+                            changed = true
+                            null
+                        } else if (legacyPkgPath != newPkgPath && line.contains(legacyPkgPath)) {
+                            changed = true
+                            line.replace(legacyPkgPath, newPkgPath)
+                        } else {
+                            line
+                        }
+                    }
+                    if (changed) {
+                        envFile.writeText(updated.joinToString("\n") + "\n", Charsets.UTF_8)
                     }
                 } catch (_: Exception) {}
             }
