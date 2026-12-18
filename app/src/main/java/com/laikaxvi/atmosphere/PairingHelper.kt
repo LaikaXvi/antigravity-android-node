@@ -2,7 +2,6 @@ package com.laikaxvi.atmosphere
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.util.Base64
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -52,10 +51,9 @@ object PairingHelper {
                 put("lanUrl", cleanLan)
             }
         }.toString()
-        return Base64.encodeToString(
-            json.toByteArray(Charsets.UTF_8),
-            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
-        )
+        return java.util.Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString(json.toByteArray(Charsets.UTF_8))
     }
 
     fun buildPairCode(
@@ -458,7 +456,11 @@ object PairingHelper {
         val b64 = agPairMatch ?: urlFragMatch
         if (!b64.isNullOrBlank()) {
             try {
-                val decoded = String(Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
+                val normalized = b64.replace('-', '+').replace('_', '/').let { s ->
+                    val rem = s.length % 4
+                    if (rem == 0) s else s + "=".repeat(4 - rem)
+                }
+                val decoded = String(java.util.Base64.getDecoder().decode(normalized), Charsets.UTF_8)
                 val obj = JSONObject(decoded)
                 val u = obj.optString("url").ifBlank { obj.optString("endpointUrl") }
                 val t = obj.optString("token").ifBlank { obj.optString("apiKey") }
@@ -501,7 +503,7 @@ object PairingHelper {
 
     fun generateQrDataUrl(content: String, sizePx: Int = 360): String {
         val bytes = generateQrPngBytes(content, sizePx, margin = 2)
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val b64 = java.util.Base64.getEncoder().encodeToString(bytes)
         return "data:image/png;base64,$b64"
     }
 
