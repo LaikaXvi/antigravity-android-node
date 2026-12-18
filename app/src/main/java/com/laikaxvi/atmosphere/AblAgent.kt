@@ -191,6 +191,20 @@ class AblAgent(
                 }
             }
 
+            val turnStartWallMs = System.currentTimeMillis()
+            val turnStartSyncedMs = toolkit.nowSyncedMs()
+            val pacingProfile = ThoughtChainFramework.classifyTurnPacing(
+                cleanUserText = cleanUserText,
+                intentPlan = intentPlan,
+                autonomousMode = autonomousMode,
+                requestedMaxSteps = maxSteps
+            )
+            val temporalCtx = if (!autonomousMode) {
+                toolkit.memoryStore.buildTemporalContextBlock(
+                    nowMs = turnStartSyncedMs,
+                    priorMessages = priorMessages
+                )
+            } else ""
             val continuityCtx = toolkit.memoryStore.buildContinuityContextBlock(
                 conversationId = cid,
                 priorMessages = priorMessages,
@@ -211,10 +225,13 @@ class AblAgent(
                 cleanUserText = cleanUserText,
                 priorMessages = priorMessages,
                 workspaceDir = agy.workspaceDir,
-                autonomousMode = autonomousMode
+                autonomousMode = autonomousMode,
+                conversationId = cid,
+                nowMs = turnStartSyncedMs
             )
 
             val effectiveUserPrompt = buildString {
+                if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
@@ -252,8 +269,28 @@ class AblAgent(
                 }
             }
 
-            fun appendToolResult(callId: String, name: String, argsObj: JSONObject, ok: Boolean, out: String) {
+            fun appendToolResult(
+                callId: String,
+                name: String,
+                argsObj: JSONObject,
+                ok: Boolean,
+                out: String,
+                stepIndex: Int,
+                toolDurationMs: Long = -1L,
+                pacingNote: String = ""
+            ) {
                 val clipOut = if (out.length > 4000) out.take(4000) + "\n… [truncated]" else out
+                val stamp = AgentMemoryStore.MindState.formatMidTurnProprioception(
+                    turnStartMs = turnStartSyncedMs,
+                    nowMs = toolkit.nowSyncedMs(),
+                    stepIndex = stepIndex,
+                    toolDurationMs = toolDurationMs
+                )
+                val fullOut = buildString {
+                    append(clipOut)
+                    append("\n").append(stamp)
+                    if (pacingNote.isNotBlank()) append("\n").append(pacingNote)
+                }
                 rawHistory.add(
                     JSONObject()
                         .put("role", "tool")
@@ -261,7 +298,7 @@ class AblAgent(
                         .put("name", name)
                         .put("tool_args", argsObj.toString().take(240))
                         .put("tool_ok", ok)
-                        .put("content", clipOut)
+                        .put("content", fullOut)
                 )
             }
 
@@ -316,8 +353,19 @@ class AblAgent(
 
             var reasoningOnlyRetries = 0
             var autoLengthContinuations = 0
+            var lastContinuedSegment = ""
+            var consecutiveMetaOnlySteps = 0
+            var totalExecFailures = 0
+            val maxExecFailures = if (pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.DEEP_MULTI_STEP) 6 else 4
+            var softPacingNudgeSent = false
+            var wrapUpStopReason = "proportional turn step budget (${pacingProfile.maxSteps} steps) reached — summarize what you've accomplished or found so far and offer to continue or run remaining work in background"
             var stepCounter = 0
-            while (!isCancelled() && (maxSteps <= 0 || stepCounter < maxSteps)) {
+            while (!isCancelled() && stepCounter < pacingProfile.maxSteps) {
+                val elapsedBeforeStepMs = (System.currentTimeMillis() - turnStartWallMs).coerceAtLeast(0L)
+                if (stepCounter > 0 && elapsedBeforeStepMs >= pacingProfile.hardWrapUpMs) {
+                    wrapUpStopReason = "turn time budget (${elapsedBeforeStepMs / 1000L}s) reached while the user is waiting — summarize progress cleanly now and offer to continue or run heavy remaining work asynchronously via background tasks"
+                    break
+                }
                 val step = stepCounter++
                 onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
                 onHeartbeat?.invoke()
@@ -463,9 +511,16 @@ class AblAgent(
                         )
                         continue
                     }
-                    if (turnRes.finishReason.equals("length", ignoreCase = true) && stripped.isNotBlank() && autoLengthContinuations < 8) {
+                    val elapsedNowMs = (System.currentTimeMillis() - turnStartWallMs).coerceAtLeast(0L)
+                    if (turnRes.finishReason.equals("length", ignoreCase = true) &&
+                        stripped.isNotBlank() &&
+                        autoLengthContinuations < pacingProfile.maxAutoLengthContinuations &&
+                        elapsedNowMs < pacingProfile.softCheckInMs &&
+                        !ThoughtChainFramework.isRedundantContinuation(lastContinuedSegment, stripped)
+                    ) {
                         autoLengthContinuations++
                         val segment = ConversationalHarness.normalizeLegibleFormatting(stripped)
+                        lastContinuedSegment = segment
                         if (!turnRes.streamedDeltas || segment != contentText) {
                             onEvent(JSONObject().put("delta", segment))
                         }
@@ -474,7 +529,7 @@ class AblAgent(
                         rawHistory.add(
                             JSONObject()
                                 .put("role", "user")
-                                .put("content", "[System: Your message hit the single-turn token boundary and was delivered cleanly. Immediately continue in this follow-up turn — keep writing from where you left off or call any tools you need, without repeating what was already sent.]")
+                                .put("content", "[System: Your message hit the single-turn token boundary and was delivered cleanly. Finish your remaining point concisely in this follow-up without repeating what was already sent.]")
                         )
                         continue
                     }
@@ -492,22 +547,35 @@ class AblAgent(
 
                 val uniqueCalls = mutableListOf<Triple<String, String, JSONObject>>()
                 for (c in callsToRun) {
+                    if (consecutiveMetaOnlySteps >= 2 && ThoughtChainFramework.isMetaPlanningTool(c.second)) continue
                     val sig = "${c.second}:${c.third}"
-                    val isRepeatedFailingExec = c.second in setOf("run_command", "adb_shell", "run_python", "run_tool") &&
-                        (failedCmdCounts[sig] ?: 0) >= 3
+                    val isExecTool = c.second in setOf("run_command", "adb_shell", "run_python", "run_tool")
+                    val isRepeatedFailingExec = isExecTool &&
+                        ((failedCmdCounts[sig] ?: 0) >= 3 || totalExecFailures >= maxExecFailures)
                     if (isRepeatedFailingExec) continue
-                    if (c.second in (setOf("update_plan", "update_steps", "update_focus", "logic_chain", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") + MinecraftWorldBridge.MC_TOOL_NAMES) || sig !in seenToolCalls) {
+                    if (c.second in (setOf("get_time", "update_plan", "update_steps", "update_focus", "logic_chain", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") + MinecraftWorldBridge.MC_TOOL_NAMES) || sig !in seenToolCalls) {
                         seenToolCalls.add(sig)
                         uniqueCalls.add(c)
                     }
                 }
                 if (uniqueCalls.isEmpty()) {
-                    finalReply = synthesizeFinalReply("duplicate or repeatedly failing tool calls were stopped")
+                    val stopNote = if (consecutiveMetaOnlySteps >= 2) {
+                        "planning steps are already recorded — respond directly to the user now"
+                    } else {
+                        "duplicate or repeatedly failing tool calls were stopped"
+                    }
+                    finalReply = synthesizeFinalReply(stopNote)
                         .ifBlank { ConversationalHarness.buildCleanToolFallback(toolsLog) }
                         .ifBlank { toolkit.stripPromptLeakArtifacts(contentText).ifBlank { "Completed." } }
                     onEvent(JSONObject().put("delta", finalReply))
                     replyEmitted = true
                     break
+                }
+
+                if (uniqueCalls.all { ThoughtChainFramework.isMetaPlanningTool(it.second) }) {
+                    consecutiveMetaOnlySteps++
+                } else {
+                    consecutiveMetaOnlySteps = 0
                 }
 
                 appendAssistantToolCalls(uniqueCalls)
@@ -527,8 +595,32 @@ class AblAgent(
                     }
                 }
 
-                for ((callId, fnName, argsObj) in uniqueCalls) {
+                for (callIdx in uniqueCalls.indices) {
+                    val (callId, fnName, argsObj) = uniqueCalls[callIdx]
+                    val isLastInBatch = callIdx == uniqueCalls.lastIndex
                     if (isCancelled()) break
+
+                    fun computeStepPacingNote(): String {
+                        if (!isLastInBatch) return ""
+                        val notes = mutableListOf<String>()
+                        if (consecutiveMetaOnlySteps >= 2) {
+                            notes.add("[Action Guard]: Planning/focus updates are already set. Do NOT call `logic_chain`, `update_steps`, or `update_focus` again on the next step — execute your concrete tool action or answer the user directly.")
+                        }
+                        if (!softPacingNudgeSent) {
+                            val nudge = ThoughtChainFramework.buildMidTurnPacingNudge(
+                                profile = pacingProfile,
+                                elapsedMs = (System.currentTimeMillis() - turnStartWallMs).coerceAtLeast(0L),
+                                stepIndex = step,
+                                autonomousMode = autonomousMode
+                            )
+                            if (nudge.isNotBlank()) {
+                                softPacingNudgeSent = true
+                                notes.add(nudge)
+                            }
+                        }
+                        return notes.joinToString("\n")
+                    }
+
                     if (fnName == "update_focus") {
                         val focus = argsObj.optString("focus", argsObj.optString("label", "")).trim()
                         if (focus.isNotBlank()) {
@@ -537,11 +629,16 @@ class AblAgent(
                                 if (st.phase == "SLEEPING") st else st.copy(currentFocus = focus.take(100))
                             }
                         }
-                        appendToolResult(callId, fnName, argsObj, true, "Focus updated.")
+                        appendToolResult(callId, fnName, argsObj, true, "Focus updated.", step, 0L, computeStepPacingNote())
                         continue
                     }
                     if (fnName == "logic_chain") {
-                        val (okChain, summaryChain, uiSteps) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, argsObj)
+                        val (okChain, summaryChain, uiSteps) = ThoughtChainFramework.executeLogicChainTool(
+                            workspaceDir = agy.workspaceDir,
+                            args = argsObj,
+                            autonomousMode = autonomousMode,
+                            conversationId = cid
+                        )
                         if (uiSteps.length() > 0) {
                             planSteps.clear()
                             for (i in 0 until uiSteps.length()) {
@@ -552,7 +649,7 @@ class AblAgent(
                             }
                             emitPlan()
                         }
-                        appendToolResult(callId, fnName, argsObj, okChain, summaryChain)
+                        appendToolResult(callId, fnName, argsObj, okChain, summaryChain, step, 0L, computeStepPacingNote())
                         continue
                     }
                     if (fnName == "update_plan") {
@@ -568,7 +665,7 @@ class AblAgent(
                             }
                             emitPlan()
                         }
-                        appendToolResult(callId, fnName, argsObj, true, "Steps updated (${planSteps.size}).")
+                        appendToolResult(callId, fnName, argsObj, true, "Steps updated (${planSteps.size}).", step, 0L, computeStepPacingNote())
                         continue
                     }
 
@@ -606,8 +703,12 @@ class AblAgent(
 
                     val execSig = "$fnName:$argsObj"
                     if (fnName in setOf("run_command", "adb_shell", "run_python", "run_tool")) {
-                        if (ok) failedCmdCounts.remove(execSig)
-                        else failedCmdCounts[execSig] = (failedCmdCounts[execSig] ?: 0) + 1
+                        if (ok) {
+                            failedCmdCounts.remove(execSig)
+                        } else {
+                            failedCmdCounts[execSig] = (failedCmdCounts[execSig] ?: 0) + 1
+                            totalExecFailures++
+                        }
                     }
 
                     val doneEntry = JSONObject()
@@ -621,7 +722,7 @@ class AblAgent(
                     toolkit.attachToolEditMeta(doneEntry, fnName, argsObj, output)
                     toolsLog.put(doneEntry)
                     onEvent(JSONObject().put("tool", doneEntry))
-                    appendToolResult(callId, fnName, argsObj, ok, output)
+                    appendToolResult(callId, fnName, argsObj, ok, output, step, toolMs, computeStepPacingNote())
 
                     if (fnName == "write_file" || fnName == "edit_file") {
                         seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
@@ -631,7 +732,7 @@ class AblAgent(
             }
 
             if (!replyEmitted && !isCancelled()) {
-                finalReply = synthesizeFinalReply("maximum compound tool steps reached")
+                finalReply = synthesizeFinalReply(wrapUpStopReason)
                     .ifBlank { ConversationalHarness.buildCleanToolFallback(toolsLog) }
                     .ifBlank { "(Reached maximum compound tool steps without final reply)" }
                 onEvent(JSONObject().put("delta", finalReply))

@@ -296,7 +296,7 @@ class LocalGgufAgent(
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
             append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
-            append("3. When the latest request requires tools, chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
+            append("3. [Proportional Effort & Time Awareness] Match your tool usage, planning depth, and reply length strictly to the scope of the user's message. Answer simple one-sentence remarks, questions, or quick checks directly (0–2 quick tool calls, zero `logic_chain` or `update_steps` ceremony). Only call `update_steps` (3–8 concise steps) and `update_focus` on genuinely multi-step engineering or research tasks. Monitor `[Temporal Sense]` and `[Turn elapsed: ...]` on tool results: if a live turn approaches ~60 seconds, wrap up with a clear answer/check-in or offload heavy work asynchronously via `spawn_task` instead of keeping the user waiting for minutes.\n")
             append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
             append("5. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, `[Tools used: ...]` logs, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
             if (hasCustomSystemPrompt()) {
@@ -324,6 +324,9 @@ class LocalGgufAgent(
         s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
         s = s.replace(Regex("(?is)<write_file\\b[^>]*>[\\s\\S]*?(?:</write_file>|$)"), "")
         s = s.replace(Regex("(?is)<edit_file\\b[^>]*>[\\s\\S]*?(?:</edit_file>|$)"), "")
+        s = s.replace(Regex("(?is)\\[Temporal Sense\\][\\s\\S]*?\\[/Temporal Sense\\]\\s*"), "")
+        s = s.replace(Regex("(?im)^\\s*\\[Clock:[^\\n]*Turn elapsed:[^\\n]*\\]\\s*\\n?"), "")
+        s = s.replace(Regex("(?im)^\\s*\\[(?:Time Check-In|Cycle Pacing|Action Guard)[^\\]]*\\]:?[^\\n]*\\n?"), "")
         s = s.replace(Regex("(?im)^\\s*\\[Tools used:[^\\n]*\\]\\s*\\n?"), "")
         s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
         return s.trim()
@@ -498,7 +501,7 @@ class LocalGgufAgent(
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = if (bearerToken.isNotBlank()) 25_000 else 15_000
-            readTimeout = 0 // stream indefinitely while tokens arrive; cancelled via isCancelled()
+            readTimeout = 90_000 // max idle silence between SSE chunks so stalled sockets never hang for 8+ minutes
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
@@ -2294,6 +2297,20 @@ class LocalGgufAgent(
             emitPlan()
         }
 
+        val turnStartWallMs = System.currentTimeMillis()
+        val turnStartSyncedMs = agy.toolkit.nowSyncedMs()
+        val pacingProfile = ThoughtChainFramework.classifyTurnPacing(
+            cleanUserText = cleanUserText,
+            intentPlan = intentPlan,
+            autonomousMode = autonomousMode,
+            requestedMaxSteps = maxSteps
+        )
+        val temporalCtx = if (!autonomousMode) {
+            agy.toolkit.memoryStore.buildTemporalContextBlock(
+                nowMs = turnStartSyncedMs,
+                priorMessages = priorMessages
+            )
+        } else ""
         val continuityCtx = agy.toolkit.memoryStore.buildContinuityContextBlock(
             conversationId = cid,
             priorMessages = priorMessages,
@@ -2311,19 +2328,22 @@ class LocalGgufAgent(
         } else ""
         val effectiveUserPrompt = when {
             isRuntimeCapabilityQuestion && !autonomousMode -> {
-                "${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
+                "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
             }
             isToolListQuestion && !autonomousMode -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
-                "${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), remember_memory, recall_memory, append_diary, read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
+                "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), remember_memory, recall_memory, append_diary, read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             else -> buildString {
                 val cognitiveScaffold = ThoughtChainFramework.buildTurnCognitiveScaffold(
                     cleanUserText = cleanUserText,
                     priorMessages = priorMessages,
                     workspaceDir = agy.workspaceDir,
-                    autonomousMode = autonomousMode
+                    autonomousMode = autonomousMode,
+                    conversationId = cid,
+                    nowMs = turnStartSyncedMs
                 )
+                if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
@@ -2381,11 +2401,40 @@ class LocalGgufAgent(
             }
         }
 
+        var activeStepIdx = 0
+        var lastToolDurationMs = -1L
+        var softPacingNudgeSent = false
+        var consecutiveMetaOnlySteps = 0
+
         fun appendToolResult(callId: String, fnName: String, argsObj: JSONObject, ok: Boolean, output: String, hint: String) {
             val compactArgs = if (fnName == "write_file") {
                 JSONObject().put("path", argsObj.optString("path")).toString()
             } else {
                 argsObj.toString().take(240)
+            }
+            val stamp = AgentMemoryStore.MindState.formatMidTurnProprioception(
+                turnStartMs = turnStartSyncedMs,
+                nowMs = agy.toolkit.nowSyncedMs(),
+                stepIndex = activeStepIdx,
+                toolDurationMs = lastToolDurationMs
+            )
+            lastToolDurationMs = -1L
+            val extraHints = mutableListOf<String>()
+            if (hint.isNotBlank()) extraHints.add(hint)
+            if (consecutiveMetaOnlySteps >= 2 && ThoughtChainFramework.isMetaPlanningTool(fnName)) {
+                extraHints.add("Planning/focus state is already recorded — execute your concrete tool action or answer the user directly now without calling more planning tools.")
+            }
+            if (!softPacingNudgeSent) {
+                val nudge = ThoughtChainFramework.buildMidTurnPacingNudge(
+                    profile = pacingProfile,
+                    elapsedMs = (System.currentTimeMillis() - turnStartWallMs).coerceAtLeast(0L),
+                    stepIndex = activeStepIdx,
+                    autonomousMode = autonomousMode
+                )
+                if (nudge.isNotBlank()) {
+                    softPacingNudgeSent = true
+                    extraHints.add(nudge)
+                }
             }
             rawHistory.add(
                 JSONObject()
@@ -2394,9 +2443,9 @@ class LocalGgufAgent(
                     .put("name", fnName)
                     .put("tool_ok", ok)
                     .put("tool_args", compactArgs)
-                    .put("tool_hint", hint)
+                    .put("tool_hint", extraHints.joinToString(" "))
                     .put("user_goal", cleanUserText.take(160))
-                    .put("content", ConversationalHarness.compactToolObservation(fnName, output))
+                    .put("content", ConversationalHarness.compactToolObservation(fnName, output) + "\n" + stamp)
             )
         }
 
@@ -2421,6 +2470,7 @@ class LocalGgufAgent(
             NodeLog.add("[tool] $logSummary")
             val (ok, output) = precomputed ?: executeTool(fnName, argsObj, isCancelled)
             val toolMs = maxOf(0L, System.currentTimeMillis() - t0)
+            lastToolDurationMs = toolMs
             val outTag = when (fnName) {
                 "run_python" -> "python"
                 "run_command" -> "sh"
@@ -2652,13 +2702,19 @@ class LocalGgufAgent(
         val exploreKinds = setOf(
             ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE,
             ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE,
-            ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET,
-            ConversationalHarness.IntentKind.GENERAL_AGENTIC
+            ConversationalHarness.IntentKind.RUN_PYTHON_SNIPPET
         )
+        val runExploreForGeneral = !autonomousMode &&
+            intentPlan.kind == ConversationalHarness.IntentKind.GENERAL_AGENTIC &&
+            (pacingProfile.tier != ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL ||
+                ConversationalHarness.requestedPythonModules(cleanUserText).isNotEmpty() ||
+                ConversationalHarness.requestedCliTools(cleanUserText).isNotEmpty() ||
+                ConversationalHarness.extractExplicitFilename(cleanUserText) != null ||
+                ConversationalHarness.extractPrefetchUrl(cleanUserText) != null)
         val runExploreForShell = intentPlan.kind == ConversationalHarness.IntentKind.RUN_SHELL_COMMAND &&
             (ConversationalHarness.requestedPythonModules(cleanUserText).isNotEmpty() ||
                 ConversationalHarness.requestedCliTools(cleanUserText).isNotEmpty())
-        if (direct == null && !isPureCapabilitiesQuestion && (intentPlan.kind in exploreKinds || runExploreForShell) && !isCancelled()) {
+        if (direct == null && !isPureCapabilitiesQuestion && (intentPlan.kind in exploreKinds || runExploreForGeneral || runExploreForShell) && !isCancelled()) {
             val exploreT0 = System.currentTimeMillis()
             onEvent(JSONObject().put("status", "Exploring options…"))
             val requestedMods = LinkedHashSet<String>(ConversationalHarness.requestedPythonModules(cleanUserText))
@@ -2934,9 +2990,28 @@ class LocalGgufAgent(
         }
 
         var autoLengthContinuations = 0
+        var lastContinuedSegment = ""
+        var budgetPlainTextWrapQueued = false
         var stepCounter = 0
-        while (!turnComplete && !isCancelled() && (maxSteps <= 0 || stepCounter < maxSteps)) {
+        while (!turnComplete && !isCancelled() && stepCounter <= pacingProfile.maxSteps) {
+            val elapsedBeforeStepMs = (System.currentTimeMillis() - turnStartWallMs).coerceAtLeast(0L)
+            if (stepCounter > 0 && (stepCounter >= pacingProfile.maxSteps || elapsedBeforeStepMs >= pacingProfile.hardWrapUpMs)) {
+                if (!budgetPlainTextWrapQueued && !forcePlainText) {
+                    budgetPlainTextWrapQueued = true
+                    forcePlainText = true
+                    forceToolCallPrefill = false
+                    rawHistory.add(
+                        JSONObject().put("role", "user").put(
+                            "content",
+                            "Turn time/step budget (${elapsedBeforeStepMs / 1000L}s) has been reached while the user is waiting. Do not call any more tools — reply directly in your persona summarizing what you found or completed so far, and offer to continue or run remaining heavy work in the background."
+                        )
+                    )
+                } else {
+                    break
+                }
+            }
             val step = stepCounter++
+            activeStepIdx = step
             onEvent(JSONObject().put("status", if (toolsLog.length() == 0) "Thinking…" else "Analyzing…"))
             onHeartbeat?.invoke()
             if (toolsLog.length() > 0 && !forceToolCallPrefill) planSummaryStart()
@@ -3173,9 +3248,16 @@ class LocalGgufAgent(
                         stripped = if (stripped.isBlank()) inventory.trim() else "$stripped$inventory"
                     }
                 }
-                if (turnRes.finishReason.equals("length", ignoreCase = true) && stripped.isNotBlank() && autoLengthContinuations < 6) {
+                val elapsedNowMs = (System.currentTimeMillis() - turnStartWallMs).coerceAtLeast(0L)
+                if (turnRes.finishReason.equals("length", ignoreCase = true) &&
+                    stripped.isNotBlank() &&
+                    autoLengthContinuations < pacingProfile.maxAutoLengthContinuations &&
+                    elapsedNowMs < pacingProfile.softCheckInMs &&
+                    !ThoughtChainFramework.isRedundantContinuation(lastContinuedSegment, stripped)
+                ) {
                     autoLengthContinuations++
                     val segment = ConversationalHarness.normalizeLegibleFormatting(stripped)
+                    lastContinuedSegment = segment
                     if (!turnRes.streamedDeltas) {
                         onEvent(JSONObject().put("delta", segment))
                     }
@@ -3184,7 +3266,7 @@ class LocalGgufAgent(
                     rawHistory.add(
                         JSONObject().put("role", "user").put(
                             "content",
-                            "[System: Previous message reached the token limit and was delivered. Continue immediately from where you left off or call any tools you need, without repeating what was already sent.]"
+                            "[System: Previous message reached the token limit and was delivered. Finish your remaining point concisely in this follow-up without repeating what was already sent.]"
                         )
                     )
                     continue
@@ -3204,19 +3286,28 @@ class LocalGgufAgent(
                 continue
             }
 
-            val repeatableTools = setOf("logic_chain", "update_plan", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup") +
+            val repeatableTools = setOf("get_time", "logic_chain", "update_plan", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup") +
                 MinecraftWorldBridge.MC_TOOL_NAMES
-            val freshCalls = callsToRun.filter { (_, n, a) -> n in repeatableTools || seenToolCalls.add("$n:${a}") }
+            val freshCalls = callsToRun.filter { (_, n, a) ->
+                !(consecutiveMetaOnlySteps >= 2 && ThoughtChainFramework.isMetaPlanningTool(n)) &&
+                    (n in repeatableTools || seenToolCalls.add("$n:${a}"))
+            }
             if (freshCalls.isEmpty()) {
-                if (toolsLog.length() > 0) {
+                if (toolsLog.length() > 0 && !hasCustomSystemPrompt()) {
                     // Repeating an identical action adds nothing: finish with what actually happened
                     turnComplete = true
                     break
                 }
                 rawHistory.add(JSONObject().put("role", "assistant").put("content", contentText.ifBlank { "(duplicate tool call)" }))
-                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call tools; answer the user directly in plain text."))
+                rawHistory.add(JSONObject().put("role", "user").put("content", "Do not call more planning or duplicate tools; answer the user directly in plain text now."))
                 forcePlainText = true
                 continue
+            }
+
+            if (freshCalls.all { ThoughtChainFramework.isMetaPlanningTool(it.second) }) {
+                consecutiveMetaOnlySteps++
+            } else {
+                consecutiveMetaOnlySteps = 0
             }
 
             appendAssistantToolCalls(freshCalls)
@@ -3246,7 +3337,12 @@ class LocalGgufAgent(
                     continue
                 }
                 if (fnName == "logic_chain") {
-                    val (okChain, summaryChain, uiSteps) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, argsObj)
+                    val (okChain, summaryChain, uiSteps) = ThoughtChainFramework.executeLogicChainTool(
+                        workspaceDir = agy.workspaceDir,
+                        args = argsObj,
+                        autonomousMode = autonomousMode,
+                        conversationId = cid
+                    )
                     if (uiSteps.length() > 0) {
                         planSteps.clear()
                         for (i in 0 until uiSteps.length()) {

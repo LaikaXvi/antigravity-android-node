@@ -316,6 +316,7 @@ class AutonomousMindLoop(
                 phase = "IDLE",
                 boredom = 0.05,
                 unansweredOutreachCount = 0,
+                previousUserActivityMs = if (st.lastUserActivityMs > 0L) st.lastUserActivityMs else st.previousUserActivityMs,
                 lastUserActivityMs = now,
                 lastActiveModel = modelSpec?.takeIf { it.isNotBlank() } ?: st.lastActiveModel,
                 lastConversationId = conversationId?.takeIf { it.isNotBlank() } ?: st.lastConversationId

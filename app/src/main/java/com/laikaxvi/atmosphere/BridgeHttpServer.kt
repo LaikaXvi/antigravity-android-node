@@ -1817,12 +1817,38 @@ class BridgeHttpServer(
             return
         }
         val lastUser = messages.getJSONObject(messages.length() - 1).optString("content")
+        val reqCidEarly = body.optString("conversationId").takeIf { it.isNotBlank() }
+        val storedConvMsgs = reqCidEarly?.let { convStore.getConversation(it)?.optJSONArray("messages") }
         val priorMessages = if (messages.length() > 1) {
-            JSONArray().apply {
-                for (i in 0 until messages.length() - 1) {
-                    put(messages.getJSONObject(i))
+            val storedList = mutableListOf<JSONObject>()
+            if (storedConvMsgs != null) {
+                for (si in 0 until storedConvMsgs.length()) {
+                    storedConvMsgs.optJSONObject(si)?.let { storedList.add(it) }
                 }
             }
+            var searchCursor = 0
+            JSONArray().apply {
+                for (i in 0 until messages.length() - 1) {
+                    val mCopy = JSONObject(messages.getJSONObject(i).toString())
+                    val hasTs = mCopy.optLong("createdAt", mCopy.optLong("timestamp", mCopy.optLong("ts", 0L))) > 0L
+                    if (!hasTs && storedList.isNotEmpty()) {
+                        val mRole = mCopy.optString("role")
+                        val mContent = mCopy.optString("content").trim()
+                        val matchIdx = (searchCursor until storedList.size).firstOrNull { idx ->
+                            val s = storedList[idx]
+                            s.optString("role") == mRole && s.optString("content").trim() == mContent
+                        }
+                        if (matchIdx != null) {
+                            val sTs = storedList[matchIdx].optLong("createdAt", storedList[matchIdx].optLong("completedAt", 0L))
+                            if (sTs > 0L) mCopy.put("createdAt", sTs)
+                            searchCursor = matchIdx + 1
+                        }
+                    }
+                    put(mCopy)
+                }
+            }
+        } else if (storedConvMsgs != null && storedConvMsgs.length() > 0) {
+            JSONArray(storedConvMsgs.toString())
         } else null
 
         // Support direct `/agy <subcommand>` right from chat or slide-out

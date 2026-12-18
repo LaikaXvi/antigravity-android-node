@@ -74,7 +74,7 @@ object ConversationalHarness {
     )
 
     private val TOOL_WORD_REGEX = Regex(
-        "\\b(file|files|read|write|edit|code|run|runs|running|work|works|working|python|bash|sh|shell|cmd|command|skill|skills|proposal|propose|learn|workspace|folder|dir|directory|search|list|create|make|build|fix|broken|bug|error|crash|crashes|script|agent\\.md|tool|tools|check|show|open|delete|remove|rename|move|save|note|find|test|debug|git|install|pip|ls|cat|mkdir|grep|execute|do\\s+it|go\\s+ahead|try\\s+it|pwd|cwd|uname|whoami|hostname|df|free|ps|env|print|path|tree|head|tail|wc|curl|ping|ip|apk|gguf|web|google|internet|online|website|url|http|https|news|weather|latest|current|today|price|look\\s+up|lookup|fetch|browse|research|get_time|sync_clock|sync_time|add|update|change|modify|improve|refactor|clean\\s+up|handle|support|convert|calculate|parse|scrape|track|generate|program|app|cli|function|method|class|loop|input|output|go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|inspect_image|edit_image|transcribe_audio|train_voice|generate_image|generate_audio|generate_video|go\\s+to\\s+sleep|take\\s+a\\s+nap|get\\s+some\\s+(?:sleep|rest)|wake\\s+up)\\b",
+        "\\b(file|files|read_file|write_file|edit_file|code|python|python3|bash|sh|shell|cmd|command|skill|skills|proposal|propose|workspace|folder|dir|directory|search_files|list_dir|compile|debug|broken|bug|error|crash|crashes|script|agent\\.md|tools|delete|rename|git|install|pip|pip3|ls|cat|mkdir|grep|execute|pwd|cwd|uname|whoami|hostname|df|ps|printenv|tree|curl|ping|apk|gguf|web|google|internet|online|website|url|http|https|news|weather|price|look\\s+up|lookup|fetch|browse|research|get_time|sync_clock|sync_time|refactor|scrape|cli|go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|inspect_image|edit_image|transcribe_audio|train_voice|generate_image|generate_audio|generate_video|go\\s+to\\s+sleep|take\\s+a\\s+nap|get\\s+some\\s+(?:sleep|rest)|wake\\s+up)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -678,12 +678,15 @@ object ConversationalHarness {
             )
         }
 
-        // 12. Shell / Bash / Pip / CLI command
-        if (Regex(
-                "\\brun_command\\b|\\b(run|execute|exec|bash|shell|terminal|command|cmd|pwd|ls|uname|whoami|df|free|ps|env|uptime|date|echo|delete|remove|rm|mkdir|pip|install|python3?|cpu|ip|network)\\b|\\b(print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(current\\s+working\\s+directory|working\\s+directory|cwd|path)\\b",
+        // 12. Shell / Bash / Pip / CLI command (require genuine CLI/shell phrasing so casual chat words like "free", "date", "run", or "network" never force run_command)
+        val hasDirectShellCmd = extractShellCommand(t) != null || extractPurePipInstallCommand(t) != null
+        val hasExplicitShellIntent = hasDirectShellCmd ||
+            (mentionsInstall && !hasUnsupportedRuntimeWord) ||
+            Regex(
+                "\\brun_command\\b|\\b(?:in|using|via|open|run|execute)\\s+(?:a\\s+|the\\s+)?(?:bash|shell|terminal|pty|cli)\\b|\\b(?:run|execute|exec)\\s+(?:a\\s+|the\\s+)?(?:command|cmd|shell\\s+command|bash\\s+command|cli\\s+command)\\b|\\b(?:pwd|uname|whoami|df\\s+-h|ps\\s+aux|pip3?\\s+(?:list|show|freeze|install)|python3?\\s+(?:--version|-V|-c|-m))\\b|\\b(?:print|show|get|what(?:'s|\\s+is))\\b[^?!\\n]{0,30}\\b(?:current\\s+working\\s+directory|working\\s+directory|cwd)\\b|^\\s*(?:ls|pwd|whoami|uname|uptime)(?:\\s+[-\\w./]+)?\\s*$",
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(t)
-        ) {
+        if (hasExplicitShellIntent) {
             val cmdPrefill = if (mentionsInstall && !hasUnsupportedRuntimeWord) {
                 "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"pip install "
             } else {
@@ -1099,7 +1102,13 @@ object ConversationalHarness {
             }
             val role = pm.optString("role")
             val rawContent = pm.optString("content").trim()
-            val msgTs = pm.optLong("createdAt", pm.optLong("startedAt", 0L))
+            val msgTs = pm.optLong(
+                "createdAt",
+                pm.optLong(
+                    "completedAt",
+                    pm.optLong("timestamp", pm.optLong("ts", pm.optLong("startedAt", 0L)))
+                )
+            )
             val tsTag = if (msgTs > 0L) {
                 try {
                     val fmt = java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US)

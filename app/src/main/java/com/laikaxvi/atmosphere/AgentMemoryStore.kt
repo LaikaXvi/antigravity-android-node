@@ -63,7 +63,8 @@ class AgentMemoryStore(private val workspaceDir: File) {
         val wakingUpUntilMs: Long = 0L,
         val lastInnerWeight: String = "",
         val connectionDepth: Double = 0.5,
-        val lastEnergyUpdateMs: Long = 0L
+        val lastEnergyUpdateMs: Long = 0L,
+        val previousUserActivityMs: Long = 0L
     ) {
         fun isSleeping(nowMs: Long = System.currentTimeMillis()): Boolean =
             phase == "SLEEPING" && (sleepUntilMs <= 0L || nowMs < sleepUntilMs)
@@ -108,6 +109,7 @@ class AgentMemoryStore(private val workspaceDir: File) {
             put("lastInnerWeight", lastInnerWeight)
             put("connectionDepth", (connectionDepth * 100.0).toInt() / 100.0)
             put("lastEnergyUpdateMs", lastEnergyUpdateMs)
+            put("previousUserActivityMs", previousUserActivityMs)
         }
 
         companion object {
@@ -171,8 +173,100 @@ class AgentMemoryStore(private val workspaceDir: File) {
                     wakingUpUntilMs = obj.optLong("wakingUpUntilMs", 0L),
                     lastInnerWeight = obj.optString("lastInnerWeight", ""),
                     connectionDepth = obj.optDouble("connectionDepth", 0.5).coerceIn(0.0, 1.0),
-                    lastEnergyUpdateMs = obj.optLong("lastEnergyUpdateMs", 0L)
+                    lastEnergyUpdateMs = obj.optLong("lastEnergyUpdateMs", 0L),
+                    previousUserActivityMs = obj.optLong("previousUserActivityMs", 0L)
                 )
+            }
+
+            fun formatHumanDuration(deltaMs: Long): String {
+                val safeMs = deltaMs.coerceAtLeast(0L)
+                val totalSec = safeMs / 1000L
+                return when {
+                    totalSec < 5L -> "just now"
+                    totalSec < 60L -> "${totalSec}s"
+                    totalSec < 3600L -> {
+                        val mins = totalSec / 60L
+                        val secs = totalSec % 60L
+                        if (mins < 10L && secs > 0L) "${mins}m ${secs}s" else "${mins}m"
+                    }
+                    totalSec < 86_400L -> {
+                        val hrs = totalSec / 3600L
+                        val mins = (totalSec % 3600L) / 60L
+                        if (mins > 0L) "${hrs}h ${mins}m" else "${hrs}h"
+                    }
+                    else -> {
+                        val days = totalSec / 86_400L
+                        val hrs = (totalSec % 86_400L) / 3600L
+                        if (hrs > 0L) "${days}d ${hrs}h" else "${days}d"
+                    }
+                }
+            }
+
+            fun partOfDayLabel(hourOfDay: Int): String = when (hourOfDay) {
+                in 0..4 -> "late night"
+                in 5..7 -> "early morning"
+                in 8..11 -> "morning"
+                in 12..16 -> "afternoon"
+                in 17..20 -> "evening"
+                else -> "night"
+            }
+
+            fun extractLatestPriorTimestampMs(priorMessages: JSONArray?, nowMs: Long): Long {
+                if (priorMessages == null || priorMessages.length() == 0) return 0L
+                var best = 0L
+                var syntheticBackfillCount = 0
+                var prevTs = 0L
+                for (i in 0 until priorMessages.length()) {
+                    val m = priorMessages.optJSONObject(i) ?: continue
+                    val ts = m.optLong(
+                        "completedAt",
+                        m.optLong(
+                            "createdAt",
+                            m.optLong("timestamp", m.optLong("ts", m.optLong("startedAt", 0L)))
+                        )
+                    )
+                    if (ts in 1_000_000_000_000L..(nowMs + 60_000L)) {
+                        if (prevTs > 0L && (ts - prevTs) == 1000L) syntheticBackfillCount++
+                        prevTs = ts
+                        if (ts > best) best = ts
+                    }
+                }
+                // Ignore synthetic `now - 1000 * k` seed timestamps generated when priorMessages had no real clock stamps
+                if (best > 0L && (nowMs - best) <= (priorMessages.length() + 2) * 1000L && syntheticBackfillCount >= 1) {
+                    return 0L
+                }
+                return best
+            }
+
+            fun formatStopwatchDuration(deltaMs: Long): String {
+                val safeMs = deltaMs.coerceAtLeast(0L)
+                if (safeMs < 1000L) return "${safeMs}ms"
+                val totalSec = safeMs / 1000L
+                return when {
+                    totalSec < 60L -> "${totalSec}s"
+                    totalSec < 3600L -> {
+                        val mins = totalSec / 60L
+                        val secs = totalSec % 60L
+                        if (secs > 0L) "${mins}m ${secs}s" else "${mins}m"
+                    }
+                    else -> formatHumanDuration(safeMs)
+                }
+            }
+
+            fun formatMidTurnProprioception(
+                turnStartMs: Long,
+                nowMs: Long = System.currentTimeMillis(),
+                stepIndex: Int,
+                toolDurationMs: Long = -1L,
+                timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+            ): String {
+                val clockFmt = SimpleDateFormat("h:mm:ss a z", Locale.US).apply { this.timeZone = timeZone }
+                val elapsedMs = (nowMs - turnStartMs).coerceAtLeast(0L)
+                val elapsedStr = formatStopwatchDuration(elapsedMs)
+                val toolBit = if (toolDurationMs >= 0L) {
+                    " | Tool took: ${formatStopwatchDuration(toolDurationMs)}"
+                } else ""
+                return "[Clock: ${clockFmt.format(Date(nowMs))} | Turn elapsed: $elapsedStr | Step ${stepIndex + 1}$toolBit]"
             }
         }
     }
@@ -660,5 +754,68 @@ class AgentMemoryStore(private val workspaceDir: File) {
         sb.append("[/Continuous Lived Memory]\n")
         val out = sb.toString()
         return if (out.length <= maxChars) out else out.take(maxChars - 30) + "\n[/Continuous Lived Memory]\n"
+    }
+
+    /**
+     * Builds an always-present real-time temporal sense block for live user turns so the companion
+     * always knows the exact current clock time, day/date, timezone, part of day, how much time
+     * elapsed since the last exchange, and recent sleep/autonomous rhythm.
+     */
+    fun buildTemporalContextBlock(
+        nowMs: Long = System.currentTimeMillis(),
+        priorMessages: JSONArray? = null,
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): String {
+        val mind = loadMindState()
+        val cal = java.util.Calendar.getInstance(timeZone, Locale.US).apply { timeInMillis = nowMs }
+        val partOfDay = MindState.partOfDayLabel(cal.get(java.util.Calendar.HOUR_OF_DAY))
+        val fullClock = SimpleDateFormat("EEEE, MMM d, yyyy · h:mm:ss a z", Locale.US)
+            .apply { this.timeZone = timeZone }
+            .format(Date(nowMs))
+
+        val priorMsgTs = MindState.extractLatestPriorTimestampMs(priorMessages, nowMs)
+        // `lastUserActivityMs` is updated to `now` when the turn starts; prefer `previousUserActivityMs` or prior message timestamps
+        val prevActivityAnchor = listOf(
+            priorMsgTs,
+            mind.previousUserActivityMs,
+            mind.lastReplyMs,
+            mind.lastUserActivityMs.takeIf { (nowMs - it) >= 2_500L } ?: 0L
+        ).filter { it in 1L..nowMs }.maxOrNull() ?: 0L
+
+        val gapLine = if (prevActivityAnchor > 0L) {
+            val delta = (nowMs - prevActivityAnchor).coerceAtLeast(0L)
+            val dur = MindState.formatHumanDuration(delta)
+            when {
+                delta < 45_000L -> "$dur ago (active live back-and-forth)"
+                delta < 15 * 60_000L -> "$dur ago (continuing recent conversation)"
+                delta < 3 * 3_600_000L -> "$dur ago"
+                else -> "$dur ago (returning after a break)"
+            }
+        } else {
+            "first live message in this session"
+        }
+
+        val rhythmBits = mutableListOf<String>()
+        if (mind.lastWakeMs in 1L..nowMs) {
+            val wakeAgo = MindState.formatHumanDuration(nowMs - mind.lastWakeMs)
+            val sleepNote = if (mind.lastSleepDurationMin > 0) " after ${mind.lastSleepDurationMin}m sleep" else ""
+            rhythmBits.add("woke $wakeAgo ago$sleepNote")
+        }
+        if (mind.lastPulseMs in 1L..nowMs) {
+            rhythmBits.add("last autonomous moment ${MindState.formatHumanDuration(nowMs - mind.lastPulseMs)} ago")
+        }
+        if (mind.lastOutreachMs in 1L..nowMs) {
+            rhythmBits.add("last self-initiated outreach ${MindState.formatHumanDuration(nowMs - mind.lastOutreachMs)} ago")
+        }
+
+        return buildString {
+            append("[Temporal Sense]\n")
+            append("Current local time: ").append(fullClock).append(" (").append(partOfDay).append(")\n")
+            append("Since last exchange: ").append(gapLine).append("\n")
+            if (rhythmBits.isNotEmpty()) {
+                append("Recent rhythm: ").append(rhythmBits.joinToString(" | ")).append("\n")
+            }
+            append("[/Temporal Sense]")
+        }
     }
 }

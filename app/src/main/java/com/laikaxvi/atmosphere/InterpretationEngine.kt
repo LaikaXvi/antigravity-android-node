@@ -103,9 +103,21 @@ object InterpretationEngine {
 
         val energyPct = (state.energy * 100).toInt()
         val connPct = ((state.connectionDepth + connDelta).coerceIn(0.0, 1.0) * 100).toInt()
+        val localClock = java.text.SimpleDateFormat("EEEE, MMM d, h:mm a z", java.util.Locale.US).format(java.util.Date(nowMs))
+        val prevExchangeAnchor = listOf(
+            state.previousUserActivityMs,
+            state.lastReplyMs,
+            state.lastUserActivityMs.takeIf { (nowMs - it) >= 2_500L } ?: 0L
+        ).filter { it in 1L..nowMs }.maxOrNull() ?: 0L
+        val elapsedGap = if (prevExchangeAnchor > 0L) {
+            AgentMemoryStore.MindState.formatHumanDuration(nowMs - prevExchangeAnchor) + " since last exchange"
+        } else {
+            "fresh exchange"
+        }
 
         val block = buildString {
             append("[INTERPRETATION ENGINE]\n")
+            append("Local time: ").append(localClock).append(" (").append(elapsedGap).append(")\n")
             append("Felt weight: ").append(String.format(java.util.Locale.US, "%.2f", rawWeight))
                 .append(" (").append(tone).append(") — ").append(feltSummary).append("\n")
             append("Inner state: energy ").append(energyPct).append("% | mood: ").append(updatedMood)

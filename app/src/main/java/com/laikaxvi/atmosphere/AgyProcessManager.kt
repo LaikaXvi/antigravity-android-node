@@ -1230,6 +1230,10 @@ class AgyProcessManager(val appContext: Context) {
                     val w = writer ?: throw IllegalStateException("agy stdin unavailable")
                     val q = stdoutQueue ?: throw IllegalStateException("agy stdout queue unavailable")
 
+                    val temporalBlock = toolkit.memoryStore.buildTemporalContextBlock(
+                        nowMs = toolkit.nowSyncedMs(),
+                        priorMessages = priorMessages
+                    )
                     val effectivePrompt = if (sessionIsFresh) {
                         val continuityBlock = toolkit.memoryStore.buildContinuityContextBlock(
                             conversationId = turnCid,
@@ -1243,12 +1247,13 @@ class AgyProcessManager(val appContext: Context) {
                             ""
                         }
                         buildString {
+                            append(temporalBlock).append("\n\n")
                             if (continuityBlock.isNotBlank()) append(continuityBlock).append("\n\n")
                             if (historyPrefix.isNotEmpty()) append(historyPrefix)
                             append(prompt)
                         }
                     } else {
-                        prompt
+                        "$temporalBlock\n\n$prompt"
                     }
                     sessionIsFresh = false
 

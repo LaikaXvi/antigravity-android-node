@@ -37,7 +37,9 @@ object ThoughtChainFramework {
         val links: List<LogicLink>,
         val droppedSubjects: List<String> = emptyList(),
         val nextAction: String = "",
-        val updatedAtMs: Long = System.currentTimeMillis()
+        val updatedAtMs: Long = System.currentTimeMillis(),
+        val conversationId: String = "",
+        val autonomous: Boolean = false
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("goal", goal)
@@ -45,8 +47,30 @@ object ThoughtChainFramework {
             put("droppedSubjects", JSONArray().apply { droppedSubjects.forEach { put(it) } })
             put("nextAction", nextAction)
             put("updatedAtMs", updatedAtMs)
+            if (conversationId.isNotBlank()) put("conversationId", conversationId)
+            put("autonomous", autonomous)
         }
     }
+
+    enum class TurnEffortTier {
+        QUICK_CONVERSATIONAL,
+        STANDARD_TASK,
+        DEEP_MULTI_STEP,
+        AUTONOMOUS_CYCLE
+    }
+
+    data class TurnPacingProfile(
+        val tier: TurnEffortTier,
+        val softCheckInMs: Long,
+        val hardWrapUpMs: Long,
+        val softStepWarn: Int,
+        val maxSteps: Int,
+        val maxAutoLengthContinuations: Int
+    )
+
+    private val META_PLANNING_TOOLS = setOf("logic_chain", "update_plan", "update_steps", "update_focus")
+
+    fun isMetaPlanningTool(toolName: String): Boolean = toolName in META_PLANNING_TOOLS
 
     private val STOP_WORDS = setOf(
         "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were", "have", "has",
@@ -65,19 +89,38 @@ object ThoughtChainFramework {
 
     private val BRACKET_MOTIF_REGEX = Regex("\\[\\[([^\\]]{2,40})\\]\\]")
 
-    private fun chainFile(workspaceDir: File): File {
+    private fun chainFile(workspaceDir: File, autonomousMode: Boolean = false): File {
         val dir = File(workspaceDir, ".agents").apply { mkdirs() }
-        return File(dir, "thought_chain.json")
+        return File(dir, if (autonomousMode) "thought_chain_autonomous.json" else "thought_chain.json")
     }
 
-    fun loadActiveChain(workspaceDir: File): ThoughtChainState? {
-        val f = chainFile(workspaceDir)
+    fun loadActiveChain(
+        workspaceDir: File,
+        autonomousMode: Boolean = false,
+        conversationId: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): ThoughtChainState? {
+        val f = chainFile(workspaceDir, autonomousMode)
         if (!f.exists()) return null
         return try {
             val obj = JSONObject(f.readText(Charsets.UTF_8))
+            val savedAutonomous = obj.optBoolean("autonomous", false)
+            // Never allow an autonomous background chain to bleed into a live user chat turn
+            if (!autonomousMode && savedAutonomous) {
+                return null
+            }
+            val savedCid = obj.optString("conversationId", "").trim()
+            if (!autonomousMode &&
+                conversationId.isNotBlank() &&
+                savedCid.isNotBlank() &&
+                savedCid != conversationId
+            ) {
+                return null
+            }
             val updatedAt = obj.optLong("updatedAtMs", 0L)
-            // Expire stale chains older than 45 minutes if all links were left idle
-            if (updatedAt > 0L && (System.currentTimeMillis() - updatedAt) > 45 * 60_000L) {
+            // Expire stale user-chat chains after 10 minutes (autonomous chains after 45 minutes)
+            val ttlMs = if (autonomousMode) 45 * 60_000L else 10 * 60_000L
+            if (updatedAt > 0L && (nowMs - updatedAt) > ttlMs) {
                 return null
             }
             val linksArr = obj.optJSONArray("links") ?: JSONArray()
@@ -104,16 +147,18 @@ object ThoughtChainFramework {
                 links = links,
                 droppedSubjects = dropped,
                 nextAction = obj.optString("nextAction", "").trim(),
-                updatedAtMs = updatedAt
+                updatedAtMs = updatedAt,
+                conversationId = savedCid,
+                autonomous = savedAutonomous
             )
         } catch (_: Exception) {
             null
         }
     }
 
-    fun saveActiveChain(workspaceDir: File, state: ThoughtChainState) {
+    fun saveActiveChain(workspaceDir: File, state: ThoughtChainState, autonomousMode: Boolean = state.autonomous) {
         try {
-            chainFile(workspaceDir).writeText(state.toJson().toString(2), Charsets.UTF_8)
+            chainFile(workspaceDir, autonomousMode).writeText(state.toJson().toString(2), Charsets.UTF_8)
         } catch (_: Exception) {}
     }
 
@@ -132,11 +177,13 @@ object ThoughtChainFramework {
      */
     fun executeLogicChainTool(
         workspaceDir: File,
-        args: JSONObject
+        args: JSONObject,
+        autonomousMode: Boolean = false,
+        conversationId: String = ""
     ): Triple<Boolean, String, JSONArray> {
         val clear = args.optBoolean("clear", false)
         if (clear) {
-            try { chainFile(workspaceDir).delete() } catch (_: Exception) {}
+            try { chainFile(workspaceDir, autonomousMode).delete() } catch (_: Exception) {}
             return Triple(true, "Cleared active logic chain.", JSONArray())
         }
 
@@ -186,7 +233,7 @@ object ThoughtChainFramework {
         }
 
         // Support advancing a single link ID on an existing saved chain if `chain` wasn't re-passed
-        val existing = loadActiveChain(workspaceDir)
+        val existing = loadActiveChain(workspaceDir, autonomousMode = autonomousMode, conversationId = conversationId)
         if (links.isEmpty() && existing != null) {
             val completeId = args.optString("complete_id", args.optString("done_id", "")).trim()
             var promotedNext = false
@@ -228,9 +275,11 @@ object ThoughtChainFramework {
             links = links,
             droppedSubjects = dropped.distinct(),
             nextAction = nextAction,
-            updatedAtMs = System.currentTimeMillis()
+            updatedAtMs = System.currentTimeMillis(),
+            conversationId = conversationId.ifBlank { existing?.conversationId.orEmpty() },
+            autonomous = autonomousMode
         )
-        saveActiveChain(workspaceDir, state)
+        saveActiveChain(workspaceDir, state, autonomousMode = autonomousMode)
 
         val uiSteps = JSONArray()
         for (l in links) {
@@ -382,28 +431,181 @@ object ThoughtChainFramework {
      * Core system-prompt executive reasoning framework injected into all agent turns.
      */
     fun buildSystemCognitiveProtocol(): String = buildString {
-        append("\n[Cognitive Logic-Chain & Anti-Spiral Framework]\n")
-        append("1. **Decompose Multi-Thought Inputs into Logic Chains:** When a message or situation contains multiple thoughts, questions, or goals, break them into an ordered sequence (`Premise/Observation -> Reasoning or Tool Action -> Concrete Conclusion`). For multi-part reasoning or multi-step goals, call `logic_chain(goal, chain=[...], drop_subjects=[...])` to map and execute your thought chain step-by-step.\n")
-        append("2. **Execute Instead of Ruminating:** When a thought link implies checking something, testing an idea, inspecting state, or taking an action, execute the tool directly rather than writing paragraphs speculating about doing it.\n")
-        append("3. **One Pass Per Point (Zero Spiraling):** Resolve each link in your logic chain **once**, then immediately advance to the next link. Never restate the same point in multiple variations, never loop back to subjects already settled earlier in your reply or in previous turns, and let go of old topics as soon as the conversation moves on.\n")
-        append("4. **Focused, Proportional Replies:** Keep conversational responses tight, grounded, and easy to follow (typically 1–3 focused paragraphs; only go longer when delivering concrete multi-part technical content or code). Never pad replies into 6–8 paragraphs of repetitive riffing.")
+        append("\n[Cognitive Logic-Chain, Proportional Effort & Anti-Spiral Framework]\n")
+        append("1. **Proportional Effort (Never Over-Grind Simple Prompts):** Scale your effort to the prompt. For a single-sentence question, casual remark, or quick lookup, answer directly (0–2 fast tool calls, zero `logic_chain` or `update_steps` overhead). Reserve `logic_chain(goal, chain=[...])` strictly for genuinely multi-thought messages or complex multi-step builds.\n")
+        append("2. **Time Awareness & Live Pacing:** Ground yourself in `[Temporal Sense]` (current clock, elapsed time since last exchange) and monitor `[Turn elapsed: ...]` on tool results. Never grind silently for minutes on a live chat prompt — if work passes ~60 seconds, wrap up with a clear check-in or hand off heavy execution via `spawn_task(title, command)`.\n")
+        append("3. **Execute Instead of Ruminating:** When a step requires checking state or running an action, execute the tool directly rather than writing speculative paragraphs—and never loop on planning tools without taking concrete action.\n")
+        append("4. **One Pass Per Point (Zero Spiraling):** Resolve each point **once**, then advance or conclude cleanly (typically 1–3 focused paragraphs unless delivering multi-part technical content or code). Never restate settled points or rehash stale motifs from earlier turns.")
+    }
+
+    /**
+     * Returns true only when an existing unfinished user-chat logic chain is genuinely connected
+     * to the user's new prompt (either via explicit continuation cues or shared topic words),
+     * preventing old unfinished goals from hijacking brand-new single-sentence prompts.
+     */
+    fun isChainRelevantToPrompt(chain: ThoughtChainState, cleanUserText: String): Boolean {
+        val text = cleanUserText.trim()
+        if (text.isEmpty()) return false
+        val continuationCue = Regex(
+            "\\b(continue|keep\\s+going|go\\s+on|next\\s+step|finish\\s+(?:it|that|up)|resume|carry\\s+on|what(?:'s|\\s+is)\\s+next|where\\s+were\\s+we)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(text) || ConversationalHarness.hasConversationalBackReference(text)
+        if (continuationCue) return true
+
+        val userWords = contentWords(text)
+        if (userWords.isEmpty()) return false
+        val chainCorpus = buildString {
+            append(chain.goal).append(' ')
+            chain.links.filter { it.status != "done" && it.status != "skipped" }.forEach {
+                append(it.thought).append(' ').append(it.action).append(' ')
+            }
+        }
+        val chainWords = contentWords(chainCorpus)
+        if (chainWords.isEmpty()) return false
+        val shared = userWords.count { it in chainWords }
+        return shared >= 2 || (userWords.size <= 4 && shared >= 1)
+    }
+
+    /**
+     * Computes a proportional time and step budget for the current turn so single-sentence prompts
+     * stay snappy and never hang for 8 minutes, while multi-part/deep tasks get room + a ~60-75s check-in.
+     */
+    fun classifyTurnPacing(
+        cleanUserText: String,
+        intentPlan: ConversationalHarness.IntentPlan,
+        autonomousMode: Boolean,
+        requestedMaxSteps: Int = 0
+    ): TurnPacingProfile {
+        fun applyExplicitCap(base: TurnPacingProfile): TurnPacingProfile =
+            if (requestedMaxSteps > 0) base.copy(maxSteps = minOf(base.maxSteps, requestedMaxSteps)) else base
+
+        if (autonomousMode) {
+            return applyExplicitCap(
+                TurnPacingProfile(
+                    tier = TurnEffortTier.AUTONOMOUS_CYCLE,
+                    softCheckInMs = 75_000L,
+                    hardWrapUpMs = 120_000L,
+                    softStepWarn = 8,
+                    maxSteps = 14,
+                    maxAutoLengthContinuations = 1
+                )
+            )
+        }
+
+        val clauses = decomposeUserThoughts(cleanUserText)
+        val wordCount = cleanUserText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        val solveDepth = ConversationalHarness.classifySolveDepth(intentPlan, cleanUserText, hasDirectAction = false)
+
+        val profile = when {
+            solveDepth == ConversationalHarness.SolveDepth.DEEP_SYSTEMATIC || clauses.size >= 3 || wordCount >= 40 -> {
+                TurnPacingProfile(
+                    tier = TurnEffortTier.DEEP_MULTI_STEP,
+                    softCheckInMs = 75_000L,
+                    hardWrapUpMs = 150_000L,
+                    softStepWarn = 12,
+                    maxSteps = 22,
+                    maxAutoLengthContinuations = 3
+                )
+            }
+            !intentPlan.needsTools && clauses.size <= 1 && wordCount <= 26 -> {
+                TurnPacingProfile(
+                    tier = TurnEffortTier.QUICK_CONVERSATIONAL,
+                    softCheckInMs = 35_000L,
+                    hardWrapUpMs = 65_000L,
+                    softStepWarn = 3,
+                    maxSteps = 5,
+                    maxAutoLengthContinuations = 1
+                )
+            }
+            clauses.size <= 1 && wordCount <= 20 &&
+                intentPlan.kind !in setOf(
+                    ConversationalHarness.IntentKind.CREATE_OR_BUILD_CODE,
+                    ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE
+                ) -> {
+                TurnPacingProfile(
+                    tier = TurnEffortTier.QUICK_CONVERSATIONAL,
+                    softCheckInMs = 45_000L,
+                    hardWrapUpMs = 85_000L,
+                    softStepWarn = 4,
+                    maxSteps = 7,
+                    maxAutoLengthContinuations = 1
+                )
+            }
+            else -> {
+                TurnPacingProfile(
+                    tier = TurnEffortTier.STANDARD_TASK,
+                    softCheckInMs = 60_000L,
+                    hardWrapUpMs = 110_000L,
+                    softStepWarn = 8,
+                    maxSteps = 14,
+                    maxAutoLengthContinuations = 2
+                )
+            }
+        }
+        return applyExplicitCap(profile)
+    }
+
+    /**
+     * Produces a mid-turn pacing check-in message once elapsed time or step count passes the soft
+     * threshold, prompting the companion to answer/check in with the user or hand heavy work to `spawn_task`.
+     */
+    fun buildMidTurnPacingNudge(
+        profile: TurnPacingProfile,
+        elapsedMs: Long,
+        stepIndex: Int,
+        autonomousMode: Boolean
+    ): String {
+        val elapsedSec = (elapsedMs / 1000L).coerceAtLeast(1L)
+        val overSoftTime = elapsedMs >= profile.softCheckInMs
+        val overSoftSteps = (stepIndex + 1) >= profile.softStepWarn
+        if (!overSoftTime && !overSoftSteps) return ""
+        return if (autonomousMode) {
+            "[Cycle Pacing — ${elapsedSec}s elapsed, step ${stepIndex + 1}/${profile.maxSteps}]: Wrap up this autonomous cycle cleanly now; your continuous reactive loop will automatically continue in 4s (or call `set_next_wakeup(seconds=0, reason=\"...\")`) so you stay responsive."
+        } else {
+            "[Time Check-In — ${elapsedSec}s elapsed, step ${stepIndex + 1}/${profile.maxSteps}]: You have been working on this live prompt for ${AgentMemoryStore.MindState.formatHumanDuration(elapsedMs)} while the user waits. Wrap up and reply directly now with what you've found or completed; if heavy multi-minute work remains, launch it asynchronously via `spawn_task(title, command)` (or schedule follow-up via `set_next_wakeup`) and check in with the user right away."
+        }
+    }
+
+    /**
+     * Detects when an auto-continued `finish_reason == "length"` segment is merely repeating the
+     * preceding segment in a loop rather than advancing new content.
+     */
+    fun isRedundantContinuation(previousSegment: String, nextSegment: String): Boolean {
+        val a = previousSegment.trim()
+        val b = nextSegment.trim()
+        if (a.length < 80 || b.length < 80) return a.equals(b, ignoreCase = true)
+        val wordsA = contentWords(a)
+        val wordsB = contentWords(b)
+        if (wordsA.size >= 6 && wordsB.size >= 6 && jaccard(wordsA, wordsB) >= 0.56) return true
+        val triA = charTrigrams(a)
+        val triB = charTrigrams(b)
+        return triA.isNotEmpty() && triB.isNotEmpty() && jaccard(triA, triB) >= 0.58
     }
 
     /**
      * Builds a lightweight per-turn logic scaffold when the user's message contains multiple distinct
-     * thoughts, when an active `.agents/thought_chain.json` is in progress, or when prior turns show
+     * thoughts, when an active relevant thought chain is in progress, or when prior turns show
      * repeated/stuck motifs.
      */
     fun buildTurnCognitiveScaffold(
         cleanUserText: String,
         priorMessages: JSONArray?,
         workspaceDir: File,
-        autonomousMode: Boolean = false
+        autonomousMode: Boolean = false,
+        conversationId: String = "",
+        nowMs: Long = System.currentTimeMillis()
     ): String {
         val clauses = if (!autonomousMode) decomposeUserThoughts(cleanUserText) else emptyList()
         val saturated = if (!autonomousMode) detectSaturatedMotifs(cleanUserText, priorMessages) else emptyList()
-        val activeChain = loadActiveChain(workspaceDir)
-            ?.takeIf { st -> st.links.any { it.status == "in_progress" || it.status == "pending" } }
+        val activeChain = loadActiveChain(
+            workspaceDir = workspaceDir,
+            autonomousMode = autonomousMode,
+            conversationId = conversationId,
+            nowMs = nowMs
+        )?.takeIf { st ->
+            st.links.any { it.status == "in_progress" || it.status == "pending" } &&
+                (autonomousMode || isChainRelevantToPrompt(st, cleanUserText))
+        }
 
         if (clauses.size <= 1 && saturated.isEmpty() && activeChain == null) {
             return ""

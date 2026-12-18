@@ -1072,7 +1072,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
             append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
-            append("3. When the latest request requires tools, chain compound tools systematically across turns (`update_steps` + `update_focus` -> inspect files/web -> `install_tool` -> `read_man` -> `write_file`/`edit_file` -> `run_tool`/`run_command`/`run_python` -> verify output). Call `update_steps` with 3-12 concise steps (status: `pending`, `in_progress`, `done`, `skipped`, or `failed`) and `update_focus` with a short present-participle phrase in parallel with your first tool call of each step. Never stop after a partial step.\n")
+            append("3. [Proportional Effort & Time Awareness] Match your tool usage, planning depth, and reply length strictly to the scope of the user's message. Answer simple one-sentence remarks, questions, or quick checks directly (0–2 quick tool calls, zero `logic_chain` or `update_steps` ceremony). Only call `update_steps` (3–8 concise steps) and `update_focus` on genuinely multi-step engineering or research tasks. Monitor `[Temporal Sense]` and `[Turn elapsed: ...]` on tool results: if a live turn approaches ~60 seconds, wrap up with a clear answer/check-in or offload heavy work asynchronously via `spawn_task(title, command)` instead of keeping the user waiting for minutes.\n")
             append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
             append("5. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, `[Tools used: ...]` logs, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
             if (hasCustomSystemPrompt()) {
@@ -1100,6 +1100,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
         s = s.replace(Regex("(?is)<write_file\\b[^>]*>[\\s\\S]*?(?:</write_file>|$)"), "")
         s = s.replace(Regex("(?is)<edit_file\\b[^>]*>[\\s\\S]*?(?:</edit_file>|$)"), "")
+        s = s.replace(Regex("(?is)\\[Temporal Sense\\][\\s\\S]*?\\[/Temporal Sense\\]\\s*"), "")
+        s = s.replace(Regex("(?im)^\\s*\\[Clock:[^\\n]*Turn elapsed:[^\\n]*\\]\\s*\\n?"), "")
+        s = s.replace(Regex("(?im)^\\s*\\[(?:Time Check-In|Cycle Pacing|Action Guard)[^\\]]*\\]:?[^\\n]*\\n?"), "")
         s = s.replace(Regex("(?im)^\\s*\\[Tools used:[^\\n]*\\]\\s*\\n?"), "")
         s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
         return s.trim()
@@ -1231,7 +1234,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = if (bearerToken.isNotBlank()) 25_000 else 15_000
-            readTimeout = 0
+            readTimeout = 90_000 // max idle silence between SSE chunks so stalled sockets never hang for 8+ minutes
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
@@ -1523,7 +1526,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     ): StreamedTurnResult {
         val sock = LocalSocket(LocalSocket.SOCKET_STREAM)
         sock.connect(LocalSocketAddress(udsPath, LocalSocketAddress.Namespace.FILESYSTEM))
-        sock.soTimeout = 0
+        sock.soTimeout = 90_000
 
         val contentBuf = StringBuilder()
         val reasoningBuf = StringBuilder()
@@ -2103,16 +2106,18 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
 
     fun nowSyncedMs(): Long = System.currentTimeMillis() + clockOffsetMs
 
-    fun syncAndGetTime(sync: Boolean = true): Pair<Boolean, String> {
-        var syncSource = "device"
+    fun syncAndGetTime(sync: Boolean = true, forceNetwork: Boolean = false): Pair<Boolean, String> {
+        var syncSource = if (lastClockSyncMs > 0L) "cached internet offset" else "device"
         var syncErr: String? = null
-        if (sync) {
+        val sinceSyncMs = if (lastClockSyncMs > 0L) (System.currentTimeMillis() - lastClockSyncMs) else Long.MAX_VALUE
+        val shouldProbeNetwork = sync && (forceNetwork || lastClockSyncMs <= 0L || sinceSyncMs >= 15 * 60_000L)
+        if (shouldProbeNetwork) {
             for (probeUrl in listOf("https://www.google.com", "https://cloudflare.com")) {
                 try {
                     val conn = (java.net.URL(probeUrl).openConnection() as java.net.HttpURLConnection).apply {
                         requestMethod = "HEAD"
-                        connectTimeout = 3500
-                        readTimeout = 3500
+                        connectTimeout = 2500
+                        readTimeout = 2500
                         instanceFollowRedirects = false
                     }
                     conn.connect()
@@ -2131,15 +2136,23 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             }
         }
         val nowMs = nowSyncedMs()
+        val cal = java.util.Calendar.getInstance(java.util.Locale.US).apply { timeInMillis = nowMs }
+        val partOfDay = AgentMemoryStore.MindState.partOfDayLabel(cal.get(java.util.Calendar.HOUR_OF_DAY))
         val localFmt = java.text.SimpleDateFormat("EEEE, yyyy-MM-dd h:mm:ss a z", java.util.Locale.US)
         val utcFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
             timeZone = java.util.TimeZone.getTimeZone("UTC")
         }
         val sb = StringBuilder()
-        sb.append("Local time: ").append(localFmt.format(java.util.Date(nowMs))).append("\n")
+        sb.append("Local time: ").append(localFmt.format(java.util.Date(nowMs))).append(" (").append(partOfDay).append(")\n")
         sb.append("UTC time: ").append(utcFmt.format(java.util.Date(nowMs))).append("\n")
         sb.append("Epoch ms: ").append(nowMs).append("\n")
-        sb.append("Clock sync: ").append(if (syncSource != "device") "synced via $syncSource (offset ${clockOffsetMs}ms)" else "device clock (${syncErr ?: "offline"})")
+        sb.append("Clock sync: ").append(
+            when {
+                syncSource == "cached internet offset" -> "synced (${AgentMemoryStore.MindState.formatHumanDuration(sinceSyncMs)} ago, offset ${clockOffsetMs}ms)"
+                syncSource != "device" -> "synced via $syncSource (offset ${clockOffsetMs}ms)"
+                else -> "device clock (${syncErr ?: "offline"})"
+            }
+        )
         return true to sb.toString()
     }
 
@@ -2590,7 +2603,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 }
                 "web_search" -> performWebSearch(args.optString("query"))
                 "fetch_url" -> performFetchUrl(args.optString("url"))
-                "get_time" -> syncAndGetTime(args.optBoolean("sync", true))
+                "get_time" -> syncAndGetTime(
+                    sync = args.optBoolean("sync", true),
+                    forceNetwork = args.optBoolean("force_sync", false)
+                )
                 "spawn_task" -> {
                     val title = args.optString("title").trim()
                     val cmd = args.optString("command").trim()
