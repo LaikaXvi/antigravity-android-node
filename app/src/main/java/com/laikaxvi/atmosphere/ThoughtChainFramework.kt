@@ -484,8 +484,8 @@ object ThoughtChainFramework {
                     val wordSim = jaccard(words, seenProseWordSets[i])
                     val triSim = jaccard(trigrams, seenProseTrigrams[i])
                     // Stricter threshold once we're already past 3 prose paragraphs
-                    val wordThresh = if (pureProseCount >= 3) 0.40 else 0.54
-                    val triThresh = if (pureProseCount >= 3) 0.46 else 0.60
+                    val wordThresh = if (pureProseCount >= 3) 0.40 else 0.50
+                    val triThresh = if (pureProseCount >= 3) 0.44 else 0.54
                     if (wordSim >= wordThresh || triSim >= triThresh) {
                         isSpiralDuplicate = true
                         break
