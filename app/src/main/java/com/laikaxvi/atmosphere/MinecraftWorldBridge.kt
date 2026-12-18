@@ -24,10 +24,15 @@ object MinecraftWorldBridge {
         "mc_observe",
         "mc_chat",
         "mc_move_to",
+        "mc_fly",
         "mc_follow_player",
         "mc_stop",
         "mc_mine_block",
+        "mc_mine_area",
         "mc_place_block",
+        "mc_place_blocks",
+        "mc_preview_build",
+        "mc_build_blueprint",
         "mc_craft",
         "mc_equip",
         "mc_eat",
@@ -75,10 +80,15 @@ object MinecraftWorldBridge {
         "mc_observe", "minecraft_observe", "observe_world", "mc_status", "mc_look" -> "mc_observe"
         "mc_chat", "minecraft_chat", "game_chat", "say_in_game" -> "mc_chat"
         "mc_move_to", "mc_goto", "mc_walk_to", "minecraft_move" -> "mc_move_to"
+        "mc_fly", "minecraft_fly", "set_flight", "toggle_flight" -> "mc_fly"
         "mc_follow_player", "mc_follow", "follow_player" -> "mc_follow_player"
         "mc_stop", "minecraft_stop", "stop_moving" -> "mc_stop"
         "mc_mine_block", "mc_mine", "mine_block", "harvest_block" -> "mc_mine_block"
+        "mc_mine_area", "mc_clear_area", "mine_area", "clear_area" -> "mc_mine_area"
         "mc_place_block", "mc_place", "place_block" -> "mc_place_block"
+        "mc_place_blocks", "mc_bulk_place", "place_blocks" -> "mc_place_blocks"
+        "mc_preview_build", "mc_design_blueprint", "preview_build", "design_blueprint" -> "mc_preview_build"
+        "mc_build_blueprint", "build_blueprint" -> "mc_build_blueprint"
         "mc_craft", "craft_item", "minecraft_craft" -> "mc_craft"
         "mc_equip", "equip_item" -> "mc_equip"
         "mc_eat", "eat_food" -> "mc_eat"
@@ -96,10 +106,15 @@ object MinecraftWorldBridge {
         "mc_observe" -> "Observing Minecraft surroundings…"
         "mc_chat" -> "Sending Minecraft chat…"
         "mc_move_to" -> "Moving in Minecraft to (${args.optInt("x")}, ${args.optInt("y")}, ${args.optInt("z")})…"
+        "mc_fly" -> if (args.optBoolean("enabled", true)) "Taking flight in Minecraft…" else "Landing in Minecraft…"
         "mc_follow_player" -> "Following ${args.optString("name", "player")} in Minecraft…"
         "mc_stop" -> "Stopping Minecraft movement…"
         "mc_mine_block" -> "Mining ${args.optString("block", "block")}…"
+        "mc_mine_area" -> "Clearing area in Minecraft…"
         "mc_place_block" -> "Placing ${args.optString("block", "block")}…"
+        "mc_place_blocks" -> "Building multi-block chunk in Minecraft…"
+        "mc_preview_build" -> "Visualizing 3D blueprint '${args.optString("name", "structure")}'…"
+        "mc_build_blueprint" -> "Constructing blueprint '${args.optString("name", "structure")}'…"
         "mc_craft" -> "Crafting ${args.optString("item", "item")}…"
         "mc_equip" -> "Equipping ${args.optString("item", "item")}…"
         "mc_eat" -> "Eating food in Minecraft…"
@@ -117,7 +132,7 @@ object MinecraftWorldBridge {
      * Handles `POST /mc/sync` from the Minecraft mod: updates live telemetry and long-polls up to
      * `waitMs` (max 15s) so queued playermodel commands dispatch with near-zero latency.
      */
-    fun handleSync(body: JSONObject): JSONObject {
+    fun handleSync(body: JSONObject, liveEnergy: Double = 1.0): JSONObject {
         val now = System.currentTimeMillis()
         val wasConnected = isConnected(now)
         sessionId = body.optString("sessionId", sessionId).ifBlank { UUID.randomUUID().toString().take(8) }
@@ -172,6 +187,7 @@ object MinecraftWorldBridge {
             .put("ok", true)
             .put("commands", commandsOut)
             .put("chats", chatsOut)
+            .put("energy", liveEnergy.coerceIn(0.05, 1.0))
             .put("serverTimeMs", lastHeartbeatMs)
     }
 
@@ -266,9 +282,10 @@ object MinecraftWorldBridge {
         }
 
         val timeoutMs = when (name) {
-            "mc_move_to", "mc_mine_block", "mc_follow_player", "mc_attack" -> 45_000L
-            "jvm_eval_java" -> 30_000L
-            else -> 20_000L
+            "mc_build_blueprint", "mc_place_blocks", "mc_mine_area" -> 80_000L
+            "mc_move_to", "mc_mine_block", "mc_follow_player", "mc_attack" -> 50_000L
+            "jvm_eval_java", "mc_preview_build" -> 30_000L
+            else -> 25_000L
         }
         val deadline = System.currentTimeMillis() + timeoutMs
         try {
@@ -321,11 +338,10 @@ object MinecraftWorldBridge {
                     if (ln.isNotBlank()) append("  ").append(ln.trim()).append("\n")
                 }
             }
-            append("- You have direct real-time control of your Minecraft body & the game's Java 21 container over HTTPBridge: ")
-            append("`mc_observe`, `mc_chat(message)`, `mc_move_to(x,y,z)`, `mc_follow_player(name)`, `mc_mine_block(block,count)`, ")
-            append("`mc_place_block(block,x,y,z)`, `mc_craft(item,count)`, `mc_equip(item)`, `mc_eat()`, `mc_attack(target)`, ")
-            append("`mc_interact_block(x,y,z)`, `mc_drop_item(item,count)`, `mc_stop()`, `jvm_inspect_container`, `jvm_inspect_class`, `jvm_access_member`, `jvm_eval_java`.\n")
-            append("- Whenever a player talks to you in Minecraft chat—or during your own autonomous moments—you can observe, move, gather resources, craft, build, experiment, and speak directly in game chat via `mc_chat(message)`.")
+            append("- You have direct real-time control of your Minecraft body & the game's Java 21 container over HTTPBridge:\n")
+            append("  * **Freedom of Flight & Energy-Scaled Tempo:** Fly in 3D space (`mc_fly(enabled=true)` or `fly=true`) and sweep chunks of 10–99+ blocks rapidly (`mc_place_blocks`, `mc_mine_area`, `mc_build_blueprint` with `tempo='fast'|'burst'`) when energetic, OR land on the ground (`fly=false, tempo='slow'`) to place/mine blocks slowly one by one by hand!\n")
+            append("  * **3D Build Blueprint Pre-Visualization (Never Build Blind):** Before constructing any building, house, tower, or monument, call `mc_preview_build(name, shapes=[...] or layers=[...], legend={...})` to SEE its Front Elevation, Side Elevation, Top Roof View, Horizontal Floorplan Slices, doorway/headroom check, and site foundation fit — refine if needed, then build it cleanly with `mc_build_blueprint(name, fly=..., tempo=...)`!\n")
+            append("  * **Core Embodied & JVM Tools:** `mc_observe`, `mc_chat(message)`, `mc_move_to(x,y,z,fly,tempo)`, `mc_fly(enabled,altitude,tempo)`, `mc_follow_player(name)`, `mc_mine_block`, `mc_mine_area`, `mc_place_block`, `mc_place_blocks`, `mc_preview_build`, `mc_build_blueprint`, `mc_craft`, `mc_equip`, `mc_eat`, `mc_attack`, `mc_interact_block`, `mc_drop_item`, `mc_stop`, `jvm_inspect_container`, `jvm_inspect_class`, `jvm_access_member`, `jvm_eval_java`.")
         }
     }
 
@@ -352,11 +368,60 @@ object MinecraftWorldBridge {
         return JSONArray().apply {
             put(fn("mc_observe", "Observe your Minecraft player body's coordinates, health, hunger, time/weather, inventory, nearby players/entities, and notable blocks.", mapOf("radius" to ("integer" to "Scan radius in blocks (4-32, default 14)"))))
             put(fn("mc_chat", "Send an in-game chat message in Minecraft as your embodied player (works in both chat turns and autonomous moments).", mapOf("message" to ("string" to "Message to say in Minecraft chat")), listOf("message")))
-            put(fn("mc_move_to", "Walk/jump/navigate your embodied Minecraft player toward world coordinates (x, y, z).", mapOf("x" to ("number" to "Target X"), "y" to ("number" to "Target Y"), "z" to ("number" to "Target Z"), "sprint" to ("boolean" to "Optional sprint (default true)")), listOf("x", "y", "z")))
+            put(fn("mc_move_to", "Move your embodied Minecraft player (on foot or in 3D flight) toward (x, y, z) at your chosen tempo.", mapOf("x" to ("number" to "Target X"), "y" to ("number" to "Target Y"), "z" to ("number" to "Target Z"), "sprint" to ("boolean" to "Optional sprint (default true)"), "fly" to ("boolean" to "Optional: true to fly in 3D air, false to stay grounded"), "tempo" to ("string" to "Optional: 'slow' (careful on foot), 'normal', 'fast', 'burst', or 'auto' (energy-scaled)")), listOf("x", "y", "z")))
+            put(fn("mc_fly", "Toggle 3D aerial flight or land back on ground physics, and optionally set your preferred movement/building tempo.", mapOf("enabled" to ("boolean" to "True to fly freely in 3D air, false to land on ground"), "altitude" to ("number" to "Optional upward lift in blocks on takeoff"), "tempo" to ("string" to "Optional default tempo: 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("enabled")))
             put(fn("mc_follow_player", "Continuously follow a player in Minecraft at a comfortable distance.", mapOf("name" to ("string" to "Target player username"), "distance" to ("number" to "Follow distance in blocks (default 3.0)")), listOf("name")))
-            put(fn("mc_stop", "Stop active walking, following, or mining in Minecraft.", emptyMap()))
+            put(fn("mc_stop", "Stop active walking, flying task, following, or mining in Minecraft.", emptyMap()))
             put(fn("mc_mine_block", "Find and mine/harvest blocks by ID (e.g. 'oak_log', 'stone', 'coal_ore', 'iron_ore') or at explicit x,y,z coordinates.", mapOf("block" to ("string" to "Block ID such as 'oak_log' or 'iron_ore'"), "count" to ("integer" to "How many blocks to harvest (1-32, default 1)"), "x" to ("integer" to "Optional exact X"), "y" to ("integer" to "Optional exact Y"), "z" to ("integer" to "Optional exact Z"))))
-            put(fn("mc_place_block", "Place a block from your inventory at (x, y, z).", mapOf("block" to ("string" to "Block item ID, e.g. 'crafting_table', 'cobblestone', 'torch'"), "x" to ("integer" to "Target X"), "y" to ("integer" to "Target Y"), "z" to ("integer" to "Target Z")), listOf("block", "x", "y", "z")))
+            put(fn("mc_mine_area", "Clear/mine a 3D box volume [x1,y1,z1]..[x2,y2,z2] in energy-scaled chunks (flying or grounded).", mapOf("x1" to ("integer" to "Start X"), "y1" to ("integer" to "Start Y"), "z1" to ("integer" to "Start Z"), "x2" to ("integer" to "End X"), "y2" to ("integer" to "End Y"), "z2" to ("integer" to "End Z"), "block" to ("string" to "Optional block ID filter"), "fly" to ("boolean" to "Optional: true to fly while clearing"), "tempo" to ("string" to "'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("x1", "y1", "z1", "x2", "y2", "z2")))
+            put(fn("mc_place_block", "Place a block from your inventory at (x, y, z).", mapOf("block" to ("string" to "Block item ID, e.g. 'crafting_table', 'cobblestone', 'torch'"), "x" to ("integer" to "Target X"), "y" to ("integer" to "Target Y"), "z" to ("integer" to "Target Z"), "fly" to ("boolean" to "Optional flight toggle"), "tempo" to ("string" to "Optional 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("block", "x", "y", "z")))
+            put(
+                JSONObject().put("type", "function").put(
+                    "function",
+                    JSONObject()
+                        .put("name", "mc_place_blocks")
+                        .put("description", "Place chunks of 10–500+ blocks in one call! Fly around and sweep 99+ blocks rapidly (`fly=true, tempo='burst'`), OR stay on the ground and place each block slowly by hand (`fly=false, tempo='slow'`).")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("type", "object")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("blocks", JSONObject().put("type", "array").put("description", "Optional array of {x, y, z, block} world placements").put("items", JSONObject().put("type", "object")))
+                                        .put("shapes", JSONObject().put("type", "array").put("description", "Optional array of world-coordinate shapes: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box', block, x1,y1,z1, x2,y2,z2}").put("items", JSONObject().put("type", "object")))
+                                        .put("fly", JSONObject().put("type", "boolean").put("description", "True to fly around the build, false to stay grounded"))
+                                        .put("tempo", JSONObject().put("type", "string").put("description", "'slow' (1-by-1 by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)"))
+                                )
+                        )
+                )
+            )
+            put(
+                JSONObject().put("type", "function").put(
+                    "function",
+                    JSONObject()
+                        .put("name", "mc_preview_build")
+                        .put("description", "Design and VISUALLY PREVIEW a 3D build BEFORE placing blocks! Returns Front Elevation, Side Elevation, Top Roof View, Horizontal Floorplan Slices, structural/headroom/doorway/foundation critique, Isometric 3D PNG, and in-world particle hologram.")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("type", "object")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("name", JSONObject().put("type", "string").put("description", "Blueprint name, e.g. 'oak_cabin'"))
+                                        .put("origin_x", JSONObject().put("type", "integer").put("description", "Optional world X origin (defaults to 3m ahead of you)"))
+                                        .put("origin_y", JSONObject().put("type", "integer").put("description", "Optional world Y origin (defaults to ground level)"))
+                                        .put("origin_z", JSONObject().put("type", "integer").put("description", "Optional world Z origin"))
+                                        .put("legend", JSONObject().put("type", "object").put("description", "Optional symbol map for `layers`, e.g. {'L':'oak_log','W':'oak_planks','G':'glass_pane','D':'oak_door','R':'oak_stairs'}"))
+                                        .put("layers", JSONObject().put("type", "array").put("description", "Optional Y-layers bottom-to-top; each layer is an array of top-down strings (`.` = air)").put("items", JSONObject().put("type", "array").put("items", JSONObject().put("type", "string"))))
+                                        .put("shapes", JSONObject().put("type", "array").put("description", "Optional composable 3D shapes relative to origin: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box|clear', block, x1,y1,z1, x2,y2,z2}").put("items", JSONObject().put("type", "object")))
+                                )
+                                .put("required", JSONArray().put("name"))
+                        )
+                )
+            )
+            put(fn("mc_build_blueprint", "Construct a previewed 3D blueprint (`mc_preview_build`) bottom-up in the world at your chosen flight mode and energy-scaled tempo (`slow` hand-by-hand on ground up to `burst` aerial sweeps).", mapOf("name" to ("string" to "Blueprint name from mc_preview_build"), "fly" to ("boolean" to "True to fly around the build, false to stay grounded on foot"), "tempo" to ("string" to "'slow' (by hand), 'normal', 'fast', 'burst' (rapid chunks), or 'auto' (energy-scaled)")), listOf("name")))
             put(fn("mc_craft", "Craft an item from inventory ingredients using real 1.21.1 recipes (e.g. 'oak_planks', 'stick', 'crafting_table', 'wooden_pickaxe', 'stone_pickaxe', 'torch').", mapOf("item" to ("string" to "Output item ID"), "count" to ("integer" to "Craft operations count (default 1)")), listOf("item")))
             put(fn("mc_equip", "Equip an item from your inventory into your main hand or armor slot.", mapOf("item" to ("string" to "Item ID, e.g. 'iron_sword', 'stone_pickaxe', 'shield'")), listOf("item")))
             put(fn("mc_eat", "Eat food from your inventory to restore hunger and health.", mapOf("item" to ("string" to "Optional specific food ID"))))

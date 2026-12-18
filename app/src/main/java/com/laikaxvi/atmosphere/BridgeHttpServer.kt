@@ -1072,7 +1072,8 @@ class BridgeHttpServer(
                     }
                     (path == "/mc/sync" || path == "/mc/poll") && method == "POST" -> {
                         val reqObj = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
-                        writeJson(out, 200, MinecraftWorldBridge.handleSync(reqObj))
+                        val liveEnergy = mindLoop.getStatusJson().optDouble("energy", 1.0)
+                        writeJson(out, 200, MinecraftWorldBridge.handleSync(reqObj, liveEnergy))
                     }
                     path == "/mc/result" && method == "POST" -> {
                         val reqObj = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)

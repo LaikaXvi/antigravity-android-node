@@ -121,7 +121,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|" +
                 "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|focus|logic_chain|think_chain|plan_thoughts|thought_chain|" +
-                "mc_observe|mc_chat|mc_move_to|mc_follow_player|mc_stop|mc_mine_block|mc_place_block|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
+                "mc_observe|mc_chat|mc_move_to|mc_fly|mc_follow_player|mc_stop|mc_mine_block|mc_mine_area|mc_place_block|mc_place_blocks|mc_preview_build|mc_build_blueprint|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
                 "jvm_inspect_container|jvm_inspect_class|jvm_access_member|jvm_eval_java|" +
                 "go_to_sleep|sleep|take_nap|nap|rest|set_next_wakeup|schedule_wakeup|next_wakeup|wake_in|" +
                 "remember_memory|save_memory|memorize|recall_memory|search_memory|get_memory|" +
@@ -150,7 +150,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|manpage|install_tool|add_tool|register_tool|install_package|" +
                 "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|logic_chain|think_chain|plan_thoughts|thought_chain|" +
-                "mc_observe|mc_chat|mc_move_to|mc_follow_player|mc_stop|mc_mine_block|mc_place_block|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
+                "mc_observe|mc_chat|mc_move_to|mc_fly|mc_follow_player|mc_stop|mc_mine_block|mc_mine_area|mc_place_block|mc_place_blocks|mc_preview_build|mc_build_blueprint|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
                 "jvm_inspect_container|jvm_inspect_class|jvm_access_member|jvm_eval_java|" +
                 "go_to_sleep|take_nap|set_next_wakeup|schedule_wakeup|next_wakeup|" +
                 "remember_memory|save_memory|recall_memory|search_memory|get_memory|" +

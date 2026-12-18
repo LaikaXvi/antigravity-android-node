@@ -84,9 +84,13 @@ class ThoughtChainAndMinecraftBridgeTest {
         try {
             assertEquals("mc_observe", AgenticToolkit.canonicalToolName("mc_observe"))
             assertEquals("mc_mine_block", AgenticToolkit.canonicalToolName("mc_mine"))
+            assertEquals("mc_fly", AgenticToolkit.canonicalToolName("set_flight"))
+            assertEquals("mc_preview_build", AgenticToolkit.canonicalToolName("preview_build"))
+            assertEquals("mc_build_blueprint", AgenticToolkit.canonicalToolName("build_blueprint"))
+            assertEquals("mc_place_blocks", AgenticToolkit.canonicalToolName("place_blocks"))
             assertEquals("logic_chain", AgenticToolkit.canonicalToolName("think_chain"))
 
-            // Initial heartbeat marks bridge connected immediately
+            // Initial heartbeat marks bridge connected immediately and syncs live energy
             val initSync = MinecraftWorldBridge.handleSync(
                 JSONObject()
                     .put("sessionId", "mc_test1")
@@ -94,9 +98,11 @@ class ThoughtChainAndMinecraftBridgeTest {
                     .put("playerName", "Atmosphere")
                     .put("spawned", true)
                     .put("summary", "Pos: (10, 64, -5) | HP: 20/20")
-                    .put("waitMs", 0L)
+                    .put("waitMs", 0L),
+                liveEnergy = 0.84
             )
             assertTrue(initSync.optBoolean("ok"))
+            assertEquals(0.84, initSync.optDouble("energy", 0.0), 0.001)
             assertTrue(MinecraftWorldBridge.isConnected())
 
             // Simulate Minecraft mod long-polling `/mc/sync` on a background thread while Android agent invokes `mc_mine_block`
