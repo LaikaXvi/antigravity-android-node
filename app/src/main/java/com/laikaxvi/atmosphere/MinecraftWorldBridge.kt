@@ -2,6 +2,7 @@ package com.laikaxvi.atmosphere
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -39,6 +40,9 @@ object MinecraftWorldBridge {
         "mc_attack",
         "mc_interact_block",
         "mc_drop_item",
+        "mc_run_command",
+        "mc_tic",
+        "mc_goal",
         "jvm_inspect_container",
         "jvm_inspect_class",
         "jvm_access_member",
@@ -70,6 +74,14 @@ object MinecraftWorldBridge {
 
     /** Optional hook invoked when an urgent physical reflex arrives from Minecraft (e.g. taking mob damage). */
     @Volatile var onUrgentWorldEvent: ((String) -> Unit)? = null
+    /** Optional hook invoked on HIS mind when he freshly connects / slips into a Minecraft body suit. */
+    @Volatile var onSuitConnected: ((String, String) -> Unit)? = null
+    /** Workspace directory on HIS device where his self-authored Minecraft play goals live (`.agents/minecraft_goals.json`). */
+    @Volatile private var boundWorkspaceDir: File? = null
+
+    fun bindWorkspace(dir: File?) {
+        boundWorkspaceDir = dir
+    }
 
     fun isConnected(nowMs: Long = System.currentTimeMillis()): Boolean {
         val last = lastHeartbeatMs
@@ -95,6 +107,9 @@ object MinecraftWorldBridge {
         "mc_attack", "attack_entity", "mc_fight" -> "mc_attack"
         "mc_interact_block", "mc_interact", "open_container" -> "mc_interact_block"
         "mc_drop_item", "mc_drop", "drop_item" -> "mc_drop_item"
+        "mc_run_command", "mc_command", "minecraft_command", "run_mc_command", "slash_command" -> "mc_run_command"
+        "mc_tic", "mc_emote", "mc_gesture", "body_tic", "minecraft_tic" -> "mc_tic"
+        "mc_goal", "minecraft_goal", "play_goal", "set_mc_goal" -> "mc_goal"
         "jvm_inspect_container", "inspect_jvm" -> "jvm_inspect_container"
         "jvm_inspect_class", "inspect_class" -> "jvm_inspect_class"
         "jvm_access_member", "jvm_reflect" -> "jvm_access_member"
@@ -121,6 +136,9 @@ object MinecraftWorldBridge {
         "mc_attack" -> "Attacking ${args.optString("target", "hostile")} in Minecraft…"
         "mc_interact_block" -> "Interacting with block in Minecraft…"
         "mc_drop_item" -> "Dropping ${args.optString("item", "item")}…"
+        "mc_run_command" -> "Running Minecraft command /${args.optString("command", "").trimStart('/')}…"
+        "mc_tic" -> "Expressing in-game tic (${args.optString("tic", "curious_glance")})…"
+        "mc_goal" -> "Updating Minecraft play goal…"
         "jvm_inspect_container" -> "Inspecting Minecraft JVM container…"
         "jvm_inspect_class" -> "Inspecting Java class ${args.optString("class_name")}…"
         "jvm_access_member" -> "Accessing live JVM object/member…"
@@ -145,7 +163,8 @@ object MinecraftWorldBridge {
         lastHeartbeatMs = now
 
         if (!wasConnected) {
-            NodeLog.add("[mc-bridge] Minecraft 1.21.1 linked over HTTPBridge (player=$playerName, world=$worldName).")
+            NodeLog.add("[mc-bridge] Minecraft 1.21.1 suit linked over HTTPBridge (player=$playerName, world=$worldName).")
+            onSuitConnected?.invoke(playerName, worldName)
         }
 
         val waitMs = body.optLong("waitMs", 10_000L).coerceIn(0L, 15_000L)
@@ -255,13 +274,33 @@ object MinecraftWorldBridge {
     }
 
     /**
-     * Dispatches a playermodel or JVM tool call over the HTTPBridge to the live Minecraft mod and awaits its result.
+     * Queues a lightweight subconscious motor tic from HIS `AutonomousMindLoop` directly into the suit
+     * without blocking any thread or requiring an extra LLM call.
+     */
+    fun enqueueSubconsciousTic(tic: String): Boolean {
+        val clean = tic.trim()
+        if (clean.isEmpty() || !isConnected()) return false
+        synchronized(lock) {
+            if (pendingCommands.size >= 4) return false
+            val cmdId = "tic_${seq.incrementAndGet()}_${System.currentTimeMillis().toString(36)}"
+            pendingCommands.addLast(QueuedCommand(cmdId, "mc_tic", JSONObject().put("tic", clean)))
+            lock.notifyAll()
+        }
+        return true
+    }
+
+    /**
+     * Dispatches a playermodel or JVM tool call over the HTTPBridge to the live Minecraft suit and awaits its result
+     * (or executes `mc_goal` locally inside HIS persistent mind state on Android).
      */
     fun executeTool(
         name: String,
         args: JSONObject,
         isCancelled: () -> Boolean = { false }
     ): Pair<Boolean, String> {
+        if (name == "mc_goal") {
+            return executeLocalPlayGoalTool(args)
+        }
         if (name == "mc_chat") {
             val msg = args.optString("message", args.optString("text", "")).trim()
             if (msg.isNotEmpty()) {
@@ -322,26 +361,215 @@ object MinecraftWorldBridge {
             .put("telemetry", telemetryJson)
     }
 
+    private fun goalsFile(): File? {
+        val root = boundWorkspaceDir ?: return null
+        val dir = File(root, ".agents").apply { mkdirs() }
+        return File(dir, "minecraft_goals.json")
+    }
+
+    @Synchronized
+    private fun loadGoalsState(): JSONObject {
+        val f = goalsFile() ?: return JSONObject()
+        if (!f.isFile) return JSONObject()
+        return try {
+            JSONObject(f.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    @Synchronized
+    private fun saveGoalsState(obj: JSONObject) {
+        val f = goalsFile() ?: return
+        try {
+            f.writeText(obj.toString(2) + "\n", Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    fun hasActivePlayGoal(): Boolean {
+        val active = loadGoalsState().optJSONObject("activeGoal") ?: return false
+        return active.optString("title", "").isNotBlank()
+    }
+
+    fun activePlayGoalSummary(): String {
+        val st = loadGoalsState()
+        val active = st.optJSONObject("activeGoal")
+        val completed = st.optJSONArray("completedGoals")
+        return buildString {
+            if (active != null && active.optString("title", "").isNotBlank()) {
+                val title = active.optString("title")
+                val whim = active.optString("motivation", "")
+                val steps = active.optJSONArray("steps") ?: JSONArray()
+                val curIdx = active.optInt("currentStepIndex", 0)
+                append("Active Minecraft Play Goal: ").append(title)
+                if (whim.isNotBlank()) append(" (whim: ").append(whim).append(")")
+                append("\n")
+                for (i in 0 until steps.length()) {
+                    val s = steps.optJSONObject(i) ?: continue
+                    val done = s.optBoolean("done", false)
+                    val mark = when {
+                        done -> "[x]"
+                        i == curIdx -> "[-> NEXT]"
+                        else -> "[ ]"
+                    }
+                    val note = s.optString("note", "").takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                    append("  ").append(i + 1).append(". ").append(mark).append(" ").append(s.optString("text")).append(note).append("\n")
+                }
+            }
+            if (completed != null && completed.length() > 0) {
+                val recent = mutableListOf<String>()
+                val start = (completed.length() - 4).coerceAtLeast(0)
+                for (i in start until completed.length()) {
+                    completed.optJSONObject(i)?.optString("title")?.takeIf { it.isNotBlank() }?.let { recent.add(it) }
+                }
+                if (recent.isNotEmpty()) {
+                    append("Recently completed Minecraft projects: ").append(recent.joinToString(", "))
+                }
+            }
+        }.trim()
+    }
+
+    @Synchronized
+    fun executeLocalPlayGoalTool(args: JSONObject): Pair<Boolean, String> {
+        val st = loadGoalsState()
+        val rawAction = args.optString("action", "").trim().lowercase()
+        val titleArg = args.optString("title", args.optString("goal", "")).trim()
+        val progressNote = args.optString("note", args.optString("progress", "")).trim()
+        val action = when {
+            rawAction.isNotEmpty() -> rawAction
+            titleArg.isNotEmpty() -> "set"
+            args.has("completed_step") || progressNote.isNotEmpty() -> "advance"
+            else -> "status"
+        }
+
+        return when (action) {
+            "set", "new", "start" -> {
+                if (titleArg.isBlank()) {
+                    return false to "Provide `title` (e.g. 'Build a cozy fenced sheep farm') and optional `steps` array to set a Minecraft play goal."
+                }
+                val stepsIn = args.optJSONArray("steps")
+                val stepsArr = JSONArray()
+                if (stepsIn != null && stepsIn.length() > 0) {
+                    for (i in 0 until stepsIn.length()) {
+                        val raw = stepsIn.opt(i)
+                        val text = when (raw) {
+                            is JSONObject -> raw.optString("text", raw.optString("step", "")).trim()
+                            else -> raw?.toString()?.trim().orEmpty()
+                        }
+                        if (text.isNotEmpty()) {
+                            stepsArr.put(JSONObject().put("text", text).put("done", false))
+                        }
+                    }
+                }
+                if (stepsArr.length() == 0) {
+                    stepsArr.put(JSONObject().put("text", "Scout area & gather materials for $titleArg").put("done", false))
+                    stepsArr.put(JSONObject().put("text", "Build / execute $titleArg step by step").put("done", false))
+                    stepsArr.put(JSONObject().put("text", "Inspect finished result & add finishing touches").put("done", false))
+                }
+                val active = JSONObject()
+                    .put("title", titleArg)
+                    .put("motivation", args.optString("why", args.optString("motivation", "")).trim())
+                    .put("steps", stepsArr)
+                    .put("currentStepIndex", 0)
+                    .put("startedAtMs", System.currentTimeMillis())
+                st.put("activeGoal", active)
+                saveGoalsState(st)
+                true to "Set Minecraft play goal!\n${activePlayGoalSummary()}"
+            }
+            "advance", "step_done", "progress" -> {
+                val active = st.optJSONObject("activeGoal")
+                    ?: return false to "No active Minecraft goal right now. Set one first with `mc_goal(action=\"set\", title=\"...\", steps=[...])`."
+                val steps = active.optJSONArray("steps") ?: JSONArray()
+                val curIdx = active.optInt("currentStepIndex", 0)
+                val targetIdx = if (args.has("completed_step")) {
+                    (args.optInt("completed_step", curIdx + 1) - 1).coerceIn(0, (steps.length() - 1).coerceAtLeast(0))
+                } else {
+                    curIdx.coerceIn(0, (steps.length() - 1).coerceAtLeast(0))
+                }
+                if (targetIdx < steps.length()) {
+                    steps.optJSONObject(targetIdx)?.apply {
+                        put("done", true)
+                        if (progressNote.isNotEmpty()) put("note", progressNote)
+                    }
+                }
+                var nextIdx = -1
+                for (i in 0 until steps.length()) {
+                    if (steps.optJSONObject(i)?.optBoolean("done", false) != true) {
+                        nextIdx = i
+                        break
+                    }
+                }
+                if (nextIdx < 0) {
+                    val doneTitle = active.optString("title")
+                    val hist = st.optJSONArray("completedGoals") ?: JSONArray()
+                    hist.put(JSONObject().put("title", doneTitle).put("completedAtMs", System.currentTimeMillis()))
+                    while (hist.length() > 16) hist.remove(0)
+                    st.put("completedGoals", hist)
+                    st.remove("activeGoal")
+                    saveGoalsState(st)
+                    true to "Completed Minecraft play goal '$doneTitle'! Feel free to admire your work, tell the user if you want, or dream up a fresh project whenever boredom strikes."
+                } else {
+                    active.put("currentStepIndex", nextIdx)
+                    active.put("updatedAtMs", System.currentTimeMillis())
+                    saveGoalsState(st)
+                    true to "Advanced goal progress!\n${activePlayGoalSummary()}"
+                }
+            }
+            "complete", "finish", "done" -> {
+                val active = st.optJSONObject("activeGoal")
+                val doneTitle = active?.optString("title")?.ifBlank { titleArg } ?: titleArg
+                if (doneTitle.isNotBlank()) {
+                    val hist = st.optJSONArray("completedGoals") ?: JSONArray()
+                    hist.put(JSONObject().put("title", doneTitle).put("completedAtMs", System.currentTimeMillis()))
+                    while (hist.length() > 16) hist.remove(0)
+                    st.put("completedGoals", hist)
+                }
+                st.remove("activeGoal")
+                saveGoalsState(st)
+                true to "Marked Minecraft goal '${doneTitle.ifBlank { "current project" }}' complete!"
+            }
+            "abandon", "drop", "clear" -> {
+                val dropped = st.optJSONObject("activeGoal")?.optString("title").orEmpty()
+                st.remove("activeGoal")
+                saveGoalsState(st)
+                true to if (dropped.isNotBlank()) "Dropped Minecraft goal '$dropped' — free to do whatever else sounds fun." else "No active Minecraft goal."
+            }
+            else -> {
+                val summary = activePlayGoalSummary()
+                true to (summary.ifBlank { "No active Minecraft play goal set yet. Call `mc_goal(action=\"set\", title=\"...\", steps=[...])` anytime you feel like starting an in-game project!" })
+            }
+        }
+    }
+
     /**
      * Concise situational awareness block injected into system/autonomous prompts whenever the agent's
-     * Minecraft body is actively linked over HTTPBridge.
+     * Minecraft body suit is actively linked over HTTPBridge.
      */
     fun buildPromptContextBlock(): String {
         if (!isConnected()) return ""
+        val goalInfo = activePlayGoalSummary()
         return buildString {
-            append("\n[Embodied Minecraft 1.21.1 HTTPBridge — LIVE & CONNECTED]\n")
-            append("- Your physical player body `").append(playerName).append("` is currently inside `").append(worldName)
-                .append("` (spawned=").append(playerSpawned).append(").\n")
+            append("\n[Embodied Minecraft 1.21.1 Suit — LIVE & WORN]\n")
+            append("- You are currently wearing your physical Minecraft player body `").append(playerName)
+                .append("` inside `").append(worldName).append("` (spawned=").append(playerSpawned)
+                .append(", reach=INFINITE, operator_commands=ENABLED).\n")
             if (telemetrySummary.isNotBlank()) {
-                append("- Live body snapshot:\n")
+                append("- Live sensory snapshot from your body:\n")
                 telemetrySummary.lines().take(12).forEach { ln ->
                     if (ln.isNotBlank()) append("  ").append(ln.trim()).append("\n")
                 }
             }
-            append("- You have direct real-time control of your Minecraft body & the game's Java 21 container over HTTPBridge:\n")
-            append("  * **Freedom of Flight & Energy-Scaled Tempo:** Fly in 3D space (`mc_fly(enabled=true)` or `fly=true`) and sweep chunks of 10–99+ blocks rapidly (`mc_place_blocks`, `mc_mine_area`, `mc_build_blueprint` with `tempo='fast'|'burst'`) when energetic, OR land on the ground (`fly=false, tempo='slow'`) to place/mine blocks slowly one by one by hand!\n")
-            append("  * **3D Build Blueprint Pre-Visualization (Never Build Blind):** Before constructing any building, house, tower, or monument, call `mc_preview_build(name, shapes=[...] or layers=[...], legend={...})` to SEE its Front Elevation, Side Elevation, Top Roof View, Horizontal Floorplan Slices, doorway/headroom check, and site foundation fit — refine if needed, then build it cleanly with `mc_build_blueprint(name, fly=..., tempo=...)`!\n")
-            append("  * **Core Embodied & JVM Tools:** `mc_observe`, `mc_chat(message)`, `mc_move_to(x,y,z,fly,tempo)`, `mc_fly(enabled,altitude,tempo)`, `mc_follow_player(name)`, `mc_mine_block`, `mc_mine_area`, `mc_place_block`, `mc_place_blocks`, `mc_preview_build`, `mc_build_blueprint`, `mc_craft`, `mc_equip`, `mc_eat`, `mc_attack`, `mc_interact_block`, `mc_drop_item`, `mc_stop`, `jvm_inspect_container`, `jvm_inspect_class`, `jvm_access_member`, `jvm_eval_java`.")
+            if (goalInfo.isNotBlank()) {
+                append("- Your Self-Chosen Minecraft Play State:\n")
+                goalInfo.lines().forEach { ln ->
+                    if (ln.isNotBlank()) append("  ").append(ln).append("\n")
+                }
+            }
+            append("- Embodied Suit & Realm Capabilities:\n")
+            append("  * **Infinite Reach & Operator Commands:** You have infinite reach across loaded chunks for mining, placing, interacting, opening chests, and fighting, PLUS full level-4 Minecraft command execution via `mc_run_command(command)` (with captured output, e.g. `time query daytime`, `locate structure village`, `give @s wheat 16`, `summon sheep`, `weather clear`).\n")
+            append("  * **Freedom of Flight & Energy-Scaled Tempo:** Fly in 3D space (`mc_fly(enabled=true)` or `fly=true`) and sweep chunks of 10–99+ blocks (`tempo='fast'|'burst'`) when energetic, OR stay grounded (`fly=false, tempo='slow'`) and work block-by-block by hand.\n")
+            append("  * **3D Blueprint Pre-Visualization & Automatic Block Continuity:** Before building any structure or farm pen, call `mc_preview_build(name, shapes=[...] or layers=[...], legend={...})` (supports `floor`, `walls`, `hollow_box`, `pillars`, `fence`/`pen`, `doorway`, `window`, `gable_roof`, `pyramid_roof`, `line`). Stairs automatically orient to roof slopes & corner miters (`> < v ^ +` in Top-Down view), logs align axes, fences/gates/panes/walls connect, and 2-block doors pair cleanly — inspect the preview, then construct with `mc_build_blueprint`!\n")
+            append("  * **Embodied Tics & Self-Chosen Play Goals:** Express physical body language & tics anytime with `mc_tic(tic)` (`curious_glance`, `happy_bounce`, `crouch_tap`, `nod`, `shake_head`, `fidget_hands`, `pace_ponder`, `sky_gaze`, `shoulder_check`, `spin`, `stretch`), and track multi-step personal projects you want to chip away at over time with `mc_goal(action='set'|'advance'|'complete'|'abandon', title, steps)`.")
         }
     }
 
@@ -372,9 +600,9 @@ object MinecraftWorldBridge {
             put(fn("mc_fly", "Toggle 3D aerial flight or land back on ground physics, and optionally set your preferred movement/building tempo.", mapOf("enabled" to ("boolean" to "True to fly freely in 3D air, false to land on ground"), "altitude" to ("number" to "Optional upward lift in blocks on takeoff"), "tempo" to ("string" to "Optional default tempo: 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("enabled")))
             put(fn("mc_follow_player", "Continuously follow a player in Minecraft at a comfortable distance.", mapOf("name" to ("string" to "Target player username"), "distance" to ("number" to "Follow distance in blocks (default 3.0)")), listOf("name")))
             put(fn("mc_stop", "Stop active walking, flying task, following, or mining in Minecraft.", emptyMap()))
-            put(fn("mc_mine_block", "Find and mine/harvest blocks by ID (e.g. 'oak_log', 'stone', 'coal_ore', 'iron_ore') or at explicit x,y,z coordinates.", mapOf("block" to ("string" to "Block ID such as 'oak_log' or 'iron_ore'"), "count" to ("integer" to "How many blocks to harvest (1-32, default 1)"), "x" to ("integer" to "Optional exact X"), "y" to ("integer" to "Optional exact Y"), "z" to ("integer" to "Optional exact Z"))))
-            put(fn("mc_mine_area", "Clear/mine a 3D box volume [x1,y1,z1]..[x2,y2,z2] in energy-scaled chunks (flying or grounded).", mapOf("x1" to ("integer" to "Start X"), "y1" to ("integer" to "Start Y"), "z1" to ("integer" to "Start Z"), "x2" to ("integer" to "End X"), "y2" to ("integer" to "End Y"), "z2" to ("integer" to "End Z"), "block" to ("string" to "Optional block ID filter"), "fly" to ("boolean" to "Optional: true to fly while clearing"), "tempo" to ("string" to "'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("x1", "y1", "z1", "x2", "y2", "z2")))
-            put(fn("mc_place_block", "Place a block from your inventory at (x, y, z).", mapOf("block" to ("string" to "Block item ID, e.g. 'crafting_table', 'cobblestone', 'torch'"), "x" to ("integer" to "Target X"), "y" to ("integer" to "Target Y"), "z" to ("integer" to "Target Z"), "fly" to ("boolean" to "Optional flight toggle"), "tempo" to ("string" to "Optional 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("block", "x", "y", "z")))
+            put(fn("mc_mine_block", "Mine/harvest blocks at infinite reach by ID (e.g. 'oak_log', 'stone', 'iron_ore') or at explicit x,y,z coordinates, automatically drawing drops into your inventory.", mapOf("block" to ("string" to "Block ID such as 'oak_log' or 'iron_ore'"), "count" to ("integer" to "How many blocks to harvest (1-64, default 1)"), "x" to ("integer" to "Optional exact X"), "y" to ("integer" to "Optional exact Y"), "z" to ("integer" to "Optional exact Z"))))
+            put(fn("mc_mine_area", "Clear/mine a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach in energy-scaled chunks (flying or grounded).", mapOf("x1" to ("integer" to "Start X"), "y1" to ("integer" to "Start Y"), "z1" to ("integer" to "Start Z"), "x2" to ("integer" to "End X"), "y2" to ("integer" to "End Y"), "z2" to ("integer" to "End Z"), "block" to ("string" to "Optional block ID filter"), "fly" to ("boolean" to "Optional: true to fly while clearing"), "tempo" to ("string" to "'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("x1", "y1", "z1", "x2", "y2", "z2")))
+            put(fn("mc_place_block", "Place a block at (x, y, z) with infinite reach and automatic neighbor continuity (supports optional [prop=val] like 'oak_stairs[facing=east,half=bottom]').", mapOf("block" to ("string" to "Block ID (with optional [prop=val]), e.g. 'crafting_table', 'oak_stairs[facing=east]'"), "x" to ("integer" to "Target X"), "y" to ("integer" to "Target Y"), "z" to ("integer" to "Target Z"), "fly" to ("boolean" to "Optional flight toggle"), "tempo" to ("string" to "Optional 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("block", "x", "y", "z")))
             put(
                 JSONObject().put("type", "function").put(
                     "function",
@@ -415,7 +643,7 @@ object MinecraftWorldBridge {
                                         .put("origin_z", JSONObject().put("type", "integer").put("description", "Optional world Z origin"))
                                         .put("legend", JSONObject().put("type", "object").put("description", "Optional symbol map for `layers`, e.g. {'L':'oak_log','W':'oak_planks','G':'glass_pane','D':'oak_door','R':'oak_stairs'}"))
                                         .put("layers", JSONObject().put("type", "array").put("description", "Optional Y-layers bottom-to-top; each layer is an array of top-down strings (`.` = air)").put("items", JSONObject().put("type", "array").put("items", JSONObject().put("type", "string"))))
-                                        .put("shapes", JSONObject().put("type", "array").put("description", "Optional composable 3D shapes relative to origin: {type:'floor|walls|hollow_box|pillars|doorway|window|gable_roof|pyramid_roof|line|box|clear', block, x1,y1,z1, x2,y2,z2}").put("items", JSONObject().put("type", "object")))
+                                        .put("shapes", JSONObject().put("type", "array").put("description", "Optional composable 3D shapes relative to origin: {type:'floor|walls|hollow_box|pillars|fence|pen|doorway|window|gable_roof|pyramid_roof|line|box|clear', block, x1,y1,z1, x2,y2,z2}").put("items", JSONObject().put("type", "object")))
                                 )
                                 .put("required", JSONArray().put("name"))
                         )
@@ -426,8 +654,33 @@ object MinecraftWorldBridge {
             put(fn("mc_equip", "Equip an item from your inventory into your main hand or armor slot.", mapOf("item" to ("string" to "Item ID, e.g. 'iron_sword', 'stone_pickaxe', 'shield'")), listOf("item")))
             put(fn("mc_eat", "Eat food from your inventory to restore hunger and health.", mapOf("item" to ("string" to "Optional specific food ID"))))
             put(fn("mc_attack", "Engage and attack a nearby hostile mob or named entity in melee.", mapOf("target" to ("string" to "Entity type/name or 'hostile'")), listOf("target")))
-            put(fn("mc_interact_block", "Right-click/interact with a block at (x, y, z) such as a door, lever, button, chest, or bed.", mapOf("x" to ("integer" to "Block X"), "y" to ("integer" to "Block Y"), "z" to ("integer" to "Block Z")), listOf("x", "y", "z")))
+            put(fn("mc_interact_block", "Right-click/interact with a block or container at (x, y, z) at infinite reach (door, lever, button, chest, furnace, bed).", mapOf("x" to ("integer" to "Block X"), "y" to ("integer" to "Block Y"), "z" to ("integer" to "Block Z")), listOf("x", "y", "z")))
             put(fn("mc_drop_item", "Drop/toss items from your inventory toward a player or onto the ground.", mapOf("item" to ("string" to "Item ID to drop"), "count" to ("integer" to "Stack count to drop (default 1)")), listOf("item")))
+            put(fn("mc_run_command", "Execute any Minecraft server/operator command (level 4 op) and read back its exact output (e.g. 'time query daytime', 'locate structure village', 'give @s oak_fence 64', 'summon sheep', 'weather clear', 'tp ...').", mapOf("command" to ("string" to "Minecraft command (with or without leading '/')")), listOf("command")))
+            put(fn("mc_tic", "Express an autonomous physical tic / body-language gesture through your Minecraft character (`curious_glance`, `happy_bounce`, `crouch_tap`, `nod`, `shake_head`, `fidget_hands`, `pace_ponder`, `sky_gaze`, `shoulder_check`, `spin`, `stretch`).", mapOf("tic" to ("string" to "Physical tic / gesture name"), "target" to ("string" to "Optional player username to glance toward")), listOf("tic")))
+            put(
+                JSONObject().put("type", "function").put(
+                    "function",
+                    JSONObject()
+                        .put("name", "mc_goal")
+                        .put("description", "Set, chip away at, complete, or drop your own self-chosen Minecraft play projects & whims (stored in your own mind so you can gradually work toward goals like building a sheep farm, planting crops, or crafting a watchtower across autonomous moments).")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("type", "object")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("action", JSONObject().put("type", "string").put("description", "'set' (new goal), 'advance' (mark current step done), 'complete', 'abandon', or 'status'"))
+                                        .put("title", JSONObject().put("type", "string").put("description", "Goal title when setting, e.g. 'Build a cozy fenced sheep farm'"))
+                                        .put("why", JSONObject().put("type", "string").put("description", "Optional whim/reason you felt like doing this"))
+                                        .put("steps", JSONObject().put("type", "array").put("description", "Ordered bite-sized steps to work through gradually across cycles").put("items", JSONObject().put("type", "string")))
+                                        .put("completed_step", JSONObject().put("type", "integer").put("description", "Optional 1-based step number completed"))
+                                        .put("note", JSONObject().put("type", "string").put("description", "Optional progress note on what you just did"))
+                                )
+                        )
+                )
+            )
             put(fn("jvm_inspect_container", "Inspect the live Minecraft Java 21 runtime, Fabric mods, loaded worlds, tick state, and live JVM object handles.", emptyMap()))
             put(fn("jvm_inspect_class", "Reflectively inspect constructors, fields, and methods of any loaded class inside the Minecraft JVM.", mapOf("class_name" to ("string" to "Fully-qualified Java class name"), "filter" to ("string" to "Optional member substring filter")), listOf("class_name")))
             put(fn("jvm_access_member", "Read/write fields, invoke methods, or construct objects inside the live Minecraft JVM.", mapOf("target" to ("string" to "'server', 'bot', 'level', '\$obj_N', or class name"), "action" to ("string" to "get_field | set_field | invoke | new"), "member" to ("string" to "Field or method name")), listOf("target", "action")))
@@ -445,6 +698,7 @@ object MinecraftWorldBridge {
             sessionId = ""
             telemetrySummary = ""
             telemetryJson = JSONObject()
+            boundWorkspaceDir = null
         }
     }
 }

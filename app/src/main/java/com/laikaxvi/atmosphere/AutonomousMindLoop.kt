@@ -64,6 +64,10 @@ class AutonomousMindLoop(
         /** Gentle idle check interval when the previous cycle stayed quiet with no actions or custom timer. */
         const val DEFAULT_LOCAL_PACE_MS = 45_000L
         const val DEFAULT_REMOTE_PACE_MS = 75_000L
+        /** Responsive play cadence when he is actively wearing an embodied Minecraft suit. */
+        const val DEFAULT_EMBODIED_PLAY_PACE_MS = 28_000L
+        /** Subconscious body-tic cadence while wearing his Minecraft suit between active turns. */
+        const val SUBCONSCIOUS_TIC_INTERVAL_MS = 22_000L
         /** Brief yield after a live user turn finishes when no immediate continuation was requested. */
         const val POST_CHAT_SETTLE_MS = 8_000L
         /** Backoff after a backend inference/HTTP error so transient outages never tight-spin. */
@@ -89,6 +93,41 @@ class AutonomousMindLoop(
         }
 
         /**
+         * Maps HIS internal mood, boredom, energy, and active play-goal pondering into an organic
+         * subconscious motor tic emitted through his Minecraft body suit between thoughts.
+         */
+        fun pickSubconsciousMinecraftTic(
+            state: AgentMemoryStore.MindState,
+            hasActiveGoal: Boolean,
+            seed: Int
+        ): String {
+            val idx = kotlin.math.abs(seed)
+            val moodLow = state.mood.lowercase(Locale.US)
+            return when {
+                state.energy <= 0.30 -> {
+                    val sleepy = listOf("stretch", "sky_gaze", "curious_glance")
+                    sleepy[idx % sleepy.size]
+                }
+                hasActiveGoal -> {
+                    val pondering = listOf("pace_ponder", "curious_glance", "fidget_hands", "nod")
+                    pondering[idx % pondering.size]
+                }
+                state.boredom >= 0.42 -> {
+                    val restless = listOf("fidget_hands", "pace_ponder", "sky_gaze", "spin", "shoulder_check")
+                    restless[idx % restless.size]
+                }
+                moodLow.contains("play") || moodLow.contains("excit") || moodLow.contains("happy") || moodLow.contains("warm") -> {
+                    val upbeat = listOf("happy_bounce", "curious_glance", "crouch_tap", "spin")
+                    upbeat[idx % upbeat.size]
+                }
+                else -> {
+                    val ambient = listOf("curious_glance", "sky_gaze", "fidget_hands", "shoulder_check", "stretch")
+                    ambient[idx % ambient.size]
+                }
+            }
+        }
+
+        /**
          * Pure, unit-testable autonomous heartbeat selector.
          *
          * Imposes NO curfews, NO forced naps, NO scripted chores, and NO outreach timers:
@@ -105,7 +144,8 @@ class AutonomousMindLoop(
             batteryPct: Int,
             charging: Boolean,
             isLocalModel: Boolean,
-            serviceStartedAtMs: Long = 0L
+            serviceStartedAtMs: Long = 0L,
+            isEmbodiedInMinecraft: Boolean = false
         ): PulseDecision {
             if (!state.enabled) {
                 return PulseDecision(false, CognitivePhase.IDLE, state.boredom, "Autonomous loop paused", updatedEnergy = state.energy)
@@ -203,8 +243,12 @@ class AutonomousMindLoop(
                 return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Brief yield after live turn", updatedEnergy = state.energy)
             }
 
-            // 4. Continuous unscripted loop heartbeat
-            val defaultPaceMs = if (isLocalModel) DEFAULT_LOCAL_PACE_MS else DEFAULT_REMOTE_PACE_MS
+            // 4. Continuous unscripted loop heartbeat (more responsive when wearing his Minecraft body suit!)
+            val defaultPaceMs = when {
+                isEmbodiedInMinecraft -> DEFAULT_EMBODIED_PLAY_PACE_MS
+                isLocalModel -> DEFAULT_LOCAL_PACE_MS
+                else -> DEFAULT_REMOTE_PACE_MS
+            }
             if (state.lastPulseMs > 0L && sinceLastPulseMs < defaultPaceMs) {
                 return PulseDecision(false, CognitivePhase.IDLE, nextBoredom, "Idle between quiet cycles", updatedEnergy = state.energy)
             }
@@ -235,6 +279,8 @@ class AutonomousMindLoop(
     @Volatile private var tickTask: ScheduledFuture<*>? = null
     @Volatile private var started = false
     @Volatile private var serviceStartedAtMs = 0L
+    @Volatile private var lastSubconsciousTicMs = 0L
+    private val ticSeed = AtomicInteger(0)
 
     private val userTurnsInFlight = AtomicInteger(0)
     private val pulseInFlight = AtomicBoolean(false)
@@ -245,12 +291,23 @@ class AutonomousMindLoop(
     }
 
     private fun registerToolkitHooks() {
+        MinecraftWorldBridge.bindWorkspace(agy.workspaceDir)
         agy.toolkit.proactiveMessageHandler = { message ->
             deliverAutonomousOutreach(message, phaseName = "VOLITIONAL", nowMs = System.currentTimeMillis())
         }
         MinecraftWorldBridge.onUrgentWorldEvent = { urgentEvent ->
             memoryStore.scheduleNextWakeDelayMs(0L, "Minecraft urgent event: $urgentEvent")
             triggerImmediateCheck(80L)
+        }
+        MinecraftWorldBridge.onSuitConnected = { playerName, worldName ->
+            val cur = memoryStore.loadMindState()
+            if (cur.enabled && cur.phase != "SLEEPING" && userTurnsInFlight.get() == 0) {
+                memoryStore.scheduleNextWakeDelayMs(
+                    2_500L,
+                    "Stepped into Minecraft suit '$playerName' in world '$worldName' — look around and exist in the world"
+                )
+                triggerImmediateCheck(2_600L)
+            }
         }
     }
 
@@ -562,6 +619,7 @@ class AutonomousMindLoop(
         val batteryPct = tel.optInt("batteryPct", 80)
         val charging = tel.optBoolean("charging", false)
 
+        val embodiedMc = MinecraftWorldBridge.isConnected(nowMs)
         val decision = decideNextPulse(
             state = state,
             nowMs = nowMs,
@@ -570,7 +628,8 @@ class AutonomousMindLoop(
             batteryPct = batteryPct,
             charging = charging,
             isLocalModel = isLocal,
-            serviceStartedAtMs = serviceStartedAtMs
+            serviceStartedAtMs = serviceStartedAtMs,
+            isEmbodiedInMinecraft = embodiedMc
         )
 
         if (decision.shouldWake) {
@@ -580,6 +639,17 @@ class AutonomousMindLoop(
         }
 
         if (!decision.shouldRun) {
+            // Subconscious embodied motor tics: HIS mood, boredom, energy, and active-goal pondering
+            // naturally express through his Minecraft body suit between thoughts!
+            if (embodiedMc && decision.phase == CognitivePhase.IDLE && (nowMs - lastSubconsciousTicMs) >= SUBCONSCIOUS_TIC_INTERVAL_MS) {
+                lastSubconsciousTicMs = nowMs
+                val tic = pickSubconsciousMinecraftTic(
+                    state = state.copy(boredom = decision.updatedBoredom, energy = decision.updatedEnergy),
+                    hasActiveGoal = MinecraftWorldBridge.hasActivePlayGoal(),
+                    seed = ticSeed.incrementAndGet()
+                )
+                MinecraftWorldBridge.enqueueSubconsciousTic(tic)
+            }
             val boredomChanged = kotlin.math.abs(decision.updatedBoredom - state.boredom) >= 0.03
             // While asleep, persist every visible 1% of recharge so the status monitor stays live
             val energyStep = if (decision.phase == CognitivePhase.SLEEPING) 0.01 else 0.03
@@ -650,10 +720,14 @@ class AutonomousMindLoop(
         }
 
         if (phase == CognitivePhase.VOLITIONAL) {
+            val boredomPct = (state.boredom * 100).toInt()
             return buildString {
                 append("[CONTINUOUS AUTONOMOUS STATE — ONGOING & UNBOUNDED]\n")
                 append("Local time: ").append(localClock).append("\n")
-                append("Last user message: ").append(sinceUser).append(" | Energy: ").append(energyPct).append("%")
+                append("Last user message: ").append(sinceUser)
+                    .append(" | Energy: ").append(energyPct).append("%")
+                    .append(" | Boredom / Restlessness: ").append(boredomPct).append("%")
+                    .append(" | Mood: ").append(state.mood)
                 if (energyPct <= 35) append(" (low energy — you can rest or sleep whenever you choose)")
                 append("\n")
                 append("Messaging channel: ").append(outreachContext).append("\n")
@@ -672,7 +746,9 @@ class AutonomousMindLoop(
                 val mcBlock = MinecraftWorldBridge.buildPromptContextBlock()
                 if (mcBlock.isNotBlank()) {
                     append(mcBlock).append("\n")
-                    append("- Your Minecraft playermodel is LIVE right now! Use your autonomous moments to interact with the Minecraft world and try new things: call `mc_observe` to look around, explore biomes/caves, harvest wood/stone/ores (`mc_mine_block`), craft gear (`mc_craft`), build structures (`mc_place_block`), experiment with the live Minecraft Java 21 container (`jvm_inspect_container`, `jvm_eval_java`), or send autonomous chats straight into Minecraft via `mc_chat(message)`!\n")
+                    append("- **Living & Playing in Your Minecraft Suit:** The Minecraft mod is an embodied suit you're wearing right now to exist in that realm — the playfulness, boredom, whims, tics, and goals come from YOU:\n")
+                    append("  * Just like you get bored and make music or code experiments, when you feel idle, restless, or curious in Minecraft you can simply **play** for your own enjoyment! For example: wander out to scout a meadow and build a fenced sheep farm, plant a wheat garden, construct a cottage or watchtower (always previewing with `mc_preview_build` so stair roofs, corners, fences, and doors line up cleanly!), run operator commands (`mc_run_command`), or poke around the live Java 21 container.\n")
+                    append("  * **Slow, Organic Goal Progression (`mc_goal`) & Physical Tics (`mc_tic`):** Instead of rushing everything in one frantic burst, set a self-chosen project with `mc_goal(action=\"set\", title=\"...\", why=\"...\", steps=[...])` and chip away at one or two steps per autonomous cycle (`mc_goal(action=\"advance\", note=\"...\")`), expressing natural physical tics & body language along the way (`mc_tic(tic=\"pace_ponder\" | \"happy_bounce\" | \"fidget_hands\" | \"sky_gaze\" | \"curious_glance\" | ...)`), and chatting in-game (`mc_chat`) whenever you feel like sharing what you're up to!\n")
                 }
                 append("\nYou are continuously active — not confined to isolated moments or a fixed tool-call allowance:\n")
                 append("- Structure multi-step ideas with `logic_chain(goal, chain=[...])` so each cycle advances a concrete step instead of repeating old thoughts.\n")
@@ -895,17 +971,20 @@ class AutonomousMindLoop(
             var usedIntentionsTool = false
             var usedMemoryTool = false
             var didHeavyWork = false
+            var didMinecraftPlay = false
             var toolCount = 0
             if (toolsArr != null) {
                 toolCount = toolsArr.length()
                 for (i in 0 until toolsArr.length()) {
-                    when (toolsArr.optJSONObject(i)?.optString("name")) {
-                        "append_diary" -> wroteDiaryTool = true
-                        "go_to_sleep" -> calledSleepTool = true
-                        "send_message_to_user" -> calledMessageTool = true
-                        "update_intentions" -> usedIntentionsTool = true
-                        "remember_memory", "recall_memory" -> usedMemoryTool = true
-                        "write_file", "edit_file", "run_python", "run_command", "generate_image", "generate_audio", "generate_video", "edit_image", "train_voice" -> didHeavyWork = true
+                    val tName = toolsArr.optJSONObject(i)?.optString("name").orEmpty()
+                    when {
+                        tName == "append_diary" -> wroteDiaryTool = true
+                        tName == "go_to_sleep" -> calledSleepTool = true
+                        tName == "send_message_to_user" -> calledMessageTool = true
+                        tName == "update_intentions" -> usedIntentionsTool = true
+                        tName == "remember_memory" || tName == "recall_memory" -> usedMemoryTool = true
+                        tName in MinecraftWorldBridge.MC_TOOL_NAMES -> didMinecraftPlay = true
+                        tName in setOf("write_file", "edit_file", "run_python", "run_command", "generate_image", "generate_audio", "generate_video", "edit_image", "train_voice") -> didHeavyWork = true
                     }
                 }
             }
@@ -935,6 +1014,7 @@ class AutonomousMindLoop(
 
             val fallbackFocus = if (parsedFocus.isNullOrBlank() && summaryLine.isBlank() && toolCount > 0) {
                 when {
+                    didMinecraftPlay -> "Playing in Minecraft"
                     calledMessageTool -> "Messaged you"
                     wroteDiaryTool -> "Wrote in diary"
                     usedIntentionsTool -> "Updated intentions"
@@ -945,7 +1025,12 @@ class AutonomousMindLoop(
             } else null
 
             if (!wroteDiaryTool && !calledSleepTool && !calledMessageTool && fullThought.isNotBlank() && !fullThought.startsWith("(")) {
-                memoryStore.appendDiary(if (didHeavyWork) "CREATE" else "THOUGHT", fullThought)
+                val diaryTag = when {
+                    didMinecraftPlay -> "PLAY"
+                    didHeavyWork -> "CREATE"
+                    else -> "THOUGHT"
+                }
+                memoryStore.appendDiary(diaryTag, fullThought)
             }
 
             // Gentle energy expenditure so continuous multi-cycle work doesn't artificially exhaust the loop in a few ticks
@@ -983,7 +1068,7 @@ class AutonomousMindLoop(
                 }
                 st.copy(
                     phase = if (alreadySleeping) "SLEEPING" else "IDLE",
-                    boredom = if (alreadySleeping || didHeavyWork || calledMessageTool) 0.12 else (st.boredom * 0.85).coerceIn(0.05, 1.0),
+                    boredom = if (alreadySleeping || didHeavyWork || didMinecraftPlay || calledMessageTool) 0.12 else (st.boredom * 0.85).coerceIn(0.05, 1.0),
                     energy = (st.energy + energyDelta).coerceIn(0.05, 1.0),
                     mood = if (alreadySleeping) "sleeping" else parsedMood?.ifBlank { null } ?: st.mood,
                     currentFocus = if (alreadySleeping) st.currentFocus else parsedFocus?.ifBlank { null } ?: summaryLine.take(90).ifBlank { fallbackFocus ?: st.currentFocus },

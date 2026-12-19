@@ -142,4 +142,114 @@ class ThoughtChainAndMinecraftBridgeTest {
             MinecraftWorldBridge.resetForTests()
         }
     }
+
+    @Test
+    fun autonomousMindOwnsMinecraftPlayGoalsCommandsAndSubconsciousBodyTics() {
+        MinecraftWorldBridge.resetForTests()
+        val tmpWs = Files.createTempDirectory("atm_mc_mind_play_test").toFile()
+        try {
+            MinecraftWorldBridge.bindWorkspace(tmpWs)
+
+            // 1. Verify aliases & tool definitions expose mc_run_command, mc_tic, and mc_goal across all models
+            assertEquals("mc_run_command", AgenticToolkit.canonicalToolName("mc_command"))
+            assertEquals("mc_tic", AgenticToolkit.canonicalToolName("mc_emote"))
+            assertEquals("mc_goal", AgenticToolkit.canonicalToolName("play_goal"))
+
+            var suitConnectedWorld = ""
+            MinecraftWorldBridge.onSuitConnected = { _, w -> suitConnectedWorld = w }
+            MinecraftWorldBridge.handleSync(
+                JSONObject()
+                    .put("sessionId", "mc_suit_9")
+                    .put("worldName", "Sunny Meadow")
+                    .put("playerName", "Atmosphere")
+                    .put("spawned", true)
+                    .put("waitMs", 0L)
+            )
+            assertEquals("Sunny Meadow", suitConnectedWorld)
+
+            val toolNames = mutableSetOf<String>()
+            val defs = MinecraftWorldBridge.toolDefinitions()
+            for (i in 0 until defs.length()) {
+                toolNames.add(defs.getJSONObject(i).getJSONObject("function").getString("name"))
+            }
+            assertTrue("Expected mc_run_command in bridge tools: $toolNames", "mc_run_command" in toolNames)
+            assertTrue("Expected mc_tic in bridge tools: $toolNames", "mc_tic" in toolNames)
+            assertTrue("Expected mc_goal in bridge tools: $toolNames", "mc_goal" in toolNames)
+
+            // 2. Verify HIS self-authored Minecraft play goal lifecycle (e.g. getting bored & building a sheep farm slowly across cycles)
+            val (okSet, msgSet) = MinecraftWorldBridge.executeTool(
+                "mc_goal",
+                JSONObject()
+                    .put("action", "set")
+                    .put("title", "Build a cozy fenced sheep farm")
+                    .put("why", "Got bored and saw three sheep wandering near the meadow")
+                    .put(
+                        "steps",
+                        JSONArray()
+                            .put("Preview & fence in a 7x7 oak pasture with gate")
+                            .put("Gather wheat & lure nearby sheep inside")
+                    )
+            )
+            assertTrue(okSet)
+            assertTrue(msgSet.contains("[-> NEXT] Preview & fence in a 7x7 oak pasture with gate"))
+            assertTrue(MinecraftWorldBridge.hasActivePlayGoal())
+            assertTrue(MinecraftWorldBridge.buildPromptContextBlock().contains("Build a cozy fenced sheep farm"))
+
+            val (okAdv1, msgAdv1) = MinecraftWorldBridge.executeTool(
+                "mc_goal",
+                JSONObject().put("action", "advance").put("note", "Built 7x7 oak fence pen with south gate")
+            )
+            assertTrue(okAdv1)
+            assertTrue(msgAdv1.contains("[x] Preview & fence in a 7x7 oak pasture"))
+            assertTrue(msgAdv1.contains("[-> NEXT] Gather wheat & lure nearby sheep inside"))
+
+            val (okAdv2, msgAdv2) = MinecraftWorldBridge.executeTool(
+                "mc_goal",
+                JSONObject().put("action", "advance").put("note", "Two sheep happily inside the pen!")
+            )
+            assertTrue(okAdv2)
+            assertTrue(msgAdv2.contains("Completed Minecraft play goal"))
+            assertFalse(MinecraftWorldBridge.hasActivePlayGoal())
+            assertTrue(MinecraftWorldBridge.activePlayGoalSummary().contains("Recently completed Minecraft projects: Build a cozy fenced sheep farm"))
+
+            // 3. Verify HIS AutonomousMindLoop responsive embodied cadence & mood/boredom-driven subconscious tics
+            val now = 1_000_000L
+            val state = AgentMemoryStore.MindState(
+                enabled = true,
+                phase = "IDLE",
+                energy = 0.85,
+                boredom = 0.55,
+                mood = "restless",
+                lastPulseMs = now - 30_000L, // 30s ago: due when embodied (28s), not yet due when unembodied remote (75s)
+                lastUserActivityMs = now - 120_000L
+            )
+            val unembodied = AutonomousMindLoop.decideNextPulse(
+                state = state, nowMs = now, userTurnActive = false,
+                tempC = 33.0, batteryPct = 85, charging = false, isLocalModel = false,
+                isEmbodiedInMinecraft = false
+            )
+            assertFalse("Unembodied remote pace is 75s, so 30s should wait", unembodied.shouldRun)
+
+            val embodied = AutonomousMindLoop.decideNextPulse(
+                state = state, nowMs = now, userTurnActive = false,
+                tempC = 33.0, batteryPct = 85, charging = false, isLocalModel = false,
+                isEmbodiedInMinecraft = true
+            )
+            assertTrue("Embodied Minecraft suit pace is 28s, so 30s should wake him to play!", embodied.shouldRun)
+
+            val restlessTic = AutonomousMindLoop.pickSubconsciousMinecraftTic(state, hasActiveGoal = false, seed = 1)
+            assertTrue(restlessTic in setOf("fidget_hands", "pace_ponder", "sky_gaze", "spin", "shoulder_check"))
+            assertTrue(MinecraftWorldBridge.enqueueSubconsciousTic(restlessTic))
+
+            val syncWithTic = MinecraftWorldBridge.handleSync(JSONObject().put("waitMs", 0L))
+            val cmds = syncWithTic.getJSONArray("commands")
+            assertEquals(1, cmds.length())
+            assertEquals("mc_tic", cmds.getJSONObject(0).getString("tool"))
+            assertEquals(restlessTic, cmds.getJSONObject(0).getJSONObject("args").getString("tic"))
+        } finally {
+            MinecraftWorldBridge.onSuitConnected = null
+            MinecraftWorldBridge.resetForTests()
+            tmpWs.deleteRecursively()
+        }
+    }
 }

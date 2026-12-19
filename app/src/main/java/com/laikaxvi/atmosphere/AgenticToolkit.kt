@@ -2725,7 +2725,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     val (ok, summary, _) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, args)
                     ok to summary
                 }
-                in MinecraftWorldBridge.MC_TOOL_NAMES -> MinecraftWorldBridge.executeTool(name, args, isCancelled)
+                in MinecraftWorldBridge.MC_TOOL_NAMES -> {
+                    MinecraftWorldBridge.bindWorkspace(agy.workspaceDir)
+                    MinecraftWorldBridge.executeTool(name, args, isCancelled)
+                }
                 else -> false to "Unknown tool: $name"
             }
         } catch (e: Exception) {
