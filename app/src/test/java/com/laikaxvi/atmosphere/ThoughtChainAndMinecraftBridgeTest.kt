@@ -150,11 +150,14 @@ class ThoughtChainAndMinecraftBridgeTest {
         try {
             MinecraftWorldBridge.bindWorkspace(tmpWs)
 
-            // 1. Verify aliases & tool definitions expose mc_run_command, mc_tic, and mc_goal across all models
+            // 1. Verify aliases & tool definitions expose mc_run_command, mc_tic, mc_goal, mc_inspect_area, and mc_remove_structure across all models
             assertEquals("mc_run_command", AgenticToolkit.canonicalToolName("mc_command"))
             assertEquals("mc_tic", AgenticToolkit.canonicalToolName("mc_emote"))
             assertEquals("mc_goal", AgenticToolkit.canonicalToolName("play_goal"))
+            assertEquals("mc_inspect_area", AgenticToolkit.canonicalToolName("scan_area"))
+            assertEquals("mc_remove_structure", AgenticToolkit.canonicalToolName("remove_building"))
 
+            val fullRadarTelemetry = (1..30).joinToString("\n") { "RadarLine-$it" }
             var suitConnectedWorld = ""
             MinecraftWorldBridge.onSuitConnected = { _, w -> suitConnectedWorld = w }
             MinecraftWorldBridge.handleSync(
@@ -163,9 +166,14 @@ class ThoughtChainAndMinecraftBridgeTest {
                     .put("worldName", "Sunny Meadow")
                     .put("playerName", "Atmosphere")
                     .put("spawned", true)
+                    .put("summary", fullRadarTelemetry)
                     .put("waitMs", 0L)
             )
             assertEquals("Sunny Meadow", suitConnectedWorld)
+            assertTrue(
+                "Full 30-line spatial radar snapshot must not be truncated at 12 lines",
+                MinecraftWorldBridge.buildPromptContextBlock().contains("RadarLine-28")
+            )
 
             val toolNames = mutableSetOf<String>()
             val defs = MinecraftWorldBridge.toolDefinitions()
@@ -175,6 +183,8 @@ class ThoughtChainAndMinecraftBridgeTest {
             assertTrue("Expected mc_run_command in bridge tools: $toolNames", "mc_run_command" in toolNames)
             assertTrue("Expected mc_tic in bridge tools: $toolNames", "mc_tic" in toolNames)
             assertTrue("Expected mc_goal in bridge tools: $toolNames", "mc_goal" in toolNames)
+            assertTrue("Expected mc_inspect_area in bridge tools: $toolNames", "mc_inspect_area" in toolNames)
+            assertTrue("Expected mc_remove_structure in bridge tools: $toolNames", "mc_remove_structure" in toolNames)
 
             // 2. Verify HIS self-authored Minecraft play goal lifecycle (e.g. getting bored & building a sheep farm slowly across cycles)
             val (okSet, msgSet) = MinecraftWorldBridge.executeTool(

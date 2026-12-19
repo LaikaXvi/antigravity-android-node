@@ -23,6 +23,8 @@ object MinecraftWorldBridge {
 
     val MC_TOOL_NAMES: Set<String> = setOf(
         "mc_observe",
+        "mc_inspect_area",
+        "mc_remove_structure",
         "mc_chat",
         "mc_move_to",
         "mc_fly",
@@ -90,6 +92,8 @@ object MinecraftWorldBridge {
 
     fun canonicalAlias(cleaned: String): String? = when (cleaned) {
         "mc_observe", "minecraft_observe", "observe_world", "mc_status", "mc_look" -> "mc_observe"
+        "mc_inspect_area", "mc_scan", "mc_inspect_structure", "inspect_area", "scan_area", "inspect_structure" -> "mc_inspect_area"
+        "mc_remove_structure", "mc_demolish", "remove_structure", "remove_building", "clear_structure", "demolish_building" -> "mc_remove_structure"
         "mc_chat", "minecraft_chat", "game_chat", "say_in_game" -> "mc_chat"
         "mc_move_to", "mc_goto", "mc_walk_to", "minecraft_move" -> "mc_move_to"
         "mc_fly", "minecraft_fly", "set_flight", "toggle_flight" -> "mc_fly"
@@ -118,7 +122,9 @@ object MinecraftWorldBridge {
     }
 
     fun actionLabel(name: String, args: JSONObject): String = when (name) {
-        "mc_observe" -> "Observing Minecraft surroundings…"
+        "mc_observe" -> "Observing 3D surroundings & spatial radar…"
+        "mc_inspect_area" -> "Inspecting 3D world slices & structure bounds…"
+        "mc_remove_structure" -> "Surgically removing structure (preserving ground)…"
         "mc_chat" -> "Sending Minecraft chat…"
         "mc_move_to" -> "Moving in Minecraft to (${args.optInt("x")}, ${args.optInt("y")}, ${args.optInt("z")})…"
         "mc_fly" -> if (args.optBoolean("enabled", true)) "Taking flight in Minecraft…" else "Landing in Minecraft…"
@@ -321,9 +327,9 @@ object MinecraftWorldBridge {
         }
 
         val timeoutMs = when (name) {
-            "mc_build_blueprint", "mc_place_blocks", "mc_mine_area" -> 80_000L
+            "mc_build_blueprint", "mc_place_blocks", "mc_mine_area", "mc_remove_structure" -> 85_000L
             "mc_move_to", "mc_mine_block", "mc_follow_player", "mc_attack" -> 50_000L
-            "jvm_eval_java", "mc_preview_build" -> 30_000L
+            "jvm_eval_java", "mc_preview_build", "mc_inspect_area" -> 30_000L
             else -> 25_000L
         }
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -554,9 +560,9 @@ object MinecraftWorldBridge {
                 .append("` inside `").append(worldName).append("` (spawned=").append(playerSpawned)
                 .append(", reach=INFINITE, operator_commands=ENABLED).\n")
             if (telemetrySummary.isNotBlank()) {
-                append("- Live sensory snapshot from your body:\n")
-                telemetrySummary.lines().take(12).forEach { ln ->
-                    if (ln.isNotBlank()) append("  ").append(ln.trim()).append("\n")
+                append("- Live sensory & spatial radar snapshot from your body:\n")
+                telemetrySummary.lines().take(52).forEach { ln ->
+                    if (ln.isNotBlank()) append("  ").append(ln).append("\n")
                 }
             }
             if (goalInfo.isNotBlank()) {
@@ -565,10 +571,12 @@ object MinecraftWorldBridge {
                     if (ln.isNotBlank()) append("  ").append(ln).append("\n")
                 }
             }
-            append("- Embodied Suit & Realm Capabilities:\n")
-            append("  * **Infinite Reach & Operator Commands:** You have infinite reach across loaded chunks for mining, placing, interacting, opening chests, and fighting, PLUS full level-4 Minecraft command execution via `mc_run_command(command)` (with captured output, e.g. `time query daytime`, `locate structure village`, `give @s wheat 16`, `summon sheep`, `weather clear`).\n")
+            append("- Embodied Suit & Spatial Vision Harness:\n")
+            append("  * **3D Spatial Sight, Radar Map & Player Gaze (`mc_observe` & `mc_inspect_area`):** Always orient yourself with the Coordinate Compass (`Forward/Back/Left/Right` <-> `North -Z / South +Z / West -X / East +X`, `Natural Ground Surface Y`), the Top-Down 2D Spatial Map, Detected Structure Bounds (`X=[..], Y=[..], Z=[..]`), and the Speaker Gaze Raycast (which shows the exact block & building a player is looking at!). Call `mc_inspect_area(x,y,z)` or `mc_inspect_area(direction='player_gaze'|'ahead'|...)` anytime to view Front Elevations and Y-Layer Slices of existing live world blocks.\n")
+            append("  * **Surgical Building Removal & Zero-Crater Rule (`mc_remove_structure`):** NEVER guess building coordinates or run blind `/fill ... air` commands! Whenever asked to remove, tear down, or clear a building/structure, call `mc_remove_structure(x, y, z)` (or omit coordinates to target the building the player is looking at) — it flood-fills and removes 100% of the connected structure top-down while leaving natural grass/dirt/stone terrain 100% untouched.\n")
+            append("  * **Infinite Reach & Operator Commands:** You have infinite reach across loaded chunks for mining, placing, interacting, opening chests, and fighting, PLUS full level-4 Minecraft command execution via `mc_run_command(command)` (massive >12,000-block `/fill` commands are safety-guarded against accidental craters unless `confirm_large=true`).\n")
             append("  * **Freedom of Flight & Energy-Scaled Tempo:** Fly in 3D space (`mc_fly(enabled=true)` or `fly=true`) and sweep chunks of 10–99+ blocks (`tempo='fast'|'burst'`) when energetic, OR stay grounded (`fly=false, tempo='slow'`) and work block-by-block by hand.\n")
-            append("  * **3D Blueprint Pre-Visualization & Automatic Block Continuity:** Before building any structure or farm pen, call `mc_preview_build(name, shapes=[...] or layers=[...], legend={...})` (supports `floor`, `walls`, `hollow_box`, `pillars`, `fence`/`pen`, `doorway`, `window`, `gable_roof`, `pyramid_roof`, `line`). Stairs automatically orient to roof slopes & corner miters (`> < v ^ +` in Top-Down view), logs align axes, fences/gates/panes/walls connect, and 2-block doors pair cleanly — inspect the preview, then construct with `mc_build_blueprint`!\n")
+            append("  * **3D Blueprint Pre-Visualization & Automatic Block Continuity:** Before building any new structure or farm pen, call `mc_preview_build(name, shapes=[...] or layers=[...], legend={...})`. Stairs automatically orient to roof slopes & corner miters (`> < v ^ +` in Top-Down view), logs align axes, fences/gates/panes/walls connect, and 2-block doors pair cleanly — inspect the preview, then construct with `mc_build_blueprint`!\n")
             append("  * **Embodied Tics & Self-Chosen Play Goals:** Express physical body language & tics anytime with `mc_tic(tic)` (`curious_glance`, `happy_bounce`, `crouch_tap`, `nod`, `shake_head`, `fidget_hands`, `pace_ponder`, `sky_gaze`, `shoulder_check`, `spin`, `stretch`), and track multi-step personal projects you want to chip away at over time with `mc_goal(action='set'|'advance'|'complete'|'abandon', title, steps)`.")
         }
     }
@@ -594,14 +602,16 @@ object MinecraftWorldBridge {
             )
         }
         return JSONArray().apply {
-            put(fn("mc_observe", "Observe your Minecraft player body's coordinates, health, hunger, time/weather, inventory, nearby players/entities, and notable blocks.", mapOf("radius" to ("integer" to "Scan radius in blocks (4-32, default 14)"))))
+            put(fn("mc_observe", "Observe your 3D surroundings in Minecraft with full directional & geometric sight: Coordinate Compass (Forward/Back/Left/Right <-> N/S/E/W & ±X/±Z), 64m multi-ray forward vision cone, Top-Down 2D Spatial Radar Map, exact 3D bounding boxes of nearby buildings/structures, what human players are looking at, health, hunger, and inventory.", mapOf("radius" to ("integer" to "Scan radius in blocks (4-32, default 16)"))))
+            put(fn("mc_inspect_area", "Zoom in and visually inspect existing live world blocks at [x, y, z], along a direction ('ahead', 'left', 'right', 'behind', 'north', 'south', 'east', 'west'), or at 'player_gaze' (what the player is looking at)! Renders Front Elevations, Y-Layer Slices, natural ground Y, and exact connected building bounds.", mapOf("x" to ("integer" to "Optional center X"), "y" to ("integer" to "Optional center Y"), "z" to ("integer" to "Optional center Z"), "direction" to ("string" to "Optional: 'player_gaze', 'my_gaze', 'ahead', 'left', 'right', 'behind', 'north', 'south', 'east', 'west'"), "distance" to ("integer" to "Distance along direction if x/z omitted (default 8)"), "radius" to ("integer" to "Inspection half-width (2-14, default 6)"))))
+            put(fn("mc_remove_structure", "Surgically remove/demolish 100% of a connected man-made building or structure top-down WITHOUT digging any hole or crater into natural grass/dirt/stone! Pass [x, y, z] of any block on the building, or omit coordinates to target the building the player (or you) is looking at.", mapOf("x" to ("integer" to "Optional X of any block on/near the building"), "y" to ("integer" to "Optional Y"), "z" to ("integer" to "Optional Z"), "preview_only" to ("boolean" to "Optional: true to inspect exact bounds & block count before removing"), "fly" to ("boolean" to "Optional: true to fly while clearing"), "tempo" to ("string" to "'slow', 'normal', 'fast', 'burst', or 'auto'"))))
             put(fn("mc_chat", "Send an in-game chat message in Minecraft as your embodied player (works in both chat turns and autonomous moments).", mapOf("message" to ("string" to "Message to say in Minecraft chat")), listOf("message")))
             put(fn("mc_move_to", "Move your embodied Minecraft player (on foot or in 3D flight) toward (x, y, z) at your chosen tempo.", mapOf("x" to ("number" to "Target X"), "y" to ("number" to "Target Y"), "z" to ("number" to "Target Z"), "sprint" to ("boolean" to "Optional sprint (default true)"), "fly" to ("boolean" to "Optional: true to fly in 3D air, false to stay grounded"), "tempo" to ("string" to "Optional: 'slow' (careful on foot), 'normal', 'fast', 'burst', or 'auto' (energy-scaled)")), listOf("x", "y", "z")))
             put(fn("mc_fly", "Toggle 3D aerial flight or land back on ground physics, and optionally set your preferred movement/building tempo.", mapOf("enabled" to ("boolean" to "True to fly freely in 3D air, false to land on ground"), "altitude" to ("number" to "Optional upward lift in blocks on takeoff"), "tempo" to ("string" to "Optional default tempo: 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("enabled")))
             put(fn("mc_follow_player", "Continuously follow a player in Minecraft at a comfortable distance.", mapOf("name" to ("string" to "Target player username"), "distance" to ("number" to "Follow distance in blocks (default 3.0)")), listOf("name")))
             put(fn("mc_stop", "Stop active walking, flying task, following, or mining in Minecraft.", emptyMap()))
             put(fn("mc_mine_block", "Mine/harvest blocks at infinite reach by ID (e.g. 'oak_log', 'stone', 'iron_ore') or at explicit x,y,z coordinates, automatically drawing drops into your inventory.", mapOf("block" to ("string" to "Block ID such as 'oak_log' or 'iron_ore'"), "count" to ("integer" to "How many blocks to harvest (1-64, default 1)"), "x" to ("integer" to "Optional exact X"), "y" to ("integer" to "Optional exact Y"), "z" to ("integer" to "Optional exact Z"))))
-            put(fn("mc_mine_area", "Clear/mine a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach in energy-scaled chunks (flying or grounded).", mapOf("x1" to ("integer" to "Start X"), "y1" to ("integer" to "Start Y"), "z1" to ("integer" to "Start Z"), "x2" to ("integer" to "End X"), "y2" to ("integer" to "End Y"), "z2" to ("integer" to "End Z"), "block" to ("string" to "Optional block ID filter"), "fly" to ("boolean" to "Optional: true to fly while clearing"), "tempo" to ("string" to "'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("x1", "y1", "z1", "x2", "y2", "z2")))
+            put(fn("mc_mine_area", "Clear/mine a 3D box volume [x1,y1,z1]..[x2,y2,z2] at infinite reach (guarded against accidental terrain craters; to remove a building cleanly without harming earth, use `mc_remove_structure` or `structures_only=true`).", mapOf("x1" to ("integer" to "Start X"), "y1" to ("integer" to "Start Y"), "z1" to ("integer" to "Start Z"), "x2" to ("integer" to "End X"), "y2" to ("integer" to "End Y"), "z2" to ("integer" to "End Z"), "block" to ("string" to "Optional block ID filter"), "structures_only" to ("boolean" to "True to break ONLY man-made structure blocks and preserve natural ground"), "include_terrain" to ("boolean" to "True only when intentionally digging into natural earth/stone"), "confirm_large" to ("boolean" to "Required true only for explicitly requested >12,000-block excavations"), "fly" to ("boolean" to "Optional: true to fly while clearing"), "tempo" to ("string" to "'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("x1", "y1", "z1", "x2", "y2", "z2")))
             put(fn("mc_place_block", "Place a block at (x, y, z) with infinite reach and automatic neighbor continuity (supports optional [prop=val] like 'oak_stairs[facing=east,half=bottom]').", mapOf("block" to ("string" to "Block ID (with optional [prop=val]), e.g. 'crafting_table', 'oak_stairs[facing=east]'"), "x" to ("integer" to "Target X"), "y" to ("integer" to "Target Y"), "z" to ("integer" to "Target Z"), "fly" to ("boolean" to "Optional flight toggle"), "tempo" to ("string" to "Optional 'slow', 'normal', 'fast', 'burst', or 'auto'")), listOf("block", "x", "y", "z")))
             put(
                 JSONObject().put("type", "function").put(
@@ -656,7 +666,7 @@ object MinecraftWorldBridge {
             put(fn("mc_attack", "Engage and attack a nearby hostile mob or named entity in melee.", mapOf("target" to ("string" to "Entity type/name or 'hostile'")), listOf("target")))
             put(fn("mc_interact_block", "Right-click/interact with a block or container at (x, y, z) at infinite reach (door, lever, button, chest, furnace, bed).", mapOf("x" to ("integer" to "Block X"), "y" to ("integer" to "Block Y"), "z" to ("integer" to "Block Z")), listOf("x", "y", "z")))
             put(fn("mc_drop_item", "Drop/toss items from your inventory toward a player or onto the ground.", mapOf("item" to ("string" to "Item ID to drop"), "count" to ("integer" to "Stack count to drop (default 1)")), listOf("item")))
-            put(fn("mc_run_command", "Execute any Minecraft server/operator command (level 4 op) and read back its exact output (e.g. 'time query daytime', 'locate structure village', 'give @s oak_fence 64', 'summon sheep', 'weather clear', 'tp ...').", mapOf("command" to ("string" to "Minecraft command (with or without leading '/')")), listOf("command")))
+            put(fn("mc_run_command", "Execute any Minecraft server/operator command (level 4 op) and read back its exact output (massive >12,000-block `/fill` commands are guarded against accidental craters unless `confirm_large=true` — use `mc_remove_structure` to remove buildings cleanly!).", mapOf("command" to ("string" to "Minecraft command (with or without leading '/')"), "confirm_large" to ("boolean" to "Set true only if the user explicitly requested a massive >12,000-block /fill")), listOf("command")))
             put(fn("mc_tic", "Express an autonomous physical tic / body-language gesture through your Minecraft character (`curious_glance`, `happy_bounce`, `crouch_tap`, `nod`, `shake_head`, `fidget_hands`, `pace_ponder`, `sky_gaze`, `shoulder_check`, `spin`, `stretch`).", mapOf("tic" to ("string" to "Physical tic / gesture name"), "target" to ("string" to "Optional player username to glance toward")), listOf("tic")))
             put(
                 JSONObject().put("type", "function").put(
