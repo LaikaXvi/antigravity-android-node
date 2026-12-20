@@ -1144,12 +1144,13 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
     fun buildNormalizedMessages(
         systemPrompt: String,
         rawHistory: List<JSONObject>,
-        compatMode: Boolean
+        compatMode: Boolean,
+        keepSystemSeparate: Boolean = false
     ): JSONArray {
         val out = mutableListOf<JSONObject>()
         var pendingSystem = systemPrompt
 
-        if (!compatMode && pendingSystem.isNotBlank()) {
+        if ((keepSystemSeparate || !compatMode) && pendingSystem.isNotBlank()) {
             out.add(JSONObject().put("role", "system").put("content", pendingSystem))
             pendingSystem = ""
         }
