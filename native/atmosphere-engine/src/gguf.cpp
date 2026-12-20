@@ -400,13 +400,13 @@ void GgufFile::release_pages(const TensorView* tv) {
 
 void GgufFile::set_normal_access() {
     if (mmap_base_ && file_size_ > 0) {
+        // MADV_NORMAL only. The old code added MADV_HUGEPAGE (khugepaged
+        // collapse stalls + huge fault costs on file-backed mappings) and a
+        // whole-file POSIX_FADV_WILLNEED (reads the entire model from SSD
+        // up front, competing with the paced warmup pass). Readahead for
+        // sequential per-token layer streaming is handled by the kernel
+        // under MADV_NORMAL for this access pattern.
         ::madvise(mmap_base_, file_size_, MADV_NORMAL);
-#ifdef MADV_HUGEPAGE
-        ::madvise(mmap_base_, file_size_, MADV_HUGEPAGE);
-#endif
-#if defined(__linux__)
-        if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_WILLNEED);
-#endif
     }
 }
 
