@@ -528,6 +528,7 @@ class LocalGgufAgent(
         var preambleChecked = false
         var sawEngineTelemetry = false
         var fallbackChunks = 0
+        var lastLoggedEngineStatus = ""
         var lastHb = System.currentTimeMillis()
         val suspectPrefixes = listOf(
             "here", "right", "okay", "ok", "sure", "alright", "well", "certainly", "hello", "hi", "hey"
@@ -621,20 +622,21 @@ class LocalGgufAgent(
                     val agyStatus = chunk.optString("agy_status", "").trim()
                     if (agyStatus.isNotEmpty()) {
                         sawEngineTelemetry = true
-                        val plainStatus = when {
-                            suppressLiveStream -> "Working…"
-                            agyStatus.startsWith("Generating", ignoreCase = true) ||
-                                agyStatus.startsWith("Sampling", ignoreCase = true) -> "Thinking…"
-                            agyStatus.startsWith("Saving", ignoreCase = true) ||
-                                agyStatus.startsWith("Checking", ignoreCase = true) -> "Thinking…"
-                            else -> "Thinking…"
+                        // Surface REAL engine progress (prefill %, tok/s) instead of
+                        // flattening everything to "Thinking…" — a slow prefill must
+                        // not look identical to a wedged engine. Mirror to NodeLog.
+                        val shown = agyStatus.take(140)
+                        if (shown != lastLoggedEngineStatus) {
+                            lastLoggedEngineStatus = shown
+                            NodeLog.add("[atmosphere-engine] $shown")
                         }
-                        onEngineStatus?.invoke(plainStatus)
+                        onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else shown)
                     }
                     val agyPhase = chunk.optJSONObject("agy_phase")
                     if (agyPhase != null) {
                         sawEngineTelemetry = true
-                        // Keep verbose engine phase metrics in AGY Console; chat UI stays clean & plain-worded
+                        val phaseLabel = agyPhase.optString("label", "").trim()
+                        if (phaseLabel.isNotEmpty()) NodeLog.add("[atmosphere-engine] phase: $phaseLabel")
                     }
 
                     val choice0 = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
@@ -3011,8 +3013,20 @@ class LocalGgufAgent(
             val bufferFinalProse = toolsLog.length() > 0
 
             fun buildReq(compat: Boolean): JSONObject {
+                // Fast path for turns that need no tools: greetings and other direct
+                // conversational questions get no benefit from the full ~7k-char
+                // agentic system prompt (tool rules, skills, man pages), but on a
+                // phone that prompt forces a multi-thousand-token prefill before
+                // the first token on every fresh conversation — which reads as an
+                // endless "Thinking…" (engine logs show prefill crawling at a few
+                // tok/s). Persona-only prompt for step 0 with an empty tool log;
+                // full agentic prompt returns as soon as any tool step runs.
+                val isShortPureChat = !needsTools &&
+                    step == 0 && toolsLog.length() == 0 && !autonomousMode
+                val effectiveSysPrompt = if (isShortPureChat) getSystemPrompt() else
+                    if (compat == useCompat) sysPrompt else buildSystemPrompt(includeCompatTools = compat)
                 val msgs = buildNormalizedMessages(
-                    if (compat == useCompat) sysPrompt else buildSystemPrompt(includeCompatTools = compat),
+                    effectiveSysPrompt,
                     rawHistory,
                     compat
                 )
@@ -3057,6 +3071,7 @@ class LocalGgufAgent(
                     put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
                     put("top_p", 0.95)
                     val maxTok = when {
+                        isShortPureChat && intentPlan.kind == ConversationalHarness.IntentKind.PURE_CHAT -> 256
                         isCodeWritePrefill -> 960
                         useAssistantPrefill -> 384
                         bufferFinalProse -> 360
