@@ -345,6 +345,26 @@ class LocalGgufAgent(
             autonomousMode = autonomousMode,
             requestedMaxSteps = maxSteps
         )
+        // Tier-based context budgets. A quick greeting does not need 4k tokens
+        // of preamble: on-device prefill re-reads model weights per chunk, so
+        // an unbounded prompt is minutes of prefill for a one-line reply.
+        // Volatile blocks (clock/interpretation) are placed at the TAIL of the
+        // user preamble so the system+continuity prefix stays byte-identical
+        // across turns and the engine KV prefix cache actually hits.
+        val isQuickTier = pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL && !autonomousMode
+        val continuityBudget = when {
+            autonomousMode -> 2200
+            isQuickTier -> 900
+            pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1600
+            else -> 2200
+        }
+        val interpretBudget = when {
+            autonomousMode -> Int.MAX_VALUE
+            isQuickTier -> 900
+            pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1600
+            else -> Int.MAX_VALUE
+        }
+        val interpretCtx = agy.toolkit.interpretPromptForContext(prompt, interpretBudget)
         val temporalCtx = if (!autonomousMode) {
             agy.toolkit.memoryStore.buildTemporalContextBlock(
                 nowMs = turnStartSyncedMs,
@@ -355,7 +375,7 @@ class LocalGgufAgent(
             conversationId = cid,
             priorMessages = priorMessages,
             keptVerbatimCount = rawHistory.size,
-            maxChars = 2200
+            maxChars = continuityBudget
         )
         val matchedSkillCtx = if (!isPureCapabilitiesQuestion) agy.toolkit.matchRelevantSkillContext(cleanUserText) else ""
         val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
@@ -392,11 +412,12 @@ class LocalGgufAgent(
                     )
                 }
                 val openRequestsCtx = DependencyAndLearningHarness.buildPendingRequestsContextBlock(agy.workspaceDir)
-                if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (openRequestsCtx.isNotBlank()) append(openRequestsCtx).append("\n\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
+                if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
+                if (interpretCtx.isNotBlank()) append(interpretCtx).append("\n\n")
                 append(prompt.take(16000))
                 if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) {
                     append("\n\n").append(intentPlan.taskGuidance)
@@ -409,15 +430,15 @@ class LocalGgufAgent(
         val userMsgObj = JSONObject().put("role", "user").put("content", effectiveUserPrompt)
         rawHistory.add(userMsgObj)
 
-        // Shared toolkit system prompt (.agents persona + rules + skills +
-        // registered tools/man pages + cognitive protocol) PLUS the same
-        // interpretation block the remote path appends: mind state, intentions,
-        // recent diary and long-term memory distilled for THIS user message
-        // (InterpretationEngine via toolkit.interpretPromptForContext).
-        // Local models previously got neither the current toolkit prompt nor
-        // the interpretation block at all.
-        val sysPrompt = agy.toolkit.buildSystemPrompt(includeCompatTools = useCompat) + "\n\n" +
-            agy.toolkit.interpretPromptForContext(prompt)
+        // Shared toolkit system prompt from .agents (persona + rules + skills +
+        // registered tools/man pages + cognitive protocol). The interpretation
+        // block now lives in the user preamble tail (see interpretCtx above),
+        // NOT in the system prompt: per-message volatile text inside the system
+        // prompt invalidated the engine's KV prefix cache every turn, forcing
+        // a full multi-thousand-token re-prefill for a one-line reply.
+        // Quick turns use the compact .agents prompt (same sources, budgeted).
+        val sysPrompt = if (isQuickTier) agy.toolkit.buildCompactSystemPrompt(includeCompatTools = useCompat)
+            else agy.toolkit.buildSystemPrompt(includeCompatTools = useCompat)
         var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = agy.toolkit.toolDefinitions()
         // Casual chat still gets the self-directed agency subset (sleep, pacing, memory, diary, intentions)
@@ -1085,8 +1106,8 @@ class LocalGgufAgent(
                 // mid-turn after a rejection, rebuild the prompt for the new
                 // mode including the interpretation block, like AblAgent does.
                 val effectiveSysPrompt = if (compat == useCompat) sysPrompt else
-                    agy.toolkit.buildSystemPrompt(includeCompatTools = compat) + "\n\n" +
-                        agy.toolkit.interpretPromptForContext(prompt)
+                    if (isQuickTier) agy.toolkit.buildCompactSystemPrompt(includeCompatTools = compat)
+                    else agy.toolkit.buildSystemPrompt(includeCompatTools = compat)
                 val msgs = agy.toolkit.buildNormalizedMessages(
                     effectiveSysPrompt,
                     rawHistory,
