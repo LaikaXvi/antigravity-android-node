@@ -2212,9 +2212,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         return true to sb.toString()
     }
 
-    fun interpretPromptForContext(userText: String): String {
+    fun interpretPromptForContext(userText: String, maxChars: Int = Int.MAX_VALUE): String {
         val state = memoryStore.applyPassiveRecharge(nowSyncedMs())
-        return InterpretationEngine.interpret(
+        val block = InterpretationEngine.interpret(
             userText = userText,
             state = state,
             intentions = memoryStore.loadIntentions(700),
@@ -2222,6 +2222,35 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             memories = memoryStore.loadMemoryText(900),
             nowMs = nowSyncedMs()
         ).promptBlock
+        if (block.length <= maxChars) return block
+        return block.take(maxChars) + "\n… [interpretation/memory context truncated to fit local context budget]"
+    }
+
+    /**
+     * Compact .agents-derived system prompt for quick conversational turns:
+     * same sources (persona, rules, skills, registered tools) at a fraction of
+     * the full prompt's prefill cost. Used when the pacing tier is
+     * QUICK_CONVERSATIONAL on every backend (remote models don't need it, but
+     * parity of *capability* does not require identical token counts).
+     */
+    fun buildCompactSystemPrompt(includeCompatTools: Boolean = false): String {
+        val basePrompt = getSystemPrompt()
+        val rules = loadRulesSummary().take(900)
+        val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
+        val extBrief = extTools.listInstalledToolsBrief()
+        return buildString {
+            append(basePrompt)
+            if (rules.isNotBlank()) append("\n\n[Active Rules]\n").append(rules)
+            append("\n\n[Workspace & Extensible Tool Framework]\n")
+            append("- Home & Workspace: /workspace/ (").append(agy.workspaceDir.absolutePath).append(") is your home; use list_dir/search_files to inspect and read_file/write_file/edit_file to modify. Durable memory in .agents/memory.md (remember_memory/recall_memory/append_diary/update_intentions); skills in .agents/skills (read_skill/write_skill); rules in .agents/rules; environment in .agents/env.\n")
+            append("- Shell & Code: run_command inside proot ARM64 Arch (bash, pip, pkg, curl, ffmpeg, jq, sqlite3, agy) and run_python (Python 3.14). Browser/DOM, multimodal generation, senses, and Shizuku adb_shell tools are available exactly as defined in the tool list.\n")
+            append("- Registered tools: ").append(extBrief).append("\n")
+            append("- Installed skills: ").append(skillNames).append("\n")
+            append("Respond to the user's latest message only, carrying memory forward seamlessly. Use tools only when the task needs them, verify with real tool output, and summarize outcomes cleanly without raw logs or shell chatter.")
+            if (includeCompatTools) {
+                append("\n\nCompat tool-call format: write files with <write_file path=\"...\">raw code</write_file> (no fences/escaping), replace blocks with <edit_file path=\"...\"><target>exact</target><replacement>new</replacement></edit_file>, and call other tools as <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. Emit one tool action at a time; answer in plain text when done or for normal conversation.")
+            }
+        }
     }
 
     fun performWebSearch(query: String): Pair<Boolean, String> {
