@@ -391,8 +391,10 @@ class ConversationalHarnessTest {
         )
         assertTrue(brief.contains("[Explore & Strategy]"))
         assertTrue(brief.contains("Installed Python packages: rich"))
-        assertTrue(brief.contains("Unavailable Python package: numpy -> use math, statistics and plain lists instead"))
-        assertTrue(brief.contains("Missing CLI: jq -> use python3 json module"))
+        assertTrue(brief.contains("Missing Python package: numpy -> install with `install_tool(name=\"numpy\", kind=\"pip\")`"))
+        assertTrue(brief.contains("math, statistics and plain lists"))
+        assertTrue(brief.contains("Missing CLI: jq -> install with `install_tool(name=\"jq\", kind=\"pkg\")`"))
+        assertTrue(brief.contains("python3 json module"))
         assertTrue(brief.contains("[File preview: sales.csv]"))
         assertTrue(brief.contains("4-space indentation"))
     }
@@ -564,7 +566,17 @@ print("hi")
             attemptCount = 1
         )
         assertEquals(ConversationalHarness.FailureKind.MISSING_CLI, cliMissing.kind)
-        assertTrue(cliMissing.shouldEscalateReplan)
+        assertFalse(cliMissing.shouldEscalateReplan)
+        assertTrue(cliMissing.repairGuidance.contains("install_tool(name=\"jq\", kind=\"pkg\")"))
+
+        val cliMissingRepeat = ConversationalHarness.diagnoseFailure(
+            "run_command",
+            JSONObject().put("command", "jq . data.json"),
+            "Command failed (exit code 127):\n/system/bin/sh: jq: not found",
+            attemptCount = 2
+        )
+        assertEquals(ConversationalHarness.FailureKind.MISSING_CLI, cliMissingRepeat.kind)
+        assertTrue(cliMissingRepeat.shouldEscalateReplan)
 
         val wrongApi = ConversationalHarness.diagnoseFailure(
             "run_python",
