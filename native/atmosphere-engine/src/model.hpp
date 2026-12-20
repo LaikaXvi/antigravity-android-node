@@ -143,7 +143,10 @@ private:
     std::vector<float> rope_sin_;
 
     // Pre-allocated batch scratchpads (zero per-chunk heap churn)
-    static constexpr int kBatchChunk = 128;
+    // Prefill batch: weights are re-read per chunk, so on phones whose RAM
+    // cannot cache the whole model, a larger chunk halves SSD weight traffic
+    // vs 128. Scratchpads scale with this (allocated once at load).
+    static constexpr int kBatchChunk = 256;
     std::vector<float> b_x_;
     std::vector<float> b_xb_;
     std::vector<float> b_xb2_;
