@@ -159,6 +159,15 @@ class AblAgent(
             val cleanUserText = prompt.substringAfterLast("[User message]\n")
                 .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
                 .trim()
+            if (!autonomousMode && cleanUserText.isNotBlank()) {
+                DependencyAndLearningHarness.captureUserReplyIfPending(
+                    workspaceDir = agy.workspaceDir,
+                    userMessage = cleanUserText,
+                    conversationId = cid,
+                    nowMs = turnStartSyncedMs
+                )
+            }
+            val openRequestsCtx = DependencyAndLearningHarness.buildPendingRequestsContextBlock(agy.workspaceDir)
             val intentPlan = ConversationalHarness.analyze(cleanUserText, priorMessages, agy.workspaceDir)
             val isToolListQuestion = !autonomousMode && intentPlan.kind == ConversationalHarness.IntentKind.TOOL_LIST_QUESTION
             val isRuntimeCapabilityQuestion = !autonomousMode && intentPlan.kind == ConversationalHarness.IntentKind.RUNTIME_CAPABILITY_QUESTION
@@ -176,7 +185,7 @@ class AblAgent(
                     append("- **PTY Shell & Code:** ")
                     append(if (pyReady) "`run_python` (Python 3.14), " else "")
                     append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/`)\n")
-                    append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
+                    append("- **Extensible Tools & Man Pages:** `check_dependencies`, `read_man`, `install_tool`, `run_tool`, `ask_user`, `learn_from_answer`\n")
                     append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
                     append("- **Memory & Skills:** `remember_memory`, `recall_memory`, `append_diary`, `read_skill`, `write_skill`, `propose_learning`, `update_steps`, `update_focus`\n")
                     append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
@@ -234,6 +243,7 @@ class AblAgent(
             val effectiveUserPrompt = buildString {
                 if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
+                if (openRequestsCtx.isNotBlank()) append(openRequestsCtx).append("\n\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
                 append(prompt.take(16000))
@@ -565,7 +575,7 @@ class AblAgent(
                     val isRepeatedFailingExec = isExecTool &&
                         ((failedCmdCounts[sig] ?: 0) >= 3 || totalExecFailures >= maxExecFailures)
                     if (isRepeatedFailingExec) continue
-                    if (c.second in (setOf("get_time", "update_plan", "update_steps", "update_focus", "logic_chain", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") + MinecraftWorldBridge.MC_TOOL_NAMES) || sig !in seenToolCalls) {
+                    if (c.second in (setOf("get_time", "update_plan", "update_steps", "update_focus", "logic_chain", "write_file", "edit_file", "run_command", "adb_shell", "run_python", "run_tool", "install_tool", "check_dependencies", "ask_user", "learn_from_answer", "send_followup", "send_message_to_user", "spawn_task", "task_status", "set_next_wakeup") + MinecraftWorldBridge.MC_TOOL_NAMES) || sig !in seenToolCalls) {
                         seenToolCalls.add(sig)
                         uniqueCalls.add(c)
                     }
@@ -707,6 +717,38 @@ class AblAgent(
                             }
                             true to "Follow-up message delivered; continuing turn."
                         }
+                    } else if (fnName == "ask_user") {
+                        val q = argsObj.optString("question", argsObj.optString("message", "")).trim()
+                        if (q.isBlank()) {
+                            false to "Missing required `question` argument."
+                        } else {
+                            fun listArg(k: String): List<String> {
+                                val raw = argsObj.opt(k) ?: return emptyList()
+                                return when (raw) {
+                                    is JSONArray -> (0 until raw.length()).mapNotNull { raw.optString(it).trim().takeIf { s -> s.isNotEmpty() } }
+                                    is String -> DependencyAndLearningHarness.splitPackageSpecs(raw)
+                                    else -> emptyList()
+                                }
+                            }
+                            val req = DependencyAndLearningHarness.createOrUpdateRequest(
+                                workspaceDir = agy.workspaceDir,
+                                goal = argsObj.optString("goal", ""),
+                                question = q,
+                                kind = argsObj.optString("kind", "clarification"),
+                                missingItems = listArg("missing_items"),
+                                options = listArg("options"),
+                                why = argsObj.optString("why", ""),
+                                installAfterApproval = listArg("install_after_approval"),
+                                conversationId = cid
+                            )
+                            val formatted = DependencyAndLearningHarness.formatQuestionForUser(req)
+                            if (autonomousMode) {
+                                toolkit.proactiveMessageHandler?.invoke(formatted)
+                            } else {
+                                onEvent(JSONObject().put("followup", formatted))
+                            }
+                            true to "Question saved & sent as `${req.optString("id")}`. Finish this turn briefly without repeating the question so the user can answer; once they reply, learn from it with `learn_from_answer` and finish the goal!"
+                        }
                     } else {
                         precomputedReads[callId] ?: toolkit.executeTool(fnName, argsObj, isCancelled)
                     }
@@ -736,10 +778,11 @@ class AblAgent(
                     onEvent(JSONObject().put("tool", doneEntry))
                     appendToolResult(callId, fnName, argsObj, ok, output, step, toolMs, computeStepPacingNote())
 
-                    if (fnName == "write_file" || fnName == "edit_file") {
-                        seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") }
-                        failedCmdCounts.clear()
-                    }
+                if (fnName == "write_file" || fnName == "edit_file" || fnName == "install_tool") {
+                    seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("read_file:") || it.startsWith("run_python:") || it.startsWith("check_dependencies:") }
+                    failedCmdCounts.clear()
+                    if (fnName == "install_tool") totalExecFailures = 0
+                }
                 }
             }
 

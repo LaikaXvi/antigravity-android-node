@@ -1510,19 +1510,28 @@ object ConversationalHarness {
             sb.append(hint).append("\n")
         }
         for (m in report.unavailableModules) {
+            val pipPkg = DependencyAndLearningHarness.resolvePipPackageName(pipNameFor(m))
             val alt = stdlibAlternativeFor(m)
-            sb.append("Unavailable Python package: ").append(m)
-            if (alt != null) sb.append(" -> use ").append(alt).append(" instead")
+            sb.append("Missing Python package: ").append(m)
+            sb.append(" -> install with `install_tool(name=\"").append(pipPkg).append("\", kind=\"pip\")`")
+            if (alt != null) sb.append(" (or use stdlib ").append(alt).append(")")
             sb.append(".\n")
         }
         for (cli in report.missingClis) {
+            val archPkg = DependencyAndLearningHarness.resolveArchPackageName(cli)
             val fb = cliFallbackFor(cli)
             sb.append("Missing CLI: ").append(cli)
-            if (fb != null) sb.append(" -> use ").append(fb).append(" instead")
+            if (DependencyAndLearningHarness.isLargeDownload(cli)) {
+                sb.append(" -> installable via Arch (`install_tool(name=\"").append(archPkg).append("\", kind=\"pkg\")`), or ask user approval first via `ask_user`")
+            } else {
+                sb.append(" -> install with `install_tool(name=\"").append(archPkg).append("\", kind=\"pkg\")`")
+            }
+            if (fb != null) sb.append(" (fallback: ").append(fb).append(")")
             sb.append(".\n")
         }
         if (report.foreignRuntime != null) {
-            sb.append(report.foreignRuntime).append(" is not installed here: write the file as requested, and use Python or bash when it needs to run.\n")
+            sb.append(report.foreignRuntime)
+                .append(" is not pre-bundled, but CAN be installed inside the Arch aarch64 container via `install_tool(kind=\"pkg\")` (e.g. `nodejs`, `go`, `rust`, `gcc`, `jdk-openjdk`, `ruby`) — ask the user via `ask_user` if you want to confirm installing it vs writing in Python/bash.\n")
         }
         if (report.matchedSkill.isNotBlank()) {
             sb.append("Relevant skill: ").append(report.matchedSkill).append(".\n")
@@ -2398,17 +2407,34 @@ object ConversationalHarness {
             )
             missingModuleFromError(output) != null -> {
                 val mod = missingModuleFromError(output)!!
+                val pipPkg = DependencyAndLearningHarness.resolvePipPackageName(pipNameFor(mod))
                 Triple(
                     FailureKind.MISSING_MODULE,
                     "Missing Python module `$mod`",
-                    "Install `$mod` with pip or switch to the Python standard library${stdlibAlternativeFor(mod)?.let { " ($it)" } ?: ""}."
+                    "Install it with `install_tool(name=\"$pipPkg\", kind=\"pip\")` (or switch to Python stdlib${stdlibAlternativeFor(mod)?.let { ": $it" } ?: ""}). If it's a large package or needs user preference, ask via `ask_user`."
                 )
             }
-            low.contains("command not found") || low.contains(": not found") || low.contains("exit code 127") -> Triple(
-                FailureKind.MISSING_CLI,
-                "CLI binary unavailable on Android PATH ($targetLabel)",
-                "Do not invoke that missing binary directly; switch to Python 3.14, bash built-ins, or fetch_url/web_search."
-            )
+            low.contains("command not found") || low.contains(": not found") || low.contains("exit code 127") -> {
+                val missingBin = Regex("(?:sh|bash)[^:]*:\\s*(?:line\\s+\\d+:\\s*)?([A-Za-z0-9_.+-]+):\\s*(?:command\\s+)?not found", RegexOption.IGNORE_CASE)
+                    .find(output)?.groupValues?.get(1)
+                    ?: cmd.substringBefore(' ').substringAfterLast('/').takeIf { it.matches(Regex("[A-Za-z0-9_.+-]+")) }
+                    ?: ""
+                val archPkg = if (missingBin.isNotBlank()) DependencyAndLearningHarness.resolveArchPackageName(missingBin) else ""
+                val installHint = if (archPkg.isNotBlank()) {
+                    if (DependencyAndLearningHarness.isLargeDownload(missingBin)) {
+                        "Ask the user via `ask_user` whether to install `$archPkg` (large download) or use Python/bash, OR call `install_tool(name=\"$archPkg\", kind=\"pkg\")` if already approved."
+                    } else {
+                        "Install `$archPkg` with `install_tool(name=\"$archPkg\", kind=\"pkg\")` (or `pkg install $archPkg`), or ask the user via `ask_user` if unsure."
+                    }
+                } else {
+                    "Install the missing tool via `install_tool(name=\"...\", kind=\"pkg\")`, or ask the user via `ask_user` if you need guidance or approval."
+                }
+                Triple(
+                    FailureKind.MISSING_CLI,
+                    "CLI binary unavailable on PATH (${missingBin.ifBlank { targetLabel }})",
+                    installHint
+                )
+            }
             Regex("AttributeError|TypeError:.*(?:unexpected keyword|positional argument|required|takes \\d+)", RegexOption.IGNORE_CASE).containsMatchIn(output) -> Triple(
                 FailureKind.WRONG_API_SIGNATURE,
                 "Wrong function/argument API (${lastErrLine.ifBlank { "TypeError/AttributeError" }})",
@@ -2435,7 +2461,7 @@ object ConversationalHarness {
                 "Inspect the full command output and address the root cause cleanly."
             )
         }
-        val escalate = attemptCount >= 2 || kind == FailureKind.MISSING_CLI
+        val escalate = attemptCount >= 2
         return FailureDiagnosis(
             kind = kind,
             summary = summary,

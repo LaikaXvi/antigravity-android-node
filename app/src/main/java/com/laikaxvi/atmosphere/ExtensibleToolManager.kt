@@ -140,11 +140,12 @@ class ExtensibleToolManager(
             "install_tool" to """
                 # install_tool(1) — Extensible Tool & Package Installer
                 ## SYNOPSIS
-                `install_tool({"name": "<name>", "kind": "pip|script|cli|url|mcp", "source": "<pkg_or_url_or_cmd>", "description": "<summary>", "code": "<optional_script_body>"})`
+                `install_tool({"name": "<name>", "kind": "auto|pkg|pip|script|cli|url|mcp", "source": "<pkg_list_or_url_or_cmd>", "description": "<summary>", "code": "<optional_script_body>"})`
                 ## DESCRIPTION
-                Installs a new package, CLI script, URL binary/script, or MCP server into `.agents/tools/<name>/`, exposes its shim on PTY PATH (`.agents/bin/<name>`), and automatically generates its readable man page in `.agents/man/<name>.md`.
+                Installs one or more packages, CLI scripts, URL binaries/scripts, or MCP servers into `.agents/tools/<name>/`, exposes shims on PTY PATH (`.agents/bin/`), and automatically generates readable man pages in `.agents/man/<name>.md`. Supports Arch Linux ARM (`aarch64`) aliases (`node`->`nodejs`, `rg`->`ripgrep`, `adb`->`android-tools`) and Python aliases (`PIL`->`pillow`, `cv2`->`opencv-python`, `bs4`->`beautifulsoup4`).
                 ## EXAMPLES
-                - Python package: `install_tool({"name": "cowsay", "kind": "pip"})`
+                - System/CLI package(s): `install_tool({"name": "node", "kind": "pkg", "source": "nodejs npm"})`
+                - Python package(s): `install_tool({"name": "pillow", "kind": "pip", "source": "pillow numpy"})`
                 - Custom shell/Python CLI tool: `install_tool({"name": "csvtool", "kind": "script", "description": "Inspect CSV headers", "code": "#!/usr/bin/env python3\nimport sys, csv\n..."})`
                 - MCP server: `install_tool({"name": "github", "kind": "mcp", "source": "npx -y @modelcontextprotocol/server-github"})`
             """.trimIndent(),
@@ -804,29 +805,41 @@ class ExtensibleToolManager(
 
         return when (kind) {
             "pkg", "pacman" -> {
-                val pkgName = source.ifBlank { rawName }
-                val (ok, out) = runPty(listOf("/usr/local/bin/pkg", "install", pkgName), 240L)
+                val rawPkgs = DependencyAndLearningHarness.splitPackageSpecs(source.ifBlank { rawName })
+                val pkgList = (if (rawPkgs.isEmpty()) listOf(rawName) else rawPkgs)
+                    .map { DependencyAndLearningHarness.resolveArchPackageName(it) }
+                    .distinct()
+                val (ok, out) = runPty(listOf("/usr/local/bin/pkg", "install") + pkgList, 240L)
                 if (!ok) return false to out
-                saveToolManifest(safeName, "pkg", desc, "/usr/bin/$pkgName", interpreter = "arch-aarch64", installedVia = "pkg")
+                for (p in pkgList) {
+                    val safeP = sanitizeName(p).ifBlank { safeName }
+                    saveToolManifest(safeP, "pkg", desc, "/usr/bin/$p", interpreter = "arch-aarch64", installedVia = "pkg")
+                }
                 val (_, manBody) = readOrGenerateManPage(rawName, runPty)
-                true to "Installed \"$rawName\" (`$pkgName`) via unified self-healing `pkg`.\n\n$out\n\nManual preview:\n${manBody.take(600)}"
+                true to "Installed ${pkgList.joinToString(", ") { "`$it`" }} via unified self-healing `pkg`.\n\n$out\n\nManual preview:\n${manBody.take(600)}"
             }
             "pip", "python" -> {
-                val pkg = source.ifBlank { rawName }
+                val rawPkgs = DependencyAndLearningHarness.splitPackageSpecs(source.ifBlank { rawName })
+                val pkgList = (if (rawPkgs.isEmpty()) listOf(rawName) else rawPkgs)
+                    .map { DependencyAndLearningHarness.resolvePipPackageName(it) }
+                    .distinct()
                 val hasPipWrapper = File(pkgRootDir, "usr/local/bin/pip").exists()
                 val cmd = if (hasPipWrapper) {
-                    listOf("/usr/local/bin/pip", "install", "--prefer-binary", "--no-input", pkg)
+                    listOf("/usr/local/bin/pip", "install", "--prefer-binary", "--no-input") + pkgList
                 } else {
-                    listOf("/usr/local/bin/python3", "-m", "pip", "install", "--prefer-binary", "--no-input", pkg)
+                    listOf("/usr/local/bin/python3", "-m", "pip", "install", "--prefer-binary", "--no-input") + pkgList
                 }
                 val (ok, out) = runPty(cmd, 180L)
                 if (!ok) return false to out
-                val pyScript = File(sitePackagesDir, "bin/$rawName").takeIf { it.exists() }
-                    ?: File(sitePackagesDir.parentFile, "bin/$rawName")
-                val entry = if (pyScript.exists()) pyScript.absolutePath else "$rawName (python module)"
-                saveToolManifest(safeName, "pip", desc, entry, interpreter = "python3", installedVia = "pip")
+                for (p in pkgList) {
+                    val safeP = sanitizeName(p).ifBlank { safeName }
+                    val pyScript = File(sitePackagesDir, "bin/$p").takeIf { it.exists() }
+                        ?: File(sitePackagesDir.parentFile, "bin/$p")
+                    val entry = if (pyScript.exists()) pyScript.absolutePath else "$p (python module)"
+                    saveToolManifest(safeP, "pip", desc, entry, interpreter = "python3", installedVia = "pip")
+                }
                 val (_, manBody) = readOrGenerateManPage(rawName, runPty)
-                true to "Installed pip tool \"$rawName\" (`$pkg`), generated man page `.agents/man/$safeName.md`.\n\n$out\n\nManual preview:\n${manBody.take(800)}"
+                true to "Installed pip package(s) ${pkgList.joinToString(", ") { "`$it`" }} and generated man page `.agents/man/$safeName.md`.\n\n$out\n\nManual preview:\n${manBody.take(800)}"
             }
             "script", "cli" -> {
                 if (code.isBlank() && source.isBlank()) {

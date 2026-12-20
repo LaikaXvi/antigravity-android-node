@@ -85,17 +85,17 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
             "send_message_to_user", "send_followup", "update_intentions", "set_next_wakeup",
             "update_plan", "update_steps", "update_focus", "logic_chain"
-        ) + MinecraftWorldBridge.MC_TOOL_NAMES
+        ) + MinecraftWorldBridge.MC_TOOL_NAMES + DependencyAndLearningHarness.TOOL_NAMES
 
         /**
          * Self-directed agency tools that stay callable on EVERY turn (including casual chat where the
-         * full workspace toolset is withheld), so choices like resting are real actions, not just words.
+         * full workspace toolset is withheld), so choices like resting or asking clarifying questions are real actions.
          */
         val AGENCY_TOOL_NAMES = setOf(
             "go_to_sleep", "set_next_wakeup", "remember_memory", "recall_memory",
             "append_diary", "update_intentions", "get_time", "send_message_to_user", "send_followup",
             "logic_chain"
-        ) + MinecraftWorldBridge.MC_TOOL_NAMES
+        ) + MinecraftWorldBridge.MC_TOOL_NAMES + DependencyAndLearningHarness.TOOL_NAMES
 
         /** Returns only the OpenAI-style tool definitions whose function name is in [names]. */
         fun filterToolDefinitions(defs: JSONArray, names: Set<String>): JSONArray {
@@ -109,7 +109,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }
 
         val AGENCY_CALL_IN_TEXT_REGEX = Regex(
-            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|send_followup|logic_chain|think_chain|mc_[a-z_]+|jvm_[a-z_]+)\\s*(?::|=|\\()"
+            "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|send_followup|ask_user|check_dependencies|learn_from_answer|logic_chain|think_chain|mc_[a-z_]+|jvm_[a-z_]+)\\s*(?::|=|\\()"
         )
 
         private val PREFIXED_TOOL_REGEX = Regex(
@@ -120,6 +120,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|man|manual|manpage|install_tool|add_tool|register_tool|install_package|" +
+                "check_dependencies|check_deps|check_requirements|check_prerequisites|ask_user|ask_question|request_prerequisite|request_dependency|request_tool|learn_from_answer|record_learning|resolve_request|" +
                 "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|focus|logic_chain|think_chain|plan_thoughts|thought_chain|" +
                 "mc_observe|mc_chat|mc_move_to|mc_fly|mc_follow_player|mc_stop|mc_mine_block|mc_mine_area|mc_place_block|mc_place_blocks|mc_preview_build|mc_build_blueprint|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
                 "jvm_inspect_container|jvm_inspect_class|jvm_access_member|jvm_eval_java|" +
@@ -149,6 +150,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "device_info|device_status|get_device_status|web_search|search_web|fetch_url|read_url|get_time|sync_clock|sync_time|" +
                 "read_skill|load_skill|use_skill|write_skill|create_skill|save_skill|" +
                 "read_man|manpage|install_tool|add_tool|register_tool|install_package|" +
+                "check_dependencies|check_deps|check_requirements|check_prerequisites|ask_user|ask_question|request_prerequisite|request_dependency|request_tool|learn_from_answer|record_learning|resolve_request|" +
                 "run_tool|invoke_tool|exec_tool|propose_learning|update_plan|update_steps|update_focus|set_focus|logic_chain|think_chain|plan_thoughts|thought_chain|" +
                 "mc_observe|mc_chat|mc_move_to|mc_fly|mc_follow_player|mc_stop|mc_mine_block|mc_mine_area|mc_place_block|mc_place_blocks|mc_preview_build|mc_build_blueprint|mc_craft|mc_equip|mc_eat|mc_attack|mc_interact_block|mc_drop_item|" +
                 "jvm_inspect_container|jvm_inspect_class|jvm_access_member|jvm_eval_java|" +
@@ -219,7 +221,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 "update_plan", "update_steps", "plan_steps" -> "update_plan"
                 "update_focus", "set_focus", "focus" -> "update_focus"
                 "logic_chain", "think_chain", "plan_thoughts", "thought_chain", "structure_thoughts" -> "logic_chain"
-                else -> MinecraftWorldBridge.canonicalAlias(cleaned) ?: SensesToolkit.canonicalAlias(cleaned)
+                else -> DependencyAndLearningHarness.canonicalAlias(cleaned)
+                    ?: MinecraftWorldBridge.canonicalAlias(cleaned)
+                    ?: SensesToolkit.canonicalAlias(cleaned)
             }
         }
 
@@ -1073,7 +1077,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("3. [Proportional Effort & Time Awareness] Match your tool usage, planning depth, and reply length strictly to the scope of the user's message. Answer simple one-sentence remarks, questions, or quick checks directly (0–2 quick tool calls, zero `logic_chain` or `update_steps` ceremony). Only call `update_steps` (3–8 concise steps) and `update_focus` on genuinely multi-step engineering or research tasks. Monitor `[Temporal Sense]` and `[Turn elapsed: ...]` on tool results: if a live turn approaches ~60 seconds, wrap up with a clear answer/check-in or offload heavy work asynchronously via `spawn_task(title, command)` instead of keeping the user waiting for minutes.\n")
-            append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
+            append("4. **Analyze -> Install or Ask -> Learn -> Complete:** Before starting an unfamiliar project or when a command fails with a missing dependency/CLI, call `check_dependencies(...)` to inspect what's installed vs missing. Install small missing CLI/Python packages autonomously with `install_tool(name, kind=\"pkg\"|\"pip\", source=\"pkg1 pkg2\")`. Whenever you hit a genuine prerequisite needing human help (API key, account login, Shizuku/browser/hardware permission, large runtime download approval, or an ambiguous design choice), **ask the user clearly** with `ask_user(question, goal, kind, why, options, install_after_approval)`. When they reply, distill what you learned with `learn_from_answer(request_id, takeaway)` and use it to finish the goal!\n")
             append("5. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, `[Tools used: ...]` logs, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
             if (hasCustomSystemPrompt()) {
                 append("6. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, `[Tools used: ...]` summaries, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
@@ -1087,7 +1091,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), adb_shell(command, cwd, timeout_ms), shizuku_status(), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), send_followup(message), update_intentions(intentions), set_next_wakeup(minutes, seconds, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path, recursive), read_file(path), search_files(query), run_python(code), run_command(command), adb_shell(command, cwd, timeout_ms), shizuku_status(), device_info(), check_dependencies(goal, packages, python_modules, env_vars, permissions), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), ask_user(question, goal, kind, why, missing_items, options, install_after_approval), learn_from_answer(takeaway, request_id, category), web_search(query), fetch_url(url), get_time(sync), spawn_task(title, command, mode), task_status(task_id), list_tasks(), cancel_task(task_id), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), send_followup(message), update_intentions(intentions), set_next_wakeup(minutes, seconds, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -1723,8 +1727,11 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             put(fn("read_skill", "Read and activate an installed Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
-            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
+            put(fn("install_tool", "Install and register one or more CLI/Arch/Python/script/URL/MCP tools into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/, and .agents/man/). Supports Arch aarch64 aliases (node->nodejs, rg->ripgrep, adb->android-tools) and Python aliases (PIL->pillow, cv2->opencv-python).", mapOf("name" to ("string" to "Primary tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Single or space-separated package names, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
+            DependencyAndLearningHarness.toolDefinitions().let { depsDefs ->
+                for (i in 0 until depsDefs.length()) put(depsDefs.getJSONObject(i))
+            }
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
             put(fn("remember_memory", "Persist a durable cross-session memory (user preference, shared history, discovery, or project fact) to .agents/memory.md.", mapOf("category" to ("string" to "Short category such as User, Project, Discovery, Preference, or Relationship"), "content" to ("string" to "Concise durable fact to remember")), listOf("content")))
             put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
@@ -1885,6 +1892,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             "update_intentions" -> "Updating personal intentions…"
             "set_next_wakeup" -> "Setting next wakeup…"
             "logic_chain" -> "Structuring logic chain…"
+            in DependencyAndLearningHarness.TOOL_NAMES -> DependencyAndLearningHarness.actionLabel(name, args)
             in MinecraftWorldBridge.MC_TOOL_NAMES -> MinecraftWorldBridge.actionLabel(name, args)
             in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
             else -> "Running $name…"
@@ -2720,6 +2728,61 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                         }
                     }
                     true to "Focus updated."
+                }
+                "check_dependencies" -> {
+                    DependencyAndLearningHarness.analyzeDependencies(
+                        workspaceDir = agy.workspaceDir,
+                        args = args,
+                        shizukuStatus = shizukuShell.getStatusJson(),
+                        browserRelayConnected = NodeForegroundService.getOrCreateToken(agy.appContext).isNotBlank(),
+                        minecraftConnected = MinecraftWorldBridge.isConnected()
+                    ) { cmdArgs, timeoutSec ->
+                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
+                    }
+                }
+                "ask_user" -> {
+                    val q = args.optString("question", args.optString("message", "")).trim()
+                    if (q.isBlank()) {
+                        false to "Missing required `question` argument."
+                    } else {
+                        fun listArg(k: String): List<String> {
+                            val raw = args.opt(k) ?: return emptyList()
+                            return when (raw) {
+                                is JSONArray -> (0 until raw.length()).mapNotNull { raw.optString(it).trim().takeIf { s -> s.isNotEmpty() } }
+                                is String -> DependencyAndLearningHarness.splitPackageSpecs(raw)
+                                else -> emptyList()
+                            }
+                        }
+                        val req = DependencyAndLearningHarness.createOrUpdateRequest(
+                            workspaceDir = agy.workspaceDir,
+                            goal = args.optString("goal", ""),
+                            question = q,
+                            kind = args.optString("kind", "clarification"),
+                            missingItems = listArg("missing_items"),
+                            options = listArg("options"),
+                            why = args.optString("why", ""),
+                            installAfterApproval = listArg("install_after_approval"),
+                            conversationId = memoryStore.loadMindState().lastConversationId
+                        )
+                        val formatted = DependencyAndLearningHarness.formatQuestionForUser(req)
+                        val deliver = proactiveMessageHandler
+                        val deliveredNote = if (deliver != null) {
+                            val (ok, _) = deliver(formatted)
+                            if (ok) "Question delivered to the user and saved" else "Question saved (outreach muted)"
+                        } else {
+                            "Question saved"
+                        }
+                        true to "$deliveredNote as `${req.optString("id")}`. Wait for the user's answer (or work on unblocked steps), and once they reply call `learn_from_answer(request_id=\"${req.optString("id")}\", takeaway=\"...\")` to record what you learned and finish the goal."
+                    }
+                }
+                "learn_from_answer" -> {
+                    DependencyAndLearningHarness.recordLearnedAnswer(
+                        workspaceDir = agy.workspaceDir,
+                        memoryStore = memoryStore,
+                        requestId = args.optString("request_id", "").trim(),
+                        takeaway = args.optString("takeaway", args.optString("lesson", args.optString("content", ""))).trim(),
+                        category = args.optString("category", "Learned").trim()
+                    )
                 }
                 "logic_chain" -> {
                     val (ok, summary, _) = ThoughtChainFramework.executeLogicChainTool(agy.workspaceDir, args)

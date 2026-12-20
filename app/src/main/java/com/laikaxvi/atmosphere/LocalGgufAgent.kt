@@ -285,7 +285,7 @@ class LocalGgufAgent(
             append("- Persistent Memory & Self-Directed Agency: Use `remember_memory(category, content)` for durable memories (`.agents/memory.md`), `recall_memory(query)` to search memory/diary, `append_diary(note)` for your diary, `update_intentions(intentions)` to author/revise your own personal goals, whims, or habits (`.agents/intentions.md`), `send_message_to_user(message)` during autonomous moments to message your friend for any reason you choose, `set_next_wakeup(minutes, reason)` to pick your own autonomous pacing, and `go_to_sleep(minutes, reason)` whenever you choose to rest.\n")
             append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` container with `bash`, `sh`, `file`, native `ffmpeg` & `ffprobe`, `curl`, `wget`, `pip`, unified self-healing `pkg` (Arch `aarch64` `pacman` + PyPI fallback + `pkg doctor`/`pkg repair`), `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`. **ABI & Package Rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute—use `pkg install <name>` (or `install_tool`) to install any missing tool or package, and `pkg repair` to self-heal container issues.\n")
             append("- Python (`run_python`): Python 3.14 with site-packages.\n")
-            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `install_tool(name, kind, source, description, usage)` registers a `pip`, `script`, `cli`, `url`, or `mcp` tool into `.agents/tools/<name>/tool.json`, `.agents/bin/<name>`, and `.agents/man/<name>.md`; `run_tool(name, args)` runs any registered tool in the PTY.\n")
+            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `check_dependencies(goal, packages, python_modules, env_vars, permissions)` probes what's installed vs missing; `install_tool(name, kind, source, description, usage)` registers `pkg`, `pip`, `script`, `cli`, `url`, or `mcp` tools; `run_tool(name, args)` runs any registered tool in the PTY; `ask_user(question, goal, kind, why, options, install_after_approval)` asks the user when you need help, keys, permissions, or approval; `learn_from_answer(request_id, takeaway)` remembers what you learned so you can finish the goal!\n")
             append("- Browser & DOM Tools (via Slideout Extension / `ag-browser`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate`.\n")
             append("- Multimodal Generation Tools: `generate_image`, `generate_audio`, `generate_video` — save outputs into `/workspace/`.\n")
             append("- Senses (sight, voice, hearing):\n").append(SensesToolkit.PROMPT_BULLETS).append("\n")
@@ -297,7 +297,7 @@ class LocalGgufAgent(
             append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("3. [Proportional Effort & Time Awareness] Match your tool usage, planning depth, and reply length strictly to the scope of the user's message. Answer simple one-sentence remarks, questions, or quick checks directly (0–2 quick tool calls, zero `logic_chain` or `update_steps` ceremony). Only call `update_steps` (3–8 concise steps) and `update_focus` on genuinely multi-step engineering or research tasks. Monitor `[Temporal Sense]` and `[Turn elapsed: ...]` on tool results: if a live turn approaches ~60 seconds, wrap up with a clear answer/check-in or offload heavy work asynchronously via `spawn_task` instead of keeping the user waiting for minutes.\n")
-            append("4. If a task cannot be solved with the base toolkit alone, extend the toolkit via `install_tool` (`pip`, `script`, `cli`, `url`, or `mcp`), inspect its manual with `read_man`/`man`, and invoke it with `run_tool` or `run_command`.\n")
+            append("4. **Analyze -> Install or Ask -> Learn -> Complete:** Before starting an unfamiliar project or after a missing-dependency error, call `check_dependencies(...)`. Install small missing CLI/Python packages autonomously with `install_tool(name, kind=\"pkg\"|\"pip\", source=\"...\")`. When you hit a prerequisite needing human input (API key, login, permission, large runtime download approval, or clarification), ask clearly via `ask_user(...)`. When the user answers, save what you learned via `learn_from_answer(...)` and complete the goal!\n")
             append("5. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, `[Tools used: ...]` logs, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
             if (hasCustomSystemPrompt()) {
                 append("6. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, `[Tools used: ...]` summaries, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
@@ -311,7 +311,7 @@ class LocalGgufAgent(
                 append("- Replace an exact block in a large existing file:\n")
                 append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
                 append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
+                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), check_dependencies(goal, packages, python_modules, env_vars, permissions), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), ask_user(question, goal, kind, why, missing_items, options, install_after_approval), learn_from_answer(takeaway, request_id, category), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
                 append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
             }
         }
@@ -790,8 +790,11 @@ class LocalGgufAgent(
             put(fn("read_skill", "Read and activate an installed Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
             put(fn("write_skill", "Create or update a reusable Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
             put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
-            put(fn("install_tool", "Install and register a new CLI/script/package tool into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/<name>, and .agents/man/<name>.md).", mapOf("name" to ("string" to "Tool or package name"), "kind" to ("string" to "auto | pip | script | cli | url | mcp"), "source" to ("string" to "Package name, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
+            put(fn("install_tool", "Install and register one or more CLI/Arch/Python/script/URL/MCP tools into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/, and .agents/man/). Supports Arch aarch64 aliases (node->nodejs, rg->ripgrep) and Python aliases (PIL->pillow, cv2->opencv-python).", mapOf("name" to ("string" to "Primary tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Single or space-separated package names, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
             put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
+            DependencyAndLearningHarness.toolDefinitions().let { depsDefs ->
+                for (i in 0 until depsDefs.length()) put(depsDefs.getJSONObject(i))
+            }
             put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
             put(fn("remember_memory", "Persist a durable cross-session memory (user preference, shared history, discovery, or project fact) to .agents/memory.md.", mapOf("category" to ("string" to "Short category such as User, Project, Discovery, Preference, or Relationship"), "content" to ("string" to "Concise durable fact to remember")), listOf("content")))
             put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
@@ -889,6 +892,7 @@ class LocalGgufAgent(
             "send_message_to_user" -> "Messaging user…"
             "update_intentions" -> "Updating personal intentions…"
             "set_next_wakeup" -> "Setting next wakeup…"
+            in DependencyAndLearningHarness.TOOL_NAMES -> DependencyAndLearningHarness.actionLabel(name, args)
             in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
             in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> "Generating ${name.removePrefix("generate_")}…"
             else -> "Running $name…"
@@ -1589,6 +1593,7 @@ class LocalGgufAgent(
                         runSubprocess(cmdArgs, timeoutSec, isCancelled)
                     }
                 }
+                in DependencyAndLearningHarness.TOOL_NAMES -> agy.toolkit.executeTool(name, args, isCancelled)
                 "run_tool" -> {
                     val name = args.optString("name").trim()
                     val toolArgs = args.optString("args").trim()
@@ -2252,7 +2257,7 @@ class LocalGgufAgent(
                 append("- **PTY Shell & Code:** ")
                 append(if (pyReady) "`run_python` (Python 3.14), " else "")
                 append("`run_command` (real PTY: `bash`, `sh`, `pip`, `man`, `agy`, `.agents/bin/*`)\n")
-                append("- **Extensible Tools & Man Pages:** `read_man`, `install_tool`, `run_tool`\n")
+                append("- **Extensible Tools & Man Pages:** `check_dependencies`, `read_man`, `install_tool`, `run_tool`, `ask_user`, `learn_from_answer`\n")
                 append("- **Web & Device:** `web_search`, `fetch_url`, `device_info` (battery, RAM, storage)\n")
                 append("- **Skills & Planning:** `read_skill`, `write_skill`, `propose_learning`, `update_steps`, `update_focus`\n")
                 append("- **Registered tools (`.agents/tools/`):** $extBrief\n")
@@ -2304,7 +2309,7 @@ class LocalGgufAgent(
         } else ""
         val effectiveUserPrompt = when {
             isRuntimeCapabilityQuestion && !autonomousMode -> {
-                "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, and agy. NOT installed on this Android device: node, npm, npx, yarn, pnpm, apt, brew, docker. Answer the user's question directly and concisely in plain sentences without calling tools."
+                "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, ffmpeg, curl, jq, sqlite3, and agy. Not pre-bundled (but installable via the Arch Linux ARM `pkg` / `install_tool` framework when needed): node, npm, go, rust, gcc, java, ruby. Answer the user's question directly and concisely in plain sentences without calling tools."
             }
             isToolListQuestion && !autonomousMode -> {
                 val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
@@ -2319,8 +2324,18 @@ class LocalGgufAgent(
                     conversationId = cid,
                     nowMs = turnStartSyncedMs
                 )
+                if (!autonomousMode && cleanUserText.isNotBlank()) {
+                    DependencyAndLearningHarness.captureUserReplyIfPending(
+                        workspaceDir = agy.workspaceDir,
+                        userMessage = cleanUserText,
+                        conversationId = cid,
+                        nowMs = turnStartSyncedMs
+                    )
+                }
+                val openRequestsCtx = DependencyAndLearningHarness.buildPendingRequestsContextBlock(agy.workspaceDir)
                 if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
+                if (openRequestsCtx.isNotBlank()) append(openRequestsCtx).append("\n\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
                 append(prompt.take(6000))
@@ -3262,7 +3277,7 @@ class LocalGgufAgent(
                 continue
             }
 
-            val repeatableTools = setOf("get_time", "logic_chain", "update_plan", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup") +
+            val repeatableTools = setOf("get_time", "logic_chain", "update_plan", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup", "install_tool", "check_dependencies", "ask_user", "learn_from_answer") +
                 MinecraftWorldBridge.MC_TOOL_NAMES
             val freshCalls = callsToRun.filter { (_, n, a) ->
                 !(consecutiveMetaOnlySteps >= 2 && ThoughtChainFramework.isMetaPlanningTool(n)) &&
@@ -3330,6 +3345,42 @@ class LocalGgufAgent(
                     }
                     appendToolResult(callId, fnName, JSONObject(), okChain, summaryChain, "")
                     continue
+                }
+                if (fnName == "ask_user") {
+                    val q = argsObj.optString("question", argsObj.optString("message", "")).trim()
+                    if (q.isNotBlank()) {
+                        fun listArg(k: String): List<String> {
+                            val raw = argsObj.opt(k) ?: return emptyList()
+                            return when (raw) {
+                                is JSONArray -> (0 until raw.length()).mapNotNull { raw.optString(it).trim().takeIf { s -> s.isNotEmpty() } }
+                                is String -> DependencyAndLearningHarness.splitPackageSpecs(raw)
+                                else -> emptyList()
+                            }
+                        }
+                        val req = DependencyAndLearningHarness.createOrUpdateRequest(
+                            workspaceDir = agy.workspaceDir,
+                            goal = argsObj.optString("goal", ""),
+                            question = q,
+                            kind = argsObj.optString("kind", "clarification"),
+                            missingItems = listArg("missing_items"),
+                            options = listArg("options"),
+                            why = argsObj.optString("why", ""),
+                            installAfterApproval = listArg("install_after_approval"),
+                            conversationId = cid
+                        )
+                        val formatted = DependencyAndLearningHarness.formatQuestionForUser(req)
+                        if (autonomousMode) {
+                            agy.toolkit.proactiveMessageHandler?.invoke(formatted)
+                        } else {
+                            onEvent(JSONObject().put("followup", formatted))
+                        }
+                        appendToolResult(
+                            callId, fnName, argsObj, true,
+                            "Question saved & sent as `${req.optString("id")}`. Finish this turn briefly without repeating it so the user can answer; once they reply, call `learn_from_answer` and finish the goal!",
+                            ""
+                        )
+                        continue
+                    }
                 }
                 if (fnName == "update_plan") {
                     val parsed = normalizePlanSteps(argsObj)
@@ -3500,6 +3551,13 @@ class LocalGgufAgent(
                                 appendToolResult(callId, fnName, argsObj, ok, output, "")
                             }
                         }
+                    }
+                    "install_tool" -> {
+                        if (ok) {
+                            seenToolCalls.removeAll { it.startsWith("run_command:") || it.startsWith("run_python:") || it.startsWith("check_dependencies:") }
+                            failedToolSigs.clear()
+                        }
+                        appendToolResult(callId, fnName, argsObj, ok, output, "")
                     }
                     else -> appendToolResult(callId, fnName, argsObj, ok, output, "")
                 }

@@ -430,11 +430,19 @@ class AutonomousMindLoop(
             } catch (_: Exception) {}
         }
         val afterTurnState = memoryStore.loadMindState()
+        val capturedAnswers = if (userText.isNotBlank()) {
+            DependencyAndLearningHarness.captureUserReplyIfPending(
+                workspaceDir = agy.workspaceDir,
+                userMessage = userText,
+                conversationId = conversationId.orEmpty(),
+                nowMs = now
+            )
+        } else emptyList()
         if (afterTurnState.enabled && afterTurnState.phase != "SLEEPING") {
-            val wakeDelay = if (afterTurnState.nextWakeAtMs > 0L) {
-                (afterTurnState.nextWakeAtMs - System.currentTimeMillis()).coerceIn(200L, POST_CHAT_SETTLE_MS)
-            } else {
-                POST_CHAT_SETTLE_MS + 250L
+            val wakeDelay = when {
+                capturedAnswers.isNotEmpty() -> 1_200L
+                afterTurnState.nextWakeAtMs > 0L -> (afterTurnState.nextWakeAtMs - System.currentTimeMillis()).coerceIn(200L, POST_CHAT_SETTLE_MS)
+                else -> POST_CHAT_SETTLE_MS + 250L
             }
             triggerImmediateCheck(wakeDelay)
         }
@@ -743,6 +751,10 @@ class AutonomousMindLoop(
                 if (recentDiary.isNotBlank()) {
                     append("\nYour recent diary:\n").append(recentDiary).append("\n")
                 }
+                val openRequestsCtx = DependencyAndLearningHarness.buildPendingRequestsContextBlock(agy.workspaceDir)
+                if (openRequestsCtx.isNotBlank()) {
+                    append("\n").append(openRequestsCtx).append("\n")
+                }
                 val mcBlock = MinecraftWorldBridge.buildPromptContextBlock()
                 if (mcBlock.isNotBlank()) {
                     append(mcBlock).append("\n")
@@ -752,7 +764,8 @@ class AutonomousMindLoop(
                 }
                 append("\nYou are continuously active — not confined to isolated moments or a fixed tool-call allowance:\n")
                 append("- Structure multi-step ideas with `logic_chain(goal, chain=[...])` so each cycle advances a concrete step instead of repeating old thoughts.\n")
-                append("- Chain as many tools as a project needs across turns (`run_command`, `run_python`, `adb_shell`, `web_search`, `fetch_url`, `spawn_task`, `write_file`, `edit_file`) without waiting for user input.\n")
+                append("- Chain as many tools as a project needs across turns (`run_command`, `run_python`, `adb_shell`, `check_dependencies`, `install_tool`, `read_man`, `run_tool`, `web_search`, `fetch_url`, `spawn_task`, `write_file`, `edit_file`) without waiting for user input.\n")
+                append("- **Analyze -> Install or Ask -> Learn -> Complete:** When you come up with a project that needs extra packages, tools, API keys, permissions, or clarification, inspect what's missing with `check_dependencies(...)`. Install small missing CLI/Python tools yourself with `install_tool(name, kind=\"pkg\"|\"pip\", source=\"...\")`. If you need an API key, permission, approval for a large runtime download, or want to ask a question to learn how the user wants it built, **ask them directly** via `ask_user(question, goal, kind, why, missing_items, options, install_after_approval)`. Once they answer, call `learn_from_answer(request_id, takeaway)` to remember what you learned and immediately put it to work to complete your goal!\n")
                 append("- Send messages or multi-part follow-ups to the conversation anytime via `send_message_to_user(message)` or `send_followup(message)`.\n")
                 append("- Whenever you take actions or run tools, your loop automatically continues right into the next cycle; you can also call `set_next_wakeup(seconds=0, reason=\"...\")` for an explicit immediate continuation, set a longer pause when waiting on something, reply `SKIP` with no tools if you want to stay quiet right now, or call `go_to_sleep(minutes, reason)` to sleep.\n")
                 append("- Tinker, build, and experiment freely inside `experiments/` ($expPath), update your ongoing plans in `update_intentions(intentions)`, save durable memories (`remember_memory`), or journal (`append_diary`).\n")
@@ -968,6 +981,7 @@ class AutonomousMindLoop(
             var wroteDiaryTool = false
             var calledSleepTool = false
             var calledMessageTool = false
+            var calledAskUserTool = false
             var usedIntentionsTool = false
             var usedMemoryTool = false
             var didHeavyWork = false
@@ -981,10 +995,11 @@ class AutonomousMindLoop(
                         tName == "append_diary" -> wroteDiaryTool = true
                         tName == "go_to_sleep" -> calledSleepTool = true
                         tName == "send_message_to_user" -> calledMessageTool = true
+                        tName == "ask_user" -> calledAskUserTool = true
                         tName == "update_intentions" -> usedIntentionsTool = true
-                        tName == "remember_memory" || tName == "recall_memory" -> usedMemoryTool = true
+                        tName == "remember_memory" || tName == "recall_memory" || tName == "learn_from_answer" -> usedMemoryTool = true
                         tName in MinecraftWorldBridge.MC_TOOL_NAMES -> didMinecraftPlay = true
-                        tName in setOf("write_file", "edit_file", "run_python", "run_command", "generate_image", "generate_audio", "generate_video", "edit_image", "train_voice") -> didHeavyWork = true
+                        tName in setOf("write_file", "edit_file", "run_python", "run_command", "install_tool", "generate_image", "generate_audio", "generate_video", "edit_image", "train_voice") -> didHeavyWork = true
                     }
                 }
             }
@@ -1014,6 +1029,7 @@ class AutonomousMindLoop(
 
             val fallbackFocus = if (parsedFocus.isNullOrBlank() && summaryLine.isBlank() && toolCount > 0) {
                 when {
+                    calledAskUserTool -> "Waiting for your answer"
                     didMinecraftPlay -> "Playing in Minecraft"
                     calledMessageTool -> "Messaged you"
                     wroteDiaryTool -> "Wrote in diary"
@@ -1041,7 +1057,7 @@ class AutonomousMindLoop(
                 else -> -0.005
             }
 
-            val didActiveWork = toolCount > 0 || calledMessageTool || didHeavyWork || !parsedOutreach.isNullOrBlank()
+            val didActiveWork = !calledAskUserTool && (toolCount > 0 || calledMessageTool || didHeavyWork || !parsedOutreach.isNullOrBlank())
             var autoContinueQueued = false
 
             memoryStore.updateMindState { st ->
