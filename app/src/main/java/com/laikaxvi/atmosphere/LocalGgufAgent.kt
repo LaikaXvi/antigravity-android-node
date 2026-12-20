@@ -114,141 +114,17 @@ class LocalGgufAgent(
         private val ANSI_CSI_OSC_RE = Regex("\\x1B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-Z\\\\-_])")
     }
 
-    fun getSystemPrompt(): String {
-        return try {
-            if (systemPromptFile.exists()) {
-                val raw = systemPromptFile.readText(Charsets.UTF_8).trim()
-                if (raw.isBlank() || raw in LEGACY_SYSTEM_PROMPTS) DEFAULT_SYSTEM_PROMPT else raw
-            } else {
-                DEFAULT_SYSTEM_PROMPT
-            }
-        } catch (_: Exception) {
-            DEFAULT_SYSTEM_PROMPT
-        }
-    }
-
-    fun hasCustomSystemPrompt(): Boolean {
-        return try {
-            if (!systemPromptFile.exists()) return false
-            val raw = systemPromptFile.readText(Charsets.UTF_8).trim()
-            raw.isNotBlank() && raw !in LEGACY_SYSTEM_PROMPTS && raw != DEFAULT_SYSTEM_PROMPT
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    fun setSystemPrompt(prompt: String) {
-        try {
-            val trimmed = prompt.trim()
-            if (trimmed.isBlank() || trimmed == DEFAULT_SYSTEM_PROMPT) {
-                if (systemPromptFile.exists()) systemPromptFile.delete()
-            } else {
-                systemPromptFile.parentFile?.mkdirs()
-                systemPromptFile.writeText(trimmed, Charsets.UTF_8)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
+    fun getSystemPrompt(): String = agy.toolkit.getSystemPrompt()
+    fun hasCustomSystemPrompt(): Boolean = agy.toolkit.hasCustomSystemPrompt()
+    fun setSystemPrompt(prompt: String) { agy.toolkit.setSystemPrompt(prompt) }
     private fun loadSkillNames(): List<String> {
         return skillsDir.listFiles()?.filter { it.isDirectory && File(it, "SKILL.md").exists() }
             ?.map { it.name }?.sorted().orEmpty()
     }
 
-    private fun loadSkillsBrief(): String {
-        val sb = StringBuilder()
-        val dirs = skillsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList()
-        for (d in dirs.take(10)) {
-            val md = File(d, "SKILL.md")
-            if (!md.exists()) continue
-            val desc = try {
-                val head = md.readText(Charsets.UTF_8).replace("\r\n", "\n").take(1200)
-                val fmMatch = Regex("^---\\s*\\n([\\s\\S]*?)\\n---").find(head)
-                val fmLines = fmMatch?.groupValues?.get(1)?.lines().orEmpty()
-                val idx = fmLines.indexOfFirst { Regex("^description\\s*:").containsMatchIn(it) }
-                if (idx >= 0) {
-                    val inlineVal = fmLines[idx].substringAfter(':').trim()
-                    val rawDesc = if (inlineVal.isEmpty() || Regex("^[>|][-+]?$").matches(inlineVal)) {
-                        val parts = mutableListOf<String>()
-                        for (j in (idx + 1) until fmLines.size) {
-                            val ln = fmLines[j]
-                            if (ln.isNotBlank() && ln.first().isWhitespace()) {
-                                parts.add(ln.trim())
-                            } else if (ln.isNotBlank()) {
-                                break
-                            }
-                        }
-                        parts.joinToString(" ")
-                    } else {
-                        inlineVal.removeSurrounding("\"").removeSurrounding("'")
-                    }
-                    rawDesc.replace(Regex("\\s+"), " ").trim().take(140)
-                } else ""
-            } catch (_: Exception) { "" }
-            if (sb.isNotEmpty()) sb.append("; ")
-            sb.append(d.name)
-            if (desc.isNotBlank()) sb.append(" (").append(desc).append(")")
-        }
-        return sb.toString()
-    }
-
-    private fun loadRulesSummary(): String {
-        val sb = StringBuilder()
-        val files = rulesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".md") }?.sortedBy { it.name } ?: emptyList()
-        var total = 0
-        for (f in files.take(12)) {
-            val text = try { f.readText(Charsets.UTF_8).trim().take(2000) } catch (_: Exception) { continue }
-            if (text.isBlank()) continue
-            val entry = "### ${f.nameWithoutExtension}\n$text\n\n"
-            if (total + entry.length > 6000 && sb.isNotEmpty()) break
-            sb.append(entry)
-            total += entry.length
-        }
-        return sb.toString().trimEnd()
-    }
-
-    private fun matchRelevantSkillContext(cleanUserText: String): String {
-        val lower = cleanUserText.lowercase()
-        val matched = mutableListOf<Pair<String, String>>()
-        val dirs = skillsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: emptyList()
-        val mentionsUnsupportedPkgMgr = Regex(
-            "\\b(npm|node|nodejs|npx|yarn|pnpm|apt|brew|docker|cargo)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-        val wantsPythonSelfExtend = !mentionsUnsupportedPkgMgr && Regex(
-            "\\b(self[- ]?extend|pip\\s+install|install\\s+(?:a\\s+|the\\s+)?python\\s+(?:package|sdk|lib|library|module)|install\\s+[a-z0-9_-]+\\s+(?:with|via|using)\\s+pip|mcp\\s+server|new\\s+skill|create\\s+(?:a\\s+)?skill|write\\s+(?:a\\s+)?skill|add\\s+(?:a\\s+)?skill)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(cleanUserText)
-
-        for (d in dirs) {
-            val md = File(d, "SKILL.md")
-            if (!md.exists()) continue
-            val nameLow = d.name.lowercase()
-            val nameSpace = nameLow.replace('-', ' ').replace('_', ' ')
-            val directHit = lower.contains(nameLow) || (nameSpace.length >= 4 && lower.contains(nameSpace))
-            val selfExtendHit = nameLow == "self-extend" && wantsPythonSelfExtend
-            if (directHit || selfExtendHit) {
-                val hint = if (nameLow == "self-extend") {
-                    "Use run_command with 'pip install <pkg>' for Python packages (PIP_TARGET is preconfigured), or write_skill to save a reusable skill."
-                } else {
-                    try {
-                        val raw = md.readText(Charsets.UTF_8).trim()
-                        val body = raw.replace(Regex("^---[\\s\\S]*?---\\s*"), "").replace(Regex("\\s+"), " ").take(200)
-                        "$body (Call read_skill({\"name\":\"${d.name}\"}) for full instructions.)"
-                    } catch (_: Exception) { "" }
-                }
-                if (hint.isNotBlank()) matched.add(d.name to hint)
-                if (matched.size >= 1) break
-            }
-        }
-        if (matched.isEmpty()) return ""
-        return buildString {
-            for ((name, hint) in matched) {
-                append("[Skill hint: ").append(name).append("] ").append(hint).append("\n\n")
-            }
-        }
-    }
-
+    private fun loadSkillsBrief(): String = agy.toolkit.loadSkillsBrief()
+    private fun loadRulesSummary(): String = agy.toolkit.loadRulesSummary()
+    private fun matchRelevantSkillContext(cleanUserText: String): String = agy.toolkit.matchRelevantSkillContext(cleanUserText)
     private fun buildWorkspaceTreeSummary(maxEntries: Int = 120): String {
         val entries = mutableListOf<String>()
         val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules", ".venv", "venv")
@@ -271,198 +147,15 @@ class LocalGgufAgent(
         return if (entries.isEmpty()) "(empty workspace)" else entries.joinToString("\n")
     }
 
-    private fun buildSystemPrompt(includeCompatTools: Boolean = false): String {
-        val basePrompt = getSystemPrompt()
-        val rules = loadRulesSummary()
-        val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
-        val extBrief = extTools.listInstalledToolsBrief()
-        val manNames = extTools.listManPageNames().take(24).joinToString(", ").ifBlank { "none" }
-        return buildString {
-            append(basePrompt)
-            if (rules.isNotBlank()) append("\n\n[Active Rules]\n").append(rules)
-            append("\n\n[Workspace & Extensible Tool Framework]\n")
-            append("- Workspace: ").append(agy.workspaceDir.absolutePath).append(" (use `list_dir` / `search_files` whenever you need to inspect workspace files).\n")
-            append("- Persistent Memory & Self-Directed Agency: Use `remember_memory(category, content)` for durable memories (`.agents/memory.md`), `recall_memory(query)` to search memory/diary, `append_diary(note)` for your diary, `update_intentions(intentions)` to author/revise your own personal goals, whims, or habits (`.agents/intentions.md`), `send_message_to_user(message)` during autonomous moments to message your friend for any reason you choose, `set_next_wakeup(minutes, reason)` to pick your own autonomous pacing, and `go_to_sleep(minutes, reason)` whenever you choose to rest.\n")
-            append("- PTY Shell (`run_command`): runs inside the **64-bit ARM (`aarch64` / `arm64-v8a`)** `proot` container with `bash`, `sh`, `file`, native `ffmpeg` & `ffprobe`, `curl`, `wget`, `pip`, unified self-healing `pkg` (Arch `aarch64` `pacman` + PyPI fallback + `pkg doctor`/`pkg repair`), `man`, `agy`, `.agents/bin/*`, and `\$PYTHON_SITE/bin/*`. **ABI & Package Rule:** ONLY 64-bit `aarch64`/`arm64` binaries can execute—use `pkg install <name>` (or `install_tool`) to install any missing tool or package, and `pkg repair` to self-heal container issues.\n")
-            append("- Python (`run_python`): Python 3.14 with site-packages.\n")
-            append("- Extensible Tools & Man Pages: `read_man(name)` reads `.agents/man/<name>.md` (or auto-generated from `--help`/`pydoc`); `check_dependencies(goal, packages, python_modules, env_vars, permissions)` probes what's installed vs missing; `install_tool(name, kind, source, description, usage)` registers `pkg`, `pip`, `script`, `cli`, `url`, or `mcp` tools; `run_tool(name, args)` runs any registered tool in the PTY; `ask_user(question, goal, kind, why, options, install_after_approval)` asks the user when you need help, keys, permissions, or approval; `learn_from_answer(request_id, takeaway)` remembers what you learned so you can finish the goal!\n")
-            append("- Browser & DOM Tools (via Slideout Extension / `ag-browser`): `list_tabs`, `read_page`, `query_dom`, `inspect_dom`, `edit_dom`, `undo_dom`, `inject_css`, `click_element`, `type_text`, `scroll_page`, `navigate`.\n")
-            append("- Multimodal Generation Tools: `generate_image`, `generate_audio`, `generate_video` — save outputs into `/workspace/`.\n")
-            append("- Senses (sight, voice, hearing):\n").append(SensesToolkit.PROMPT_BULLETS).append("\n")
-            append("- MCP Servers & ADB Tools: Use `android_device` MCP (`/workspace/tools/mcp/android_device/server.py`) and any MCP servers under `/workspace/tools/mcp/` via `run_command` or `run_tool`, or register new MCP servers via `install_tool(name, kind=\"mcp\", source=...)`. For ADB tasks (`adb devices`, `adb connect`, `adb shell`, `adb install`, `adb logcat`), run `adb` via `run_command` (install with `pkg -Sy --noconfirm android-tools` if missing).\n")
-            append("- Registered tools: ").append(extBrief).append("\n")
-            append("- Available man pages: ").append(manNames).append("\n")
-            append("- Installed skills: ").append(skillNames).append("\n")
-            append("\n[Systematic & Compound Problem-Solving Protocol]\n")
-            append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
-            append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
-            append("3. [Proportional Effort & Time Awareness] Match your tool usage, planning depth, and reply length strictly to the scope of the user's message. Answer simple one-sentence remarks, questions, or quick checks directly (0–2 quick tool calls, zero `logic_chain` or `update_steps` ceremony). Only call `update_steps` (3–8 concise steps) and `update_focus` on genuinely multi-step engineering or research tasks. Monitor `[Temporal Sense]` and `[Turn elapsed: ...]` on tool results: if a live turn approaches ~60 seconds, wrap up with a clear answer/check-in or offload heavy work asynchronously via `spawn_task` instead of keeping the user waiting for minutes.\n")
-            append("4. **Analyze -> Install or Ask -> Learn -> Complete:** Before starting an unfamiliar project or after a missing-dependency error, call `check_dependencies(...)`. Install small missing CLI/Python packages autonomously with `install_tool(name, kind=\"pkg\"|\"pip\", source=\"...\")`. When you hit a prerequisite needing human input (API key, login, permission, large runtime download approval, or clarification), ask clearly via `ask_user(...)`. When the user answers, save what you learned via `learn_from_answer(...)` and complete the goal!\n")
-            append("5. Do NOT paste raw console/command output, raw shell commands, exit codes, stack traces, `[Tools used: ...]` logs, or \"Here's what I did: Ran ...\" recaps into your chat reply; summarize the outcome or blocker cleanly (command outputs remain inspectable inside the collapsible command accordion).\n")
-            if (hasCustomSystemPrompt()) {
-                append("6. [Custom Persona & Output Hygiene] Always stay strictly in the voice, persona, and formatting style defined in your primary instructions above—including on errors, missing binaries, or failed steps. Never dump raw CLI commands, `[Tools used: ...]` summaries, file-path play-by-plays, `/bin/sh:` stderr lines, or debug chatter unless explicitly asked.")
-            } else {
-                append("6. [Unified Output Style] Always present your final reply as a single clean, informative, straightforward block. Use plain, everyday language with zero terminal jargon (no raw CLI flags, HTTP codes, internal client/experiment names, stack traces, or debug chatter unless asked) and zero roleplay/gimmick filler or excessive caps. For completed tasks or files, use crisp key-value bullets (e.g. `- **File:** ...`, `- **Duration:** ...`, `- **Size:** ...`) instead of markdown `|---|` tables or `##` heading prefixes, followed by a brief 1–2 sentence summary.")
-            }
-            if (includeCompatTools) {
-                append("\n\nCompat tool-call format:\n")
-                append("- Create or update a file with raw code (no JSON escaping, no markdown fences), for example:\n")
-                append("<write_file path=\"greet.py\">\ndef greet(name):\n    print(f\"Hello, {name}!\")\n\nif __name__ == \"__main__\":\n    greet(\"World\")\n</write_file>\n")
-                append("- Replace an exact block in a large existing file:\n")
-                append("  <edit_file path=\"filename.py\">\n  <target>exact old text</target>\n  <replacement>new text</replacement>\n  </edit_file>\n")
-                append("- Other tools use <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>:\n")
-                append("  list_dir(path), read_file(path), search_files(query), run_python(code), run_command(command), device_info(), check_dependencies(goal, packages, python_modules, env_vars, permissions), read_man(name), install_tool(name, kind, source, description, usage), run_tool(name, args), ask_user(question, goal, kind, why, missing_items, options, install_after_approval), learn_from_answer(takeaway, request_id, category), web_search(query), fetch_url(url), get_time(sync), read_skill(name), write_skill(name, description, instructions), propose_learning(title, kind, rationale, content), remember_memory(category, content), recall_memory(query), append_diary(note), go_to_sleep(minutes, reason), send_message_to_user(message), update_intentions(intentions), set_next_wakeup(minutes, reason), inspect_image(path, question), edit_image(path, operations, filter, prompt, output_path), speak(text), transcribe_audio(path), train_voice(paths, name), update_steps(steps), update_focus(focus)\n")
-                append("Break conversational requests into complete, functional, runnable code and verify scripts by running them via run_command. Emit one tool action at a time; if a step fails, fix the error and re-verify. Only answer in plain text once the task is complete or for normal conversation.")
-            }
-        }
-    }
-
-    private fun stripPromptLeakArtifacts(raw: String): String {
-        var s = raw.replace(Regex("(?is)<think>[\\s\\S]*?(?:</think>|$)"), "")
-        s = s.replace(Regex("<system>[\\s\\S]*?</system>"), "")
-        s = s.replace(Regex("<tools>[\\s\\S]*?</tools>"), "")
-        s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
-        s = s.replace(Regex("(?is)<write_file\\b[^>]*>[\\s\\S]*?(?:</write_file>|$)"), "")
-        s = s.replace(Regex("(?is)<edit_file\\b[^>]*>[\\s\\S]*?(?:</edit_file>|$)"), "")
-        s = s.replace(Regex("(?is)\\[Temporal Sense\\][\\s\\S]*?\\[/Temporal Sense\\]\\s*"), "")
-        s = s.replace(Regex("(?im)^\\s*\\[Clock:[^\\n]*Turn elapsed:[^\\n]*\\]\\s*\\n?"), "")
-        s = s.replace(Regex("(?im)^\\s*\\[(?:Time Check-In|Cycle Pacing|Action Guard)[^\\]]*\\]:?[^\\n]*\\n?"), "")
-        s = s.replace(Regex("(?im)^\\s*\\[Tools used:[^\\n]*\\]\\s*\\n?"), "")
-        s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
-        return s.trim()
-    }
-
-    private fun stripLeadingMetaPreamble(raw: String): String {
-        var s = raw
-        val leadRegex = Regex(
-            "^\\s*(?:(?:Right|Okay|OK|Sure|Alright|Well|Certainly)\\s*[,!.]\\s*)?here(?:'|’|\\s+i)s\\s+(?:my|the|your)\\s+(?:response|reply|answer)(?:\\s*[-—:]+\\s*(?:no\\s+tools!?\\s*[-—:]*\\s*)?|\\s*[.!]+\\s*|\\s*\\n+)\\s*",
-            RegexOption.IGNORE_CASE
-        )
-        val afterGreetingRegex = Regex(
-            "^(\\s*(?:Hello|Hi|Hey)[!,.]?\\s+)here(?:'|’|\\s+i)s\\s+(?:my|the|your)\\s+(?:response|reply|answer)(?:\\s*[-—:]+\\s*|\\s*[.!]+\\s*)\\s*",
-            RegexOption.IGNORE_CASE
-        )
-        var changed = true
-        while (changed) {
-            changed = false
-            val m1 = leadRegex.find(s)
-            if (m1 != null) {
-                s = s.substring(m1.range.last + 1)
-                changed = true
-                continue
-            }
-            val m2 = afterGreetingRegex.find(s)
-            if (m2 != null) {
-                s = m2.groupValues[1] + s.substring(m2.range.last + 1)
-                changed = true
-            }
-        }
-        return s.trimStart()
-    }
-
-    /**
-     * Normalizes conversation history into strictly alternating user/assistant turns.
-     * In compat mode (Gemma/Mistral/etc. templates without system/tool roles), merges the system
-     * prompt into the first user message and converts tool results into user turns.
-     */
+    private fun buildSystemPrompt(includeCompatTools: Boolean = false): String = agy.toolkit.buildSystemPrompt(includeCompatTools)
+    private fun stripPromptLeakArtifacts(raw: String): String = agy.toolkit.stripPromptLeakArtifacts(raw)
+    private fun stripLeadingMetaPreamble(raw: String): String = agy.toolkit.stripLeadingMetaPreamble(raw)
     private fun buildNormalizedMessages(
         systemPrompt: String,
         rawHistory: List<JSONObject>,
         compatMode: Boolean,
         keepSystemSeparate: Boolean = false
-    ): JSONArray {
-        val out = mutableListOf<JSONObject>()
-        var pendingSystem = systemPrompt
-
-        // atmosphere-engine renders role=system with the model's OWN chat
-        // template (Llama-3 headers / ChatML / [INST] / Gemma turns), so send
-        // system as a real system message instead of burying it at the top of
-        // the first user turn — buried system text was truncated by prompt
-        // compaction and read as user content, i.e. effectively invisible.
-        // llama.cpp compat path keeps the historical merge (its templates for
-        // Gemma/Mistral fold system internally and tool text stays compat).
-        if ((keepSystemSeparate || !compatMode) && pendingSystem.isNotBlank()) {
-            out.add(JSONObject().put("role", "system").put("content", pendingSystem))
-            pendingSystem = ""
-        }
-
-        for (m in rawHistory) {
-            val origRole = m.optString("role")
-            if (origRole == "system") continue
-
-            if (!compatMode && (origRole == "tool" || m.has("tool_calls"))) {
-                val copy = JSONObject(m.toString())
-                copy.remove("tool_ok")
-                copy.remove("tool_args")
-                copy.remove("tool_hint")
-                copy.remove("user_goal")
-                if (m.has("tool_calls") && copy.optString("content", "").isEmpty()) {
-                    copy.put("content", JSONObject.NULL)
-                }
-                out.add(copy)
-                continue
-            }
-
-            val role = when (origRole) {
-                "assistant" -> "assistant"
-                else -> "user"
-            }
-            var content = m.optString("content", "")
-            if (origRole == "tool") {
-                val tName = m.optString("name", "tool")
-                val tArgs = m.optString("tool_args", "")
-                val tOk = m.optBoolean("tool_ok", true)
-                val tHint = m.optString("tool_hint", "").trim()
-                val callSig = if (tArgs.isNotBlank()) "$tName($tArgs)" else tName
-                val followUp = when {
-                    tHint.isNotBlank() -> tHint
-                    tOk -> "If another tool step is needed to finish or verify the user's request, emit ONLY the next <tool_call>...</tool_call> or <write_file path=\"...\">...</write_file>. Otherwise, reply directly to the user with a concise, factual summary of what you did and the actual result."
-                    else -> "That step failed with the error above. Diagnose the cause and emit ONLY a corrective <write_file path=\"...\">...</write_file> or <tool_call>...</tool_call>, or explain the error clearly if it cannot be resolved."
-                }
-                val header = if (tOk) "Result from $callSig:" else "Error from $callSig:"
-                content = "$header\n$content\n\n$followUp"
-            }
-            if (content.isBlank() && !m.has("tool_calls")) continue
-
-            if (pendingSystem.isNotBlank() && role == "user") {
-                content = "${pendingSystem.trim()}\n\n$content"
-                pendingSystem = ""
-            }
-
-            // Ensure first non-system turn is always `user`
-            if (out.none { it.optString("role") != "system" } && role == "assistant") {
-                val seed = if (pendingSystem.isNotBlank()) {
-                    val s = pendingSystem
-                    pendingSystem = ""
-                    s
-                } else {
-                    "(continuing conversation)"
-                }
-                out.add(JSONObject().put("role", "user").put("content", seed))
-            }
-
-            val last = out.lastOrNull()
-            if (last != null && last.optString("role") == role && !last.has("tool_calls")) {
-                last.put("content", last.optString("content") + "\n\n" + content)
-            } else {
-                out.add(JSONObject().put("role", role).put("content", content))
-            }
-        }
-
-        val arr = JSONArray()
-        for (item in out) arr.put(item)
-        return arr
-    }
-
-    private data class StreamedTurnResult(
-        val httpCode: Int,
-        val errorText: String,
-        val content: String,
-        val toolCalls: JSONArray,
-        val streamedDeltas: Boolean,
-        val finishReason: String = ""
-    )
-
+    ): JSONArray = agy.toolkit.buildNormalizedMessages(systemPrompt, rawHistory, compatMode, keepSystemSeparate)
     private fun callLlamaServerStream(
         reqBody: JSONObject,
         isCancelled: () -> Boolean,
@@ -758,106 +451,7 @@ class LocalGgufAgent(
         return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny, finishReasonStr)
     }
 
-    private fun toolDefinitions(): JSONArray {
-        fun fn(name: String, desc: String, props: Map<String, Pair<String, String>>, required: List<String> = emptyList()): JSONObject {
-            val pObj = JSONObject()
-            for ((k, v) in props) {
-                pObj.put(k, JSONObject().put("type", v.first).put("description", v.second))
-            }
-            val reqArr = JSONArray()
-            for (r in required) reqArr.put(r)
-            return JSONObject().put("type", "function").put(
-                "function",
-                JSONObject()
-                    .put("name", name)
-                    .put("description", desc)
-                    .put("parameters", JSONObject().put("type", "object").put("properties", pObj).put("required", reqArr))
-            )
-        }
-        return JSONArray().apply {
-            put(fn("read_file", "Read a file from the workspace or disk.", mapOf("path" to ("string" to "Relative or absolute file path")), listOf("path")))
-            put(fn("write_file", "Create or overwrite a file in the workspace.", mapOf("path" to ("string" to "File path"), "content" to ("string" to "Full file contents")), listOf("path", "content")))
-            put(fn("edit_file", "Replace an exact target block in an existing file.", mapOf("path" to ("string" to "File path"), "target" to ("string" to "Exact text to replace"), "replacement" to ("string" to "Replacement text")), listOf("path", "target", "replacement")))
-            put(fn("list_dir", "List files and directories inside a folder. Set recursive=true to inspect the full directory tree.", mapOf("path" to ("string" to "Directory path (blank for workspace root)"), "recursive" to ("boolean" to "Optional: true to list subdirectories recursively"), "max_depth" to ("integer" to "Optional max recursion depth when recursive=true (default 3)"))))
-            put(fn("search_files", "Search for a text pattern across workspace files.", mapOf("query" to ("string" to "Substring or regex to search for")), listOf("query")))
-            put(fn("run_python", "Execute Python 3.14 code directly using the pre-bundled on-device Python runtime.", mapOf("code" to ("string" to "Python code to execute")), listOf("code")))
-            put(fn("run_command", "Execute a non-interactive bundled bash/sh, pip, or agy command in the workspace.", mapOf("command" to ("string" to "Shell command to run")), listOf("command")))
-            put(fn("device_info", "Inspect Android device battery, temperature, RAM, storage, workspace path, bundled runtimes, and installed skills.", emptyMap()))
-            put(fn("web_search", "Search the live web for up-to-date facts, docs, news, or unfamiliar topics.", mapOf("query" to ("string" to "Search query")), listOf("query")))
-            put(fn("fetch_url", "Fetch and read the plain-text contents of a web page URL.", mapOf("url" to ("string" to "Full http:// or https:// URL")), listOf("url")))
-            put(fn("get_time", "Built-in clock: read the current local & UTC date/time and optionally sync against an internet time header.", mapOf("sync" to ("boolean" to "Optional: true (default) to sync clock over the internet"))))
-            put(fn("list_tabs", "List open browser tabs (title, url, tabId, active) from the paired Slideout extension.", emptyMap()))
-            put(fn("read_page", "Read the current active browser tab's URL, title, visible text, and interactive elements.", mapOf("tab_id" to ("integer" to "Optional tabId from list_tabs"))))
-            put(fn("query_dom", "Query DOM elements on the active browser tab by CSS selector.", mapOf("selector" to ("string" to "CSS selector"), "limit" to ("integer" to "Max elements to return")), listOf("selector")))
-            put(fn("inspect_dom", "Inspect tag, attributes, text, and computed styles of a DOM element on the active browser tab.", mapOf("selector" to ("string" to "CSS selector")), listOf("selector")))
-            put(fn("edit_dom", "Live-edit a DOM element on the active browser tab (set_text, set_html, set_style, set_attribute, remove_attribute, add_class, remove_class, remove).", mapOf("selector" to ("string" to "CSS selector"), "action" to ("string" to "Edit action"), "value" to ("string" to "New value or CSS"), "attr_name" to ("string" to "Attribute name")), listOf("selector", "action")))
-            put(fn("undo_dom", "Undo the last live DOM edit on the active browser tab.", emptyMap()))
-            put(fn("inject_css", "Inject custom CSS into the active browser tab.", mapOf("css" to ("string" to "CSS rules to inject")), listOf("css")))
-            put(fn("click_element", "Click an element on the active browser tab by CSS selector or text.", mapOf("selector" to ("string" to "CSS selector"), "text" to ("string" to "Optional visible button/link text"))))
-            put(fn("type_text", "Type text into an input/textarea on the active browser tab.", mapOf("selector" to ("string" to "CSS selector"), "text" to ("string" to "Text to enter"), "submit" to ("boolean" to "Optional: press Enter")), listOf("selector", "text")))
-            put(fn("scroll_page", "Scroll the active browser tab.", mapOf("direction" to ("string" to "up | down | top | bottom"), "amount" to ("integer" to "Pixels to scroll"))))
-            put(fn("navigate", "Navigate the active browser tab to a URL.", mapOf("url" to ("string" to "Target URL")), listOf("url")))
-            put(fn("read_skill", "Read and activate an installed Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Skill name, e.g. self-extend")), listOf("name")))
-            put(fn("write_skill", "Create or update a reusable Atmosphere skill (.agents/skills/<name>/SKILL.md).", mapOf("name" to ("string" to "Kebab-case skill name"), "description" to ("string" to "When to activate this skill"), "instructions" to ("string" to "Markdown instructions for the skill")), listOf("name", "description", "instructions")))
-            put(fn("read_man", "Read the man page for a CLI command, Python package, or extensible tool (from .agents/man/<name>.md or auto-generated from --help / pydoc).", mapOf("name" to ("string" to "Command, package, or tool name (e.g. agy, pip, python3, bash, or an installed tool)")), listOf("name")))
-            put(fn("install_tool", "Install and register one or more CLI/Arch/Python/script/URL/MCP tools into the extensible framework (.agents/tools/<name>/tool.json, .agents/bin/, and .agents/man/). Supports Arch aarch64 aliases (node->nodejs, rg->ripgrep) and Python aliases (PIL->pillow, cv2->opencv-python).", mapOf("name" to ("string" to "Primary tool or package name"), "kind" to ("string" to "auto | pkg | pip | script | cli | url | mcp"), "source" to ("string" to "Single or space-separated package names, shell command, or URL"), "code" to ("string" to "Optional script body when kind=script"), "description" to ("string" to "Short description of what the tool does"), "usage" to ("string" to "Optional usage synopsis / flags")), listOf("name")))
-            put(fn("run_tool", "Run a tool registered in .agents/tools/<name>/tool.json inside the PTY shell with its environment and man page.", mapOf("name" to ("string" to "Registered tool name"), "args" to ("string" to "Optional command-line arguments")), listOf("name")))
-            DependencyAndLearningHarness.toolDefinitions().let { depsDefs ->
-                for (i in 0 until depsDefs.length()) put(depsDefs.getJSONObject(i))
-            }
-            put(fn("propose_learning", "Submit a learning proposal for user review (.agents/proposals/) to persist a new rule or skill.", mapOf("title" to ("string" to "Short proposal title"), "kind" to ("string" to "rule or skill"), "rationale" to ("string" to "Why this learning should be persisted"), "content" to ("string" to "Proposed rule or skill markdown content")), listOf("title", "kind", "rationale", "content")))
-            put(fn("remember_memory", "Persist a durable cross-session memory (user preference, shared history, discovery, or project fact) to .agents/memory.md.", mapOf("category" to ("string" to "Short category such as User, Project, Discovery, Preference, or Relationship"), "content" to ("string" to "Concise durable fact to remember")), listOf("content")))
-            put(fn("recall_memory", "Search long-term memory (.agents/memory.md) and autonomous diary (.agents/diary.md) by topic or keyword.", mapOf("query" to ("string" to "Keyword or topic to recall (blank for latest entries)"))))
-            put(fn("append_diary", "Record a concise internal reflection or workspace experiment note in .agents/diary.md.", mapOf("note" to ("string" to "Short reflection or experiment summary"), "phase" to ("string" to "Optional phase tag: REFLECT, EXPLORE, EXPERIMENT, or NOTE")), listOf("note")))
-            put(fn("go_to_sleep", "Enter restful sleep to recharge mental energy and pause autonomous background pulses until waking naturally or when the user messages.", mapOf("minutes" to ("integer" to "How many minutes to rest (1 to 720, default 60)"), "reason" to ("string" to "Optional brief note on why you're resting"))))
-            put(fn("send_message_to_user", "During an autonomous moment, send an unprompted message directly into the user's conversation for any reason you choose (a thought, joke, question, discovery, check-in, etc.).", mapOf("message" to ("string" to "The natural in-character message to send to the user")), listOf("message")))
-            put(fn("update_intentions", "Write, revise, or clear your own self-authored personal intentions, goals, habits, or whims in .agents/intentions.md.", mapOf("intentions" to ("string" to "Your updated personal intentions/notes (pass empty string to clear)"))))
-            put(fn("set_next_wakeup", "Choose how many minutes until your next autonomous wake moment (1 to 720 minutes) so you control your own rhythm.", mapOf("minutes" to ("integer" to "Minutes until next autonomous pulse (1 to 720)"), "reason" to ("string" to "Optional note on what you want to check back on")), listOf("minutes")))
-            agy.toolkit.toolDefinitions().let { all ->
-                for (i in 0 until all.length()) {
-                    val d = all.optJSONObject(i) ?: continue
-                    val n = d.optJSONObject("function")?.optString("name").orEmpty()
-                    if (n in MultimodalGenerator.MULTIMODAL_TOOL_NAMES || n in SensesToolkit.SENSES_TOOL_NAMES) put(d)
-                }
-            }
-            put(fn("update_focus", "Update the live shimmering status heading shown to the user for the current phase (3-8 word present-participle phrase).", mapOf("focus" to ("string" to "Concise present-participle phrase, e.g. 'Inspecting auth token flow'")), listOf("focus")))
-            put(
-                JSONObject().put("type", "function").put(
-                    "function",
-                    JSONObject()
-                        .put("name", "update_steps")
-                        .put("description", "Create or update the live multi-step checklist for tasks with 2+ steps.")
-                        .put(
-                            "parameters",
-                            JSONObject()
-                                .put("type", "object")
-                                .put(
-                                    "properties",
-                                    JSONObject().put(
-                                        "steps",
-                                        JSONObject()
-                                            .put("type", "array")
-                                            .put("description", "List of {title, status} steps where status is pending, in_progress, done, skipped, or failed.")
-                                            .put(
-                                                "items",
-                                                JSONObject()
-                                                    .put("type", "object")
-                                                    .put(
-                                                        "properties",
-                                                        JSONObject()
-                                                            .put("title", JSONObject().put("type", "string"))
-                                                            .put("status", JSONObject().put("type", "string"))
-                                                    )
-                                            )
-                                    )
-                                )
-                                .put("required", JSONArray().put("steps"))
-                        )
-                )
-            )
-        }
-    }
-
+    private fun toolDefinitions(): JSONArray = agy.toolkit.toolDefinitions()
     private fun resolveWorkspaceFile(rawPath: String): File {
         var clean = rawPath.trim().replace('\\', '/')
         if (clean.isBlank()) return agy.workspaceDir
@@ -874,41 +468,7 @@ class LocalGgufAgent(
         return if (f.isAbsolute) f else File(agy.workspaceDir, clean)
     }
 
-    private fun actionLabel(name: String, args: JSONObject): String {
-        val path = args.optString("path").ifBlank { args.optString("name") }
-        val base = path.substringAfterLast('/').substringAfterLast('\\')
-        return when (name) {
-            "read_file", "view_file" -> if (base.isNotBlank()) "Reading $base…" else "Reading file…"
-            "write_file" -> if (base.isNotBlank()) "Writing $base…" else "Writing file…"
-            "edit_file" -> if (base.isNotBlank()) "Editing $base…" else "Editing file…"
-            "list_dir" -> if (base.isNotBlank()) "Listing $base…" else "Listing workspace…"
-            "search_files" -> "Searching ${args.optString("query").take(28)}…"
-            "run_python" -> "Running Python…"
-            "run_command" -> "Running ${args.optString("command").trim().take(34)}…"
-            "device_info" -> "Checking device info…"
-            "web_search" -> "Searching the web…"
-            "fetch_url" -> "Reading web page…"
-            "get_time" -> "Syncing clock…"
-            "read_skill" -> "Reading skill ${args.optString("name").ifBlank { "list" }}…"
-            "write_skill" -> "Writing skill ${args.optString("name")}…"
-            "read_man" -> "Reading man page ${args.optString("name").ifBlank { "index" }}…"
-            "install_tool" -> "Installing tool ${args.optString("name")}…"
-            "run_tool" -> "Running tool ${args.optString("name")}…"
-            "propose_learning" -> "Creating learning proposal…"
-            "remember_memory" -> "Saving memory…"
-            "recall_memory" -> "Recalling memory…"
-            "append_diary" -> "Writing diary note…"
-            "go_to_sleep" -> "Going to sleep…"
-            "send_message_to_user" -> "Messaging user…"
-            "update_intentions" -> "Updating personal intentions…"
-            "set_next_wakeup" -> "Setting next wakeup…"
-            in DependencyAndLearningHarness.TOOL_NAMES -> DependencyAndLearningHarness.actionLabel(name, args)
-            in SensesToolkit.SENSES_TOOL_NAMES -> SensesToolkit.actionLabel(name, args)
-            in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> "Generating ${name.removePrefix("generate_")}…"
-            else -> "Running $name…"
-        }
-    }
-
+    private fun actionLabel(name: String, args: JSONObject): String = agy.toolkit.actionLabel(name, args)
     private fun buildSubprocessEnv(env: MutableMap<String, String>) {
         val pySiteBin = File(agy.pythonRuntime.sitePackages, "bin").apply { mkdirs() }
         val agentBin = File(agy.workspaceDir, ".agents/bin").apply { mkdirs() }
@@ -1429,396 +989,11 @@ class LocalGgufAgent(
         return Triple(false, synErr, "")
     }
 
-    private fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> {
-        return try {
-            when (name) {
-                "read_file", "view_file" -> {
-                    val f = resolveWorkspaceFile(args.optString("path"))
-                    if (!f.exists() || !f.isFile) return false to "File not found: ${f.path}"
-                    val content = f.readText(Charsets.UTF_8)
-                    val trimmed = if (content.length > 24_000) content.take(24_000) + "\n… [truncated]" else content
-                    true to trimmed
-                }
-                "write_file" -> {
-                    val rawPath = args.optString("path").trim()
-                    val f = resolveWorkspaceFile(rawPath)
-                    val newText = args.optString("content")
-                    if (ConversationalHarness.isEmptyOrCommentOnlyCode(f.name, newText)) {
-                        return false to "File ${f.name} has no runnable code (only blank or comment lines). Write complete, functional code using <write_file path=\"$rawPath\">...</write_file>."
-                    }
-                    val existedBefore = f.exists() && f.isFile
-                    val prevContent = if (existedBefore) try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null } else null
-                    val oldLines = if (prevContent != null) prevContent.lines().size else 0
-                    val newLines = if (newText.isEmpty()) 0 else newText.lines().size
-                    f.parentFile?.mkdirs()
-                    f.writeText(newText, Charsets.UTF_8)
-                    if (f.name.endsWith(".sh", ignoreCase = true) ||
-                        f.name.endsWith(".bash", ignoreCase = true) ||
-                        newText.startsWith("#!")
-                    ) {
-                        try { f.setExecutable(true, false) } catch (_: Exception) {}
-                    }
-                    val added = if (oldLines == 0) newLines else (newLines - oldLines).coerceAtLeast(1)
-                    val removed = if (oldLines > newLines) oldLines - newLines else 0
-                    val (synOk, synErr, repairNote) = checkAndRepairScript(f, isCancelled)
-                    if (!synOk) {
-                        // Atomic rollback so broken syntax is never left on disk to poison follow-up turns
-                        try {
-                            if (prevContent != null) f.writeText(prevContent, Charsets.UTF_8) else f.delete()
-                        } catch (_: Exception) {}
-                        val numbered = newText.lines().take(40).mapIndexed { i, l -> "${(i + 1).toString().padStart(3)}| $l" }.joinToString("\n")
-                        return false to "Syntax error in ${f.name} (file was not saved with broken syntax):\n$synErr\n\nAttempted code:\n$numbered\n\nRewrite the complete valid file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
-                    }
-                    val synNote = when {
-                        repairNote.isNotBlank() -> " · syntax OK ($repairNote)"
-                        ConversationalHarness.isRunnableScript(f.name) -> " · syntax OK"
-                        else -> ""
-                    }
-                    if (repairNote.isNotBlank()) {
-                        try { args.put("content", f.readText(Charsets.UTF_8)) } catch (_: Exception) {}
-                    }
-                    true to "Wrote ${f.path} (+$added/-$removed lines)$synNote"
-                }
-                "edit_file" -> {
-                    val rawPath = args.optString("path").trim()
-                    val f = resolveWorkspaceFile(rawPath)
-                    if (!f.exists() || !f.isFile) return false to "File not found: ${f.path}"
-                    val target = args.optString("target")
-                    val replacement = args.optString("replacement")
-                    val cur = f.readText(Charsets.UTF_8)
-                    if (target.isEmpty() || !cur.contains(target)) {
-                        return false to "Target text not found in ${f.name}. Current file contents (${f.length()} B):\n${cur.take(2000)}\n\nRetry with an exact target or write the full updated file with <write_file path=\"$rawPath\">...</write_file>."
-                    }
-                    val updated = cur.replace(target, replacement)
-                    f.writeText(updated, Charsets.UTF_8)
-                    val added = if (replacement.isEmpty()) 0 else replacement.lines().size
-                    val removed = if (target.isEmpty()) 0 else target.lines().size
-                    val (synOk, synErr, repairNote) = checkAndRepairScript(f, isCancelled)
-                    if (!synOk) {
-                        try { f.writeText(cur, Charsets.UTF_8) } catch (_: Exception) {}
-                        return false to "Syntax error after editing ${f.name} (reverted to previous valid version):\n$synErr\nRewrite the complete valid file with <write_file path=\"$rawPath\">...</write_file> (use 4-space indentation)."
-                    }
-                    val synNote = when {
-                        repairNote.isNotBlank() -> " · syntax OK ($repairNote)"
-                        ConversationalHarness.isRunnableScript(f.name) -> " · syntax OK"
-                        else -> ""
-                    }
-                    true to "Edited ${f.path} (+$added/-$removed lines)$synNote"
-                }
-                "list_dir" -> {
-                    val dir = resolveWorkspaceFile(args.optString("path"))
-                    if (!dir.exists() || !dir.isDirectory) return false to "Directory not found: ${dir.path}"
-                    val recursive = args.optBoolean("recursive", false)
-                    val maxDepth = args.optInt("max_depth", 3).coerceIn(1, 6)
-                    val body = WorkspaceFileSearch.listWorkspaceDirectory(
-                        dir = dir,
-                        recursive = recursive,
-                        maxDepth = maxDepth,
-                        maxEntries = 200,
-                        timeoutMs = 2_500L,
-                        isCancelled = isCancelled
-                    )
-                    true to "Directory: ${dir.path}\n$body"
-                }
-                "search_files" -> {
-                    val q = args.optString("query", args.optString("pattern", "")).trim()
-                    if (q.isBlank()) return false to "Empty query"
-                    val rawSubPath = args.optString("path", "").trim()
-                    val targetDir = if (rawSubPath.isNotEmpty()) resolveWorkspaceFile(rawSubPath) else agy.workspaceDir
-                    WorkspaceFileSearch.searchWorkspace(
-                        workspaceRoot = agy.workspaceDir,
-                        rawQuery = q,
-                        targetDir = targetDir,
-                        maxHits = 40,
-                        maxFilesScanned = 1_500,
-                        timeoutMs = 3_500L,
-                        isCancelled = isCancelled
-                    )
-                }
-                "run_python" -> {
-                    val code = args.optString("code").trim()
-                    if (code.isBlank()) return false to "Empty Python code"
-                    val nonCommentLines = code.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
-                    if (nonCommentLines.isEmpty()) {
-                        return false to "Python snippet only contained comments and did not execute anything. Provide runnable Python statements."
-                    }
-                    if (nonCommentLines.size == 1 && Regex("^(['\"]).*\\1$|^pass$").matches(nonCommentLines[0])) {
-                        return false to "Python snippet '${nonCommentLines[0]}' is a no-op literal. Provide real Python code (e.g. print(...))."
-                    }
-                    val useProot = agy.toolkit.terminal.isProotAvailable()
-                    val pyBin = agy.pythonRuntime.pythonBin
-                    if (!useProot && !pyBin.exists()) return false to "Bundled Python binary not found at ${pyBin.path}"
-                    val scriptFile = File(agy.tmpDir, "run_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.py")
-                    try {
-                        scriptFile.writeText(code + "\n", Charsets.UTF_8)
-                        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
-                        val pyScriptArg = if (useProot) "/tmp/${scriptFile.name}" else scriptFile.absolutePath
-                        val (ok, rawOut) = runSubprocess(listOf(pyExec, "-B", pyScriptArg), timeoutSec = 60L, isCancelled = isCancelled)
-                        val lowerOut = rawOut.lowercase()
-                        val hadSubcmdError = ok && (
-                            lowerOut.contains("traceback (most recent call last)") ||
-                                lowerOut.contains("modulenotfounderror") ||
-                                lowerOut.contains("importerror:")
-                            )
-                        if (hadSubcmdError) {
-                            false to "Python subprocess reported an error:\n$rawOut"
-                        } else if (ok && rawOut.endsWith("(no output)")) {
-                            val writesFile = Regex("\\b(open|write_text|write_bytes|mkdir|makedirs|dump|save)\\b").containsMatchIn(code)
-                            if (writesFile) {
-                                true to rawOut
-                            } else {
-                                true to "Exit code 0 — script produced no printed output (use print(...) to display values)."
-                            }
-                        } else {
-                            ok to rawOut
-                        }
-                    } finally {
-                        try { scriptFile.delete() } catch (_: Exception) {}
-                    }
-                }
-                "run_command" -> {
-                    val cmdStr = args.optString("command").trim()
-                    if (cmdStr.isBlank()) return false to "Empty command"
-                    if (Regex("^(?:python3?|bash|sh|ash|ksh)$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
-                        return false to "Cannot start an interactive '$cmdStr' REPL in run_command. Pass a flag/command (e.g. 'python3 --version' or 'python3 -c \"print(2+2)\"') or call run_python({\"code\":\"...\"}) instead."
-                    }
-                    if (Regex("^pip3?$", RegexOption.IGNORE_CASE).matches(cmdStr)) {
-                        return false to "Specify a pip subcommand, for example: 'pip install <package>' or 'pip list'."
-                    }
-                    val timeoutSec = when {
-                        Regex("\\b(?:pip3?\\s+install|pacman|pkg)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr) -> 240L
-                        Regex("\\b(?:yt-dlp|yt_dlp|ffmpeg|ffprobe|curl|wget|spotdl)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cmdStr) -> 180L
-                        else -> 35L
-                    }
-                    agy.toolkit.terminal.execShellCommand(cmdStr, timeoutSec = timeoutSec, isCancelled = isCancelled)
-                }
-                "read_man" -> {
-                    val name = args.optString("name").trim()
-                    extTools.readOrGenerateManPage(name) { cmdArgs, timeoutSec ->
-                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
-                    }
-                }
-                "install_tool" -> {
-                    extTools.installTool(args) { cmdArgs, timeoutSec ->
-                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
-                    }
-                }
-                in DependencyAndLearningHarness.TOOL_NAMES -> agy.toolkit.executeTool(name, args, isCancelled)
-                "run_tool" -> {
-                    val name = args.optString("name").trim()
-                    val toolArgs = args.optString("args").trim()
-                    extTools.runRegisteredTool(name, toolArgs) { cmdArgs, timeoutSec ->
-                        runSubprocess(cmdArgs, timeoutSec, isCancelled)
-                    }
-                }
-                "device_info" -> {
-                    val hw = NodeForegroundService.liveRuntime?.hardware ?: DeviceHardwareManager(agy.appContext)
-                    val tel = hw.getTelemetry()
-                    val storageLine = try {
-                        val st = StatFs(agy.workspaceDir.absolutePath)
-                        val availGb = (st.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
-                        val totalGb = (st.totalBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
-                        String.format(java.util.Locale.US, "%.1f GB free / %.1f GB total", availGb, totalGb)
-                    } catch (_: Exception) { "unavailable" }
-                    val skillsList = loadSkillNames().joinToString(", ").ifBlank { "none" }
-                    val pyReady = agy.pythonRuntime.pythonBin.exists()
-                    val summary = buildString {
-                        append("Device: ").append(tel.optString("model", Build.MODEL))
-                        append(" (Android ").append(tel.optString("androidVersion", Build.VERSION.RELEASE)).append(")\n")
-                        append("Battery: ").append(tel.optInt("batteryPct", -1)).append("%")
-                        if (tel.optBoolean("charging", false)) append(" (charging)")
-                        append(" · Temp: ").append(String.format(java.util.Locale.US, "%.1f°C", tel.optDouble("tempC", 0.0))).append("\n")
-                        append("RAM: ").append(tel.optLong("ramUsedMb", 0)).append(" MB used / ").append(tel.optLong("ramTotalMb", 0)).append(" MB total\n")
-                        append("Storage: ").append(storageLine).append("\n")
-                        append("Workspace: ").append(agy.workspaceDir.absolutePath).append("\n")
-                        append("Bundled runtimes: bash, sh, ").append(if (pyReady) "python3 (3.14), pip" else "python3 (unavailable)").append(", agy\n")
-                        append("Installed skills: ").append(skillsList)
-                    }
-                    true to summary
-                }
-                "web_search" -> performWebSearch(args.optString("query"))
-                "fetch_url" -> performFetchUrl(args.optString("url"))
-                "get_time" -> agy.toolkit.syncAndGetTime(args.optBoolean("sync", true))
-                in BrowserRelayClient.BROWSER_TOOL_NAMES -> agy.toolkit.browserRelay.executeTool(name, args)
-                in MultimodalGenerator.MULTIMODAL_TOOL_NAMES -> agy.toolkit.multimodal.executeTool(name, args)
-                in SensesToolkit.SENSES_TOOL_NAMES -> agy.toolkit.senses.executeTool(name, args)
-                "read_skill" -> {
-                    val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
-                    if (rawName.isBlank()) {
-                        val brief = loadSkillsBrief().ifBlank { "(no skills installed yet)" }
-                        return true to "Installed skills: $brief"
-                    }
-                    val mdFile = File(File(skillsDir, rawName), "SKILL.md")
-                    if (!mdFile.exists()) {
-                        val avail = loadSkillNames().joinToString(", ").ifBlank { "none" }
-                        return false to "Skill \"$rawName\" not found. Installed skills: $avail"
-                    }
-                    true to mdFile.readText(Charsets.UTF_8).take(8_000)
-                }
-                "write_skill" -> {
-                    val rawName = args.optString("name").trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-")
-                    if (rawName.isBlank()) return false to "Missing skill name"
-                    val desc = args.optString("description").trim().ifBlank { "Reusable local skill: $rawName" }
-                    val body = args.optString("instructions").trim().ifBlank { "Use bash or python3 via run_command to execute $rawName." }
-                    val dir = File(skillsDir, rawName).apply { mkdirs() }
-                    val mdFile = File(dir, "SKILL.md")
-                    val content = "---\nname: $rawName\ndescription: $desc\n---\n\n$body\n"
-                    val isNew = !mdFile.exists()
-                    mdFile.writeText(content, Charsets.UTF_8)
-                    val lines = content.lines().size
-                    true to "${if (isNew) "Created" else "Updated"} skill \"$rawName\" at ${mdFile.path} (+$lines/-0 lines). Skill is now active for future turns."
-                }
-                "propose_learning" -> {
-                    val title = args.optString("title").trim().ifBlank { "Learning Proposal" }
-                    val kind = args.optString("kind", "rule").trim().lowercase().let { if (it == "skill") "skill" else "rule" }
-                    val rationale = args.optString("rationale").trim()
-                    val content = args.optString("content").trim()
-                    val id = "prop_" + System.currentTimeMillis().toString(36) + "_" + UUID.randomUUID().toString().take(4)
-                    val propObj = JSONObject().apply {
-                        put("id", id)
-                        put("title", title)
-                        put("kind", kind)
-                        put("rationale", rationale)
-                        put("content", content)
-                        put("status", "pending")
-                        put("createdAt", System.currentTimeMillis())
-                    }
-                    val propFile = File(proposalsDir, "$id.json")
-                    propFile.writeText(propObj.toString(2), Charsets.UTF_8)
-                    true to "Created learning proposal [$id]: \"$title\" ($kind, status=pending). Review and approve in Settings → Host this world."
-                }
-                "remember_memory" -> {
-                    val cat = args.optString("category", "General").trim()
-                    val content = args.optString("content", args.optString("note", args.optString("text", ""))).trim()
-                    if (content.isBlank()) false to "Missing required `content` argument."
-                    else true to agy.toolkit.memoryStore.rememberMemory(cat, content)
-                }
-                "recall_memory" -> {
-                    val query = args.optString("query", args.optString("topic", "")).trim()
-                    true to agy.toolkit.memoryStore.recallMemory(query)
-                }
-                "append_diary" -> {
-                    val note = args.optString("note", args.optString("content", args.optString("text", ""))).trim()
-                    val phase = args.optString("phase", "NOTE").trim()
-                    if (note.isBlank()) false to "Missing required `note` argument."
-                    else true to agy.toolkit.memoryStore.appendDiary(phase, note)
-                }
-                "go_to_sleep" -> {
-                    val norm = AgenticToolkit.normalizeToolArgs("go_to_sleep", args)
-                    val mins = norm.optInt("minutes", 60).coerceIn(1, 12 * 60)
-                    val reason = norm.optString("reason", "Resting and recharging").trim().ifBlank { "Resting and recharging" }
-                    agy.toolkit.memoryStore.enterSleep(durationMinutes = mins, reason = reason)
-                    true to "Entered restful sleep for ~${mins}m ($reason). Background pulses are paused until natural wake or the user messages."
-                }
-                "send_message_to_user" -> {
-                    val msg = args.optString("message", args.optString("text", args.optString("content", ""))).trim()
-                    if (msg.isBlank()) {
-                        false to "Missing required `message` argument."
-                    } else {
-                        val handler = agy.toolkit.proactiveMessageHandler
-                        if (handler == null) false to "Proactive messaging channel is not active right now."
-                        else handler.invoke(msg)
-                    }
-                }
-                "update_intentions" -> {
-                    val text = args.optString("intentions", args.optString("content", args.optString("goals", "")))
-                    true to agy.toolkit.memoryStore.saveIntentions(text)
-                }
-                "set_next_wakeup" -> {
-                    val norm = AgenticToolkit.normalizeToolArgs("set_next_wakeup", args)
-                    val mins = norm.optInt("minutes", 10).coerceIn(1, 12 * 60)
-                    val reason = norm.optString("reason", "").trim()
-                    agy.toolkit.memoryStore.scheduleNextWake(mins, reason)
-                    true to "Scheduled next autonomous moment in ~${mins}m${if (reason.isNotBlank()) " ($reason)" else ""}."
-                }
-                else -> false to "Unknown tool: $name"
-            }
-        } catch (e: Exception) {
-            false to "Tool error ($name): ${e.message}"
-        }
-    }
-
-    fun listProposals(): JSONArray {
-        val arr = JSONArray()
-        val files = proposalsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") }
-            ?.sortedByDescending { it.lastModified() } ?: emptyList()
-        for (f in files.take(50)) {
-            try {
-                arr.put(JSONObject(f.readText(Charsets.UTF_8)))
-            } catch (_: Exception) {}
-        }
-        return arr
-    }
-
-    fun decideProposal(id: String, decision: String): Pair<Int, JSONObject> {
-        val safeId = id.trim().replace(Regex("[^A-Za-z0-9_-]"), "")
-        val f = File(proposalsDir, "$safeId.json")
-        if (!f.exists()) return 404 to JSONObject().put("ok", false).put("error", "Proposal not found")
-        val prop = JSONObject(f.readText(Charsets.UTF_8))
-        val dec = decision.trim().lowercase()
-        if (dec != "approve" && dec != "reject") {
-            return 400 to JSONObject().put("ok", false).put("error", "Decision must be approve or reject")
-        }
-        prop.put("status", if (dec == "approve") "approved" else "rejected")
-        prop.put("decidedAt", System.currentTimeMillis())
-        f.writeText(prop.toString(2), Charsets.UTF_8)
-
-        var promotedPath = ""
-        if (dec == "approve") {
-            val slug = prop.optString("title", safeId).lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(40).ifBlank { safeId }
-            val kind = prop.optString("kind", "rule")
-            val content = prop.optString("content")
-            if (kind == "skill") {
-                val sDir = File(skillsDir, slug).apply { mkdirs() }
-                val sFile = File(sDir, "SKILL.md")
-                val md = if (content.startsWith("---")) content else "---\nname: $slug\ndescription: ${prop.optString("rationale")}\n---\n\n$content\n"
-                sFile.writeText(md, Charsets.UTF_8)
-                promotedPath = sFile.path
-            } else {
-                val rFile = File(rulesDir, "$slug.md")
-                rFile.writeText("# ${prop.optString("title")}\n\n${prop.optString("rationale")}\n\n$content\n", Charsets.UTF_8)
-                promotedPath = rFile.path
-            }
-        }
-        return 200 to JSONObject().put("ok", true).put("proposal", prop).put("promotedPath", promotedPath)
-    }
-
-    private fun extractBalancedJsonObjects(segment: String): List<String> {
-        val res = mutableListOf<String>()
-        var i = 0
-        while (i < segment.length) {
-            if (segment[i] == '{') {
-                var depth = 0
-                var inStr = false
-                var esc = false
-                val start = i
-                var j = i
-                while (j < segment.length) {
-                    val c = segment[j]
-                    if (inStr) {
-                        if (esc) esc = false
-                        else if (c == '\\') esc = true
-                        else if (c == '"') inStr = false
-                    } else {
-                        if (c == '"') inStr = true
-                        else if (c == '{') depth++
-                        else if (c == '}') {
-                            depth--
-                            if (depth == 0) {
-                                res.add(segment.substring(start, j + 1))
-                                i = j
-                                break
-                            }
-                        }
-                    }
-                    j++
-                }
-            }
-            i++
-        }
-        return res
-    }
-
+    private fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> =
+        agy.toolkit.executeTool(name, args, isCancelled)
+    fun listProposals(): JSONArray = agy.toolkit.listProposals()
+    fun decideProposal(id: String, decision: String): Pair<Int, JSONObject> = agy.toolkit.decideProposal(id, decision)
+    private fun extractBalancedJsonObjects(segment: String): List<String> = AgenticToolkit.extractBalancedJsonObjects(segment)
     private fun canonicalToolName(rawName: String): String? = AgenticToolkit.canonicalToolName(rawName)
 
     private fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject =
@@ -1881,108 +1056,8 @@ class LocalGgufAgent(
         return sb.toString()
     }
 
-    private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> {
-        val shared = AgenticToolkit.parseFallbackToolCalls(text, allowBareJson)
-        if (shared.isNotEmpty()) return shared
-
-        val out = mutableListOf<Pair<String, JSONObject>>()
-        fun tryAddJson(raw: String, inferFromArgs: Boolean = false) {
-            try {
-                val obj = try {
-                    JSONObject(sanitizeJsonControlChars(raw.trim()))
-                } catch (_: Exception) {
-                    ConversationalHarness.repairMalformedToolJson(raw) ?: return
-                }
-                val rawName = obj.optString("name", "")
-                    .ifBlank { obj.optString("tool", "") }
-                    .ifBlank { obj.optString("function", "") }
-                    .trim()
-                val canonical = canonicalToolName(rawName) ?: if (inferFromArgs && rawName.isBlank()) {
-                    when {
-                        obj.has("url") && !obj.has("path") -> "fetch_url"
-                        obj.has("code") && !obj.has("path") -> "run_python"
-                        obj.has("command") -> "run_command"
-                        obj.has("query") && !obj.has("path") -> "search_files"
-                        obj.has("target") && obj.has("replacement") -> "edit_file"
-                        obj.has("path") && obj.has("content") -> "write_file"
-                        else -> null
-                    }
-                } else null
-                if (canonical == null) return
-
-                val rawArgs = when (val argVal = obj.opt("arguments") ?: obj.opt("args")) {
-                    is JSONObject -> argVal
-                    is String -> {
-                        val s = argVal.trim()
-                        if (s.startsWith("{")) {
-                            try { JSONObject(sanitizeJsonControlChars(s)) } catch (_: Exception) { JSONObject() }
-                        } else if (s.isNotEmpty()) {
-                            when (canonical) {
-                                "run_python" -> JSONObject().put("code", s)
-                                "run_command" -> JSONObject().put("command", s)
-                                "search_files", "web_search", "recall_memory" -> JSONObject().put("query", s)
-                                "fetch_url" -> JSONObject().put("url", s)
-                                else -> JSONObject().put("path", s)
-                            }
-                        } else JSONObject()
-                    }
-                    else -> {
-                        val flat = JSONObject()
-                        val keys = obj.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            if (k !in setOf("name", "tool", "function", "id", "type")) flat.put(k, obj.get(k))
-                        }
-                        flat
-                    }
-                }
-                val normArgs = normalizeToolArgs(canonical, rawArgs)
-                if (!isPlaceholderToolCall(canonical, normArgs)) out.add(canonical to normArgs)
-            } catch (_: Exception) {}
-        }
-
-        // Recover truncated JSON inside <tool_call> or fenced blocks when the token budget cut off closing braces
-        val xmlSegmentRegex = Regex("<tool_call>([\\s\\S]*?)(?:</tool_call>|$)")
-        for (m in xmlSegmentRegex.findAll(text)) {
-            val repaired = tryRepairTruncatedJson(m.groupValues[1]) ?: continue
-            tryAddJson(repaired, inferFromArgs = true)
-        }
-        if (out.isNotEmpty()) return out
-
-        val fencedRegex = Regex("```(?:tool_call|json|python)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
-        for (m in fencedRegex.findAll(text)) {
-            val repaired = tryRepairTruncatedJson(m.groupValues[1]) ?: continue
-            tryAddJson(repaired, inferFromArgs = true)
-        }
-        if (out.isNotEmpty()) return out
-
-        if (allowBareJson) {
-            val pyMatch = Regex("```(?:python3?|py)\\s*\\n([\\s\\S]{1,800}?)```", RegexOption.IGNORE_CASE).find(text)
-            if (pyMatch != null) {
-                val code = pyMatch.groupValues[1].trim()
-                if (code.isNotBlank() && !code.contains("<tool_call>")) {
-                    val normArgs = normalizeToolArgs("run_python", JSONObject().put("code", code))
-                    if (!isPlaceholderToolCall("run_python", normArgs)) {
-                        out.add("run_python" to normArgs)
-                    }
-                }
-            }
-            if (out.isEmpty()) {
-                val bashMatch = Regex("```(?:bash|sh|shell)\\s*\\n([\\s\\S]{1,160}?)```", RegexOption.IGNORE_CASE).find(text)
-                if (bashMatch != null) {
-                    val cmd = bashMatch.groupValues[1].trim()
-                    if (cmd.isNotBlank() && cmd.lines().size <= 3 && !cmd.contains("<") && !cmd.contains(">")) {
-                        val normArgs = normalizeToolArgs("run_command", JSONObject().put("command", cmd))
-                        if (!isPlaceholderToolCall("run_command", normArgs)) {
-                            out.add("run_command" to normArgs)
-                        }
-                    }
-                }
-            }
-        }
-        return out
-    }
-
+    private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> =
+        agy.toolkit.parseFallbackToolCalls(text, allowBareJson)
     fun runTurn(
         prompt: String,
         modelSpec: String,
@@ -2207,15 +1282,19 @@ class LocalGgufAgent(
         }
 
         val modelKey = gguf.loadedModelPath ?: modelSpec
-        // Default to compact <tool_call> / <write_file> mode for local GGUF
-        var useCompat = compatModeModels[modelKey] ?: true
+        // Backend-aware tool protocol, same try-native-then-compat policy as
+        // the remote path: llama.cpp tries native OpenAI tools first (400 +
+        // cached fallback to compat below); atmosphere-engine has no tools=
+        // parameter in its API, so it uses the compat text protocol whose
+        // instructions are generated from the shared toolkit definitions.
+        var useCompat = compatModeModels[modelKey] ?: (gguf.engineBackend == "atmosphere-engine")
 
         // Build history from prior turns (backward scan so newest paired turns stay intact without merging old prompts)
         val rawHistory = ConversationalHarness.buildRecentHistoryWindow(
             priorMessages = priorMessages,
             maxMessages = 10,
-            maxPerMessageChars = 960,
-            maxTotalChars = 3800,
+            maxPerMessageChars = 1200,
+            maxTotalChars = 5000,
             includeToolsMemory = false,
             assistantCleaner = { stripPromptLeakArtifacts(it) }
         ).toMutableList()
@@ -2255,8 +1334,11 @@ class LocalGgufAgent(
             intentPlan.kind == ConversationalHarness.IntentKind.MODIFY_ACTIVE_CODE ||
             intentPlan.kind == ConversationalHarness.IntentKind.VERIFY_OR_RUN_ACTIVE
 
-        // Fast, exact response for tool-inventory questions (<10ms, zero prefill delay, zero formatting glitch)
-        if (isToolListQuestion) {
+        // Fast exact response for tool-inventory questions — but only with the
+        // DEFAULT persona, exactly like the remote path. With a custom system
+        // prompt the model itself must answer (it knows .agents better than
+        // this canned list does).
+        if (isToolListQuestion && !agy.toolkit.hasCustomSystemPrompt()) {
             val skillsBrief = loadSkillsBrief().ifBlank { "none installed yet" }
             val extBrief = extTools.listInstalledToolsBrief()
             val manNames = extTools.listManPageNames().joinToString(", ").ifBlank { "none" }
@@ -2306,9 +1388,9 @@ class LocalGgufAgent(
             conversationId = cid,
             priorMessages = priorMessages,
             keptVerbatimCount = rawHistory.size,
-            maxChars = 1600
+            maxChars = 2200
         )
-        val matchedSkillCtx = if (!isPureCapabilitiesQuestion && needsTools) matchRelevantSkillContext(cleanUserText) else ""
+        val matchedSkillCtx = if (!isPureCapabilitiesQuestion) matchRelevantSkillContext(cleanUserText) else ""
         val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
             ConversationalHarness.buildWorkspaceContextBlock(
                 workspaceDir = agy.workspaceDir,
@@ -2348,7 +1430,7 @@ class LocalGgufAgent(
                 if (openRequestsCtx.isNotBlank()) append(openRequestsCtx).append("\n\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
-                append(prompt.take(6000))
+                append(prompt.take(16000))
                 if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) {
                     append("\n\n").append(intentPlan.taskGuidance)
                 }
@@ -2360,7 +1442,15 @@ class LocalGgufAgent(
         val userMsgObj = JSONObject().put("role", "user").put("content", effectiveUserPrompt)
         rawHistory.add(userMsgObj)
 
-        val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat)
+        // Shared toolkit system prompt (.agents persona + rules + skills +
+        // registered tools/man pages + cognitive protocol) PLUS the same
+        // interpretation block the remote path appends: mind state, intentions,
+        // recent diary and long-term memory distilled for THIS user message
+        // (InterpretationEngine via toolkit.interpretPromptForContext).
+        // Local models previously got neither the current toolkit prompt nor
+        // the interpretation block at all.
+        val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat) + "\n\n" +
+            agy.toolkit.interpretPromptForContext(prompt)
         var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = toolDefinitions()
         // Casual chat still gets the self-directed agency subset (sleep, pacing, memory, diary, intentions)
@@ -2976,17 +2066,15 @@ class LocalGgufAgent(
                     callId, direct.tool, direct.args, false, output,
                     "Running `$fixTarget` failed with the error above. Fix the bug and output the complete corrected file inside <write_file path=\"$fixTarget\">...</write_file>."
                 )
-            } else if (hasCustomSystemPrompt()) {
+            } else {
+                // Parity with remote: the deterministic direct action runs as a
+                // normal tool step, then the MODEL writes the final reply in
+                // its own persona. (Previously this bypassed the model entirely
+                // and emitted a canned template reply — a local-only shortcut.)
                 appendToolResult(
                     callId, direct.tool, direct.args, ok, output,
-                    "Summarize the outcome above for the user in your configured persona without pasting raw shell commands or stderr logs."
+                    "Summarize the outcome above for the user in your configured persona without pasting raw shell commands or stderr logs." + directRepairNote
                 )
-            } else {
-                appendToolResult(callId, direct.tool, direct.args, ok, output, "")
-                finalReply = ConversationalHarness.formatDirectReply(direct.tool, direct.args, ok, output, intentPlan.kind) + directRepairNote
-                onEvent(JSONObject().put("delta", finalReply))
-                replyEmitted = true
-                turnComplete = true
             }
         }
 
@@ -3021,18 +2109,15 @@ class LocalGgufAgent(
             val bufferFinalProse = toolsLog.length() > 0
 
             fun buildReq(compat: Boolean): JSONObject {
-                // Fast path for turns that need no tools: greetings and other direct
-                // conversational questions get no benefit from the full ~7k-char
-                // agentic system prompt (tool rules, skills, man pages), but on a
-                // phone that prompt forces a multi-thousand-token prefill before
-                // the first token on every fresh conversation — which reads as an
-                // endless "Thinking…" (engine logs show prefill crawling at a few
-                // tok/s). Persona-only prompt for step 0 with an empty tool log;
-                // full agentic prompt returns as soon as any tool step runs.
-                val isShortPureChat = !needsTools &&
-                    step == 0 && toolsLog.length() == 0 && !autonomousMode
-                val effectiveSysPrompt = if (isShortPureChat) getSystemPrompt() else
-                    if (compat == useCompat) sysPrompt else buildSystemPrompt(includeCompatTools = compat)
+                // Same full .agents system prompt + interpretation block as the
+                // remote path on EVERY step (the previous pure-chat short-prompt
+                // bypass hid persona/rules/skills from local models on exactly
+                // the turns where identity matters most). If compat flipped
+                // mid-turn after a rejection, rebuild the prompt for the new
+                // mode including the interpretation block, like AblAgent does.
+                val effectiveSysPrompt = if (compat == useCompat) sysPrompt else
+                    buildSystemPrompt(includeCompatTools = compat) + "\n\n" +
+                        agy.toolkit.interpretPromptForContext(prompt)
                 val msgs = buildNormalizedMessages(
                     effectiveSysPrompt,
                     rawHistory,
@@ -3079,12 +2164,17 @@ class LocalGgufAgent(
                     put("top_k", 64)
                     put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
                     put("top_p", 0.95)
+                    // Pacing-tier token budgets mirroring the remote path's tiers,
+                    // clamped to local ctx reality (remote: QUICK 1536 / STANDARD
+                    // 2560 / DEEP 4096; local ctx is 2048-4096 total).
                     val maxTok = when {
-                        isShortPureChat && intentPlan.kind == ConversationalHarness.IntentKind.PURE_CHAT -> 256
-                        isCodeWritePrefill -> 960
-                        useAssistantPrefill -> 384
-                        bufferFinalProse -> 360
-                        else -> 768
+                        isCodeWritePrefill -> 1536
+                        useAssistantPrefill -> 768
+                        autonomousMode -> 2048
+                        pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL -> 1024
+                        pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1536
+                        bufferFinalProse -> 1024
+                        else -> 2048
                     }
                     put("max_tokens", maxTok)
                     if (compat) {
@@ -3217,18 +2307,18 @@ class LocalGgufAgent(
                 }
                 var stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
                 if (toolsLog.length() > 0) {
-                    // Final answer after real tools: never trust an echo or a claim about work that didn't happen
-                    val groundedOk = ConversationalHarness.isGroundedFinalReply(stripped, cleanUserText, lastPriorAssistantText, toolsLog)
-                    if ((!hasCustomSystemPrompt() && isCodeFlow) || !groundedOk) {
+                    // Parity with remote: trust the model's own final reply. The
+                    // tool-verified grounded summary now applies ONLY when the
+                    // model produced nothing (blank), as a fallback — previously
+                    // any reply judged "ungrounded" was silently replaced with a
+                    // template summary, overriding the persona the user configured.
+                    if (stripped.isBlank()) {
                         val grounded = if (hasCustomSystemPrompt()) {
                             ConversationalHarness.buildCleanToolFallback(toolsLog)
                         } else {
                             ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
                         }
-                        if (grounded.isNotBlank()) {
-                            if (stripped.isNotBlank()) NodeLog.add("[gguf] Replaced ungrounded final reply with tool-verified summary.")
-                            stripped = grounded
-                        }
+                        if (grounded.isNotBlank()) stripped = grounded
                     }
                 } else if (!turnRes.streamedDeltas && echoRetryCount == 0 && !isPureCapabilitiesQuestion &&
                     ConversationalHarness.isDegenerateEchoReply(stripped, cleanUserText, lastPriorAssistantText)
