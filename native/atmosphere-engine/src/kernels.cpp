@@ -52,18 +52,13 @@ std::vector<int> detect_pinned_perf_cores(int want_threads) {
         }
     }
     if (infos.empty()) return out;
-    std::vector<CoreInfo> filtered;
-    if (sys_max_khz > sys_min_khz && sys_min_khz < std::numeric_limits<long>::max()) {
-        for (const auto& c : infos) {
-            if (c.max_khz == sys_min_khz) continue;
-            filtered.push_back(c);
-        }
-    }
-    if (filtered.empty() ||
-        (static_cast<int>(filtered.size()) < want_threads &&
-         static_cast<int>(infos.size()) <= want_threads)) {
-        filtered = std::move(infos);
-    }
+    // Turbo/all-core policy: pin to EVERY allowed core, fastest first.
+    // The old policy silently dropped all LITTLE cores, which caps GEMV
+    // (a pure memory-bandwidth workload) at big-core-only bandwidth even
+    // when the caller asked for N = all cores. Little cores add 30-60%
+    // more streaming bandwidth; callers that want big-only pass a smaller
+    // thread count and get the fastest cores first via the sort below.
+    std::vector<CoreInfo> filtered = infos;
     std::sort(filtered.begin(), filtered.end(), [](const CoreInfo& a, const CoreInfo& b) {
         if (a.max_khz != b.max_khz) return a.max_khz > b.max_khz;
         return a.cpu > b.cpu;
