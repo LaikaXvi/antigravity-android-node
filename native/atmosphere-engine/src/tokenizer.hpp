@@ -26,6 +26,7 @@ public:
                                      const std::string& assistant_prefill = "") const;
 
     bool is_eos(int32_t id) const { return eos_ids_.count(id) > 0; }
+    bool has_token(const std::string& s) const { return find_token(s) >= 0; }
     int32_t bos_id() const { return bos_id_; }
     int32_t eos_id() const { return eos_id_; }
     int32_t vocab_size() const { return static_cast<int32_t>(vocab_.size()); }
