@@ -156,6 +156,8 @@ class AblAgent(
                 assistantCleaner = { toolkit.stripPromptLeakArtifacts(it) }
             ).toMutableList()
 
+            val turnStartWallMs = System.currentTimeMillis()
+            val turnStartSyncedMs = toolkit.nowSyncedMs()
             val cleanUserText = prompt.substringAfterLast("[User message]\n")
                 .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
                 .trim()
@@ -201,8 +203,6 @@ class AblAgent(
                 }
             }
 
-            val turnStartWallMs = System.currentTimeMillis()
-            val turnStartSyncedMs = toolkit.nowSyncedMs()
             val pacingProfile = ThoughtChainFramework.classifyTurnPacing(
                 cleanUserText = cleanUserText,
                 intentPlan = intentPlan,
