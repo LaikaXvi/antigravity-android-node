@@ -1,14 +1,8 @@
 package com.laikaxvi.atmosphere
 
-import android.os.Build
-import android.os.StatFs
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLDecoder
-import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -16,1048 +10,20 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Full Atmosphere agentic framework for on-disk local GGUF models.
- *
- * Provides parity with the cloud `agy` PTY runtime:
- *  - Live Atmosphere working reports (`status`, `tool` events, diff stats `(+N/-M lines)`, streaming `delta`)
- *  - Native on-device tools: read_file, write_file, edit_file, list_dir, search_files, run_command
- *  - Dynamic skill loading (.agents/skills/<name>/SKILL.md) + `write_skill` tool
- *  - Learning proposals (.agents/proposals/) + `propose_learning` tool + approve/reject promotion
- *  - Dual tool-calling parser: native OpenAI `tool_calls` + fallback `<tool_call>{...}</tool_call>` XML/JSON
+ * Local-GGUF turn driver. ALL framework capability lives in the single shared
+ * [AgenticToolkit] (system prompt/.agents context, tool definitions,
+ * tool execution, streaming) — this class only drives the local turn loop
+ * (model load, compat/native protocol selection, explore/plan stages) and
+ * delegates everything else to `agy.toolkit`, exactly like AblAgent (remote)
+ * and the agy CLI path. There is no second toolkit.
  */
 class LocalGgufAgent(
     private val agy: AgyProcessManager,
     val gguf: LocalGgufManager
 ) {
-    private val skillsDir: File get() = File(agy.workspaceDir, ".agents/skills").apply { mkdirs() }
-    private val rulesDir: File get() = File(agy.workspaceDir, ".agents/rules").apply { mkdirs() }
-    private val proposalsDir: File get() = File(agy.workspaceDir, ".agents/proposals").apply { mkdirs() }
-    private val systemPromptFile: File get() = File(agy.workspaceDir, ".agents/system_prompt.txt")
-    private val learnedMemoryFile: File get() = File(agy.workspaceDir, ".agents/learned_memory.json")
-    val extTools: ExtensibleToolManager get() = agy.toolkit.extTools
     // Cache models whose Jinja template rejects native OpenAI `tools` or `system` role
     private val compatModeModels = ConcurrentHashMap<String, Boolean>()
 
-    @Synchronized
-    private fun loadLearnedMemory(): JSONObject {
-        return try {
-            if (learnedMemoryFile.exists() && learnedMemoryFile.isFile) {
-                JSONObject(learnedMemoryFile.readText(Charsets.UTF_8))
-            } else {
-                JSONObject()
-            }
-        } catch (_: Exception) {
-            JSONObject()
-        }
-    }
-
-    @Synchronized
-    private fun recordLearnedMemory(moduleApis: List<String>, unavailableMods: List<String>) {
-        if (moduleApis.isEmpty() && unavailableMods.isEmpty()) return
-        try {
-            val mem = loadLearnedMemory()
-            val apisObj = mem.optJSONObject("moduleApis") ?: JSONObject()
-            for (entry in moduleApis) {
-                val pkg = entry.substringBefore(':').trim()
-                val sig = entry.substringAfter(':', "").trim()
-                if (pkg.isNotBlank() && sig.isNotBlank()) {
-                    apisObj.put(pkg, sig.take(260))
-                }
-            }
-            while (apisObj.length() > 40) {
-                val firstKey = apisObj.keys().takeIf { it.hasNext() }?.next() ?: break
-                apisObj.remove(firstKey)
-            }
-            mem.put("moduleApis", apisObj)
-
-            val fbObj = mem.optJSONObject("stdlibFallbacks") ?: JSONObject()
-            for (m in unavailableMods) {
-                val alt = ConversationalHarness.stdlibAlternativeFor(m) ?: "Python standard library"
-                fbObj.put(m, alt)
-            }
-            while (fbObj.length() > 40) {
-                val firstKey = fbObj.keys().takeIf { it.hasNext() }?.next() ?: break
-                fbObj.remove(firstKey)
-            }
-            mem.put("stdlibFallbacks", fbObj)
-            learnedMemoryFile.parentFile?.mkdirs()
-            learnedMemoryFile.writeText(mem.toString(2), Charsets.UTF_8)
-        } catch (_: Exception) {
-        }
-    }
-
-    companion object {
-        const val DEFAULT_SYSTEM_PROMPT =
-            "You are Atmosphere, a friendly and knowledgeable AI assistant running locally on this Android device. Answer the user directly in natural sentences without meta preambles or repeating system instructions."
-        private val LEGACY_SYSTEM_PROMPTS = setOf(
-            "You are Atmosphere, a friendly and knowledgeable AI assistant running locally on this Android device. Speak directly and naturally in complete sentences, and never begin replies with meta preambles such as \"Here's my response:\".",
-            "You are Atmosphere, a helpful and clear AI assistant running locally on Android. Answer naturally in complete sentences. Use tools immediately for file or code tasks.",
-            "You are Atmosphere, a fast and helpful AI assistant running locally on Android. Answer clearly and concisely.",
-            "You are Atmosphere, a knowledgeable and friendly AI assistant running locally on this Android device. Give natural, helpful, complete answers in full sentences."
-        )
-
-        private val KNOWN_TOOLS = setOf(
-            "read_file", "view_file", "write_file", "edit_file",
-            "list_dir", "search_files", "run_python", "run_command", "device_info",
-            "read_man", "install_tool", "run_tool",
-            "web_search", "fetch_url", "get_time",
-            "list_tabs", "read_page", "click_element", "type_text", "scroll_page",
-            "navigate", "query_dom", "inspect_dom", "edit_dom", "undo_dom", "inject_css",
-            "read_skill", "write_skill", "propose_learning",
-            "remember_memory", "recall_memory", "append_diary", "go_to_sleep",
-            "send_message_to_user", "update_intentions", "set_next_wakeup",
-            "generate_image", "generate_audio", "generate_video",
-            "inspect_image", "edit_image", "speak", "transcribe_audio", "train_voice",
-            "update_plan", "update_steps", "update_focus"
-        )
-
-        private val ANSI_CSI_OSC_RE = Regex("\\x1B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|[@-Z\\\\-_])")
-    }
-
-    fun getSystemPrompt(): String = agy.toolkit.getSystemPrompt()
-    fun hasCustomSystemPrompt(): Boolean = agy.toolkit.hasCustomSystemPrompt()
-    fun setSystemPrompt(prompt: String) { agy.toolkit.setSystemPrompt(prompt) }
-    private fun loadSkillNames(): List<String> {
-        return skillsDir.listFiles()?.filter { it.isDirectory && File(it, "SKILL.md").exists() }
-            ?.map { it.name }?.sorted().orEmpty()
-    }
-
-    private fun loadSkillsBrief(): String = agy.toolkit.loadSkillsBrief()
-    private fun loadRulesSummary(): String = agy.toolkit.loadRulesSummary()
-    private fun matchRelevantSkillContext(cleanUserText: String): String = agy.toolkit.matchRelevantSkillContext(cleanUserText)
-    private fun buildWorkspaceTreeSummary(maxEntries: Int = 120): String {
-        val entries = mutableListOf<String>()
-        val skipDirs = setOf(".git", ".gradle", "__pycache__", "models", "node_modules", ".venv", "venv")
-        fun walk(dir: File, depth: Int) {
-            if (entries.size >= maxEntries || depth > 4) return
-            val children = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: return
-            for (c in children) {
-                if (entries.size >= maxEntries) break
-                if (c.isDirectory && c.name in skipDirs) continue
-                val rel = try { c.relativeTo(agy.workspaceDir).path.replace('\\', '/') } catch (_: Exception) { c.name }
-                if (c.isDirectory) {
-                    entries.add("$rel/")
-                    walk(c, depth + 1)
-                } else {
-                    entries.add("$rel (${c.length()} B)")
-                }
-            }
-        }
-        walk(agy.workspaceDir, 0)
-        return if (entries.isEmpty()) "(empty workspace)" else entries.joinToString("\n")
-    }
-
-    private fun buildSystemPrompt(includeCompatTools: Boolean = false): String = agy.toolkit.buildSystemPrompt(includeCompatTools)
-    private fun stripPromptLeakArtifacts(raw: String): String = agy.toolkit.stripPromptLeakArtifacts(raw)
-    private fun stripLeadingMetaPreamble(raw: String): String = agy.toolkit.stripLeadingMetaPreamble(raw)
-    private fun buildNormalizedMessages(
-        systemPrompt: String,
-        rawHistory: List<JSONObject>,
-        compatMode: Boolean,
-        keepSystemSeparate: Boolean = false
-    ): JSONArray = agy.toolkit.buildNormalizedMessages(systemPrompt, rawHistory, compatMode, keepSystemSeparate)
-    private fun callLlamaServerStream(
-        reqBody: JSONObject,
-        isCancelled: () -> Boolean,
-        onHeartbeat: (() -> Unit)?,
-        abortOnToolCall: Boolean = false,
-        holdAllProseDeltas: Boolean = false,
-        stopOnCompleteToolCall: Boolean = false,
-        bufferAllProse: Boolean = false,
-        onEngineStatus: ((String) -> Unit)? = null,
-        endpointUrl: String = "${gguf.baseUrl}/v1/chat/completions",
-        bearerToken: String = "",
-        onTokenDelta: (String) -> Unit
-    ): StreamedTurnResult {
-        if (endpointUrl == "${gguf.baseUrl}/v1/chat/completions" &&
-            gguf.engineBackend == "atmosphere-engine" &&
-            gguf.udsActive &&
-            File(gguf.udsSocketPath).exists()
-        ) {
-            try {
-                val udsRes = agy.toolkit.callAgyEngineUdsBinaryStream(
-                    udsPath = gguf.udsSocketPath,
-                    reqBody = reqBody,
-                    isCancelled = isCancelled,
-                    onHeartbeat = onHeartbeat,
-                    abortOnToolCall = abortOnToolCall,
-                    holdAllProseDeltas = holdAllProseDeltas,
-                    stopOnCompleteToolCall = stopOnCompleteToolCall,
-                    bufferAllProse = bufferAllProse,
-                    onEngineStatus = onEngineStatus,
-                    onTokenDelta = onTokenDelta
-                )
-                return StreamedTurnResult(
-                    httpCode = udsRes.httpCode,
-                    errorText = udsRes.errorText,
-                    content = udsRes.content,
-                    toolCalls = udsRes.toolCalls,
-                    streamedDeltas = udsRes.streamedDeltas,
-                    finishReason = udsRes.finishReason
-                )
-            } catch (e: Exception) {
-                NodeLog.add("[atmosphere-engine] UDS binary IPC fallback to HTTP: ${e.message}")
-            }
-        }
-        val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = if (bearerToken.isNotBlank()) 25_000 else 15_000
-            readTimeout = 90_000 // max idle silence between SSE chunks so stalled sockets never hang for 8+ minutes
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Accept", "text/event-stream")
-            if (bearerToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer $bearerToken")
-            }
-        }
-        conn.outputStream.use { it.write(reqBody.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-            conn.disconnect()
-            return StreamedTurnResult(code, err, "", JSONArray(), false)
-        }
-
-        val contentBuf = StringBuilder()
-        var finishReasonStr = ""
-        val streamPending = StringBuilder()
-        val actionOpenTags = listOf("<tool_call>", "<write_file", "<edit_file")
-        val toolCallBuilders = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
-        var streamedAny = false
-        var suppressLiveStream = false
-        var holdProseMutable = holdAllProseDeltas
-        var preambleChecked = false
-        var sawEngineTelemetry = false
-        var fallbackChunks = 0
-        var lastLoggedEngineStatus = ""
-        var lastHb = System.currentTimeMillis()
-        val suspectPrefixes = listOf(
-            "here", "right", "okay", "ok", "sure", "alright", "well", "certainly", "hello", "hi", "hey"
-        )
-
-        fun firstActionTagIndex(s: String): Int {
-            var best = -1
-            for (tag in actionOpenTags) {
-                val idx = s.indexOf(tag, ignoreCase = true)
-                if (idx >= 0 && (best < 0 || idx < best)) best = idx
-            }
-            return best
-        }
-
-        fun flushPending(force: Boolean) {
-            if (suppressLiveStream || streamPending.isEmpty()) return
-
-            if (!preambleChecked) {
-                val curRaw = streamPending.toString()
-                val trimLower = curRaw.trimStart().lowercase()
-                val looksSuspect = suspectPrefixes.any { trimLower.startsWith(it) || it.startsWith(trimLower) }
-                if (!force && looksSuspect) {
-                    val isGreetingLead = trimLower.startsWith("hello") || trimLower.startsWith("hi") || trimLower.startsWith("hey")
-                    val readyAfterGreeting = isGreetingLead && curRaw.length >= 24 && !trimLower.contains("here")
-                    val readyOther = curRaw.length >= 52 || (curRaw.contains("\n") && curRaw.length >= 16)
-                    if (!readyAfterGreeting && !readyOther) {
-                        return
-                    }
-                }
-                val cleanedStart = stripLeadingMetaPreamble(curRaw)
-                streamPending.clear()
-                streamPending.append(cleanedStart)
-                preambleChecked = true
-                if (streamPending.isEmpty()) return
-            }
-
-            val cur = streamPending.toString()
-            val tagIdx = firstActionTagIndex(cur)
-            if (tagIdx >= 0) {
-                if (tagIdx > 0) {
-                    streamedAny = true
-                    onTokenDelta(cur.substring(0, tagIdx))
-                }
-                streamPending.clear()
-                suppressLiveStream = true
-                onEngineStatus?.invoke("Working…")
-                return
-            }
-            if (force) {
-                streamedAny = true
-                onTokenDelta(cur)
-                streamPending.clear()
-                return
-            }
-            var hold = 0
-            val curLower = cur.lowercase()
-            for (tag in actionOpenTags) {
-                val maxCheck = minOf(curLower.length, tag.length - 1)
-                for (len in maxCheck downTo 1) {
-                    if (tag.startsWith(curLower.substring(curLower.length - len))) {
-                        if (len > hold) hold = len
-                        break
-                    }
-                }
-            }
-            val emitLen = cur.length - hold
-            if (emitLen > 0) {
-                streamedAny = true
-                onTokenDelta(cur.substring(0, emitLen))
-                streamPending.delete(0, emitLen)
-            }
-        }
-
-        try {
-            if (!sawEngineTelemetry) {
-                onEngineStatus?.invoke("Thinking…")
-            }
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                while (!isCancelled()) {
-                    val line = reader.readLine() ?: break
-                    val now = System.currentTimeMillis()
-                    if (now - lastHb > 12_000L) {
-                        onHeartbeat?.invoke()
-                        lastHb = now
-                    }
-                    if (!line.startsWith("data:")) continue
-                    val payload = line.removePrefix("data:").trim()
-                    if (payload.isEmpty() || payload == "[DONE]") break
-                    val chunk = try { JSONObject(payload) } catch (_: Exception) { continue }
-
-                    val agyStatus = chunk.optString("agy_status", "").trim()
-                    if (agyStatus.isNotEmpty()) {
-                        sawEngineTelemetry = true
-                        // Surface REAL engine progress (prefill %, tok/s) instead of
-                        // flattening everything to "Thinking…" — a slow prefill must
-                        // not look identical to a wedged engine. Mirror to NodeLog.
-                        val shown = agyStatus.take(140)
-                        if (shown != lastLoggedEngineStatus) {
-                            lastLoggedEngineStatus = shown
-                            NodeLog.add("[atmosphere-engine] $shown")
-                        }
-                        onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else shown)
-                    }
-                    val agyPhase = chunk.optJSONObject("agy_phase")
-                    if (agyPhase != null) {
-                        sawEngineTelemetry = true
-                        val phaseLabel = agyPhase.optString("label", "").trim()
-                        if (phaseLabel.isNotEmpty()) NodeLog.add("[atmosphere-engine] phase: $phaseLabel")
-                    }
-
-                    val choice0 = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
-                    if (!choice0.isNull("finish_reason")) {
-                        val fr = choice0.optString("finish_reason", "").trim()
-                        if (fr.isNotEmpty()) finishReasonStr = fr
-                    }
-                    val delta = choice0.optJSONObject("delta") ?: continue
-
-                    val textDelta = if (delta.isNull("content")) "" else delta.optString("content", "")
-                    if (textDelta.isNotEmpty()) {
-                        if (!sawEngineTelemetry) {
-                            fallbackChunks++
-                            if (fallbackChunks == 1) {
-                                onEngineStatus?.invoke("Thinking…")
-                            }
-                        }
-                        contentBuf.append(textDelta)
-                        if (holdProseMutable) {
-                            val bufStr = contentBuf.toString()
-                            if (!suppressLiveStream && firstActionTagIndex(bufStr) >= 0) {
-                                suppressLiveStream = true
-                                onEngineStatus?.invoke("Working…")
-                            } else if (!suppressLiveStream && !bufferAllProse && !bufStr.contains("<") && !bufStr.contains("{")) {
-                                val mightBeActionClaim = Regex(
-                                    "^\\s*(?:(?:okay|ok|sure|alright)\\s*[,!.]?\\s*)?(?:i(?:'ve|'ll|\\s+have|\\s+will|\\s+just)|here(?:'|’)s\\s+the\\s+output|the\\s+(?:file|script|code)\\s+(?:has\\s+been|was))\\b",
-                                    RegexOption.IGNORE_CASE
-                                ).containsMatchIn(bufStr)
-                                val minRelease = if (mightBeActionClaim) 160 else 48
-                                if (bufStr.length >= minRelease) {
-                                    streamPending.append(bufStr)
-                                    flushPending(force = true)
-                                    holdProseMutable = false
-                                }
-                            }
-                        } else if (!suppressLiveStream) {
-                            streamPending.append(textDelta)
-                            flushPending(force = false)
-                        }
-                        if (suppressLiveStream && abortOnToolCall) break
-                        if (stopOnCompleteToolCall) {
-                            if (textDelta.contains('>')) {
-                                val curAll = contentBuf.toString()
-                                if (curAll.contains("</write_file>", ignoreCase = true) ||
-                                    curAll.contains("</edit_file>", ignoreCase = true) ||
-                                    curAll.contains("</tool_call>", ignoreCase = true)
-                                ) {
-                                    break
-                                }
-                            }
-                            if (textDelta.contains('}')) {
-                                val tcIdx = contentBuf.indexOf("<tool_call>")
-                                if (tcIdx >= 0) {
-                                    val afterTag = contentBuf.substring(tcIdx + "<tool_call>".length)
-                                    if (extractBalancedJsonObjects(afterTag).isNotEmpty()) break
-                                }
-                            }
-                        }
-                    }
-
-                    val tcArr = delta.optJSONArray("tool_calls")
-                    if (tcArr != null) {
-                        suppressLiveStream = true
-                        onEngineStatus?.invoke("Working…")
-                        for (i in 0 until tcArr.length()) {
-                            val tc = tcArr.optJSONObject(i) ?: continue
-                            val idx = tc.optInt("index", i)
-                            val entry = toolCallBuilders.getOrPut(idx) {
-                                Triple(StringBuilder(), StringBuilder(), StringBuilder())
-                            }
-                            if (!tc.isNull("id")) {
-                                tc.optString("id", "").takeIf { it.isNotEmpty() }?.let { entry.first.append(it) }
-                            }
-                            val fn = tc.optJSONObject("function")
-                            if (fn != null) {
-                                if (!fn.isNull("name")) {
-                                    fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { entry.second.append(it) }
-                                }
-                                if (!fn.isNull("arguments")) {
-                                    when (val argAny = fn.opt("arguments")) {
-                                        is JSONObject -> entry.third.append(argAny.toString())
-                                        is String -> if (argAny.isNotEmpty()) entry.third.append(argAny)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (!isCancelled()) {
-                flushPending(force = true)
-            }
-        } finally {
-            conn.disconnect()
-        }
-
-        val builtCalls = JSONArray()
-        for ((idx, triple) in toolCallBuilders.entries.sortedBy { it.key }) {
-            val id = triple.first.toString().ifBlank { "call_$idx" }
-            val name = triple.second.toString().trim()
-            val args = triple.third.toString()
-            if (name.isNotBlank()) {
-                builtCalls.put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("type", "function")
-                        .put("function", JSONObject().put("name", name).put("arguments", args))
-                )
-            }
-        }
-        return StreamedTurnResult(code, "", contentBuf.toString(), builtCalls, streamedAny, finishReasonStr)
-    }
-
-    private fun toolDefinitions(): JSONArray = agy.toolkit.toolDefinitions()
-    private fun resolveWorkspaceFile(rawPath: String): File {
-        var clean = rawPath.trim().replace('\\', '/')
-        if (clean.isBlank()) return agy.workspaceDir
-        // Models often refer to the workspace as "/workspace", "~" or "./" -> map onto the real workspace dir
-        val wsAbs = agy.workspaceDir.absolutePath.replace('\\', '/')
-        if (!clean.startsWith(wsAbs)) {
-            clean = clean.replace(Regex("^(?:/workspace|~|\\.)(?=/|$)"), "").trimStart('/')
-            if (clean.isBlank()) return agy.workspaceDir
-        }
-        val f = File(clean)
-        if (f.isAbsolute && !f.exists() && !(f.parentFile?.exists() ?: false)) {
-            return File(agy.workspaceDir, clean.trimStart('/'))
-        }
-        return if (f.isAbsolute) f else File(agy.workspaceDir, clean)
-    }
-
-    private fun actionLabel(name: String, args: JSONObject): String = agy.toolkit.actionLabel(name, args)
-    private fun buildSubprocessEnv(env: MutableMap<String, String>) {
-        val pySiteBin = File(agy.pythonRuntime.sitePackages, "bin").apply { mkdirs() }
-        val agentBin = File(agy.workspaceDir, ".agents/bin").apply { mkdirs() }
-        env["HOME"] = agy.workspaceDir.absolutePath
-        env["TMPDIR"] = agy.tmpDir.absolutePath
-        env["PATH"] = listOf(
-            agy.binDir.absolutePath,
-            pySiteBin.absolutePath,
-            agentBin.absolutePath,
-            extTools.pkgBinDir.absolutePath,
-            env["PATH"] ?: "/system/bin:/system/xbin"
-        ).joinToString(":")
-        env["AGY_BIN"] = agy.binaryFile.absolutePath
-        env["AGY_WORKSPACE"] = agy.workspaceDir.absolutePath
-        env["PROOT_TMP_DIR"] = agy.tmpDir.absolutePath
-        val prootLoader = File(agy.appContext.applicationInfo.nativeLibraryDir, "libproot_loader.so")
-        if (prootLoader.exists()) env["PROOT_LOADER"] = prootLoader.absolutePath
-        env["AGY_BRIDGE_URL"] = "http://127.0.0.1:${NodeForegroundService.PORT}"
-        env["AGY_BRIDGE_TOKEN"] = NodeForegroundService.getOrCreateToken(agy.appContext)
-        env["PYTHONUNBUFFERED"] = "1"
-        env["TERM"] = "xterm-256color"
-        env["PAGER"] = "cat"
-        env["MANPAGER"] = "cat"
-        env["NO_COLOR"] = "1"
-        env["CLICOLOR"] = "0"
-        env["EDITOR"] = "vi"
-        env["LANG"] = "C.UTF-8"
-        env["LC_ALL"] = "C.UTF-8"
-        env["PS1"] = "[arch@android \\W]\\$ "
-        env["MANPATH"] = "${extTools.manDir.absolutePath}:${extTools.pkgRootDir.absolutePath}/usr/share/man"
-        if (agy.pythonRuntime.caCertFile.exists()) {
-            val ca = agy.pythonRuntime.caCertFile.absolutePath
-            env["SSL_CERT_FILE"] = ca
-            env["REQUESTS_CA_BUNDLE"] = ca
-            env["CURL_CA_BUNDLE"] = ca
-        }
-        agy.pythonRuntime.applyEnv(env)
-        extTools.applyEnvFile(env)
-    }
-
-    private fun decodeHtmlEntities(raw: String): String {
-        return raw
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&#x27;", "'")
-            .replace("&nbsp;", " ")
-            .replace(Regex("&#(\\d+);")) { m ->
-                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
-            }
-    }
-
-    private fun htmlToCleanText(html: String): String {
-        val noScripts = html
-            .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), " ")
-            .replace(Regex("(?is)<style\\b[^>]*>.*?</style>"), " ")
-            .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), " ")
-            .replace(Regex("(?is)<!--.*?-->"), " ")
-            .replace(Regex("(?i)<(?:br|p|div|li|tr|h[1-6])\\b[^>]*>"), "\n")
-            .replace(Regex("<[^>]+>"), " ")
-        return decodeHtmlEntities(noScripts)
-            .replace(Regex("[ \\t\\r]+"), " ")
-            .replace(Regex("\\n\\s*\\n+"), "\n")
-            .trim()
-    }
-
-    private fun performWebSearch(query: String): Pair<Boolean, String> {
-        val q = query.trim()
-        if (q.isBlank()) return false to "Empty search query"
-        val encoded = URLEncoder.encode(q, "UTF-8")
-        val results = mutableListOf<Triple<String, String, String>>() // title, url, snippet
-
-        // 1. DuckDuckGo HTML endpoint (no API key required)
-        try {
-            val conn = (URL("https://html.duckduckgo.com/html/?q=$encoded").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36")
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-            }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(180_000) }
-                val blockRegex = Regex("(?is)<a[^>]+class=\"[^\"]*result__a[^\"]*\"[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>([\\s\\S]{0,1200}?)(?=<a[^>]+class=\"[^\"]*result__a|$)")
-                val snipRegex = Regex("(?is)class=\"[^\"]*result__snippet[^\"]*\"[^>]*>(.*?)</(?:a|div|span)>")
-                for (m in blockRegex.findAll(html)) {
-                    if (results.size >= 5) break
-                    var href = decodeHtmlEntities(m.groupValues[1]).trim()
-                    val uddg = Regex("[?&]uddg=([^&]+)").find(href)?.groupValues?.get(1)
-                    if (!uddg.isNullOrBlank()) {
-                        href = try { URLDecoder.decode(uddg, "UTF-8") } catch (_: Exception) { href }
-                    } else if (href.startsWith("//")) {
-                        href = "https:$href"
-                    }
-                    val title = htmlToCleanText(m.groupValues[2]).replace("\n", " ").trim()
-                    val snipMatch = snipRegex.find(m.groupValues[3])
-                    val snippet = if (snipMatch != null) htmlToCleanText(snipMatch.groupValues[1]).replace("\n", " ").trim() else ""
-                    if (title.isNotBlank() && href.startsWith("http")) {
-                        results.add(Triple(title, href, snippet))
-                    }
-                }
-            }
-            conn.disconnect()
-        } catch (_: Exception) {}
-
-        // 2. Wikipedia OpenSearch / Search API fallback for general knowledge or when DDG throttles
-        if (results.isEmpty()) {
-            try {
-                val conn = (URL("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&format=json&srlimit=5").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 10_000
-                    readTimeout = 12_000
-                    setRequestProperty("User-Agent", "AtmosphereAndroidNode/2.0 (on-device assistant)")
-                }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val arr = JSONObject(body).optJSONObject("query")?.optJSONArray("search")
-                    if (arr != null) {
-                        for (i in 0 until minOf(arr.length(), 5)) {
-                            val item = arr.optJSONObject(i) ?: continue
-                            val title = item.optString("title").trim()
-                            val snippet = htmlToCleanText(item.optString("snippet")).replace("\n", " ").trim()
-                            val pageUrl = "https://en.wikipedia.org/wiki/${URLEncoder.encode(title.replace(' ', '_'), "UTF-8")}"
-                            if (title.isNotBlank()) results.add(Triple(title, pageUrl, snippet))
-                        }
-                    }
-                }
-                conn.disconnect()
-            } catch (e: Exception) {
-                return false to "Web search failed (check internet connection): ${e.message}"
-            }
-        }
-
-        if (results.isEmpty()) {
-            return false to "No web search results found for \"$q\"."
-        }
-        val formatted = buildString {
-            append("Web search results for \"$q\":\n")
-            results.forEachIndexed { idx, (title, url, snippet) ->
-                append("${idx + 1}. $title\n")
-                append("   URL: $url\n")
-                if (snippet.isNotBlank()) append("   ${snippet.take(260)}\n")
-            }
-        }.trim()
-        return true to formatted.take(2600)
-    }
-
-    private fun performFetchUrl(rawUrl: String): Pair<Boolean, String> {
-        var urlStr = rawUrl.trim()
-        if (urlStr.isBlank()) return false to "Empty URL"
-        if (!urlStr.startsWith("http://", ignoreCase = true) && !urlStr.startsWith("https://", ignoreCase = true)) {
-            urlStr = "https://$urlStr"
-        }
-        return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                conn.disconnect()
-                return false to "HTTP $code fetching $urlStr"
-            }
-            val ctype = (conn.contentType ?: "").lowercase()
-            val rawText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
-                val buf = CharArray(4096)
-                val sb = StringBuilder()
-                while (sb.length < 180_000) {
-                    val n = r.read(buf)
-                    if (n <= 0) break
-                    sb.append(buf, 0, minOf(n, 180_000 - sb.length))
-                }
-                sb.toString()
-            }
-            conn.disconnect()
-            val clean = if (ctype.contains("html") || rawText.trimStart().startsWith("<")) {
-                htmlToCleanText(rawText)
-            } else {
-                rawText.trim()
-            }
-            if (clean.isBlank()) {
-                false to "Fetched $urlStr (HTTP $code) but page contained no readable text."
-            } else {
-                val clipped = if (clean.length > 3600) clean.take(3600) + "\n… [truncated]" else clean
-                true to "URL: $urlStr\n$clipped"
-            }
-        } catch (e: Exception) {
-            false to "Failed to fetch $urlStr: ${e.message}"
-        }
-    }
-
-    private fun logToolOutputToConsole(tag: String, raw: String) {
-        val lines = raw.replace("\r\n", "\n").split("\n").map { it.trimEnd() }.filter { it.isNotBlank() }
-        for (line in lines.take(14)) {
-            NodeLog.add("[$tag] ${line.take(260)}")
-        }
-        if (lines.size > 14) {
-            NodeLog.add("[$tag] … (${lines.size - 14} more lines)")
-        }
-    }
-
-    private fun cleanPtyOutput(raw: String): String {
-        return ANSI_CSI_OSC_RE.replace(raw, "")
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-    }
-
-    private fun runSubprocess(
-        cmdArgs: List<String>,
-        timeoutSec: Long,
-        isCancelled: () -> Boolean
-    ): Pair<Boolean, String> {
-        return agy.toolkit.runSubprocess(cmdArgs, timeoutSec, isCancelled)
-    }
-
-    private fun runViaPtyProcess(
-        pty: PtyProcess,
-        timeoutSec: Long,
-        isCancelled: () -> Boolean
-    ): Pair<Boolean, String> {
-        // Send EOF immediately on stdin so accidental interactive commands don't hang waiting for input
-        try { pty.outputStream.write(4); pty.outputStream.flush() } catch (_: Exception) {}
-
-        val outBuf = StringBuilder()
-        val readerThread = Thread {
-            try {
-                pty.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = r.read(buf)
-                        if (n <= 0) break
-                        synchronized(outBuf) {
-                            if (outBuf.length < 24_000) {
-                                val take = minOf(n, 24_000 - outBuf.length)
-                                outBuf.append(buf, 0, take)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        }.apply {
-            isDaemon = true
-            start()
-        }
-
-        val exitCodeRef = java.util.concurrent.atomic.AtomicInteger(-1)
-        val doneFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-        val waiterThread = Thread {
-            try {
-                exitCodeRef.set(pty.waitFor())
-            } catch (_: Exception) {
-                exitCodeRef.set(-1)
-            } finally {
-                doneFlag.set(true)
-            }
-        }.apply {
-            isDaemon = true
-            start()
-        }
-
-        val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
-        while (!doneFlag.get()) {
-            if (isCancelled()) {
-                try { pty.destroy() } catch (_: Exception) {}
-                waiterThread.join(400)
-                readerThread.join(400)
-                return false to "Command cancelled by user."
-            }
-            if (System.currentTimeMillis() >= deadlineMs) {
-                try { pty.destroy() } catch (_: Exception) {}
-                waiterThread.join(500)
-                readerThread.join(600)
-                val partial = cleanPtyOutput(synchronized(outBuf) { outBuf.toString().take(4000) })
-                return false to "Command timed out after ${timeoutSec}s.\n${partial.ifBlank { "(no output)" }}"
-            }
-            try { Thread.sleep(150) } catch (_: InterruptedException) { break }
-        }
-        readerThread.join(1000)
-        try { pty.destroy() } catch (_: Exception) {}
-        val output = cleanPtyOutput(synchronized(outBuf) { outBuf.toString() })
-        val code = exitCodeRef.get()
-        val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
-        val body = trimmed.ifBlank { "(no output)" }
-        return if (code == 0) {
-            true to "Exit code 0\n$body"
-        } else {
-            false to "Command failed (exit code $code):\n$body"
-        }
-    }
-
-    private fun runViaProcessBuilder(
-        cmdArgs: List<String>,
-        envMap: Map<String, String>,
-        timeoutSec: Long,
-        isCancelled: () -> Boolean
-    ): Pair<Boolean, String> {
-        val pb = ProcessBuilder(cmdArgs)
-        pb.directory(agy.workspaceDir)
-        pb.redirectErrorStream(true)
-        pb.environment().putAll(envMap)
-        val proc = pb.start()
-        // Close stdin immediately so interactive commands (python3, bash, cat, read) NEVER deadlock waiting for input
-        try { proc.outputStream.close() } catch (_: Exception) {}
-
-        val outBuf = StringBuilder()
-        val readerThread = Thread {
-            try {
-                proc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
-                    val buf = CharArray(4096)
-                    while (true) {
-                        val n = r.read(buf)
-                        if (n <= 0) break
-                        synchronized(outBuf) {
-                            if (outBuf.length < 24_000) {
-                                val take = minOf(n, 24_000 - outBuf.length)
-                                outBuf.append(buf, 0, take)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        }.apply {
-            isDaemon = true
-            start()
-        }
-
-        val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
-        var finished = false
-        while (!finished) {
-            if (isCancelled()) {
-                proc.destroyForcibly()
-                readerThread.join(400)
-                return false to "Command cancelled by user."
-            }
-            if (System.currentTimeMillis() >= deadlineMs) {
-                proc.destroyForcibly()
-                readerThread.join(600)
-                val partial = cleanPtyOutput(synchronized(outBuf) { outBuf.toString().take(4000) })
-                return false to "Command timed out after ${timeoutSec}s.\n${partial.ifBlank { "(no output)" }}"
-            }
-            finished = proc.waitFor(250, TimeUnit.MILLISECONDS)
-        }
-        readerThread.join(1000)
-        val output = cleanPtyOutput(synchronized(outBuf) { outBuf.toString() })
-        val code = proc.exitValue()
-        val trimmed = if (output.length > 12_000) output.take(12_000) + "\n… [truncated]" else output
-        val body = trimmed.ifBlank { "(no output)" }
-        return if (code == 0) {
-            true to "Exit code 0\n$body"
-        } else {
-            false to "Command failed (exit code $code):\n$body"
-        }
-    }
-
-    private fun validateScriptSyntax(f: File, isCancelled: () -> Boolean): Pair<Boolean, String> {
-        val low = f.name.lowercase()
-        return try {
-            when {
-                low.endsWith(".py") -> {
-                    val pyBin = agy.pythonRuntime.pythonBin
-                    if (!pyBin.exists()) return true to ""
-                    val checkCode = "import ast, sys\n" +
-                        "try:\n" +
-                        "    ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])\n" +
-                        "except SyntaxError as e:\n" +
-                        "    print(f'{type(e).__name__}: {e.msg} (line {e.lineno})')\n" +
-                        "    print('    ' + (e.text or '').rstrip())\n" +
-                        "    sys.exit(1)\n"
-                    val (ok, out) = runSubprocess(
-                        listOf(pyBin.absolutePath, "-B", "-c", checkCode, f.absolutePath),
-                        timeoutSec = 8L,
-                        isCancelled = isCancelled
-                    )
-                    if (ok) true to "" else false to ConversationalHarness.commandOutputBody(out).trim()
-                }
-                low.endsWith(".sh") || low.endsWith(".bash") -> {
-                    val (ok, out) = runSubprocess(
-                        listOf("/system/bin/sh", "-n", f.absolutePath),
-                        timeoutSec = 8L,
-                        isCancelled = isCancelled
-                    )
-                    if (ok) true to "" else false to out.trim()
-                }
-                else -> true to ""
-            }
-        } catch (_: Exception) {
-            true to ""
-        }
-    }
-
-    /** Returns which of [modules] are neither stdlib nor importable (checked with the active Python runtime). */
-    private fun findMissingPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
-        val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct()
-        if (mods.isEmpty()) return emptyList()
-        val useProot = agy.toolkit.terminal.isProotAvailable()
-        val pyBin = agy.pythonRuntime.pythonBin
-        if (!useProot && !pyBin.exists()) return emptyList()
-        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
-        val code = "import importlib.util, sys\n" +
-            "print(' '.join(m for m in sys.argv[1:] if m not in sys.stdlib_module_names and importlib.util.find_spec(m) is None))\n"
-        return try {
-            val (ok, out) = runSubprocess(listOf(pyExec, "-B", "-c", code) + mods, 15L, isCancelled)
-            if (!ok) return emptyList()
-            ConversationalHarness.commandOutputBody(out).trim().split(Regex("\\s+")).filter { it in mods }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    /** Discovers already-installed third-party packages in site-packages mentioned by whole word in [text]. */
-    private fun discoverMentionedSiteModules(text: String): List<String> {
-        val sp = agy.pythonRuntime.sitePackages
-        if (!sp.exists() || !sp.isDirectory) return emptyList()
-        val low = text.lowercase()
-        val ignored = setOf("pip", "certifi", "_distutils_hack", "pkg_resources", "setuptools", "wheel", "bin", "__pycache__")
-        val out = mutableListOf<String>()
-        sp.listFiles()?.forEach { f ->
-            if (f.name.startsWith(".") || f.name.endsWith(".dist-info") || f.name.endsWith(".egg-info") || f.name.endsWith(".pth")) return@forEach
-            val base = when {
-                f.isFile && f.name.endsWith(".py") -> f.name.removeSuffix(".py")
-                f.isDirectory -> f.name
-                else -> return@forEach
-            }
-            if (base in ignored || !Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(base)) return@forEach
-            if (Regex("\\b" + Regex.escape(base.lowercase()) + "\\b").containsMatchIn(low)) {
-                out.add(base)
-            }
-        }
-        return out.distinct()
-    }
-
-    /** Introspects top-level callable signatures of installed non-stdlib Python modules so 4B models call exact APIs. */
-    private fun inspectPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
-        val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct().take(4)
-        if (mods.isEmpty()) return emptyList()
-        val useProot = agy.toolkit.terminal.isProotAvailable()
-        val pyBin = agy.pythonRuntime.pythonBin
-        if (!useProot && !pyBin.exists()) return emptyList()
-        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
-        val code = "import importlib, inspect, sys\n" +
-            "for name in sys.argv[1:]:\n" +
-            "    if name in sys.stdlib_module_names:\n" +
-            "        continue\n" +
-            "    try:\n" +
-            "        m = importlib.import_module(name)\n" +
-            "        items = []\n" +
-            "        for a in [x for x in dir(m) if not x.startswith('_')]:\n" +
-            "            obj = getattr(m, a, None)\n" +
-            "            if callable(obj):\n" +
-            "                try:\n" +
-            "                    sig = str(inspect.signature(obj))\n" +
-            "                except Exception:\n" +
-            "                    sig = '(...)'\n" +
-            "                items.append(f'{a}{sig}')\n" +
-            "            if len(items) >= 10:\n" +
-            "                break\n" +
-            "        if items:\n" +
-            "            print(f'{name}: ' + ', '.join(items))\n" +
-            "    except Exception:\n" +
-            "        pass\n"
-        return try {
-            val (ok, out) = runSubprocess(listOf(pyExec, "-B", "-c", code) + mods, 8L, isCancelled)
-            if (!ok) return emptyList()
-            ConversationalHarness.commandOutputBody(out).lines().map { it.trim() }.filter { it.isNotBlank() }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun isCliOnDevicePath(bin: String): Boolean {
-        if (bin.isBlank()) return false
-        val candidates = listOf(
-            File(agy.binDir, bin),
-            File(agy.pythonRuntime.scriptsBinDir, bin),
-            File(agy.pythonRuntime.sitePackages, "bin/$bin"),
-            File(agy.workspaceDir, ".agents/bin/$bin"),
-            File(agy.toolkit.terminal.rootfsDir, "usr/local/bin/$bin"),
-            File(agy.toolkit.terminal.rootfsDir, "usr/bin/$bin"),
-            File("/system/bin/$bin"),
-            File("/system/xbin/$bin")
-        )
-        return candidates.any { it.exists() && it.isFile }
-    }
-
-    /**
-     * Syntax-checks a just-written script; on failure tries deterministic local repairs (lost
-     * indentation, tabs, smart quotes, leaked prose/fences, unclosed bash blocks) and keeps the first
-     * candidate that passes. Returns (ok, error, repairedNote).
-     */
-    private fun checkAndRepairScript(f: File, isCancelled: () -> Boolean): Triple<Boolean, String, String> {
-        if (!ConversationalHarness.isRunnableScript(f.name)) return Triple(true, "", "")
-        val (synOk, synErr) = validateScriptSyntax(f, isCancelled)
-        if (synOk) return Triple(true, "", "")
-        val original = try { f.readText(Charsets.UTF_8) } catch (_: Exception) { return Triple(false, synErr, "") }
-        val candidates = if (f.name.endsWith(".py", ignoreCase = true)) {
-            ConversationalHarness.pythonRepairCandidates(original)
-        } else {
-            ConversationalHarness.bashRepairCandidates(original)
-        }
-        for (cand in candidates.take(5)) {
-            if (isCancelled()) break
-            f.writeText(cand, Charsets.UTF_8)
-            val (ok2, _) = validateScriptSyntax(f, isCancelled)
-            if (ok2) {
-                NodeLog.add("[tool] Auto-repaired syntax in ${f.name}")
-                val note = if (synErr.contains("indent", ignoreCase = true)) "auto-fixed indentation" else "auto-fixed syntax"
-                return Triple(true, "", note)
-            }
-        }
-        f.writeText(original, Charsets.UTF_8)
-        return Triple(false, synErr, "")
-    }
-
-    private fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> =
-        agy.toolkit.executeTool(name, args, isCancelled)
-    fun listProposals(): JSONArray = agy.toolkit.listProposals()
-    fun decideProposal(id: String, decision: String): Pair<Int, JSONObject> = agy.toolkit.decideProposal(id, decision)
-    private fun extractBalancedJsonObjects(segment: String): List<String> = AgenticToolkit.extractBalancedJsonObjects(segment)
-    private fun canonicalToolName(rawName: String): String? = AgenticToolkit.canonicalToolName(rawName)
-
-    private fun normalizeToolArgs(name: String, rawArgs: JSONObject): JSONObject =
-        AgenticToolkit.normalizeToolArgs(name, rawArgs)
-
-    private fun isPlaceholderToolCall(name: String, normArgs: JSONObject): Boolean =
-        AgenticToolkit.isPlaceholderToolCall(name, normArgs)
-
-    private fun sanitizeJsonControlChars(raw: String): String {
-        val sb = StringBuilder(raw.length + 16)
-        var inStr = false
-        var esc = false
-        for (c in raw) {
-            if (inStr) {
-                if (esc) {
-                    sb.append(c)
-                    esc = false
-                } else {
-                    when (c) {
-                        '\\' -> { sb.append(c); esc = true }
-                        '"' -> { sb.append(c); inStr = false }
-                        '\n' -> sb.append("\\n")
-                        '\r' -> sb.append("\\r")
-                        '\t' -> sb.append("\\t")
-                        else -> sb.append(c)
-                    }
-                }
-            } else {
-                if (c == '"') inStr = true
-                sb.append(c)
-            }
-        }
-        return sb.toString()
-    }
-
-    private fun tryRepairTruncatedJson(segment: String): String? {
-        val start = segment.indexOf('{')
-        if (start < 0) return null
-        val sub = sanitizeJsonControlChars(segment.substring(start).trim())
-        var depth = 0
-        var inStr = false
-        var esc = false
-        for (c in sub) {
-            if (inStr) {
-                if (esc) esc = false
-                else if (c == '\\') esc = true
-                else if (c == '"') inStr = false
-            } else {
-                when (c) {
-                    '"' -> inStr = true
-                    '{' -> depth++
-                    '}' -> if (depth > 0) depth--
-                }
-            }
-        }
-        if (depth <= 0 && !inStr) return null
-        val sb = StringBuilder(sub)
-        if (inStr) sb.append('"')
-        repeat(depth.coerceAtMost(4)) { sb.append('}') }
-        return sb.toString()
-    }
-
-    private fun parseFallbackToolCalls(text: String, allowBareJson: Boolean = false): List<Pair<String, JSONObject>> =
-        agy.toolkit.parseFallbackToolCalls(text, allowBareJson)
     fun runTurn(
         prompt: String,
         modelSpec: String,
@@ -1077,7 +43,7 @@ class LocalGgufAgent(
         var activePlanSteps = JSONArray()
 
         fun stepTitleFromTool(fnName: String, argsObj: JSONObject): String {
-            val raw = actionLabel(fnName, argsObj).replace(Regex("(?:\\.\\.\\.|…)+$"), "").trim()
+            val raw = agy.toolkit.actionLabel(fnName, argsObj).replace(Regex("(?:\\.\\.\\.|…)+$"), "").trim()
             return raw.replace(Regex("^Reading\\b", RegexOption.IGNORE_CASE), "Read")
                 .replace(Regex("^Writing\\b", RegexOption.IGNORE_CASE), "Write")
                 .replace(Regex("^Editing\\b", RegexOption.IGNORE_CASE), "Edit")
@@ -1296,7 +262,7 @@ class LocalGgufAgent(
             maxPerMessageChars = 1200,
             maxTotalChars = 5000,
             includeToolsMemory = false,
-            assistantCleaner = { stripPromptLeakArtifacts(it) }
+            assistantCleaner = { agy.toolkit.stripPromptLeakArtifacts(it) }
         ).toMutableList()
         val lastPriorAssistantText: String? = rawHistory
             .lastOrNull { it.optString("role") == "assistant" }
@@ -1339,9 +305,9 @@ class LocalGgufAgent(
         // prompt the model itself must answer (it knows .agents better than
         // this canned list does).
         if (isToolListQuestion && !agy.toolkit.hasCustomSystemPrompt()) {
-            val skillsBrief = loadSkillsBrief().ifBlank { "none installed yet" }
-            val extBrief = extTools.listInstalledToolsBrief()
-            val manNames = extTools.listManPageNames().joinToString(", ").ifBlank { "none" }
+            val skillsBrief = agy.toolkit.loadSkillsBrief().ifBlank { "none installed yet" }
+            val extBrief = agy.toolkit.extTools.listInstalledToolsBrief()
+            val manNames = agy.toolkit.extTools.listManPageNames().joinToString(", ").ifBlank { "none" }
             val pyReady = agy.pythonRuntime.pythonBin.exists()
             val listReply = buildString {
                 append("Here are my on-device tools:\n\n")
@@ -1390,7 +356,7 @@ class LocalGgufAgent(
             keptVerbatimCount = rawHistory.size,
             maxChars = 2200
         )
-        val matchedSkillCtx = if (!isPureCapabilitiesQuestion) matchRelevantSkillContext(cleanUserText) else ""
+        val matchedSkillCtx = if (!isPureCapabilitiesQuestion) agy.toolkit.matchRelevantSkillContext(cleanUserText) else ""
         val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
             ConversationalHarness.buildWorkspaceContextBlock(
                 workspaceDir = agy.workspaceDir,
@@ -1404,7 +370,7 @@ class LocalGgufAgent(
                 "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, ffmpeg, curl, jq, sqlite3, and agy. Not pre-bundled (but installable via the Arch Linux ARM `pkg` / `install_tool` framework when needed): node, npm, go, rust, gcc, java, ruby. Answer the user's question directly and concisely in plain sentences without calling tools."
             }
             isToolListQuestion && !autonomousMode -> {
-                val skillsDesc = loadSkillsBrief().ifBlank { "none installed yet" }
+                val skillsDesc = agy.toolkit.loadSkillsBrief().ifBlank { "none installed yet" }
                 "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Workspace tools are read_file, write_file, edit_file, list_dir, search_files, run_python (pre-bundled Python 3.14), run_command (bash, sh, pip, agy), device_info (battery/RAM/storage), web_search (live web search), fetch_url (read web pages), remember_memory, recall_memory, append_diary, read_skill, write_skill, and propose_learning. Installed skills: $skillsDesc. Answer directly in plain sentences without calling tools."
             }
             else -> buildString {
@@ -1449,10 +415,10 @@ class LocalGgufAgent(
         // (InterpretationEngine via toolkit.interpretPromptForContext).
         // Local models previously got neither the current toolkit prompt nor
         // the interpretation block at all.
-        val sysPrompt = buildSystemPrompt(includeCompatTools = useCompat) + "\n\n" +
+        val sysPrompt = agy.toolkit.buildSystemPrompt(includeCompatTools = useCompat) + "\n\n" +
             agy.toolkit.interpretPromptForContext(prompt)
         var activeToolPrefill = intentPlan.initialPrefill
-        val toolsDef = toolDefinitions()
+        val toolsDef = agy.toolkit.toolDefinitions()
         // Casual chat still gets the self-directed agency subset (sleep, pacing, memory, diary, intentions)
         val agencyToolsDef = AgenticToolkit.filterToolDefinitions(toolsDef, AgenticToolkit.AGENCY_TOOL_NAMES)
         var finalReply = ""
@@ -1542,7 +508,7 @@ class LocalGgufAgent(
 
         /** Executes one real tool call with live UI events, console tracing, and checklist tracking. */
         fun runTool(fnName: String, argsObj: JSONObject, precomputed: Pair<Boolean, String>? = null): Pair<Boolean, String> {
-            val label = actionLabel(fnName, argsObj)
+            val label = agy.toolkit.actionLabel(fnName, argsObj)
             planToolStart(fnName, stepTitleFromTool(fnName, argsObj))
             onEvent(JSONObject().put("status", label))
             onEvent(
@@ -1559,7 +525,7 @@ class LocalGgufAgent(
                 else -> "$fnName ${argsObj.toString().take(180)}"
             }
             NodeLog.add("[tool] $logSummary")
-            val (ok, output) = precomputed ?: executeTool(fnName, argsObj, isCancelled)
+            val (ok, output) = precomputed ?: agy.toolkit.executeTool(fnName, argsObj, isCancelled)
             val toolMs = maxOf(0L, System.currentTimeMillis() - t0)
             lastToolDurationMs = toolMs
             val outTag = when (fnName) {
@@ -1568,7 +534,7 @@ class LocalGgufAgent(
                 "web_search", "fetch_url" -> "web"
                 else -> "tool"
             }
-            logToolOutputToConsole(outTag, output)
+            agy.toolkit.logToolOutputToConsole(outTag, output)
             NodeLog.add("[tool] ${if (ok) "OK" else "FAILED"} $fnName (${toolMs}ms)")
             val doneTool = JSONObject()
                 .put("status", if (ok) "done" else "error")
@@ -1604,7 +570,7 @@ class LocalGgufAgent(
             seenToolCalls.add("run_command:$args")
             val (ok, out) = runTool("run_command", args)
             appendToolResult(id, "run_command", args, ok, out, "")
-            return ok && findMissingPythonModules(fresh, isCancelled).isEmpty()
+            return ok && agy.toolkit.findMissingPythonModules(fresh, isCancelled).isEmpty()
         }
 
         fun stdlibRewriteHint(path: String, modules: List<String>): String {
@@ -1659,7 +625,7 @@ class LocalGgufAgent(
          * exact command, real output.
          */
         fun verifyWrittenScript(step: Int, path: String) {
-            val writtenFile = resolveWorkspaceFile(path)
+            val writtenFile = (agy.toolkit.resolveSafeWorkspaceFile(path).first ?: File(agy.workspaceDir, path))
             val body = try { writtenFile.readText(Charsets.UTF_8) } catch (_: Exception) { "" }
             val runCmd = ConversationalHarness.runCommandForFile(path)
             if (!ConversationalHarness.isSafeToAutoVerify(path, body) || autoVerifyCount >= 3) {
@@ -1685,7 +651,7 @@ class LocalGgufAgent(
             autoVerifyCount++
             // Acquire missing third-party packages before running (explore -> acquire -> verify)
             if (path.endsWith(".py", ignoreCase = true)) {
-                val missing = findMissingPythonModules(ConversationalHarness.pythonImports(body), isCancelled)
+                val missing = agy.toolkit.findMissingPythonModules(ConversationalHarness.pythonImports(body), isCancelled)
                 if (missing.isNotEmpty() && !installModules(missing)) {
                     if (useCompat && autoFixCount < 2) {
                         scheduleFix(path)
@@ -1738,7 +704,7 @@ class LocalGgufAgent(
             }
             val baseDiag = ConversationalHarness.diagnoseFailure("run_command", runArgs, rout, autoFixCount + 1)
             val diag = if (baseDiag.kind == ConversationalHarness.FailureKind.WRONG_API_SIGNATURE && path.endsWith(".py", ignoreCase = true)) {
-                val apis = inspectPythonModules(ConversationalHarness.pythonImports(body), isCancelled)
+                val apis = agy.toolkit.inspectPythonModules(ConversationalHarness.pythonImports(body), isCancelled)
                 if (apis.isNotEmpty()) {
                     baseDiag.copy(repairGuidance = "${baseDiag.repairGuidance} Available module API: ${apis.joinToString("; ")}.")
                 } else baseDiag
@@ -1809,14 +775,14 @@ class LocalGgufAgent(
             val exploreT0 = System.currentTimeMillis()
             onEvent(JSONObject().put("status", "Exploring options…"))
             val requestedMods = LinkedHashSet<String>(ConversationalHarness.requestedPythonModules(cleanUserText))
-            requestedMods.addAll(discoverMentionedSiteModules(cleanUserText))
+            requestedMods.addAll(agy.toolkit.discoverMentionedSiteModules(cleanUserText))
             if (isModifyIntent && recentFile != null && recentFile.endsWith(".py", ignoreCase = true)) {
-                val activeBody = try { resolveWorkspaceFile(recentFile).readText(Charsets.UTF_8) } catch (_: Exception) { "" }
+                val activeBody = try { (agy.toolkit.resolveSafeWorkspaceFile(recentFile).first ?: File(agy.workspaceDir, recentFile)).readText(Charsets.UTF_8) } catch (_: Exception) { "" }
                 requestedMods.addAll(ConversationalHarness.pythonImports(activeBody))
             }
             val requestedClis = ConversationalHarness.requestedCliTools(cleanUserText)
-            val availableClis = requestedClis.filter { isCliOnDevicePath(it) }
-            val missingClis = requestedClis.filter { !isCliOnDevicePath(it) }
+            val availableClis = requestedClis.filter { agy.toolkit.isCliOnDevicePath(it) }
+            val missingClis = requestedClis.filter { !agy.toolkit.isCliOnDevicePath(it) }
             val foreign = ConversationalHarness.requestedForeignRuntime(cleanUserText)
             val matchedSkillName = Regex("\\[Skill hint:\\s*([^\\]]+)\\]").find(matchedSkillCtx)?.groupValues?.get(1)?.trim().orEmpty()
             val prefetchUrl = ConversationalHarness.extractPrefetchUrl(cleanUserText)
@@ -1825,9 +791,9 @@ class LocalGgufAgent(
             val filesFuture = CompletableFuture.supplyAsync {
                 ConversationalHarness.discoverRelevantWorkspaceFiles(cleanUserText, agy.workspaceDir)
             }
-            val memoryFuture = CompletableFuture.supplyAsync { loadLearnedMemory() }
+            val memoryFuture = CompletableFuture.supplyAsync { agy.toolkit.loadLearnedMemory() }
             val missingModsFuture = CompletableFuture.supplyAsync {
-                findMissingPythonModules(requestedMods.toList(), isCancelled)
+                agy.toolkit.findMissingPythonModules(requestedMods.toList(), isCancelled)
             }
             val matchedFiles = filesFuture.join()
             val learnedJson = memoryFuture.join()
@@ -1853,7 +819,7 @@ class LocalGgufAgent(
                 if (installModules(missingMods)) {
                     installedMods.addAll(missingMods)
                 } else {
-                    val stillMissing = findMissingPythonModules(missingMods, isCancelled)
+                    val stillMissing = agy.toolkit.findMissingPythonModules(missingMods, isCancelled)
                     installedMods.addAll(missingMods - stillMissing.toSet())
                     unavailableMods.addAll(stillMissing)
                 }
@@ -1880,9 +846,9 @@ class LocalGgufAgent(
 
             val availableRequestedMods = requestedMods.filter { it !in unavailableMods }
             val moduleApis = if (!isCancelled() && availableRequestedMods.isNotEmpty()) {
-                inspectPythonModules(availableRequestedMods, isCancelled)
+                agy.toolkit.inspectPythonModules(availableRequestedMods, isCancelled)
             } else emptyList()
-            recordLearnedMemory(moduleApis, unavailableMods)
+            agy.toolkit.recordLearnedMemory(moduleApis, unavailableMods)
             val liveApiPkgs = moduleApis.map { it.substringBefore(':').trim().lowercase() }.toSet()
 
             // Unified extensible tool + man-page discovery across all languages/tools
@@ -1890,13 +856,13 @@ class LocalGgufAgent(
                 .split(Regex("[^a-z0-9_-]+"))
                 .filter { it.length >= 2 }
                 .toSet()
-            val extManifests = extTools.listToolManifests()
+            val extManifests = agy.toolkit.extTools.listToolManifests()
             val matchedExtTools = extManifests.filter { obj ->
                 val tName = obj.name.lowercase()
                 val tDesc = obj.description.lowercase()
                 tName.isNotBlank() && (tName in promptTokens || promptTokens.any { it in tName || it in tDesc })
             }
-            val matchedManPages = extTools.listManPageNames().filter { it.lowercase() in promptTokens }
+            val matchedManPages = agy.toolkit.extTools.listManPageNames().filter { it.lowercase() in promptTokens }
             val extToolHints = buildList {
                 if (matchedExtTools.isNotEmpty()) {
                     add(
@@ -1978,7 +944,7 @@ class LocalGgufAgent(
             val planReq = JSONObject().apply {
                 put("model", gguf.loadedModelName ?: "local-gguf")
                 put("conversation_id", cid)
-                put("messages", buildNormalizedMessages(sysPrompt, planHistory, true, keepSystemSeparate = gguf.engineBackend == "atmosphere-engine"))
+                put("messages", agy.toolkit.buildNormalizedMessages(sysPrompt, planHistory, true, keepSystemSeparate = gguf.engineBackend == "atmosphere-engine"))
                 put("temperature", 0.2)
                 put("top_k", 40)
                 put("top_p", 0.9)
@@ -1991,10 +957,12 @@ class LocalGgufAgent(
                 put("stream", true)
             }
             try {
-                val planRes = callLlamaServerStream(
-                    planReq,
-                    isCancelled,
-                    onHeartbeat,
+                val planRes = agy.toolkit.callEngineStream(
+                    reqBody = planReq,
+                    udsPath = if (gguf.engineBackend == "atmosphere-engine" && gguf.udsActive) gguf.udsSocketPath else null,
+                    endpointUrl = "${gguf.baseUrl}/v1/chat/completions",
+                    isCancelled = isCancelled,
+                    onHeartbeat = onHeartbeat,
                     holdAllProseDeltas = true,
                     bufferAllProse = true,
                     onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
@@ -2048,7 +1016,7 @@ class LocalGgufAgent(
             if (!ok && direct.fixOnFailure && !fixTarget.isNullOrBlank() &&
                 Regex("SyntaxError|IndentationError|TabError|syntax error", RegexOption.IGNORE_CASE).containsMatchIn(output)
             ) {
-                val (repOk, _, repNote) = checkAndRepairScript(resolveWorkspaceFile(fixTarget), isCancelled)
+                val (repOk, _, repNote) = agy.toolkit.checkAndRepairScript((agy.toolkit.resolveSafeWorkspaceFile(fixTarget).first ?: File(agy.workspaceDir, fixTarget)), isCancelled)
                 if (repOk && repNote.isNotBlank()) {
                     appendToolResult(callId, direct.tool, direct.args, false, output, "")
                     val retryId = "direct_1"
@@ -2116,9 +1084,9 @@ class LocalGgufAgent(
                 // mid-turn after a rejection, rebuild the prompt for the new
                 // mode including the interpretation block, like AblAgent does.
                 val effectiveSysPrompt = if (compat == useCompat) sysPrompt else
-                    buildSystemPrompt(includeCompatTools = compat) + "\n\n" +
+                    agy.toolkit.buildSystemPrompt(includeCompatTools = compat) + "\n\n" +
                         agy.toolkit.interpretPromptForContext(prompt)
-                val msgs = buildNormalizedMessages(
+                val msgs = agy.toolkit.buildNormalizedMessages(
                     effectiveSysPrompt,
                     rawHistory,
                     compat,
@@ -2202,6 +1170,9 @@ class LocalGgufAgent(
             val handleEngineStatus: (String) -> Unit = { st -> onEvent(JSONObject().put("status", st)) }
             val activeEndpoint = "${gguf.baseUrl}/v1/chat/completions"
             val activeBearer = ""
+            // Unified toolkit streaming: UDS binary IPC for atmosphere-engine,
+            // HTTP SSE otherwise — one streaming implementation for all backends.
+            val engineUdsPath = if (gguf.engineBackend == "atmosphere-engine" && gguf.udsActive) gguf.udsSocketPath else null
 
             val turnRes = try {
                 val abortEarly = forcePlainText
@@ -2210,17 +1181,18 @@ class LocalGgufAgent(
                     usePrefillNow || step > 0 || bufferFinalProse || (needsTools && !recentFile.isNullOrBlank())
                     )
                 val stopOnJson = useCompat && canChainTools
-                var res = callLlamaServerStream(
-                    buildReq(useCompat),
-                    isCancelled,
-                    onHeartbeat,
+                var res = agy.toolkit.callEngineStream(
+                    reqBody = buildReq(useCompat),
+                    udsPath = engineUdsPath,
+                    endpointUrl = activeEndpoint,
+                    bearerToken = activeBearer,
+                    isCancelled = isCancelled,
+                    onHeartbeat = onHeartbeat,
                     abortOnToolCall = abortEarly,
                     holdAllProseDeltas = holdProse || bufferFinalProse,
                     stopOnCompleteToolCall = stopOnJson,
                     bufferAllProse = bufferFinalProse,
-                    onEngineStatus = handleEngineStatus,
-                    endpointUrl = activeEndpoint,
-                    bearerToken = activeBearer
+                    onEngineStatus = handleEngineStatus
                 ) { tok ->
                     onEvent(JSONObject().put("delta", tok))
                 }
@@ -2228,17 +1200,18 @@ class LocalGgufAgent(
                     NodeLog.add("[agent] Endpoint rejected native tools/roles (HTTP 400); switching $modelKey to universal compat mode.")
                     useCompat = true
                     compatModeModels[modelKey] = true
-                    res = callLlamaServerStream(
-                        buildReq(true),
-                        isCancelled,
-                        onHeartbeat,
+                    res = agy.toolkit.callEngineStream(
+                        reqBody = buildReq(true),
+                        udsPath = engineUdsPath,
+                        endpointUrl = activeEndpoint,
+                        bearerToken = activeBearer,
+                        isCancelled = isCancelled,
+                        onHeartbeat = onHeartbeat,
                         abortOnToolCall = abortEarly,
                         holdAllProseDeltas = true,
                         stopOnCompleteToolCall = canChainTools,
                         bufferAllProse = bufferFinalProse,
-                        onEngineStatus = handleEngineStatus,
-                        endpointUrl = activeEndpoint,
-                        bearerToken = activeBearer
+                        onEngineStatus = handleEngineStatus
                     ) { tok ->
                         onEvent(JSONObject().put("delta", tok))
                     }
@@ -2265,10 +1238,10 @@ class LocalGgufAgent(
                         val tc = nativeCalls.optJSONObject(i) ?: continue
                         val fn = tc.optJSONObject("function") ?: continue
                         val callId = tc.optString("id").ifBlank { "call_${step}_$i" }
-                        val canonical = canonicalToolName(fn.optString("name").trim()) ?: continue
+                        val canonical = AgenticToolkit.canonicalToolName(fn.optString("name").trim()) ?: continue
                         val argsObj = try { JSONObject(fn.optString("arguments", "{}")) } catch (_: Exception) { JSONObject() }
-                        val normArgs = normalizeToolArgs(canonical, argsObj)
-                        if (!isPlaceholderToolCall(canonical, normArgs)) {
+                        val normArgs = AgenticToolkit.normalizeToolArgs(canonical, argsObj)
+                        if (!AgenticToolkit.isPlaceholderToolCall(canonical, normArgs)) {
                             callsToRun.add(Triple(callId, canonical, normArgs))
                         }
                     }
@@ -2282,7 +1255,7 @@ class LocalGgufAgent(
                         needsTools ||
                         hasInlineAgencyCall
                     ) {
-                        parseFallbackToolCalls(contentText, allowBareJson = needsTools || hasInlineAgencyCall).forEachIndexed { idx, (n, a) ->
+                        agy.toolkit.parseFallbackToolCalls(contentText, allowBareJson = needsTools || hasInlineAgencyCall).forEachIndexed { idx, (n, a) ->
                             callsToRun.add(Triple("xml_${step}_$idx", n, a))
                         }
                     }
@@ -2305,7 +1278,7 @@ class LocalGgufAgent(
                     )
                     continue
                 }
-                var stripped = stripPromptLeakArtifacts(stripLeadingMetaPreamble(contentText)).trim()
+                var stripped = agy.toolkit.stripPromptLeakArtifacts(agy.toolkit.stripLeadingMetaPreamble(contentText)).trim()
                 if (toolsLog.length() > 0) {
                     // Parity with remote: trust the model's own final reply. The
                     // tool-verified grounded summary now applies ONLY when the
@@ -2313,7 +1286,7 @@ class LocalGgufAgent(
                     // any reply judged "ungrounded" was silently replaced with a
                     // template summary, overriding the persona the user configured.
                     if (stripped.isBlank()) {
-                        val grounded = if (hasCustomSystemPrompt()) {
+                        val grounded = if (agy.toolkit.hasCustomSystemPrompt()) {
                             ConversationalHarness.buildCleanToolFallback(toolsLog)
                         } else {
                             ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent)
@@ -2339,7 +1312,7 @@ class LocalGgufAgent(
                         "read_skill", "write_skill", "propose_learning"
                     ).count { stripped.contains(it, ignoreCase = true) }
                     if (toolMentions < 3) {
-                        val skillsList = loadSkillNames().joinToString(", ").ifBlank { "none" }
+                        val skillsList = agy.toolkit.loadSkillNames().joinToString(", ").ifBlank { "none" }
                         val inventory = buildString {
                             append("\n\n**Files:** `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`\n")
                             append("**Code & Shell:** `run_python` (bundled Python 3.14), `run_command` (bundled `bash`, `sh`, `pip`, `agy`)\n")
@@ -2398,7 +1371,7 @@ class LocalGgufAgent(
                     (n in repeatableTools || seenToolCalls.add("$n:${a}"))
             }
             if (freshCalls.isEmpty()) {
-                if (toolsLog.length() > 0 && !hasCustomSystemPrompt()) {
+                if (toolsLog.length() > 0 && !agy.toolkit.hasCustomSystemPrompt()) {
                     // Repeating an identical action adds nothing: finish with what actually happened
                     turnComplete = true
                     break
@@ -2422,7 +1395,7 @@ class LocalGgufAgent(
             val precomputedReads: Map<String, Pair<Boolean, String>> =
                 if (readBatch.size >= 2 && !isCancelled()) {
                     readBatch.map { (cidItem, fnItem, argsItem) ->
-                        cidItem to CompletableFuture.supplyAsync { executeTool(fnItem, argsItem, isCancelled) }
+                        cidItem to CompletableFuture.supplyAsync { agy.toolkit.executeTool(fnItem, argsItem, isCancelled) }
                     }.associate { (cidItem, fut) -> cidItem to fut.join() }
                 } else {
                     emptyMap()
@@ -2591,7 +1564,7 @@ class LocalGgufAgent(
                                 }
                             } else {
                                 val baseDiag = ConversationalHarness.diagnoseFailure("run_python", argsObj, output, autoFixCount + 1)
-                                val apis = inspectPythonModules(ConversationalHarness.pythonImports(pyCode), isCancelled)
+                                val apis = agy.toolkit.inspectPythonModules(ConversationalHarness.pythonImports(pyCode), isCancelled)
                                 val diag = if (apis.isNotEmpty()) {
                                     baseDiag.copy(repairGuidance = "${baseDiag.repairGuidance} Available module API: ${apis.joinToString("; ")}.")
                                 } else baseDiag
@@ -2682,8 +1655,8 @@ class LocalGgufAgent(
 
         if (!replyEmitted && !isCancelled()) {
             planSummaryStart()
-            val cleanedFinal = stripPromptLeakArtifacts(stripLeadingMetaPreamble(finalReply)).trim()
-            val grounded = if (hasCustomSystemPrompt()) {
+            val cleanedFinal = agy.toolkit.stripPromptLeakArtifacts(agy.toolkit.stripLeadingMetaPreamble(finalReply)).trim()
+            val grounded = if (agy.toolkit.hasCustomSystemPrompt()) {
                 ConversationalHarness.buildCleanToolFallback(toolsLog)
             } else {
                 ConversationalHarness.buildGroundedSummary(toolsLog, agy.workspaceDir, isModifyIntent, replanNotes)
