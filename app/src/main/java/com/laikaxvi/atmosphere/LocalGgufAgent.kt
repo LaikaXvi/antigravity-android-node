@@ -368,12 +368,20 @@ class LocalGgufAgent(
     private fun buildNormalizedMessages(
         systemPrompt: String,
         rawHistory: List<JSONObject>,
-        compatMode: Boolean
+        compatMode: Boolean,
+        keepSystemSeparate: Boolean = false
     ): JSONArray {
         val out = mutableListOf<JSONObject>()
         var pendingSystem = systemPrompt
 
-        if (!compatMode && pendingSystem.isNotBlank()) {
+        // atmosphere-engine renders role=system with the model's OWN chat
+        // template (Llama-3 headers / ChatML / [INST] / Gemma turns), so send
+        // system as a real system message instead of burying it at the top of
+        // the first user turn — buried system text was truncated by prompt
+        // compaction and read as user content, i.e. effectively invisible.
+        // llama.cpp compat path keeps the historical merge (its templates for
+        // Gemma/Mistral fold system internally and tool text stays compat).
+        if ((keepSystemSeparate || !compatMode) && pendingSystem.isNotBlank()) {
             out.add(JSONObject().put("role", "system").put("content", pendingSystem))
             pendingSystem = ""
         }
@@ -2880,7 +2888,7 @@ class LocalGgufAgent(
             val planReq = JSONObject().apply {
                 put("model", gguf.loadedModelName ?: "local-gguf")
                 put("conversation_id", cid)
-                put("messages", buildNormalizedMessages(sysPrompt, planHistory, true))
+                put("messages", buildNormalizedMessages(sysPrompt, planHistory, true, keepSystemSeparate = gguf.engineBackend == "atmosphere-engine"))
                 put("temperature", 0.2)
                 put("top_k", 40)
                 put("top_p", 0.9)
@@ -3028,7 +3036,8 @@ class LocalGgufAgent(
                 val msgs = buildNormalizedMessages(
                     effectiveSysPrompt,
                     rawHistory,
-                    compat
+                    compat,
+                    keepSystemSeparate = gguf.engineBackend == "atmosphere-engine"
                 )
                 val useAssistantPrefill = compat &&
                     gguf.engineBackend == "atmosphere-engine" &&
