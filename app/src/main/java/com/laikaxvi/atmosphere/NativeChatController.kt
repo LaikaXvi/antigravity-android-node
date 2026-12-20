@@ -98,7 +98,8 @@ class NativeChatController(
     private val onToggleNodeService: () -> Unit,
     private val onPickVoiceClips: ((List<File>) -> Unit) -> Unit = {},
     private val onImportToWorkspace: (File, () -> Unit) -> Unit = { _, _ -> },
-    private val onPickOnnxVoice: ((File?) -> Unit) -> Unit = {}
+    private val onPickOnnxVoice: ((File?) -> Unit) -> Unit = {},
+    private val onPickGgufModels: () -> Unit = {}
 ) {
 
     data class Palette(
@@ -3819,8 +3820,13 @@ class NativeChatController(
         ggCard.addView(ggHeader)
         if (gg != null) {
             val discoveredGgufs = gg.discoverModels()
+            val hasExtAccess = gg.hasExternalStorageAccess()
             val statusTxt = if (gg.isRunning()) {
                 "Loaded: ${gg.loadedModelName} (${gg.loadedBackend})"
+            } else if (discoveredGgufs.isEmpty() && !hasExtAccess) {
+                // Scoped storage blocks the raw-path scan of Download/Models —
+                // saying "place files in Download/" without this is a dead end.
+                "No .gguf found, and shared storage is blocked (scoped storage). Grant All Files Access to scan Download/ & Models/ in place, or import a .gguf with the button below."
             } else {
                 "Place .gguf files in Download/, Models/, or workspace/models/ · ${discoveredGgufs.size} found"
             }
@@ -3833,6 +3839,29 @@ class NativeChatController(
                     bottomMargin = dp(8)
                 }
             })
+
+            // Scoped-storage escape hatches (see LocalGgufManager.hasExternalStorageAccess):
+            // 1) All Files Access -> existing Download/Models scan works zero-copy.
+            // 2) SAF import -> copies the .gguf into workspace/models/ (always readable).
+            val accessRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            if (!hasExtAccess) {
+                accessRow.addView(uiBtn("Grant All Files Access", primary = true) {
+                    onRequestStorageAccess()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+                })
+            }
+            accessRow.addView(uiBtn("Import .gguf…") {
+                onPickGgufModels()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            ggCard.addView(accessRow)
 
             val engRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -8286,6 +8315,16 @@ class NativeChatController(
     fun onResume() {
         refreshTopNodePill()
         refreshModelsAsync()
+    }
+
+    /** Called by MainActivity after a SAF .gguf import lands in workspace/models/. */
+    fun onGgufModelsImported() {
+        mainHandler.post {
+            refreshModelsAsync()
+            if (settingsDialog?.isShowing == true && settingsPage == "gguf") {
+                navigateSettingsPage("gguf")
+            }
+        }
     }
 
     fun addPickedAttachment(name: String, mimeType: String, bytes: ByteArray) {
