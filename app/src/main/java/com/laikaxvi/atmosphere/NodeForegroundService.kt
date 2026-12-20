@@ -356,8 +356,7 @@ class NodeForegroundService : Service() {
         if (tok.isBlank()) return
         beaconRetryTask?.cancel(false)
         beaconExecutor.execute {
-            val lanUrl = reachableLanEndpoint()
-            val ok = PairingHelper.publishTunnelBeacon(tunnelBaseUrl, tok, lanUrl)
+            val ok = PairingHelper.publishTunnelBeacon(tunnelBaseUrl, tok, lanUrl = null)
             if (ok) {
                 lastBeaconSentAtMs = System.currentTimeMillis()
                 if (logIfChanged && lastBeaconUrl != tunnelBaseUrl) {

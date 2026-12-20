@@ -176,56 +176,65 @@ object PairingHelper {
         isLocalNode: Boolean = false,
         lanUrl: String? = null
     ): ShortPairResult {
-        val effectiveLan = lanUrl ?: if (isLocalNode) NodeForegroundService.reachableLanEndpoint() else null
-        val pairUrl = buildPairUrl(endpointUrl, token, label, effectiveLan)
-        val pairCode = buildPairCode(endpointUrl, token, label, effectiveLan)
+        val isPrivateHost = Regex(
+            "^https?://(127\\.0\\.0\\.1|localhost|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|\\[(::1|fc|fd|fe80))",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(endpointUrl.trim())
+
+        // Privacy guard: NEVER broadcast a raw phone/LAN IP address to public third-party services
+        // (spoo.me, ntfy.sh, dpaste.org). Direct LAN pairing works offline via QR or atmpair://.
+        if (isPrivateHost) {
+            return ShortPairResult(
+                code = "",
+                shortUrl = "",
+                provider = "",
+                error = "Refused to broadcast local IP externally. Use QR / Copy atmpair:// on LAN, or enable the HTTPS tunnel first."
+            )
+        }
+
+        // Strip lanUrl before encoding anything sent to external services so your local IP never leaves the device.
+        val pairUrl = buildPairUrl(endpointUrl, token, label, lanUrl = null)
+        val pairCode = buildPairCode(endpointUrl, token, label, lanUrl = null)
         val encoded = URLEncoder.encode(pairUrl, "UTF-8")
         val preferredCode = generateCleanCode6()
 
-        val isPrivateHost = Regex(
-            "^https?://(127\\.0\\.0\\.1|localhost|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(endpointUrl)
-
         // 1. Primary: spoo.me (preserves full /pair#<base64> fragment for instant offline decode!)
-        if (!isPrivateHost) {
-            for (alias in listOf(preferredCode, "")) {
-                try {
-                    val form = if (alias.isNotEmpty()) "url=$encoded&alias=$alias" else "url=$encoded"
-                    val (code, body) = httpRequest(
-                        "https://spoo.me/",
-                        method = "POST",
-                        headers = mapOf("Accept" to "application/json"),
-                        body = form,
-                        contentType = "application/x-www-form-urlencoded"
-                    )
-                    if (code in 200..299 && body.startsWith("{")) {
-                        val shortUrl = JSONObject(body).optString("short_url").trim()
-                        val slug = shortUrl.substringAfterLast('/').trim()
-                        if (shortUrl.contains("spoo.me/") && slug.length in 1..6) {
-                            // Mirror self-contained atmpair:// payload to ntfy.sh as instant backup
-                            try {
-                                httpRequest(
-                                    "https://ntfy.sh/atmpair-${slug.lowercase()}",
-                                    method = "POST",
-                                    headers = mapOf("X-Cache" to "yes"),
-                                    body = pairCode,
-                                    contentType = "text/plain; charset=utf-8",
-                                    timeoutMs = 5_000
-                                )
-                            } catch (_: Exception) {}
-                            return ShortPairResult(
-                                code = slug,
-                                shortUrl = "spoo.me/$slug",
-                                provider = "spoo.me"
+        for (alias in listOf(preferredCode, "")) {
+            try {
+                val form = if (alias.isNotEmpty()) "url=$encoded&alias=$alias" else "url=$encoded"
+                val (code, body) = httpRequest(
+                    "https://spoo.me/",
+                    method = "POST",
+                    headers = mapOf("Accept" to "application/json"),
+                    body = form,
+                    contentType = "application/x-www-form-urlencoded"
+                )
+                if (code in 200..299 && body.startsWith("{")) {
+                    val shortUrl = JSONObject(body).optString("short_url").trim()
+                    val slug = shortUrl.substringAfterLast('/').trim()
+                    if (shortUrl.contains("spoo.me/") && slug.length in 1..6) {
+                        // Mirror self-contained atmpair:// payload (tunnel URL only, no LAN IP) to ntfy.sh as backup
+                        try {
+                            httpRequest(
+                                "https://ntfy.sh/atmpair-${slug.lowercase()}",
+                                method = "POST",
+                                headers = mapOf("X-Cache" to "yes"),
+                                body = pairCode,
+                                contentType = "text/plain; charset=utf-8",
+                                timeoutMs = 5_000
                             )
-                        }
+                        } catch (_: Exception) {}
+                        return ShortPairResult(
+                            code = slug,
+                            shortUrl = "spoo.me/$slug",
+                            provider = "spoo.me"
+                        )
                     }
-                } catch (_: Exception) {}
-            }
+                }
+            } catch (_: Exception) {}
         }
 
-        // 2. Universal fallback: ntfy.sh rendezvous with self-contained atmpair:// payload
+        // 2. Universal fallback: ntfy.sh rendezvous with tunnel-only atmpair:// payload (no LAN IP)
         try {
             val (code, _) = httpRequest(
                 "https://ntfy.sh/atmpair-$preferredCode",
@@ -235,10 +244,9 @@ object PairingHelper {
                 contentType = "text/plain; charset=utf-8"
             )
             if (code in 200..299) {
-                val hint = if (isPrivateHost) "Same Wi-Fi code · type $preferredCode" else "Type code $preferredCode"
                 return ShortPairResult(
                     code = preferredCode,
-                    shortUrl = hint,
+                    shortUrl = "Type code $preferredCode",
                     provider = "ntfy.sh"
                 )
             }
@@ -593,7 +601,8 @@ object PairingHelper {
      */
     fun publishTunnelBeacon(endpointUrl: String, token: String, lanUrl: String? = null): Boolean {
         val cleanTok = token.trim()
-        val payload = buildSignedBeaconPayload(endpointUrl, cleanTok, lanUrl) ?: return false
+        // Privacy: never broadcast local/phone LAN IPs to external ntfy.sh topics.
+        val payload = buildSignedBeaconPayload(endpointUrl, cleanTok, lanUrl = null) ?: return false
         return try {
             val topic = deriveTunnelBeaconTopic(cleanTok)
             val (code, _) = httpRequest(
