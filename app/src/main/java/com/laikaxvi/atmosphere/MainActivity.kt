@@ -93,6 +93,76 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty()) importOnnxVoiceFiles(uris, cb)
     }
 
+    /**
+     * SAF import for local GGUF models. This is the scoped-storage escape hatch:
+     * the user picks a .gguf anywhere they can browse (USB/SD/Downloads/PC via
+     * wireless ADB file transfer, etc.) and we stream-copy it into the app-private
+     * workspace/models/, which is always readable and which LocalGgufManager
+     * already scans first. Copying is required, not optional: the native engines
+     * (atmosphere-engine gguf.cpp, llama-server) mmap() a *real filesystem path*,
+     * and a SAF content:// grant does not make that raw /storage/... path
+     * openable by path. No 250 MB cap here (unlike attachments) — models are
+     * routinely 1-8 GB; the copy is size-checked against free internal space
+     * only by the failure of the write itself.
+     */
+    private val ggufPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) importGgufModels(uris)
+    }
+
+    private fun importGgufModels(uris: List<Uri>) {
+        consoleExec.submit {
+            val modelsDir = File(File(filesDir, "workspace"), "models").apply { mkdirs() }
+            var imported = 0
+            var skipped = 0
+            for (uri in uris) {
+                try {
+                    val rawName = resolveDisplayName(uri)
+                    if (!rawName.endsWith(".gguf", ignoreCase = true)) {
+                        skipped++
+                        NodeLog.add("[gguf] Skipped non-.gguf pick: $rawName")
+                        continue
+                    }
+                    val safeName = rawName.replace('/', '_').replace('\\', '_')
+                        .ifBlank { "model_${System.currentTimeMillis()}.gguf" }
+                    var target = File(modelsDir, safeName)
+                    if (target.exists()) {
+                        val stem = safeName.dropLast(".gguf".length)
+                        var n = 2
+                        while (target.exists() && n < 1000) {
+                            target = File(modelsDir, "$stem ($n).gguf")
+                            n++
+                        }
+                    }
+                    var lastLoggedMb = 0L
+                    val bytes = streamUriToFile(uri, target, maxBytes = Long.MAX_VALUE, onProgressBytes = { copied ->
+                        val mb = copied / (1024L * 1024L)
+                        if (mb - lastLoggedMb >= 256L) {
+                            lastLoggedMb = mb
+                            NodeLog.add("[gguf] Importing $safeName… ${mb} MB copied")
+                        }
+                    })
+                    NodeLog.add("[gguf] Imported $safeName (${bytes / (1024L * 1024L)} MB) -> ${target.absolutePath}")
+                    imported++
+                } catch (e: Exception) {
+                    NodeLog.add("[gguf] Import failed: ${e.message}")
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "GGUF import failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            runOnUiThread {
+                val msg = when {
+                    imported > 0 && skipped > 0 -> "Imported $imported .gguf model(s), skipped $skipped non-.gguf file(s)"
+                    imported > 0 -> "Imported $imported .gguf model(s) into workspace/models/"
+                    skipped > 0 -> "No .gguf files in that selection"
+                    else -> "GGUF import failed — see AGY Console logs"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                if (imported > 0) nativeChat?.onGgufModelsImported()
+            }
+        }
+    }
+
     private fun loadProfileAvatar(uri: Uri) {
         consoleExec.submit {
             try {
@@ -173,7 +243,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun streamUriToFile(uri: Uri, target: File, maxBytes: Long = 250L * 1024L * 1024L): Long {
+    private fun streamUriToFile(uri: Uri, target: File, maxBytes: Long = 250L * 1024L * 1024L, onProgressBytes: ((Long) -> Unit)? = null): Long {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, ".import_${System.nanoTime()}_${target.name}.tmp")
         try {
@@ -188,6 +258,7 @@ class MainActivity : AppCompatActivity() {
                         if (total > maxBytes) {
                             throw IllegalStateException("${target.name} exceeds ${maxBytes / (1024 * 1024)} MB limit")
                         }
+                        onProgressBytes?.invoke(total)
                         fos.write(buf, 0, n)
                     }
                 }
@@ -523,6 +594,15 @@ class MainActivity : AppCompatActivity() {
                     onnxVoicePicker.launch(arrayOf("*/*"))
                 } catch (e: Exception) {
                     onOnnxVoiceImported = null
+                    Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onPickGgufModels = {
+                try {
+                    // .gguf has no standard MIME type on many OEM file managers,
+                    // so offer */* and filter by extension during import.
+                    ggufPicker.launch(arrayOf("*/*", "application/octet-stream"))
+                } catch (e: Exception) {
                     Toast.makeText(this, "File picker unavailable: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
