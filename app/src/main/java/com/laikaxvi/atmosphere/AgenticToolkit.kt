@@ -2578,7 +2578,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     onHeartbeat = onHeartbeat,
                     abortOnToolCall = abortOnToolCall,
                     holdAllProseDeltas = holdAllProseDeltas,
-                    stopOnCompleteToolCall = stopOnToolCall,
+                    stopOnCompleteToolCall = stopOnCompleteToolCall,
                     bufferAllProse = bufferAllProse,
                     onEngineStatus = onEngineStatus,
                     onTokenDelta = onTokenDelta
