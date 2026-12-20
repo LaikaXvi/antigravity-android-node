@@ -22,6 +22,11 @@ struct SamplerConfig {
     float repeat_penalty = 1.08f;
     int max_tokens = 512;
     int pinned_head_tokens = 512;
+    // Native OpenAI tool protocol: request carried `tools` (and choice != none).
+    // The interceptor diverts trained tool-call markup out of the content
+    // stream into structured tool_call events instead of compat text tags.
+    bool native_tools = false;
+    std::vector<std::string> tool_names;
     AgyGrammarMode grammar_mode = AgyGrammarMode::NONE;
     std::vector<std::string> stop;
     std::string assistant_prefill;
@@ -80,7 +85,8 @@ public:
                  const SamplerConfig& sampler,
                  const std::function<bool(const std::string& piece)>& on_token,
                  const std::function<bool()>& should_abort = nullptr,
-                 const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress = nullptr);
+                 const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress = nullptr,
+                 const std::function<bool(const ToolCallEvent& ev)>& on_tool_call = nullptr);
 
     const ModelConfig& config() const { return cfg_; }
     double last_tok_per_sec() const { return last_tok_per_sec_; }
