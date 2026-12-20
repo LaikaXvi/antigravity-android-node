@@ -186,9 +186,9 @@ object PairingHelper {
         if (isPrivateHost) {
             return ShortPairResult(
                 code = "",
-                shortUrl = "",
-                provider = "",
-                error = "Refused to broadcast local IP externally. Use QR / Copy atmpair:// on LAN, or enable the HTTPS tunnel first."
+                shortUrl = "LAN only — use QR / atmpair://",
+                provider = "local-only",
+                expiresInSec = 0
             )
         }
 
