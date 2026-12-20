@@ -1550,6 +1550,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val contentBuf = StringBuilder()
         val reasoningBuf = StringBuilder()
         val rawFallbackBuf = StringBuilder()
+        val udsToolCalls = JSONArray() // filled by 0x06 native tool-call frames
         var finishReasonStr = ""
         var sawSseData = false
         var streamErrorMsg = ""
@@ -1640,7 +1641,6 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             var lastFrameMs = System.currentTimeMillis()
             var lastLoggedStatus = ""
             var idleDeadlineHit = false
-            val udsToolCalls = JSONArray()
             while (!isCancelled()) {
                 val now = System.currentTimeMillis()
                 if (now - lastHb > 12_000L) {
