@@ -460,9 +460,9 @@ class BridgeHttpServer(
                             out,
                             200,
                             localGguf.statusJson()
-                                .put("systemPrompt", ggufAgent.getSystemPrompt())
-                                .put("defaultSystemPrompt", LocalGgufAgent.DEFAULT_SYSTEM_PROMPT)
-                                .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
+                                .put("systemPrompt", agy.toolkit.getSystemPrompt())
+                                .put("defaultSystemPrompt", AgenticToolkit.DEFAULT_SYSTEM_PROMPT)
+                                .put("isCustomSystemPrompt", agy.toolkit.hasCustomSystemPrompt())
                         )
                     }
                     path == "/proot/status" && method == "GET" -> {
@@ -546,39 +546,37 @@ class BridgeHttpServer(
                             200,
                             JSONObject()
                                 .put("ok", true)
-                                .put("systemPrompt", ggufAgent.getSystemPrompt())
-                                .put("defaultSystemPrompt", LocalGgufAgent.DEFAULT_SYSTEM_PROMPT)
-                                .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
+                                .put("systemPrompt", agy.toolkit.getSystemPrompt())
+                                .put("defaultSystemPrompt", AgenticToolkit.DEFAULT_SYSTEM_PROMPT)
+                                .put("isCustomSystemPrompt", agy.toolkit.hasCustomSystemPrompt())
                         )
                     }
                     path == "/system-prompt" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val nextPrompt = body.optString("systemPrompt", "")
-                        ggufAgent.setSystemPrompt(nextPrompt)
                         agy.toolkit.setSystemPrompt(nextPrompt)
                         writeJson(
                             out,
                             200,
                             JSONObject()
                                 .put("ok", true)
-                                .put("systemPrompt", ggufAgent.getSystemPrompt())
-                                .put("defaultSystemPrompt", LocalGgufAgent.DEFAULT_SYSTEM_PROMPT)
-                                .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
+                                .put("systemPrompt", agy.toolkit.getSystemPrompt())
+                                .put("defaultSystemPrompt", AgenticToolkit.DEFAULT_SYSTEM_PROMPT)
+                                .put("isCustomSystemPrompt", agy.toolkit.hasCustomSystemPrompt())
                         )
                     }
                     path == "/gguf/prompt" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
                         val nextPrompt = body.optString("systemPrompt", "")
-                        ggufAgent.setSystemPrompt(nextPrompt)
                         agy.toolkit.setSystemPrompt(nextPrompt)
                         writeJson(
                             out,
                             200,
                             JSONObject()
                                 .put("ok", true)
-                                .put("systemPrompt", ggufAgent.getSystemPrompt())
-                                .put("defaultSystemPrompt", LocalGgufAgent.DEFAULT_SYSTEM_PROMPT)
-                                .put("isCustomSystemPrompt", ggufAgent.hasCustomSystemPrompt())
+                                .put("systemPrompt", agy.toolkit.getSystemPrompt())
+                                .put("defaultSystemPrompt", AgenticToolkit.DEFAULT_SYSTEM_PROMPT)
+                                .put("isCustomSystemPrompt", agy.toolkit.hasCustomSystemPrompt())
                         )
                     }
                     path == "/gguf/load" && method == "POST" -> {
@@ -707,11 +705,11 @@ class BridgeHttpServer(
                         writeJson(out, 200, localGguf.statusJson().put("ok", true).put("rpcPeers", saved))
                     }
                     path == "/proposals" && method == "GET" -> {
-                        writeJson(out, 200, JSONObject().put("ok", true).put("proposals", ggufAgent.listProposals()))
+                        writeJson(out, 200, JSONObject().put("ok", true).put("proposals", agy.toolkit.listProposals()))
                     }
                     path == "/proposals/decide" && method == "POST" -> {
                         val body = JSONObject(bodyStr.ifBlank { "{}" })
-                        val (code, resp) = ggufAgent.decideProposal(
+                        val (code, resp) = agy.toolkit.decideProposal(
                             body.optString("id"),
                             body.optString("decision")
                         )
