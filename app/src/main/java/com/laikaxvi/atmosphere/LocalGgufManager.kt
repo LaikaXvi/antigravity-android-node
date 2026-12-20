@@ -2,6 +2,8 @@ package com.laikaxvi.atmosphere
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
 import org.json.JSONArray
 import org.json.JSONObject
@@ -341,6 +343,26 @@ class LocalGgufManager(
 
     val internalModelsDir: File = File(workspaceDir, "models").apply { mkdirs() }
 
+    /**
+     * True only when raw-path access to shared storage is actually usable.
+     * On targetSdk >= 30 (scoped storage) READ/WRITE_EXTERNAL_STORAGE are no-ops
+     * for Download/Models/etc.; the File API works iff the user has granted
+     * MANAGE_EXTERNAL_STORAGE ("All files access") in system Settings.
+     * Returns false on pre-R devices without the legacy read permission.
+     * Note: this does NOT cover SAF grants — a content:// Uri grant does not
+     * make the underlying /storage/... path openable by the native engine,
+     * which mmap()s a real path. SAF-picked files must be copied into
+     * [internalModelsDir] (see MainActivity.importGgufModels) to be loadable.
+     */
+    fun hasExternalStorageAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+    }
+
     fun searchDirectories(): List<File> {
         val dirs = mutableListOf(internalModelsDir)
         try {
@@ -368,6 +390,16 @@ class LocalGgufManager(
         val found = LinkedHashMap<String, GgufModelInfo>()
         for (dir in searchDirectories()) {
             if (!dir.exists() || !dir.isDirectory) continue
+            if (!dir.canRead()) {
+                // Scoped storage: exists but FUSE/MediaProvider denies the raw path
+                // (no All Files Access). Say so instead of silently reporting "0 found".
+                if (dir != internalModelsDir) {
+                    NodeLog.add("[gguf] Cannot read ${dir.absolutePath} " +
+                        "(hasExternalStorageAccess=${hasExternalStorageAccess()}); " +
+                        "grant All Files Access or import the .gguf via SAF into workspace/models/")
+                }
+                continue
+            }
             try {
                 dir.walkTopDown()
                     .maxDepth(3)
