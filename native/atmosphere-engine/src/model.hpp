@@ -89,6 +89,11 @@ public:
     size_t cached_token_count() const { return cached_tokens_.size(); }
 
     bool save_kv_snapshot(const std::string& path) const;
+    // Copies KV state, then writes on a detached thread. The sync version
+    // blocked the single-threaded server for ~100ms-1s (and ~150 MB of SSD
+    // writes) after EVERY turn. Copy-first makes the async version safe to
+    // call right before a new generation overwrites the live cache.
+    void save_kv_snapshot_async(const std::string& path);
     int load_kv_snapshot(const std::string& path);
 
 private:
