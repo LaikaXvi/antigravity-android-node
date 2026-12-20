@@ -167,6 +167,66 @@ std::string sanitize_id(const std::string& raw) {
     return out;
 }
 
+// Collect (name, arguments) entries from a raw OpenAI tool_calls JSON array:
+// [{"id":...,"type":"function","function":{"name":N,"arguments":A}}, ...]
+std::vector<std::pair<std::string, std::string>> extract_tool_call_entries(const std::string& arr) {
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t p = 0;
+    while (true) {
+        size_t b = arr.find('{', p);
+        if (b == std::string::npos) break;
+        size_t e = agy::agy_detail::json_balanced_end(arr, b);
+        if (e == std::string::npos) break;
+        std::string elem = arr.substr(b, e - b);
+        // The function object carries name/arguments; fall back to the element itself.
+        std::string target = elem;
+        size_t fp = 0;
+        if (agy::agy_detail::json_object_value_pos(elem, "function", fp)) {
+            size_t fe = agy::agy_detail::json_balanced_end(elem, fp);
+            if (fe != std::string::npos) target = elem.substr(fp, fe - fp);
+        }
+        agy::ToolCallEvent ev;
+        if (agy::agy_detail::parse_tool_call_object(target, ev) && !ev.name.empty()) {
+            out.emplace_back(ev.name, ev.arguments);
+        }
+        p = e;
+    }
+    return out;
+}
+
+// Tool function names from a request `tools` array (for native-tool validation).
+std::vector<std::string> extract_tool_names(const std::string& body) {
+    std::vector<std::string> names;
+    size_t p = body.find("\"tools\"");
+    if (p == std::string::npos) return names;
+    p = body.find('[', p);
+    if (p == std::string::npos) return names;
+    size_t e = agy::agy_detail::json_balanced_end(body, p);
+    if (e == std::string::npos) return names;
+    std::string arr = body.substr(p, e - p);
+    size_t q = 0;
+    while (true) {
+        size_t b = arr.find('{', q);
+        if (b == std::string::npos) break;
+        size_t be = agy::agy_detail::json_balanced_end(arr, b);
+        if (be == std::string::npos) break;
+        std::string elem = arr.substr(b, be - b);
+        size_t fp = 0;
+        std::string target = elem;
+        if (agy::agy_detail::json_object_value_pos(elem, "function", fp)) {
+            size_t fe = agy::agy_detail::json_balanced_end(elem, fp);
+            if (fe != std::string::npos) target = elem.substr(fp, fe - fp);
+        }
+        size_t np = 0;
+        std::string nm;
+        if (agy::agy_detail::json_object_value_pos(target, "name", np) && agy::agy_detail::json_string_value(target, np, nm) && !nm.empty()) {
+            names.push_back(nm);
+        }
+        q = be;
+    }
+    return names;
+}
+
 std::vector<agy::ChatMessage> extract_messages(const std::string& body) {
     std::vector<agy::ChatMessage> msgs;
     size_t p = body.find("\"messages\"");
@@ -202,6 +262,16 @@ std::vector<agy::ChatMessage> extract_messages(const std::string& body) {
                 parse_json_string(body, p, val);
                 if (k == "role") m.role = std::move(val);
                 else if (k == "content") m.content = std::move(val);
+            } else if (k == "tool_calls" && p < body.size() && body[p] == '[') {
+                // Capture raw array, parse entries after the message loop below
+                // (store temporarily in content-independent field via tool_calls).
+                size_t e = agy::agy_detail::json_balanced_end(body, p);
+                if (e != std::string::npos) {
+                    m.tool_calls = extract_tool_call_entries(body.substr(p, e - p));
+                    p = e;
+                } else {
+                    break;
+                }
             } else {
                 // Skip non-string value (nested object/array/primitive)
                 int sub = 0;
@@ -223,7 +293,7 @@ std::vector<agy::ChatMessage> extract_messages(const std::string& body) {
                 }
             }
         }
-        if (!m.role.empty() && !m.content.empty()) {
+        if (!m.role.empty() && (!m.content.empty() || !m.tool_calls.empty())) {
             msgs.push_back(std::move(m));
         }
     }
@@ -401,7 +471,8 @@ int main(int argc, char** argv) {
         int cli,
         const std::string& body,
         const std::function<bool(const std::string&)>& emit_piece,
-        const std::function<void(const std::string&, const std::string&)>& emit_status
+        const std::function<void(const std::string&, const std::string&)>& emit_status,
+        const std::function<bool(const std::string& id, const std::string& name, const std::string& arguments)>& emit_tool_call
     ) -> std::string {
         auto msgs = extract_messages(body);
         std::string req_cid = sanitize_id(extract_json_string(body, "conversation_id"));
@@ -414,6 +485,14 @@ int main(int argc, char** argv) {
         sc.stop           = extract_json_stop(body);
         sc.assistant_prefill = extract_json_string(body, "assistant_prefill");
         sc.grammar_mode   = agy::parse_agy_grammar_mode(extract_json_string(body, "agy_mode"));
+        // Native OpenAI tool protocol: tools present + choice != "none" turns
+        // on the interceptor (trained markup -> structured tool_call events)
+        // instead of the legacy compat <tool_call> text protocol.
+        {
+            std::string choice = extract_json_string(body, "tool_choice");
+            sc.tool_names = extract_tool_names(body);
+            sc.native_tools = !sc.tool_names.empty() && choice != "none";
+        }
 
         if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
             if (!active_conv_id.empty()) {
@@ -439,7 +518,10 @@ int main(int argc, char** argv) {
             ssize_t r = ::recv(cli, &c, 1, MSG_PEEK | MSG_DONTWAIT);
             return r == 0;
         };
-        int n_gen = model.generate(msgs, sc, emit_piece, client_gone, emit_status);
+        int n_gen = model.generate(msgs, sc, emit_piece, client_gone, emit_status,
+            [&](const agy::ToolCallEvent& ev) {
+                return emit_tool_call(ev.id, ev.name, ev.arguments);
+            });
         std::cerr << "[atmosphere-engine] Generated " << n_gen << " tokens (" << model.last_tok_per_sec() << " tok/s)\n";
         return req_cid;
     };
@@ -472,6 +554,14 @@ int main(int argc, char** argv) {
                                 [&](const std::string& status, const std::string& phase_json) {
                                     if (!status.empty()) send_bin_frame(ucli, 0x02, status);
                                     if (!phase_json.empty()) send_bin_frame(ucli, 0x03, phase_json);
+                                },
+                                [&](const std::string& id, const std::string& name, const std::string& arguments) {
+                                    // 0x06 = native tool call; payload is a JSON array of
+                                    // OpenAI-shaped tool_call objects (one per event).
+                                    std::string payload = "[{\"id\":\"" + json_escape(id) +
+                                        "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(name) +
+                                        "\",\"arguments\":\"" + json_escape(arguments) + "\"}}]";
+                                    return send_bin_frame(ucli, 0x06, payload);
                                 }
                             );
                             send_bin_frame(ucli, 0x04, "");
@@ -614,6 +704,8 @@ int main(int argc, char** argv) {
                 ::close(cli);
                 continue;
             }
+            bool sent_tool_call = false;
+            int tool_call_index = 0;
             std::string req_cid = handle_chat_generation(
                 cli,
                 body,
@@ -628,8 +720,20 @@ int main(int argc, char** argv) {
                     if (!phase_json.empty()) {
                         send_str(cli, "data: {\"agy_phase\":" + phase_json + "}\n\n");
                     }
+                },
+                [&](const std::string& id, const std::string& name, const std::string& arguments) {
+                    sent_tool_call = true;
+                    std::string ev = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":" +
+                        std::to_string(tool_call_index++) +
+                        ",\"id\":\"" + json_escape(id) +
+                        "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(name) +
+                        "\",\"arguments\":\"" + json_escape(arguments) + "\"}}]}}]}\n\n";
+                    return send_str(cli, ev);
                 }
             );
+            if (sent_tool_call) {
+                send_str(cli, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n");
+            }
             send_str(cli, "data: [DONE]\n\n");
             ::close(cli);
             // Persist updated KV cache snapshot AFTER closing client socket -> zero user-facing latency!
