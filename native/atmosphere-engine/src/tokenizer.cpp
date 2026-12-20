@@ -493,6 +493,34 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
                                             const std::string& arch,
                                             const std::string& assistant_prefill) const {
     std::ostringstream ss;
+    // Prior native tool calls rendered back in each template's trained markup
+    // (arguments already JSON text). Without this, assistant tool-call turns
+    // vanished from history (content is null/empty) and models lost the thread.
+    auto esc_name = [](const std::string& n) {
+        std::string o;
+        for (char c : n) { if (c == '"' || c == '\\') o.push_back('\\'); o.push_back(c); }
+        return o;
+    };
+    auto tool_suffix = [&](const ChatMessage& m, int style) {
+        if (m.tool_calls.empty()) return std::string();
+        std::string o;
+        if (style == 2) { // Mistral [TOOL_CALLS][{...},{...}]
+            o += "[TOOL_CALLS][";
+            for (size_t i = 0; i < m.tool_calls.size(); ++i) {
+                if (i) o += ",";
+                o += "{\"name\":\"" + esc_name(m.tool_calls[i].first) + "\",\"arguments\":" + m.tool_calls[i].second + "}";
+            }
+            o += "]";
+            return o;
+        }
+        for (const auto& tc : m.tool_calls) {
+            if (style == 1) // Llama-3 python_tag
+                o += "<|python_tag|>{\"name\":\"" + esc_name(tc.first) + "\",\"parameters\":" + tc.second + "}";
+            else // ChatML/Gemma <tool_call> blocks
+                o += "<tool_call>{\"name\":\"" + esc_name(tc.first) + "\",\"arguments\":" + tc.second + "}</tool_call>";
+        }
+        return o;
+    };
     const bool is_gemma = arch.find("gemma") != std::string::npos;
     if (is_gemma) {
         std::string pending_sys;
@@ -508,7 +536,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
                 ss << pending_sys << "\n\n";
                 pending_sys.clear();
             }
-            ss << m.content << "<end_of_turn>\n";
+            ss << m.content << tool_suffix(m, 0) << "<end_of_turn>\n";
         }
         ss << "<start_of_turn>model\n";
         if (!assistant_prefill.empty()) ss << assistant_prefill;
@@ -523,7 +551,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
             std::string role = m.role;
             if (role != "system" && role != "user" && role != "assistant" && role != "tool") role = "user";
             if (role == "tool") role = "user"; // harness already folds tool results into user text
-            ss << "<|start_header_id|>" << role << "<|end_header_id|>\n\n" << m.content << "<|eot_id|>";
+            ss << "<|start_header_id|>" << role << "<|end_header_id|>\n\n" << m.content << tool_suffix(m, 1) << "<|eot_id|>";
         }
         ss << "<|start_header_id|>assistant<|end_header_id|>\n\n";
         if (!assistant_prefill.empty()) ss << assistant_prefill;
@@ -542,7 +570,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
                 continue;
             }
             if (m.role == "assistant") {
-                ss << m.content << "</s>";
+                ss << m.content << tool_suffix(m, 2) << "</s>";
                 continue;
             }
             ss << "[INST] ";
@@ -565,7 +593,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
         if (last.find("/think") != std::string::npos) want_think = true;
     }
     for (const auto& m : msgs) {
-        ss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
+        ss << "<|im_start|>" << m.role << "\n" << m.content << tool_suffix(m, 0) << "<|im_end|>\n";
     }
     ss << "<|im_start|>assistant\n";
     // Skip Qwen3's 200-token hidden monologue by default so replies stream immediately
