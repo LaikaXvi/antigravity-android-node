@@ -1640,6 +1640,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             var lastFrameMs = System.currentTimeMillis()
             var lastLoggedStatus = ""
             var idleDeadlineHit = false
+            val udsToolCalls = JSONArray()
             while (!isCancelled()) {
                 val now = System.currentTimeMillis()
                 if (now - lastHb > 12_000L) {
@@ -1700,6 +1701,14 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     }
                     0x03 -> {} // phase telemetry (status frames 0x02 already carry the readable label)
                     0x04 -> break // done
+                    0x06 -> { // native tool call: payload is a JSON array of OpenAI-shaped tool_call objects
+                        try {
+                            val arr = JSONArray(text)
+                            for (i in 0 until arr.length()) {
+                                arr.optJSONObject(i)?.let { udsToolCalls.put(it) }
+                            }
+                        } catch (_: Exception) {}
+                    }
                     0x05 -> return StreamedTurnResult(500, text, "", JSONArray(), false)
                 }
             }
@@ -1711,7 +1720,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         } finally {
             try { sock.close() } catch (_: Exception) {}
         }
-        return StreamedTurnResult(200, "", contentBuf.toString(), JSONArray(), streamedAny)
+        return StreamedTurnResult(200, "", contentBuf.toString(), udsToolCalls, streamedAny)
     }
 
     fun toolDefinitions(): JSONArray {
