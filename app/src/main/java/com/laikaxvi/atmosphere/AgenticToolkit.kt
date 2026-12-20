@@ -10,6 +10,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -1529,8 +1530,12 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         onTokenDelta: (String) -> Unit
     ): StreamedTurnResult {
         val sock = LocalSocket(LocalSocket.SOCKET_STREAM)
+        // Short poll timeout set BEFORE connect: LocalSocket SO_TIMEOUT applied
+        // after connect is unreliable on some Android builds and reads could
+        // then block forever on a wedged engine. 5s polls let the loop below
+        // enforce its own 90s frame-idle watchdog regardless of impl quirks.
+        try { sock.soTimeout = 5_000 } catch (_: Exception) {}
         sock.connect(LocalSocketAddress(udsPath, LocalSocketAddress.Namespace.FILESYSTEM))
-        sock.soTimeout = 90_000
 
         val contentBuf = StringBuilder()
         val reasoningBuf = StringBuilder()
@@ -1622,14 +1627,23 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
 
             onEngineStatus?.invoke("Thinking…")
             val dis = DataInputStream(sock.inputStream)
+            var lastFrameMs = System.currentTimeMillis()
+            var lastLoggedStatus = ""
+            var idleDeadlineHit = false
             while (!isCancelled()) {
                 val now = System.currentTimeMillis()
                 if (now - lastHb > 12_000L) {
                     onHeartbeat?.invoke()
                     lastHb = now
                 }
-                val frameType = try { dis.readByte().toInt() and 0xFF } catch (_: Exception) { break }
-                val frameLen = try { dis.readInt() } catch (_: Exception) { break }
+                if (now - lastFrameMs > 90_000L) {
+                    idleDeadlineHit = true
+                    NodeLog.add("[atmosphere-engine] UDS idle watchdog: no frame for 90s (content=${contentBuf.length} chars) — aborting turn instead of hanging forever")
+                    break
+                }
+                val frameType = try { dis.readByte().toInt() and 0xFF } catch (e: SocketTimeoutException) { continue } catch (_: Exception) { break }
+                val frameLen = try { dis.readInt() } catch (e: SocketTimeoutException) { continue } catch (_: Exception) { break }
+                lastFrameMs = System.currentTimeMillis()
                 if (frameLen < 0 || frameLen > 8 * 1024 * 1024) break
                 val data = ByteArray(frameLen)
                 if (frameLen > 0) dis.readFully(data)
@@ -1662,13 +1676,28 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                             }
                         }
                     }
-                    0x02 -> if (text.isNotEmpty()) onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else "Thinking…")
-                    0x03 -> {} // phase telemetry
+                    0x02 -> if (text.isNotEmpty()) {
+                        // Surface the engine's REAL progress (prefill %, tok/s, ...).
+                        // Mapping every status to "Thinking…" made a slow prefill
+                        // indistinguishable from a deadlock. Show it, and mirror
+                        // changes into NodeLog so AGY Console can diagnose hangs.
+                        val shown = text.take(140)
+                        if (shown != lastLoggedStatus) {
+                            lastLoggedStatus = shown
+                            NodeLog.add("[atmosphere-engine] $shown")
+                        }
+                        onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else shown)
+                    }
+                    0x03 -> {} // phase telemetry (status frames 0x02 already carry the readable label)
                     0x04 -> break // done
                     0x05 -> return StreamedTurnResult(500, text, "", JSONArray(), false)
                 }
             }
             if (!isCancelled()) flushPending(force = true)
+            if (idleDeadlineHit) {
+                try { sock.close() } catch (_: Exception) {}
+                return StreamedTurnResult(408, "atmosphere-engine produced no frame for 90s (idle watchdog). The engine may be wedged in prefill/decode (OpenCL) — see AGY Console [atmosphere-engine] lines.", "", JSONArray(), false, "", finishReasonStr)
+            }
         } finally {
             try { sock.close() } catch (_: Exception) {}
         }
