@@ -1170,7 +1170,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                const SamplerConfig& sampler,
                                const std::function<bool(const std::string& piece)>& on_token,
                                const std::function<bool()>& should_abort,
-                               const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress) {
+                               const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress,
+                               const std::function<bool(const ToolCallEvent& ev)>& on_tool_call) {
     if (on_progress) on_progress("Tokenizing prompt…", "");
     // Message-level compaction FIRST: drop oldest non-system turns until the
     // prompt fits. The old token-level head/tail splice cut straight through
@@ -1301,6 +1302,9 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
 
     ToolJsonFsm json_fsm;
     CodeTagGuard code_guard;
+    // Native tool protocol: divert trained tool-call markup out of the content
+    // stream into structured events (see ToolCallInterceptor in agentic_fsm.hpp).
+    ToolCallInterceptor tool_ic(sampler.tool_names);
     if (sampler.grammar_mode == AgyGrammarMode::TOOL_JSON) {
         json_fsm.seed(sampler.assistant_prefill);
     } else if (sampler.grammar_mode == AgyGrammarMode::CODE_TAG) {
@@ -1331,6 +1335,22 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                  " tokens (" + fmt_tps(gen_tps) + " tok/s)…";
                 on_progress(dl, make_phase_json("decode", "running", dl));
             }
+        }
+        // Native tool protocol intercept (takes precedence over text grammars;
+        // grammar modes are only used by the legacy compat prefill path).
+        if (sampler.native_tools) {
+            std::vector<ToolCallEvent> completed;
+            std::string safe = tool_ic.feed(piece, completed);
+            if (!safe.empty()) {
+                if (!on_token(safe)) return false;
+                gen_tail += safe;
+                if (gen_tail.size() > 256) gen_tail.erase(0, gen_tail.size() - 256);
+            }
+            for (const auto& ev : completed) {
+                if (on_tool_call && !on_tool_call(ev)) return false;
+            }
+            if (!completed.empty()) return false; // stop after tool call(s), like finish_reason=tool_calls
+            return true;
         }
         bool fsm_stop = false;
         if (!piece.empty()) {
@@ -1446,6 +1466,14 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         have_logits = true;
     }
 
+    if (sampler.native_tools) {
+        std::vector<ToolCallEvent> completed;
+        std::string rest = tool_ic.flush();
+        // A just-completed call may only surface at flush if generation ended
+        // exactly on the closing markup; normally feed() reports it inline.
+        if (!rest.empty()) on_token(rest);
+        (void)completed;
+    }
     auto t1 = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(t1 - t0).count();
     if (generated > 0 && secs > 1e-4) {
