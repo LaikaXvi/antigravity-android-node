@@ -3666,7 +3666,7 @@ class NativeChatController(
         }
 
         // 5. System Prompt (Local Persona)
-        val ggufAgent = rt?.server?.ggufAgent
+        val ggufAgent = rt?.agy?.toolkit
         if (ggufAgent != null) {
             val spCard = settingsCard("System Prompt (Local Persona)")
             spCard.addView(TextView(activity).apply {
@@ -9653,14 +9653,12 @@ class NativeChatController(
                 NodeForegroundService.getRemoteEndpoint(activity).isNotBlank()
             if (!isRemote && rt != null) {
                 val replyText = when {
-                    spArg.isEmpty() -> "Current system prompt:\n\n${rt.server.ggufAgent.getSystemPrompt()}"
+                    spArg.isEmpty() -> "Current system prompt:\n\n${rt.agy.toolkit.getSystemPrompt()}"
                     spArg.equals("reset", ignoreCase = true) || spArg.equals("default", ignoreCase = true) -> {
-                        rt.server.ggufAgent.setSystemPrompt("")
                         rt.agy.toolkit.setSystemPrompt("")
                         "System prompt reset to default."
                     }
                     else -> {
-                        rt.server.ggufAgent.setSystemPrompt(spArg)
                         rt.agy.toolkit.setSystemPrompt(spArg)
                         "Saved new system prompt."
                     }
