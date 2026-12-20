@@ -515,6 +515,49 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
         return encode(ss.str(), true);
     }
 
+    // Llama-3 (and derivatives) use header tokens, NOT ChatML. Detect by
+    // vocab, not arch string: emitting <|im_start|> text pieces into a
+    // Llama-3 model made the system turn invisible to its trained format.
+    if (has_token("<|start_header_id|>")) {
+        for (const auto& m : msgs) {
+            std::string role = m.role;
+            if (role != "system" && role != "user" && role != "assistant" && role != "tool") role = "user";
+            if (role == "tool") role = "user"; // harness already folds tool results into user text
+            ss << "<|start_header_id|>" << role << "<|end_header_id|>\n\n" << m.content << "<|eot_id|>";
+        }
+        ss << "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        if (!assistant_prefill.empty()) ss << assistant_prefill;
+        return encode(ss.str(), add_bos_default_);
+    }
+
+    // Mistral / Llama-2 style [INST] models (no ChatML tokens in vocab):
+    // system text merges into the first instruction as <<SYS>>...<</SYS>>.
+    if (has_token("[INST]") && !has_token("<|im_start|>")) {
+        std::string pending_sys;
+        bool first_inst = true;
+        for (const auto& m : msgs) {
+            if (m.role == "system") {
+                if (!pending_sys.empty()) pending_sys += "\n\n";
+                pending_sys += m.content;
+                continue;
+            }
+            if (m.role == "assistant") {
+                ss << m.content << "</s>";
+                continue;
+            }
+            ss << "[INST] ";
+            if (first_inst && !pending_sys.empty()) {
+                ss << "<<SYS>>\n" << pending_sys << "\n<</SYS>>\n\n";
+                pending_sys.clear();
+            }
+            first_inst = false;
+            ss << m.content << " [/INST]";
+        }
+        if (!pending_sys.empty()) ss << "[INST] <<SYS>>\n" << pending_sys << "\n<</SYS>>\n\n[input]\n [/INST]";
+        if (!assistant_prefill.empty()) ss << assistant_prefill;
+        return encode(ss.str(), add_bos_default_);
+    }
+
     // Qwen2 / Qwen3 / ChatML default
     bool want_think = false;
     if (!msgs.empty()) {
