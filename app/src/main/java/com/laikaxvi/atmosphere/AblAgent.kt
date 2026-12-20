@@ -209,6 +209,20 @@ class AblAgent(
                 autonomousMode = autonomousMode,
                 requestedMaxSteps = maxSteps
             )
+            val isQuickTier = pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL && !autonomousMode
+            val continuityBudget = when {
+                autonomousMode -> 2200
+                isQuickTier -> 900
+                pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1600
+                else -> 2200
+            }
+            val interpretBudget = when {
+                autonomousMode -> Int.MAX_VALUE
+                isQuickTier -> 900
+                pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1600
+                else -> Int.MAX_VALUE
+            }
+            val interpretCtx = toolkit.interpretPromptForContext(prompt, interpretBudget)
             val temporalCtx = if (!autonomousMode) {
                 toolkit.memoryStore.buildTemporalContextBlock(
                     nowMs = turnStartSyncedMs,
@@ -219,7 +233,7 @@ class AblAgent(
                 conversationId = cid,
                 priorMessages = priorMessages,
                 keptVerbatimCount = rawHistory.size,
-                maxChars = 2200
+                maxChars = continuityBudget
             )
             val matchedSkillCtx = if (!isPureCapabilitiesQuestion) toolkit.matchRelevantSkillContext(cleanUserText) else ""
             val workspaceCtx = if (!isPureCapabilitiesQuestion && (intentPlan.includeWorkspaceListing || intentPlan.includeActiveFileContent)) {
@@ -241,11 +255,12 @@ class AblAgent(
             )
 
             val effectiveUserPrompt = buildString {
-                if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
                 if (continuityCtx.isNotBlank()) append(continuityCtx).append("\n")
                 if (openRequestsCtx.isNotBlank()) append(openRequestsCtx).append("\n\n")
                 if (matchedSkillCtx.isNotBlank()) append(matchedSkillCtx)
                 if (workspaceCtx.isNotBlank()) append(workspaceCtx).append("\n")
+                if (temporalCtx.isNotBlank()) append(temporalCtx).append("\n\n")
+                if (interpretCtx.isNotBlank()) append(interpretCtx).append("\n\n")
                 append(prompt.take(16000))
                 if (intentPlan.taskGuidance.isNotBlank() && !autonomousMode) append("\n\n").append(intentPlan.taskGuidance)
                 if (cognitiveScaffold.isNotBlank()) append("\n\n").append(cognitiveScaffold)
@@ -318,16 +333,16 @@ class AblAgent(
                 )
             }
 
-            // Per-turn cached system prompt + interpretation block. Previously
-            // buildReq() rebuilt both on EVERY step (re-reading .agents files,
-            // re-scanning skills/tools/man dirs, re-running InterpretationEngine
-            // over mind/diary/memory) — same freshness as Local's once-per-turn
-            // build, at a fraction of the repeated IO. Keyed by compat mode
-            // because the compat tool instructions differ.
-            val sysPromptCache = HashMap<Boolean, String>()
-            fun sysPromptFor(compatMode: Boolean): String = sysPromptCache.getOrPut(compatMode) {
-                toolkit.buildSystemPrompt(includeCompatTools = compatMode) + "\n\n" +
-                    toolkit.interpretPromptForContext(prompt)
+            // Per-turn cached system prompt. Previously buildReq() rebuilt it on
+            // EVERY step (re-reading .agents files, re-scanning skills/tools/man
+            // dirs, re-running InterpretationEngine over mind/diary/memory).
+            // Interpretation now lives in the user preamble tail (interpretCtx:
+            // stable system prefix, volatile tail — matches Local and preserves
+            // KV prefix caching). Keyed by compat mode + compact tier.
+            val sysPromptCache = HashMap<String, String>()
+            fun sysPromptFor(compatMode: Boolean): String = sysPromptCache.getOrPut("$compatMode/$isQuickTier") {
+                if (isQuickTier) toolkit.buildCompactSystemPrompt(includeCompatTools = compatMode)
+                else toolkit.buildSystemPrompt(includeCompatTools = compatMode)
             }
 
             fun synthesizeFinalReply(reason: String): String {
