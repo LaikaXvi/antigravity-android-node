@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -13,6 +14,9 @@ namespace agy {
 struct ChatMessage {
     std::string role;
     std::string content;
+    // Prior native tool calls for assistant turns: (function name, arguments JSON text).
+    // Rendered back into the model's trained tool-call markup by format_chat.
+    std::vector<std::pair<std::string, std::string>> tool_calls;
 };
 
 class Tokenizer {
