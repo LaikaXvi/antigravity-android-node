@@ -318,6 +318,18 @@ class AblAgent(
                 )
             }
 
+            // Per-turn cached system prompt + interpretation block. Previously
+            // buildReq() rebuilt both on EVERY step (re-reading .agents files,
+            // re-scanning skills/tools/man dirs, re-running InterpretationEngine
+            // over mind/diary/memory) — same freshness as Local's once-per-turn
+            // build, at a fraction of the repeated IO. Keyed by compat mode
+            // because the compat tool instructions differ.
+            val sysPromptCache = HashMap<Boolean, String>()
+            fun sysPromptFor(compatMode: Boolean): String = sysPromptCache.getOrPut(compatMode) {
+                toolkit.buildSystemPrompt(includeCompatTools = compatMode) + "\n\n" +
+                    toolkit.interpretPromptForContext(prompt)
+            }
+
             fun synthesizeFinalReply(reason: String): String {
                 if (isCancelled()) return ""
                 planSummaryStart()
@@ -336,7 +348,7 @@ class AblAgent(
                                     "Stay strictly in your configured system prompt persona and summarize the outcome or blocker cleanly."
                             )
                     )
-                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = false) + "\n\n" + toolkit.interpretPromptForContext(prompt)
+                    val sysPrompt = sysPromptFor(false)
                     val msgs = toolkit.buildNormalizedMessages(sysPrompt, synthHistory, useCompat)
                     val req = JSONObject().apply {
                         put("model", ablModelId)
@@ -387,7 +399,7 @@ class AblAgent(
                 onHeartbeat?.invoke()
 
                 fun buildReq(compat: Boolean, includePenalties: Boolean = !(noPenaltyModels[modelSpec] ?: false)): JSONObject {
-                    val sysPrompt = toolkit.buildSystemPrompt(includeCompatTools = compat) + "\n\n" + toolkit.interpretPromptForContext(prompt)
+                    val sysPrompt = sysPromptFor(compat)
                     val msgs = toolkit.buildNormalizedMessages(sysPrompt, rawHistory, compat)
                     return JSONObject().apply {
                         put("model", ablModelId)
