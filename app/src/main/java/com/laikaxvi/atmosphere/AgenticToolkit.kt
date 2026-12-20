@@ -1271,6 +1271,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         var preambleChecked = false
         var sawEngineTelemetry = false
         var fallbackChunks = 0
+        var lastLoggedEngineStatus = ""
         var lastHb = System.currentTimeMillis()
         val suspectPrefixes = listOf(
             "here", "right", "okay", "ok", "sure", "alright", "well", "certainly", "hello", "hi", "hey"
@@ -1403,11 +1404,19 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
                     val agyStatus = chunk.optString("agy_status", "").trim()
                     if (agyStatus.isNotEmpty()) {
                         sawEngineTelemetry = true
-                        onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else "Thinking…")
+                        // Surface REAL engine progress (prefill %, tok/s), not a flat "Thinking…"
+                        val shownStatus = agyStatus.take(140)
+                        if (shownStatus != lastLoggedEngineStatus) {
+                            lastLoggedEngineStatus = shownStatus
+                            NodeLog.add("[atmosphere-engine] $shownStatus")
+                        }
+                        onEngineStatus?.invoke(if (suppressLiveStream) "Working…" else shownStatus)
                     }
                     val agyPhase = chunk.optJSONObject("agy_phase")
                     if (agyPhase != null) {
                         sawEngineTelemetry = true
+                        val phaseLabel = agyPhase.optString("label", "").trim()
+                        if (phaseLabel.isNotEmpty()) NodeLog.add("[atmosphere-engine] phase: $phaseLabel")
                     }
 
                     val choice0 = chunk.optJSONArray("choices")?.optJSONObject(0) ?: continue
@@ -2396,6 +2405,201 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             File("/system/xbin/$bin")
         )
         return candidates.any { it.exists() && it.isFile }
+    }
+
+    // ---- Shared learned-memory / module-introspection helpers ----
+    // (Moved from LocalGgufAgent so every backend uses one toolkit.)
+
+    @Synchronized
+    fun loadLearnedMemory(): JSONObject {
+        return try {
+            if (learnedMemoryFile.exists() && learnedMemoryFile.isFile) {
+                JSONObject(learnedMemoryFile.readText(Charsets.UTF_8))
+            } else {
+                JSONObject()
+            }
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    @Synchronized
+    fun recordLearnedMemory(moduleApis: List<String>, unavailableMods: List<String>) {
+        if (moduleApis.isEmpty() && unavailableMods.isEmpty()) return
+        try {
+            val mem = loadLearnedMemory()
+            val apisObj = mem.optJSONObject("moduleApis") ?: JSONObject()
+            for (entry in moduleApis) {
+                val pkg = entry.substringBefore(':').trim()
+                val sig = entry.substringAfter(':', "").trim()
+                if (pkg.isNotBlank() && sig.isNotBlank()) {
+                    apisObj.put(pkg, sig.take(260))
+                }
+            }
+            while (apisObj.length() > 40) {
+                val firstKey = apisObj.keys().takeIf { it.hasNext() }?.next() ?: break
+                apisObj.remove(firstKey)
+            }
+            mem.put("moduleApis", apisObj)
+
+            val fbObj = mem.optJSONObject("stdlibFallbacks") ?: JSONObject()
+            for (m in unavailableMods) {
+                val alt = ConversationalHarness.stdlibAlternativeFor(m) ?: "Python standard library"
+                fbObj.put(m, alt)
+            }
+            while (fbObj.length() > 40) {
+                val firstKey = fbObj.keys().takeIf { it.hasNext() }?.next() ?: break
+                fbObj.remove(firstKey)
+            }
+            mem.put("stdlibFallbacks", fbObj)
+            learnedMemoryFile.parentFile?.mkdirs()
+            learnedMemoryFile.writeText(mem.toString(2), Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun logToolOutputToConsole(tag: String, raw: String) {
+        val lines = raw.replace("\r\n", "\n").split("\n").map { it.trimEnd() }.filter { it.isNotBlank() }
+        for (line in lines.take(14)) {
+            NodeLog.add("[$tag] ${line.take(260)}")
+        }
+        if (lines.size > 14) {
+            NodeLog.add("[$tag] … (${lines.size - 14} more lines)")
+        }
+    }
+
+    fun findMissingPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
+        val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct()
+        if (mods.isEmpty()) return emptyList()
+        val useProot = terminal.isProotAvailable()
+        val pyBin = agy.pythonRuntime.pythonBin
+        if (!useProot && !pyBin.exists()) return emptyList()
+        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
+        val code = "import importlib.util, sys\n" +
+            "print(' '.join(m for m in sys.argv[1:] if m not in sys.stdlib_module_names and importlib.util.find_spec(m) is None))\n"
+        return try {
+            val (ok, out) = runSubprocess(listOf(pyExec, "-B", "-c", code) + mods, 15L, isCancelled)
+            if (!ok) return emptyList()
+            ConversationalHarness.commandOutputBody(out).trim().split(Regex("\\s+")).filter { it in mods }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Discovers already-installed third-party packages in site-packages mentioned by whole word in [text]. */
+
+    fun discoverMentionedSiteModules(text: String): List<String> {
+        val sp = agy.pythonRuntime.sitePackages
+        if (!sp.exists() || !sp.isDirectory) return emptyList()
+        val low = text.lowercase()
+        val ignored = setOf("pip", "certifi", "_distutils_hack", "pkg_resources", "setuptools", "wheel", "bin", "__pycache__")
+        val out = mutableListOf<String>()
+        sp.listFiles()?.forEach { f ->
+            if (f.name.startsWith(".") || f.name.endsWith(".dist-info") || f.name.endsWith(".egg-info") || f.name.endsWith(".pth")) return@forEach
+            val base = when {
+                f.isFile && f.name.endsWith(".py") -> f.name.removeSuffix(".py")
+                f.isDirectory -> f.name
+                else -> return@forEach
+            }
+            if (base in ignored || !Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(base)) return@forEach
+            if (Regex("\\b" + Regex.escape(base.lowercase()) + "\\b").containsMatchIn(low)) {
+                out.add(base)
+            }
+        }
+        return out.distinct()
+    }
+
+    /** Introspects top-level callable signatures of installed non-stdlib Python modules so 4B models call exact APIs. */
+
+    fun inspectPythonModules(modules: List<String>, isCancelled: () -> Boolean): List<String> {
+        val mods = modules.filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it) }.distinct().take(4)
+        if (mods.isEmpty()) return emptyList()
+        val useProot = terminal.isProotAvailable()
+        val pyBin = agy.pythonRuntime.pythonBin
+        if (!useProot && !pyBin.exists()) return emptyList()
+        val pyExec = if (useProot) "/usr/local/bin/python3" else pyBin.absolutePath
+        val code = "import importlib, inspect, sys\n" +
+            "for name in sys.argv[1:]:\n" +
+            "    if name in sys.stdlib_module_names:\n" +
+            "        continue\n" +
+            "    try:\n" +
+            "        m = importlib.import_module(name)\n" +
+            "        items = []\n" +
+            "        for a in [x for x in dir(m) if not x.startswith('_')]:\n" +
+            "            obj = getattr(m, a, None)\n" +
+            "            if callable(obj):\n" +
+            "                try:\n" +
+            "                    sig = str(inspect.signature(obj))\n" +
+            "                except Exception:\n" +
+            "                    sig = '(...)'\n" +
+            "                items.append(f'{a}{sig}')\n" +
+            "            if len(items) >= 10:\n" +
+            "                break\n" +
+            "        if items:\n" +
+            "            print(f'{name}: ' + ', '.join(items))\n" +
+            "    except Exception:\n" +
+            "        pass\n"
+        return try {
+            val (ok, out) = runSubprocess(listOf(pyExec, "-B", "-c", code) + mods, 8L, isCancelled)
+            if (!ok) return emptyList()
+            ConversationalHarness.commandOutputBody(out).lines().map { it.trim() }.filter { it.isNotBlank() }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+
+    /**
+     * Unified local-engine streaming used by EVERY backend: atmosphere-engine
+     * via binary UDS when its socket is live, otherwise OpenAI-compatible HTTP
+     * SSE (llama.cpp / atmosphere-engine TCP). This replaces LocalGgufAgent's
+     * private duplicate streaming parser — there is one streaming toolkit.
+     */
+    fun callEngineStream(
+        reqBody: JSONObject,
+        udsPath: String?,
+        endpointUrl: String,
+        bearerToken: String = "",
+        isCancelled: () -> Boolean,
+        onHeartbeat: (() -> Unit)?,
+        abortOnToolCall: Boolean = false,
+        holdAllProseDeltas: Boolean = false,
+        stopOnCompleteToolCall: Boolean = false,
+        bufferAllProse: Boolean = false,
+        onEngineStatus: ((String) -> Unit)? = null,
+        onTokenDelta: (String) -> Unit
+    ): StreamedTurnResult {
+        if (!udsPath.isNullOrBlank() && File(udsPath).exists()) {
+            try {
+                return callAgyEngineUdsBinaryStream(
+                    udsPath = udsPath,
+                    reqBody = reqBody,
+                    isCancelled = isCancelled,
+                    onHeartbeat = onHeartbeat,
+                    abortOnToolCall = abortOnToolCall,
+                    holdAllProseDeltas = holdAllProseDeltas,
+                    stopOnCompleteToolCall = stopOnToolCall,
+                    bufferAllProse = bufferAllProse,
+                    onEngineStatus = onEngineStatus,
+                    onTokenDelta = onTokenDelta
+                )
+            } catch (e: Exception) {
+                NodeLog.add("[atmosphere-engine] UDS binary IPC fallback to HTTP: ${e.message}")
+            }
+        }
+        return callChatCompletionsStream(
+            reqBody = reqBody,
+            endpointUrl = endpointUrl,
+            bearerToken = bearerToken,
+            isCancelled = isCancelled,
+            onHeartbeat = onHeartbeat,
+            abortOnToolCall = abortOnToolCall,
+            holdAllProseDeltas = holdAllProseDeltas,
+            stopOnCompleteToolCall = stopOnCompleteToolCall,
+            bufferAllProse = bufferAllProse,
+            onEngineStatus = onEngineStatus,
+            onTokenDelta = onTokenDelta
+        )
     }
 
     fun executeTool(name: String, args: JSONObject, isCancelled: () -> Boolean = { false }): Pair<Boolean, String> {
