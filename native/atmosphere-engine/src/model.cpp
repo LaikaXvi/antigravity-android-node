@@ -133,22 +133,14 @@ void TransformerModel::ensure_kv_capacity(int needed_tokens) {
 }
 
 void TransformerModel::maybe_trim_layer_cache(int layer_idx) {
-    if (layer_idx < (cfg_.n_layers * 3) / 4 || layer_idx >= cfg_.n_layers) return;
-    const size_t avail = avail_ram_mb();
-    if (avail == 0 || avail >= 750) return;
-
-    const auto& lw = layers_[layer_idx];
-    const TensorView* list[] = {lw.wq, lw.wk, lw.wv, lw.wo, lw.w_gate, lw.w_up, lw.w_down};
-    for (const TensorView* tv : list) {
-        if (tv && !cl_.has_tensor(tv)) {
-            gguf_.release_pages(tv);
-        }
-    }
-    if (!ram_guard_logged_) {
-        ram_guard_logged_ = true;
-        std::cerr << "[atmosphere-engine] RAM headroom guard active (MemAvailable=" << avail
-                  << " MB < 750 MB): evicting overflow layer pages to protect Android UI\n";
-    }
+    // DELIBERATELY DISABLED (was: MADV_DONTNEED the last quarter of layers
+    // whenever MemAvailable < 750 MB, checked EVERY token).
+    // MemAvailable already EXCLUDES reclaimable page cache, so this guard
+    // fired precisely when eviction was unnecessary — and then every
+    // following token re-faulted those layers back from SSD, turning
+    // decode into a page-fault storm. The kernel reclaims page cache
+    // under real pressure far better than a userspace heuristic can.
+    (void)layer_idx;
 }
 
 bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err) {
@@ -435,23 +427,23 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             if (use_opencl) {
                 const int target_layers = std::min(gpu_layers, cfg_.n_layers);
                 const size_t avail_mb = avail_ram_mb();
-                const size_t budget_mb = (avail_mb > 1500)
-                    ? std::min<size_t>(680, ((avail_mb - 1400) * 60) / 100)
+                // Adreno shares unified RAM; budget tracks headroom above a
+                // 1.2 GB floor for Android UI + KV cache + activations.
+                const size_t budget_mb = (avail_mb > 1700)
+                    ? std::min<size_t>(900, ((avail_mb - 1200) * 60) / 100)
                     : 0;
                 const size_t budget_bytes = budget_mb * 1024ULL * 1024ULL;
                 int tensors_uploaded = 2; // l0.wq + l0.w_up already uploaded
 
-                // Pass A: Upload wq across all layers (allows wq GPU || wk+wv CPU co-exec)
+                // Interleave wq+w_up PER LAYER (was: all wq first, then all
+                // w_up — budget could exhaust on wq alone leaving later
+                // layers with only half the co-exec pair). Per-layer pairs
+                // give every covered layer both GPU||CPU overlap points.
                 for (int l = 1; l < target_layers; ++l) {
                     const TensorView* wq = layers_[l].wq;
-                    if (!wq || cl_.uploaded_bytes() + wq->nbytes > budget_bytes) break;
-                    if (cl_.upload_tensor(wq)) ++tensors_uploaded;
-                }
-                // Pass B: Upload w_up across layers up to <=680MB budget (allows w_up GPU || w_gate CPU co-exec)
-                for (int l = 1; l < target_layers; ++l) {
+                    if (wq && cl_.uploaded_bytes() + wq->nbytes <= budget_bytes && cl_.upload_tensor(wq)) ++tensors_uploaded;
                     const TensorView* w_up = layers_[l].w_up;
-                    if (!w_up || cl_.uploaded_bytes() + w_up->nbytes > budget_bytes) break;
-                    if (cl_.upload_tensor(w_up)) ++tensors_uploaded;
+                    if (w_up && cl_.uploaded_bytes() + w_up->nbytes <= budget_bytes && cl_.upload_tensor(w_up)) ++tensors_uploaded;
                 }
 
                 for (int l = 0; l < target_layers; ++l) {
@@ -541,15 +533,11 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 }
                 return true;
             };
-            // Initial aggressive warmup + periodic background retention so kswapd/FUSE never evicts pages
-            if (!run_pass(16ULL * 1024ULL * 1024ULL, 10, 1150)) return;
-            while (!stop_warmup_.load(std::memory_order_acquire)) {
-                for (int t = 0; t < 150; ++t) {
-                    if (stop_warmup_.load(std::memory_order_acquire)) return;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-                if (!run_pass(32ULL * 1024ULL * 1024ULL, 20, 1400)) return;
-            }
+            // ONE paced warmup pass only. The old code looped forever,
+            // re-WILLNEED-ing the whole file every ~15s: pure SSD/CPU
+            // waste competing with decode page faults for the same
+            // bandwidth, for zero benefit once pages are resident.
+            run_pass(16ULL * 1024ULL * 1024ULL, 10, 1150);
         });
     }
     return true;
@@ -1068,8 +1056,10 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc, size_t gen_star
 
     // Bounded min-heap Top-K selection accelerated with 16-wide NEON threshold filtering
     const int k = std::clamp(sc.top_k, 1, std::min(V, 256));
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(static_cast<size_t>(k));
+    // Reuse the candidate buffer across tokens (was a fresh heap alloc per token)
+    static thread_local std::vector<std::pair<float, int32_t>> cand_tls;
+    cand_tls.clear();
+    std::vector<std::pair<float, int32_t>>& cand = cand_tls;
     auto min_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
         return a.first > b.first;
     };
@@ -1182,8 +1172,29 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                                const std::function<bool()>& should_abort,
                                const std::function<void(const std::string& status, const std::string& phase_json)>& on_progress) {
     if (on_progress) on_progress("Tokenizing prompt…", "");
-    std::vector<int32_t> prompt = tokenizer_.format_chat(messages, cfg_.arch, sampler.assistant_prefill);
+    // Message-level compaction FIRST: drop oldest non-system turns until the
+    // prompt fits. The old token-level head/tail splice cut straight through
+    // the system prompt (head kept only ~512 tokens, i.e. a fraction of the
+    // harness's ~2k-token agentic system prompt) and produced turn-structure-
+    // breaking hybrids — models quite literally could not see most of the
+    // system prompt. System messages are pinned; token splice remains only
+    // as a last resort for a single turn that overflows by itself.
+    std::vector<ChatMessage> work_msgs = messages;
+    std::vector<int32_t> prompt = tokenizer_.format_chat(work_msgs, cfg_.arch, sampler.assistant_prefill);
     if (prompt.empty()) return 0;
+    {
+        const int max_prompt_pre = std::max(1, cfg_.max_ctx - 64);
+        size_t pinned = 0;
+        while (pinned < work_msgs.size() && work_msgs[pinned].role == "system") ++pinned;
+        while (static_cast<int>(prompt.size()) > max_prompt_pre && work_msgs.size() > pinned + 1) {
+            work_msgs.erase(work_msgs.begin() + static_cast<long>(pinned));
+            prompt = tokenizer_.format_chat(work_msgs, cfg_.arch, sampler.assistant_prefill);
+        }
+        if (static_cast<int>(prompt.size()) > max_prompt_pre && on_progress) {
+            on_progress("Prompt too large: dropped " + std::to_string(messages.size() - work_msgs.size()) +
+                        " oldest turn(s) to fit ctx (system prompt preserved)", "");
+        }
+    }
 
     struct GenBusyGuard {
         std::atomic<bool>& flag;
@@ -1191,7 +1202,10 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         ~GenBusyGuard() { flag.store(false, std::memory_order_relaxed); }
     } busy_guard(in_flight_gen_);
     const int max_prompt = std::max(1, cfg_.max_ctx - 64);
-    compact_prompt_preserving_head(prompt, max_prompt, sampler.pinned_head_tokens);
+    // Last-resort token splice (single-turn overflow only; normal multi-turn
+    // overflow is handled by message dropping above). Keep a large head so
+    // system/persona text survives even here.
+    compact_prompt_preserving_head(prompt, max_prompt, std::max(sampler.pinned_head_tokens, max_prompt * 2 / 3));
 
     // Prefix KV-cache reuse: find longest matching prefix with cached_tokens_
     size_t common = 0;
@@ -1449,35 +1463,72 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     return generated;
 }
 
-bool TransformerModel::save_kv_snapshot(const std::string& path) const {
-    if (cached_tokens_.empty()) return false;
+namespace {
+struct KvSnapshotHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t model_sig;
+    uint32_t n_layers;
+    uint32_t kv_blocks_per_pos;
+    uint32_t n_tokens;
+    uint32_t reserved;
+};
+
+bool write_kv_snapshot_file(const std::string& path, const KvSnapshotHeader& hdr,
+                            const std::vector<int32_t>& toks,
+                            const std::vector<std::vector<BlockQ8_0_F32>>& k_layers,
+                            const std::vector<std::vector<BlockQ8_0_F32>>& v_layers) {
     std::string tmp = path + ".tmp";
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
-    struct Header {
-        uint32_t magic;
-        uint32_t version;
-        uint64_t model_sig;
-        uint32_t n_layers;
-        uint32_t kv_blocks_per_pos;
-        uint32_t n_tokens;
-        uint32_t reserved;
-    } hdr{0x564B4741u, 1u, model_sig_, static_cast<uint32_t>(cfg_.n_layers),
-          static_cast<uint32_t>(kv_blocks_per_pos_), static_cast<uint32_t>(cached_tokens_.size()), 0u};
-
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    ofs.write(reinterpret_cast<const char*>(cached_tokens_.data()),
-              static_cast<std::streamsize>(cached_tokens_.size() * sizeof(int32_t)));
+    ofs.write(reinterpret_cast<const char*>(toks.data()),
+              static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
     const std::streamsize layer_bytes =
-        static_cast<std::streamsize>(cached_tokens_.size() * static_cast<size_t>(kv_blocks_per_pos_) * sizeof(BlockQ8_0_F32));
-    for (int l = 0; l < cfg_.n_layers; ++l) {
-        ofs.write(reinterpret_cast<const char*>(k_cache_[l].data()), layer_bytes);
-        ofs.write(reinterpret_cast<const char*>(v_cache_[l].data()), layer_bytes);
+        static_cast<std::streamsize>(toks.size() * static_cast<size_t>(hdr.kv_blocks_per_pos) * sizeof(BlockQ8_0_F32));
+    for (uint32_t l = 0; l < hdr.n_layers; ++l) {
+        ofs.write(reinterpret_cast<const char*>(k_layers[l].data()), layer_bytes);
+        ofs.write(reinterpret_cast<const char*>(v_layers[l].data()), layer_bytes);
     }
     ofs.close();
     if (!ofs.good()) return false;
     std::rename(tmp.c_str(), path.c_str());
     return true;
+}
+} // namespace
+
+bool TransformerModel::save_kv_snapshot(const std::string& path) const {
+    if (cached_tokens_.empty()) return false;
+    KvSnapshotHeader hdr{0x564B4741u, 1u, model_sig_, static_cast<uint32_t>(cfg_.n_layers),
+                         static_cast<uint32_t>(kv_blocks_per_pos_),
+                         static_cast<uint32_t>(cached_tokens_.size()), 0u};
+    return write_kv_snapshot_file(path, hdr, cached_tokens_, k_cache_, v_cache_);
+}
+
+void TransformerModel::save_kv_snapshot_async(const std::string& path) {
+    if (cached_tokens_.empty()) return;
+    KvSnapshotHeader hdr{0x564B4741u, 1u, model_sig_, static_cast<uint32_t>(cfg_.n_layers),
+                         static_cast<uint32_t>(kv_blocks_per_pos_),
+                         static_cast<uint32_t>(cached_tokens_.size()), 0u};
+    std::vector<int32_t> toks = cached_tokens_;
+    std::vector<std::vector<BlockQ8_0_F32>> k_copy;
+    std::vector<std::vector<BlockQ8_0_F32>> v_copy;
+    const size_t layer_elems = static_cast<size_t>(cached_tokens_.size()) * static_cast<size_t>(kv_blocks_per_pos_);
+    k_copy.reserve(k_cache_.size());
+    v_copy.reserve(v_cache_.size());
+    for (size_t l = 0; l < k_cache_.size(); ++l) {
+        const auto& kc = k_cache_[l];
+        const auto& vc = v_cache_[l];
+        k_copy.emplace_back(kc.begin(), kc.begin() + static_cast<long>(std::min(layer_elems, kc.size())));
+        v_copy.emplace_back(vc.begin(), vc.begin() + static_cast<long>(std::min(layer_elems, vc.size())));
+    }
+    try {
+        std::thread([path, hdr, toks = std::move(toks), k_copy = std::move(k_copy), v_copy = std::move(v_copy)]() mutable {
+            write_kv_snapshot_file(path, hdr, toks, k_copy, v_copy);
+        }).detach();
+    } catch (...) {
+        write_kv_snapshot_file(path, hdr, toks, k_copy, v_copy);
+    }
 }
 
 int TransformerModel::load_kv_snapshot(const std::string& path) {
