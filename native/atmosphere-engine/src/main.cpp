@@ -286,11 +286,16 @@ int main(int argc, char** argv) {
     int port = 8767;
     int ctx_size = 2048;
 #if defined(__ANDROID__)
-    int threads = 4;
+    // Default to ALL cores; the harness passes an explicit --threads for
+    // eco/balanced profiles. (Was hard-coded 4, capping turbo at 4 cores
+    // even on 8-core devices.)
+    int threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    if (threads <= 0) threads = 4;
 #else
     int threads = std::max(4, static_cast<int>(std::thread::hardware_concurrency()));
 #endif
     int gpu_layers = 0;
+    int prio = 0; // --prio N: request nice = -N (best effort; 0 = untouched)
     std::string cpu_mask;
     std::string kv_dir;
     std::string uds_path;
@@ -309,6 +314,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-dir") kv_dir = next();
         else if (a == "--uds") uds_path = next();
         else if (a == "--api-key") api_key = next();
+        else if (a == "--prio") prio = std::atoi(next().c_str());
     }
 
     if (model_path.empty()) {
@@ -322,8 +328,12 @@ int main(int argc, char** argv) {
         if (slash != std::string::npos) model_basename = model_basename.substr(slash + 1);
     }
 
-    // Keep normal priority (0) on performance cores (cpu0..3 LITTLE cores remain isolated for UI & FUSE)
-    ::setpriority(PRIO_PROCESS, 0, 0);
+    // Process priority: --prio N asks for nice=-N (turbo). Unprivileged
+    // processes may not be able to raise priority below 0 — best effort.
+    // With no --cpu-mask the scheduler is free to spread pool threads over
+    // all cores (turbo); a mask pins the main thread's affinity set, which
+    // the ThreadPool then respects when choosing its 1:1 core pins.
+    if (prio != 0) ::setpriority(PRIO_PROCESS, 0, -prio);
     pin_cpu_mask(cpu_mask);
 
     std::cerr << "[atmosphere-engine] v0.3.0 (Systematic 5-Stage Agentic FSM + Pinned-Head KV Context + Adreno/NEON Co-Exec) loading " << model_path << "...\n";
@@ -408,7 +418,7 @@ int main(int argc, char** argv) {
         if (!kv_dir.empty() && !req_cid.empty() && req_cid != active_conv_id) {
             if (!active_conv_id.empty()) {
                 emit_status("Saving previous conversation KV cache…", "");
-                model.save_kv_snapshot(kv_dir + "/" + active_conv_id + ".kv");
+                model.save_kv_snapshot_async(kv_dir + "/" + active_conv_id + ".kv");
             }
             emit_status("Checking flash KV cache…", "");
             auto tkv0 = std::chrono::steady_clock::now();
@@ -467,7 +477,7 @@ int main(int argc, char** argv) {
                             send_bin_frame(ucli, 0x04, "");
                             ::close(ucli);
                             if (!kv_dir.empty() && !ucid.empty()) {
-                                model.save_kv_snapshot(kv_dir + "/" + ucid + ".kv");
+                                model.save_kv_snapshot_async(kv_dir + "/" + ucid + ".kv");
                             }
                             continue;
                         }
@@ -624,7 +634,7 @@ int main(int argc, char** argv) {
             ::close(cli);
             // Persist updated KV cache snapshot AFTER closing client socket -> zero user-facing latency!
             if (!kv_dir.empty() && !req_cid.empty()) {
-                model.save_kv_snapshot(kv_dir + "/" + req_cid + ".kv");
+                model.save_kv_snapshot_async(kv_dir + "/" + req_cid + ".kv");
             }
             continue;
         }
