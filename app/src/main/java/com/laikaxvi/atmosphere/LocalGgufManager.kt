@@ -520,11 +520,17 @@ class LocalGgufManager(
         }
         return when (eff) {
             // Keep poll=0 so BridgeHttpServer & cloudflared stay responsive; boost prio=2 for turbo/balanced decode
-            "turbo" -> PerfTuning("turbo", threadsGen = 4, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 512, ctxSize = 2048, prio = 2)
+            // Turbo uses ALL cores: decode GEMV is memory-bandwidth bound, and
+            // big-core-only pinning (the old hard cap of 4 threads) left the
+            // LITTLE cluster's streaming bandwidth unused. Balanced keeps the
+            // perf-core set; eco stays minimal.
+            "turbo" -> PerfTuning("turbo", threadsGen = allCores(), threadsBatch = allCores(), pollLevel = 0, batchSize = 512, ubatchSize = 512, ctxSize = 2048, prio = 2)
             "eco" -> PerfTuning("eco", threadsGen = 2, threadsBatch = 3, pollLevel = 0, batchSize = 256, ubatchSize = 256, ctxSize = 1536, prio = -1)
-            else -> PerfTuning("balanced", threadsGen = 3, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = 2)
+            else -> PerfTuning("balanced", threadsGen = 4, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = 2)
         }
     }
+
+    private fun allCores(): Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
 
     fun statusJson(): JSONObject {
         val models = JSONArray()
@@ -635,12 +641,19 @@ class LocalGgufManager(
         val useAgyEngine = engineBackend == "atmosphere-engine" && isAgyEngineAvailable() && !hasRpcCluster
         val isLargeModel = file.length() > 3_200_000_000L
         val isLargeSolo = isLargeModel && !hasRpcCluster
-        val effCtx = (ctxSize ?: if (isLargeModel) 1024 else tuning.ctxSize).coerceIn(1024, 8192)
+        // Large models previously got ctx=1024, which (with the engine's old
+        // token-splice compaction) cut the ~2k-token system prompt in half.
+        // KV cache grows lazily to tokens actually used, so 2048 costs RAM
+        // only when the conversation really gets that long. Eco keeps 1024.
+        val effCtx = (ctxSize ?: if (isLargeModel && tuning.effectiveProfile != "eco") 2048 else if (isLargeModel) 1024 else tuning.ctxSize).coerceIn(1024, 8192)
         val effBatch = if (isLargeModel) 128 else tuning.batchSize
         val effUbatch = if (isLargeModel) 128 else tuning.ubatchSize
-        val effGenThreads = (threads ?: tuning.threadsGen).coerceIn(1, 4)
-        val effBatchThreads = tuning.threadsBatch.coerceIn(effGenThreads, 4)
-        val coreMask = computePerfCoreMask(effBatchThreads)
+        val totalCores = allCores()
+        val effGenThreads = (threads ?: tuning.threadsGen).coerceIn(1, totalCores)
+        val effBatchThreads = tuning.threadsBatch.coerceIn(effGenThreads, totalCores)
+        // Turbo: no perf-core mask (engine pins 1:1 to all cores itself).
+        // Balanced/eco keep the perf-only mask to leave LITTLE cores for UI.
+        val coreMask = if (tuning.effectiveProfile == "turbo") null else computePerfCoreMask(effBatchThreads)
 
         synchronized(lock) {
             // Never reload an already-loaded model just because Auto temp fluctuated by 1 degree
@@ -654,13 +667,17 @@ class LocalGgufManager(
                 val memAgy = ActivityManager.MemoryInfo()
                 amAgy?.getMemoryInfo(memAgy)
                 val (agyNgl, planNote) = if (gpuLayers > 0 && hasAdrenoOpenCL() && memAgy.availMem >= 1_900_000_000L) {
-                    34 to "coexec-wq+wup (<=680MB, avail=${memAgy.availMem / (1024 * 1024)}MB)"
+                    34 to "coexec-wq+wup (<=900MB engine budget, avail=${memAgy.availMem / (1024 * 1024)}MB)"
                 } else {
                     val (gpuPlan, pNote) = computeGpuLayerPlan(file.length(), gpuLayers)
                     (gpuPlan.firstOrNull() ?: 0) to pNote
                 }
-                val agyThreads = if (tuning.effectiveProfile == "eco") 2 else 4
-                val agyMask = computePerfCoreMask(agyThreads, reservePrimeForUi = (tuning.effectiveProfile == "eco")) ?: coreMask
+                // Threads follow the resolved profile (turbo = all cores,
+                // balanced = 4 perf, eco = 2). Was hard-coded 4 for every
+                // profile, silently capping turbo well below the ceiling.
+                val agyThreads = effGenThreads
+                val agyMask = if (tuning.effectiveProfile == "turbo") null
+                    else computePerfCoreMask(agyThreads, reservePrimeForUi = (tuning.effectiveProfile == "eco")) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {
                     "atmosphere-engine v0.3 (Hybrid Adreno ${agyNgl}L + NEON)"
                 } else {
@@ -684,6 +701,10 @@ class LocalGgufManager(
                     if (agyMask != null) {
                         cmd.add("--cpu-mask")
                         cmd.add(agyMask)
+                    }
+                    if (tuning.prio > 0) {
+                        cmd.add("--prio")
+                        cmd.add(tuning.prio.toString())
                     }
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workspaceDir)
