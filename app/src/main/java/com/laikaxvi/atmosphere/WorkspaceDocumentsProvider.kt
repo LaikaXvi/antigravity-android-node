@@ -111,9 +111,16 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         )
         row.add(Root.COLUMN_MIME_TYPES, "*/*")
         row.add(Root.COLUMN_AVAILABLE_BYTES, root.usableSpace)
-        val iconRes = context?.applicationInfo?.icon ?: 0
+        val iconRes = context?.applicationInfo?.icon?.takeIf { it != 0 } ?: android.R.drawable.sym_def_app_icon
         row.add(Root.COLUMN_ICON, iconRes)
         return result
+    }
+
+    override fun getDocumentType(documentId: String): String {
+        val root = workspaceRoot()
+        val file = resolveDocFile(root, documentId)
+        if (!file.exists()) throw FileNotFoundException("Not found: $documentId")
+        return guessMimeType(file)
     }
 
     override fun isChildDocument(parentDocumentId: String?, documentId: String?): Boolean {
@@ -203,6 +210,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         if (!ok && !target.exists()) {
             throw FileNotFoundException("Failed to create ${target.name}")
         }
+        notifyChildChange(parentDocumentId)
         return docIdFor(root, target)
     }
 
@@ -214,6 +222,8 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         if (safeName.isBlank()) throw FileNotFoundException("Invalid target name")
         val dst = File(src.parentFile ?: root, safeName)
         if (!src.renameTo(dst)) throw FileNotFoundException("Rename failed: ${src.name} -> $safeName")
+        val parentId = docIdFor(root, src.parentFile ?: root)
+        notifyChildChange(parentId)
         return docIdFor(root, dst)
     }
 
@@ -221,8 +231,19 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val root = workspaceRoot()
         val target = resolveDocFile(root, documentId)
         if (target == root || !target.exists()) throw FileNotFoundException("Cannot delete: $documentId")
+        val parentId = docIdFor(root, target.parentFile ?: root)
         val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
         if (!deleted) throw FileNotFoundException("Failed to delete: $documentId")
+        notifyChildChange(parentId)
+    }
+
+    private fun notifyChildChange(parentDocumentId: String) {
+        try {
+            val ctx = context ?: return
+            val authority = "${ctx.packageName}.documents"
+            val uri = android.provider.DocumentsContract.buildChildDocumentsUri(authority, parentDocumentId)
+            ctx.contentResolver.notifyChange(uri, null, false)
+        } catch (_: Exception) { }
     }
 
     private fun includeFile(result: MatrixCursor, root: File, file: File) {

@@ -805,6 +805,10 @@ class BridgeHttpServer(
                         )
                         writeJson(out, code, resp)
                     }
+                    path == "/files/zip" && method == "GET" -> {
+                        val rel = query["path"] ?: ""
+                        serveWorkspaceZip(out, rel)
+                    }
                     path.startsWith("/files/") && (method == "GET" || method == "HEAD") -> {
                         val rawRel = path.removePrefix("/files/").replace("+", "%2B")
                         val rel = URLDecoder.decode(rawRel, "UTF-8")
@@ -1619,6 +1623,51 @@ class BridgeHttpServer(
         }
         val finalRel = target.canonicalFile.relativeTo(root).path.replace('\\', '/')
         return 200 to JSONObject().put("ok", true).put("path", finalRel)
+    }
+
+    private fun serveWorkspaceZip(out: BufferedOutputStream, relPath: String) {
+        val root = agy.workspaceDir.canonicalFile
+        val cleanRel = relPath.trim().trimStart('/', '\\')
+        val target = if (cleanRel.isEmpty()) root else File(root, cleanRel).canonicalFile
+        if ((target != root && !target.path.startsWith(root.path + File.separator)) || !target.exists() || !target.isDirectory) {
+            writeJson(out, 404, JSONObject().put("ok", false).put("error", "Folder not found"))
+            return
+        }
+        val safeName = (if (target == root) "workspace" else target.name.trimStart('.').ifBlank { "folder" })
+            .replace(Regex("[^A-Za-z0-9._-]"), "_") + ".zip"
+        val tmpZip = File.createTempFile("atm-export-", ".zip", agy.appContext.cacheDir)
+        try {
+            java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(tmpZip), 64 * 1024)).use { zos ->
+                target.walkTopDown().onFail { _, _ -> }.forEach { f ->
+                    if (!f.isFile) return@forEach
+                    val canon = try { f.canonicalFile } catch (_: Exception) { return@forEach }
+                    if (!canon.path.startsWith(target.path + File.separator)) return@forEach
+                    val rel = try { canon.relativeTo(target).path.replace(File.separatorChar, '/') } catch (_: Exception) { return@forEach }
+                    val prefix = if (target == root) "" else "${target.name}/"
+                    zos.putNextEntry(java.util.zip.ZipEntry("$prefix$rel"))
+                    try {
+                        f.inputStream().use { inp -> inp.copyTo(zos, 64 * 1024) }
+                    } finally {
+                        zos.closeEntry()
+                    }
+                }
+            }
+            val header = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: application/zip\r\n")
+                append("Content-Disposition: attachment; filename=\"$safeName\"\r\n")
+                append("Content-Length: ${tmpZip.length()}\r\n")
+                append("Access-Control-Allow-Origin: *\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(header.toByteArray(Charsets.UTF_8))
+            tmpZip.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
+            out.flush()
+        } catch (e: Exception) {
+            try { writeJson(out, 500, JSONObject().put("ok", false).put("error", e.message ?: "ZIP failed")) } catch (_: Exception) { }
+        } finally {
+            try { tmpZip.delete() } catch (_: Exception) { }
+        }
     }
 
     private fun serveWorkspaceFile(

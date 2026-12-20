@@ -6642,6 +6642,145 @@ class NativeChatController(
         }
     }
 
+    private fun saveStreamToDownloads(fileName: String, mime: String, subPath: String = "Atmosphere", writer: (java.io.OutputStream) -> Unit): android.net.Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cleanSub = subPath.trim('/').ifBlank { "Atmosphere" }
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$cleanSub")
+            }
+            val resolver = activity.contentResolver
+            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore rejected download")
+            resolver.openOutputStream(uri)?.use { out -> writer(out) }
+                ?: throw IllegalStateException("Could not open Downloads stream")
+            uri
+        } else {
+            @Suppress("DEPRECATION")
+            val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subPath.trim('/')).apply { mkdirs() }
+            val dst = File(dlDir, fileName)
+            java.io.FileOutputStream(dst).use { out -> writer(out) }
+            android.net.Uri.fromFile(dst)
+        }
+    }
+
+    private fun exportFolderAsZipToDownloads(dir: File, shareAfter: Boolean = false) {
+        if (!dir.exists() || !dir.isDirectory) return
+        val safeStem = dir.name.trimStart('.').ifBlank { "folder" }.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+        val zipName = "${safeStem}-${stamp}.zip"
+        Toast.makeText(activity, "Zipping ${dir.name}…", Toast.LENGTH_SHORT).show()
+        bgExec.submit {
+            try {
+                var fileCount = 0
+                var totalBytes = 0L
+                val rootCanon = dir.canonicalFile
+                val uri = saveStreamToDownloads(zipName, "application/zip", "Atmosphere") { rawOut ->
+                    java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(rawOut, 64 * 1024)).use { zos ->
+                        dir.walkTopDown().onFail { _, _ -> }.forEach { f ->
+                            if (!f.isFile) return@forEach
+                            val canon = try { f.canonicalFile } catch (_: Exception) { return@forEach }
+                            if (!canon.path.startsWith(rootCanon.path + File.separator)) return@forEach
+                            val rel = try { canon.relativeTo(rootCanon).path.replace(File.separatorChar, '/') } catch (_: Exception) { return@forEach }
+                            val entryName = "${dir.name}/$rel"
+                            zos.putNextEntry(java.util.zip.ZipEntry(entryName))
+                            try {
+                                f.inputStream().use { inp -> inp.copyTo(zos, 64 * 1024) }
+                                fileCount++
+                                totalBytes += f.length()
+                            } finally {
+                                zos.closeEntry()
+                            }
+                        }
+                    }
+                }
+                mainHandler.post {
+                    val sizeLabel = fbFormatSize(totalBytes)
+                    Toast.makeText(
+                        activity,
+                        "Exported $fileCount files ($sizeLabel) → Downloads/Atmosphere/$zipName",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    if (shareAfter && uri != null) {
+                        try {
+                            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                type = "application/zip"
+                                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            activity.startActivity(android.content.Intent.createChooser(send, "Share $zipName"))
+                        } catch (se: Exception) {
+                            Toast.makeText(activity, "Saved to Downloads, share failed: ${se.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(activity, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun copyFolderToDownloads(dir: File) {
+        if (!dir.exists() || !dir.isDirectory) return
+        val destFolderName = dir.name.ifBlank { "export" }
+        Toast.makeText(activity, "Copying ${dir.name} to Downloads…", Toast.LENGTH_SHORT).show()
+        bgExec.submit {
+            try {
+                var copied = 0
+                var failed = 0
+                val rootCanon = dir.canonicalFile
+                dir.walkTopDown().onFail { _, _ -> }.forEach { f ->
+                    if (!f.isFile) return@forEach
+                    try {
+                        val canon = f.canonicalFile
+                        if (!canon.path.startsWith(rootCanon.path + File.separator)) return@forEach
+                        val relParent = canon.parentFile?.let {
+                            if (it == rootCanon) "" else it.relativeTo(rootCanon).path.replace(File.separatorChar, '/')
+                        }.orEmpty()
+                        val sub = if (relParent.isEmpty()) "Atmosphere/$destFolderName" else "Atmosphere/$destFolderName/$relParent"
+                        saveStreamToDownloads(f.name, fbGuessMime(f), sub) { out ->
+                            f.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
+                        }
+                        copied++
+                    } catch (_: Exception) {
+                        failed++
+                    }
+                }
+                mainHandler.post {
+                    val extra = if (failed > 0) " ($failed skipped)" else ""
+                    Toast.makeText(
+                        activity,
+                        "Copied $copied files$extra → Downloads/Atmosphere/$destFolderName",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(activity, "Copy failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun shareWorkspaceFile(file: File, rootDir: File) {
+        if (!file.exists() || !file.isFile) return
+        try {
+            val docId = WorkspaceDocumentsProvider.docIdFor(rootDir, file)
+            val uri = android.provider.DocumentsContract.buildDocumentUri("${activity.packageName}.documents", docId)
+            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = fbGuessMime(file)
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(android.content.Intent.createChooser(send, "Share ${file.name}"))
+        } catch (e: Exception) {
+            Toast.makeText(activity, "Share failed: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun promptRenameFile(f: File, onChanged: () -> Unit) {
         val inp = styledInput("New name", f.name)
         val wrap = LinearLayout(activity).apply {
@@ -7478,13 +7617,44 @@ class NativeChatController(
                         openFileBrowserItem(item, activeRoot) { renderBrowser() }
                     }
                 }
-                if (item.isFile) {
+                if (item.isDirectory) {
+                    v.setOnLongClickListener {
+                        val opts = arrayOf(
+                            "Export Folder as ZIP to Downloads",
+                            "Copy Folder to Downloads/Atmosphere",
+                            "Export & Share ZIP",
+                            "Rename",
+                            "Delete Folder"
+                        )
+                        AlertDialog.Builder(activity)
+                            .setTitle(item.name)
+                            .setItems(opts) { _, which ->
+                                when (which) {
+                                    0 -> exportFolderAsZipToDownloads(item, shareAfter = false)
+                                    1 -> copyFolderToDownloads(item)
+                                    2 -> exportFolderAsZipToDownloads(item, shareAfter = true)
+                                    3 -> renameFileFromBrowser(item) { renderBrowser() }
+                                    4 -> AlertDialog.Builder(activity)
+                                        .setTitle("Delete folder ${item.name}?")
+                                        .setMessage("All files inside ${item.name} will be permanently deleted.")
+                                        .setPositiveButton("Delete") { _, _ ->
+                                            if (item.deleteRecursively()) renderBrowser()
+                                            else Toast.makeText(activity, "Failed to delete ${item.name}", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .setNegativeButton("Cancel", null)
+                                        .show()
+                                }
+                            }
+                            .show()
+                        true
+                    }
+                } else if (item.isFile) {
                     v.setOnLongClickListener {
                         val isAud = fbCategoryOf(item) == "audio"
                         val opts = if (isAud) {
-                            arrayOf("Play in Mini-Player", "Open / Preview", "Rename", "Add to Playlist", "Attach to Chat", "Delete")
+                            arrayOf("Play in Mini-Player", "Open / Preview", "Save to Downloads", "Share", "Rename", "Add to Playlist", "Attach to Chat", "Delete")
                         } else {
-                            arrayOf("Open / Preview", "Rename", "Attach to Chat", "Delete")
+                            arrayOf("Open / Preview", "Save to Downloads", "Share", "Rename", "Attach to Chat", "Delete")
                         }
                         AlertDialog.Builder(activity)
                             .setTitle(item.name)
@@ -7493,8 +7663,10 @@ class NativeChatController(
                                     when (which) {
                                         0 -> playMusicTrack(item, files)
                                         1 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
-                                        2 -> renameFileFromBrowser(item) { renderBrowser() }
-                                        3 -> {
+                                        2 -> saveFileToDownloads(item)
+                                        3 -> shareWorkspaceFile(item, activeRoot)
+                                        4 -> renameFileFromBrowser(item) { renderBrowser() }
+                                        5 -> {
                                             ensurePlaylistsLoaded()
                                             if (musicPlaylists.isEmpty()) {
                                                 Toast.makeText(activity, "Create a playlist first using + Playlist.", Toast.LENGTH_SHORT).show()
@@ -7514,8 +7686,8 @@ class NativeChatController(
                                                     .show()
                                             }
                                         }
-                                        4 -> attachFileFromBrowser(item)
-                                        5 -> AlertDialog.Builder(activity)
+                                        6 -> attachFileFromBrowser(item)
+                                        7 -> AlertDialog.Builder(activity)
                                             .setTitle("Delete ${item.name}?")
                                             .setMessage("This cannot be undone.")
                                             .setPositiveButton("Delete") { _, _ ->
@@ -7527,9 +7699,11 @@ class NativeChatController(
                                 } else {
                                     when (which) {
                                         0 -> openFileBrowserItem(item, activeRoot) { renderBrowser() }
-                                        1 -> renameFileFromBrowser(item) { renderBrowser() }
-                                        2 -> attachFileFromBrowser(item)
-                                        3 -> AlertDialog.Builder(activity)
+                                        1 -> saveFileToDownloads(item)
+                                        2 -> shareWorkspaceFile(item, activeRoot)
+                                        3 -> renameFileFromBrowser(item) { renderBrowser() }
+                                        4 -> attachFileFromBrowser(item)
+                                        5 -> AlertDialog.Builder(activity)
                                             .setTitle("Delete ${item.name}?")
                                             .setMessage("This cannot be undone.")
                                             .setPositiveButton("Delete") { _, _ ->
