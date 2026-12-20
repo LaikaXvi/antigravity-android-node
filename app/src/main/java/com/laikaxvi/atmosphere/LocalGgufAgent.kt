@@ -248,12 +248,13 @@ class LocalGgufAgent(
         }
 
         val modelKey = gguf.loadedModelPath ?: modelSpec
-        // Backend-aware tool protocol, same try-native-then-compat policy as
-        // the remote path: llama.cpp tries native OpenAI tools first (400 +
-        // cached fallback to compat below); atmosphere-engine has no tools=
-        // parameter in its API, so it uses the compat text protocol whose
-        // instructions are generated from the shared toolkit definitions.
-        var useCompat = compatModeModels[modelKey] ?: (gguf.engineBackend == "atmosphere-engine")
+        // Native tool protocol FIRST for every local backend — the same
+        // try-native-then-compat policy as the remote path. atmosphere-engine
+        // now parses `tools` and emits real delta.tool_calls (UDS frame 0x06 /
+        // HTTP SSE), so compat text <tool_call> mode is only the cached
+        // fallback for backends/templates that reject native tools (HTTP 400
+        // handling in the loop below flips and caches useCompat=true).
+        var useCompat = compatModeModels[modelKey] ?: false
 
         // Build history from prior turns (backward scan so newest paired turns stay intact without merging old prompts)
         val rawHistory = ConversationalHarness.buildRecentHistoryWindow(
