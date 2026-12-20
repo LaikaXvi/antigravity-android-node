@@ -33,7 +33,7 @@ inline void compact_prompt_preserving_head(std::vector<int32_t>& prompt,
         prompt.erase(prompt.begin(), prompt.end() - max_prompt);
         return;
     }
-    const int keep_head = std::min(preferred_head, max_prompt / 3);
+    const int keep_head = std::min(preferred_head, max_prompt * 3 / 4);
     const int keep_tail = max_prompt - keep_head;
     if (keep_head <= 0 || keep_tail <= 0 ||
         keep_head + keep_tail >= static_cast<int>(prompt.size())) {
