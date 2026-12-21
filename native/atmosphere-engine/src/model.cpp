@@ -509,14 +509,18 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     const size_t init_avail = avail_ram_mb();
     {
         // Resident-vs-streaming weight access (see GgufFile::set_normal_access):
-        // keep pages cached between tokens only when the file comfortably
-        // fits available RAM (<=60% of MemAvailable, leaving headroom for
-        // Android, activations, KV cache, and any GPU DMA-BUF already
-        // uploaded). On an 8-12 GB phone a 2-3 GB model qualifies easily;
-        // an 8B model on a low-RAM phone keeps sequential streaming.
+        // keep pages cached between tokens only when the file plausibly
+        // fits available RAM. Threshold is 120% of MemAvailable: decode
+        // re-reads every weight per token, so SEQUENTIAL drop-behind (which
+        // guarantees flash re-reads) is only right when the file genuinely
+        // dwarfs RAM and streaming readahead latency-hiding matters more.
+        // Near the boundary NORMAL still wins: even a partial page-cache
+        // hit rate beats guaranteed 0% hits, and the kernel reclaims under
+        // pressure. (Observed on-device: 60% threshold left a 2.4GB model
+        // on a ~3GB-avail phone in SEQUENTIAL -> ~0.6 tok/s decode.)
         const size_t weight_bytes = gguf_.file_size();
-        const bool prefer_resident = init_avail > 0 &&
-            weight_bytes <= (init_avail * 1024ULL * 1024ULL * 3ULL) / 5ULL;
+        const bool prefer_resident = init_avail == 0 ||
+            weight_bytes <= (init_avail * 1024ULL * 1024ULL * 6ULL) / 5ULL;
         gguf_.set_normal_access(prefer_resident);
         std::cerr << "[atmosphere-engine] Weight access: "
                   << (prefer_resident ? "resident (MADV_NORMAL)" : "streaming (MADV_SEQUENTIAL)")
