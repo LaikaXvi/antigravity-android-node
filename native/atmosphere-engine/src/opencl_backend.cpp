@@ -479,6 +479,68 @@ __kernel void q6_k_gemm_f32(
           + lsum[r_loc][4] + lsum[r_loc][5] + lsum[r_loc][6] + lsum[r_loc][7];
     }
 }
+// TQ2_0 (66 bytes / 256 elements, 2 bits/element, ternary): lane=grp (0..3),
+// tid covers m and m+16 within each 32-wide lane group (ggml lane-plane layout).
+__kernel void tq2_0_gemv_f32(
+    __global const uchar* W,
+    __global const float* X,
+    __global float* Y,
+    const int rows,
+    const int nb)
+{
+    const int row = get_group_id(0);
+    const int lid = get_local_id(0);
+    if (row >= rows) return;
+    const int tid = lid & 15;
+    const int lane = lid >> 4;
+    const int shift = lane * 2;
+    const ulong row_off = (ulong)row * (ulong)nb * 66UL;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __global const uchar* blk = W + row_off + (ulong)b * 66UL;
+        const float d = load_fp16_as_f32(blk + 64);
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int xoff = b * 256 + g * 128 + lane * 32 + tid;
+            const float w0 = d * (float)((int)((blk[g * 32 + tid] >> shift) & 3u) - 1);
+            const float w1 = d * (float)((int)((blk[g * 32 + tid + 16] >> shift) & 3u) - 1);
+            sum = fma(w0, X[xoff], fma(w1, X[xoff + 16], sum));
+        }
+    }
+    CL_REDUCE_1()
+}
+
+__kernel void tq2_0_gemm_f32(
+    __global const uchar* W,
+    __global const float* X,
+    __global float* Y,
+    const int B,
+    const int rows,
+    const int nb)
+{
+    const int row = get_group_id(0);
+    const int tok = get_group_id(1);
+    const int lid = get_local_id(0);
+    if (row >= rows || tok >= B) return;
+    const int tid = lid & 15;
+    const int lane = lid >> 4;
+    const int shift = lane * 2;
+    const ulong row_off = (ulong)row * (ulong)nb * 66UL;
+    __global const float* Xt = X + (ulong)tok * (ulong)(nb * 256);
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __global const uchar* blk = W + row_off + (ulong)b * 66UL;
+        const float d = load_fp16_as_f32(blk + 64);
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int xoff = b * 256 + g * 128 + lane * 32 + tid;
+            const float w0 = d * (float)((int)((blk[g * 32 + tid] >> shift) & 3u) - 1);
+            const float w1 = d * (float)((int)((blk[g * 32 + tid + 16] >> shift) & 3u) - 1);
+            sum = fma(w0, Xt[xoff], fma(w1, Xt[xoff + 16], sum));
+        }
+    }
+    CL_REDUCE_GEMM()
+}
 )CL";
 
 } // namespace
@@ -587,8 +649,10 @@ bool OpenClBackend::init(std::string& info_out) {
     k_q8_0_gemm_ = g_cl.createKernel(program_, "q8_0_gemm_f32", &err);
     k_q4_k_gemm_ = g_cl.createKernel(program_, "q4_k_gemm_f32", &err);
     k_q6_k_gemm_ = g_cl.createKernel(program_, "q6_k_gemm_f32", &err);
-    if (!k_q4_0_ || !k_q8_0_ || !k_q4_k_ || !k_q6_k_ ||
-        !k_q4_0_gemm_ || !k_q8_0_gemm_ || !k_q4_k_gemm_ || !k_q6_k_gemm_) {
+    k_tq2_0_ = g_cl.createKernel(program_, "tq2_0_gemv_f32", &err);
+    k_tq2_0_gemm_ = g_cl.createKernel(program_, "tq2_0_gemm_f32", &err);
+    if (!k_q4_0_ || !k_q8_0_ || !k_q4_k_ || !k_q6_k_ || !k_tq2_0_ ||
+        !k_q4_0_gemm_ || !k_q8_0_gemm_ || !k_q4_k_gemm_ || !k_q6_k_gemm_ || !k_tq2_0_gemm_) {
         info_out = "clCreateKernel failed";
         shutdown();
         return false;
@@ -628,11 +692,13 @@ void OpenClBackend::shutdown() {
     if (k_q8_0_gemm_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q8_0_gemm_);
     if (k_q4_k_gemm_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q4_k_gemm_);
     if (k_q6_k_gemm_ && g_cl.releaseKernel) g_cl.releaseKernel(k_q6_k_gemm_);
+    if (k_tq2_0_ && g_cl.releaseKernel) g_cl.releaseKernel(k_tq2_0_);
+    if (k_tq2_0_gemm_ && g_cl.releaseKernel) g_cl.releaseKernel(k_tq2_0_gemm_);
     if (program_ && g_cl.releaseProgram) g_cl.releaseProgram(program_);
     if (queue_ && g_cl.releaseCommandQueue) g_cl.releaseCommandQueue(queue_);
     if (ctx_ && g_cl.releaseContext) g_cl.releaseContext(ctx_);
-    k_q4_0_ = k_q8_0_ = k_q4_k_ = k_q6_k_ = nullptr;
-    k_q4_0_gemm_ = k_q8_0_gemm_ = k_q4_k_gemm_ = k_q6_k_gemm_ = program_ = queue_ = ctx_ = nullptr;
+    k_q4_0_ = k_q8_0_ = k_q4_k_ = k_q6_k_ = k_tq2_0_ = nullptr;
+    k_q4_0_gemm_ = k_q8_0_gemm_ = k_q4_k_gemm_ = k_q6_k_gemm_ = k_tq2_0_gemm_ = program_ = queue_ = ctx_ = nullptr;
     ready_ = false;
     // Keep libOpenCL.so mapped for process lifetime so Qualcomm libCB background threads never fault.
 }
@@ -640,7 +706,8 @@ void OpenClBackend::shutdown() {
 bool OpenClBackend::upload_tensor(const TensorView* tv) {
     if (!ready_ || !tv || !tv->data || tv->nbytes == 0) return false;
     if (tv->type != GgmlType::Q4_0 && tv->type != GgmlType::Q8_0 &&
-        tv->type != GgmlType::Q4_K && tv->type != GgmlType::Q6_K) return false;
+        tv->type != GgmlType::Q4_K && tv->type != GgmlType::Q6_K &&
+        tv->type != GgmlType::TQ2_0) return false;
     if (buffers_.count(tv)) return true;
 
     cl_int err = CL_SUCCESS;
@@ -701,6 +768,7 @@ void* OpenClBackend::select_gemv_kernel(GgmlType type, int cols, int& nb) const 
         case GgmlType::Q8_0: nb = cols / 32;  return k_q8_0_;
         case GgmlType::Q4_K: nb = cols / 256; return k_q4_k_;
         case GgmlType::Q6_K: nb = cols / 256; return k_q6_k_;
+        case GgmlType::TQ2_0: nb = cols / 256; return k_tq2_0_;
         default: nb = 0; return nullptr;
     }
 }
@@ -811,6 +879,7 @@ bool OpenClBackend::matmul_batch(const TensorView* tv, const float* X, float* Y,
         case GgmlType::Q8_0: kern = k_q8_0_gemm_; nb = cols / 32; break;
         case GgmlType::Q4_K: kern = k_q4_k_gemm_; nb = cols / 256; break;
         case GgmlType::Q6_K: kern = k_q6_k_gemm_; nb = cols / 256; break;
+        case GgmlType::TQ2_0: kern = k_tq2_0_gemm_; nb = cols / 256; break;
         default: return false;
     }
     // 2D coalesced GEMM with single-lmem reduction (sb <= 32 keeps Adreno kernels fast & UI-smooth)
