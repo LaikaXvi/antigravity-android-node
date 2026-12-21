@@ -454,6 +454,10 @@ class LocalGgufManager(
         private set
     @Volatile var lastEffectiveProfile: String = "balanced"
         private set
+    @Volatile var lastGpuBudgetMb: Int = 0
+        private set
+    @Volatile var lastBenchmarkText: String = ""
+        private set
 
     data class PerfTuning(
         val effectiveProfile: String,
@@ -564,6 +568,8 @@ class LocalGgufManager(
             put("perfProfile", perfProfile)
             put("effectiveProfile", lastEffectiveProfile)
             put("coreMask", lastCoreMask)
+            put("gpuBudgetMb", lastGpuBudgetMb)
+            put("lastBenchmark", lastBenchmarkText)
             put("gpuOffloadEnabled", gpuOffloadEnabled)
             put("rpcAvailable", isRpcAvailable())
             put("rpcWorkerRunning", isRpcWorkerRunning())
@@ -667,7 +673,7 @@ class LocalGgufManager(
                 val memAgy = ActivityManager.MemoryInfo()
                 amAgy?.getMemoryInfo(memAgy)
                 val (agyNgl, planNote) = if (gpuLayers > 0 && hasAdrenoOpenCL() && memAgy.availMem >= 1_900_000_000L) {
-                    34 to "coexec-wq+wup (<=900MB engine budget, avail=${memAgy.availMem / (1024 * 1024)}MB)"
+                    34 to "coexec-wq+wup (avail=${memAgy.availMem / (1024 * 1024)}MB)"
                 } else {
                     val (gpuPlan, pNote) = computeGpuLayerPlan(file.length(), gpuLayers)
                     (gpuPlan.firstOrNull() ?: 0) to pNote
@@ -676,6 +682,15 @@ class LocalGgufManager(
                 // balanced = 4 perf, eco = 2). Was hard-coded 4 for every
                 // profile, silently capping turbo well below the ceiling.
                 val agyThreads = effGenThreads
+                // Turbo GPU budget: half of RAM above a 1.5 GB system floor,
+                // capped at 2.5 GB. The engine's old fixed 900 MB cap left
+                // most wq/w_up pairs unuploaded on 12 GB devices. Balanced
+                // keeps the engine default (no arg).
+                val agyGpuBudgetMb = if (tuning.effectiveProfile == "turbo" && agyNgl > 0) {
+                    val availMb = (memAgy.availMem / (1024L * 1024L)).toInt()
+                    (((availMb - 1500).coerceAtLeast(0)) / 2).coerceIn(0, 2500)
+                } else 0
+                lastGpuBudgetMb = agyGpuBudgetMb
                 val agyMask = if (tuning.effectiveProfile == "turbo") null
                     else computePerfCoreMask(agyThreads, reservePrimeForUi = (tuning.effectiveProfile == "eco")) ?: coreMask
                 val modeLabel = if (agyNgl > 0) {
@@ -698,6 +713,10 @@ class LocalGgufManager(
                         "--gpu-layers", agyNgl.toString(),
                         "--kv-dir", kvDir.absolutePath
                     )
+                    if (agyGpuBudgetMb > 0) {
+                        cmd.add("--gpu-budget-mb")
+                        cmd.add(agyGpuBudgetMb.toString())
+                    }
                     if (agyMask != null) {
                         cmd.add("--cpu-mask")
                         cmd.add(agyMask)
@@ -932,6 +951,83 @@ class LocalGgufManager(
                 }
             }
             return false to (lastError ?: "Failed to load model")
+        }
+    }
+
+    /**
+     * On-device benchmark: fixed short prompt, streaming request, measures
+     * time-to-first-token (load + prefill) and decode throughput. Loads the
+     * first discovered model if nothing is resident. Result is cached in
+     * [lastBenchmarkText] and mirrored to NodeLog + statusJson so the actual
+     * tok/s ceiling of this device/model/profile is visible instead of guessed.
+     * Token count is estimated from streamed delta chunks (one per piece).
+     */
+    fun benchmark(): String {
+        try {
+            if (!isRunning()) {
+                val first = discoverModels().firstOrNull()
+                    ?: return "Benchmark: no .gguf model found".also { lastBenchmarkText = it }
+                val (ok, msg) = ensureModelLoaded(first.path)
+                if (!ok) return "Benchmark: model load failed: $msg".also { lastBenchmarkText = it }
+            }
+            val req = JSONObject().apply {
+                put("model", loadedModelName ?: "local-gguf")
+                put("messages", JSONArray()
+                    .put(JSONObject().put("role", "user").put("content", "Count slowly from 1 to 60, putting each number on its own line. Output only the numbers.")))
+                put("temperature", 0.0)
+                put("max_tokens", 96)
+                put("stream", true)
+            }
+            val conn = (URL("$baseUrl/v1/chat/completions").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15_000
+                readTimeout = 120_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "text/event-stream")
+            }
+            val t0 = System.nanoTime()
+            conn.outputStream.use { it.write(req.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                conn.disconnect()
+                return "Benchmark failed (HTTP $code): ${err.take(160)}".also { lastBenchmarkText = it }
+            }
+            var firstTokenMs = -1L
+            var chunks = 0
+            var chars = 0
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val payload = line.removePrefix("data:").trim()
+                    if (payload.isEmpty() || payload == "[DONE]") break
+                    val chunk = try { JSONObject(payload) } catch (_: Exception) { continue }
+                    val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
+                    val text = delta.optString("content", "")
+                    if (text.isNotEmpty()) {
+                        if (firstTokenMs < 0) firstTokenMs = (System.nanoTime() - t0) / 1_000_000L
+                        chunks++
+                        chars += text.length
+                    }
+                }
+            }
+            conn.disconnect()
+            val totalMs = (System.nanoTime() - t0) / 1_000_000L
+            val decodeMs = if (firstTokenMs >= 0) (totalMs - firstTokenMs).coerceAtLeast(1L) else totalMs
+            val tps = if (chunks > 0) chunks * 1000.0 / decodeMs.toDouble() else 0.0
+            val txt = "Benchmark (${loadedModelName ?: "?"}, $lastEffectiveProfile, gpuBudget=${lastGpuBudgetMb}MB): " +
+                "TTFT ${"%.2f".format(firstTokenMs.coerceAtLeast(0) / 1000.0)}s · " +
+                "$chunks tok / ${"%.1f".format(decodeMs / 1000.0)}s decode ≈ ${"%.1f".format(tps)} tok/s · total ${"%.1f".format(totalMs / 1000.0)}s"
+            lastBenchmarkText = txt
+            NodeLog.add("[gguf] $txt")
+            return txt
+        } catch (e: Exception) {
+            val txt = "Benchmark failed: ${e.message}"
+            lastBenchmarkText = txt
+            NodeLog.add("[gguf] $txt")
+            return txt
         }
     }
 
