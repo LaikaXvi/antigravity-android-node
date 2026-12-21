@@ -253,6 +253,9 @@ int main(int argc, char** argv) {
         sc.top_k          = static_cast<int>(extract_json_number(body, "top_k", 64));
         sc.top_p          = static_cast<float>(extract_json_number(body, "top_p", 0.95));
         sc.repeat_penalty = static_cast<float>(extract_json_number(body, "repeat_penalty", 1.08));
+        sc.min_p = static_cast<float>(extract_json_number(body, "min_p", 0.0));
+        sc.frequency_penalty = static_cast<float>(extract_json_number(body, "frequency_penalty", 0.0));
+        sc.presence_penalty = static_cast<float>(extract_json_number(body, "presence_penalty", 0.0));
         sc.max_tokens     = static_cast<int>(extract_json_number(body, "max_tokens", 512));
         sc.stop           = extract_json_stop(body);
         sc.assistant_prefill = extract_json_string(body, "assistant_prefill");
