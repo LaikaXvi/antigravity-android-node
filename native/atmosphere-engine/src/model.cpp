@@ -1076,28 +1076,40 @@ void TransformerModel::forward_batch_logits(const int32_t* token_ids, int start_
 int32_t TransformerModel::sample_logits(const SamplerConfig& sc, size_t gen_start_pos) {
     const int V = cfg_.vocab_size;
 
-    // Zero-allocation O(64) repetition penalty over ONLY tokens generated in this turn
-    // (never penalize prompt or [Tool result] tokens so the model can accurately quote filenames, commands, and errors)
-    std::pair<int32_t, float> saved_pen[64];
-    int n_saved = 0;
-    if (sc.repeat_penalty > 1.001f && cached_tokens_.size() > gen_start_pos) {
+    // Penalties over ONLY tokens generated in this turn (never prompt or
+    // [Tool result] tokens, so the model can accurately quote filenames,
+    // commands, and errors):
+    //  - repeat_penalty: multiplicative, trailing 64-token window (as before)
+    //  - frequency_penalty: subtract alpha * full-turn occurrence count
+    //  - presence_penalty: subtract beta once per generated token type
+    static thread_local std::vector<GeneratedTokenCount> gen_counts;
+    static thread_local std::vector<std::pair<int32_t, float>> saved_pen;
+    gen_counts.clear();
+    saved_pen.clear();
+    const bool any_penalty = sc.repeat_penalty > 1.001f ||
+                             sc.frequency_penalty != 0.0f || sc.presence_penalty != 0.0f;
+    if (any_penalty && cached_tokens_.size() > gen_start_pos) {
         const size_t total = cached_tokens_.size();
-        const size_t start = std::max(gen_start_pos, (total > 64) ? (total - 64) : 0);
-        for (size_t idx = start; idx < total && n_saved < 64; ++idx) {
-            const int32_t tid = cached_tokens_[idx];
+        const size_t gen_n = total - gen_start_pos;
+        if (gen_counts.capacity() < gen_n) gen_counts.reserve(gen_n);
+        const size_t uniq = count_generated_tokens(
+            cached_tokens_.data() + gen_start_pos, gen_n, 64,
+            gen_counts.data(), gen_counts.capacity());
+        for (size_t k = 0; k < uniq; ++k) {
+            const int32_t tid = gen_counts[k].id;
             if (tid < 4 || tid >= V || tokenizer_.is_eos(tid)) continue;
-            bool dup = false;
-            for (int s = 0; s < n_saved; ++s) {
-                if (saved_pen[s].first == tid) { dup = true; break; }
-            }
-            if (dup) continue;
             const float orig = logits_[tid];
-            saved_pen[n_saved++] = {tid, orig};
-            logits_[tid] = (orig > 0.0f) ? (orig / sc.repeat_penalty) : (orig * sc.repeat_penalty);
+            const float adj = penalize_logit(orig, gen_counts[k],
+                                             sc.frequency_penalty, sc.presence_penalty,
+                                             sc.repeat_penalty);
+            if (adj != orig) {
+                saved_pen.emplace_back(tid, orig);
+                logits_[tid] = adj;
+            }
         }
     }
     auto restore_logits = [&]() {
-        for (int s = 0; s < n_saved; ++s) logits_[saved_pen[s].first] = saved_pen[s].second;
+        for (const auto& sp : saved_pen) logits_[sp.first] = sp.second;
     };
 
     if (sc.temperature <= 1e-4f) {
@@ -1190,16 +1202,10 @@ int32_t TransformerModel::sample_logits(const SamplerConfig& sc, size_t gen_star
         probs[i] = std::exp(cand[i].first - max_l);
         sum += probs[i];
     }
+    for (size_t i = 0; i < cand.size(); ++i) probs[i] /= static_cast<float>(sum);
     double cum = 0.0;
-    size_t cutoff = cand.size();
-    for (size_t i = 0; i < cand.size(); ++i) {
-        probs[i] /= static_cast<float>(sum);
-        cum += probs[i];
-        if (cum >= sc.top_p) {
-            cutoff = i + 1;
-            break;
-        }
-    }
+    const float min_p = (sc.min_p < 0.0f) ? 0.0f : (sc.min_p > 1.0f ? 1.0f : sc.min_p);
+    const size_t cutoff = sampler_cutoff(probs, cand.size(), sc.top_p, min_p, cum);
 
     static thread_local std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<float> dist(0.0f, static_cast<float>(cum));
