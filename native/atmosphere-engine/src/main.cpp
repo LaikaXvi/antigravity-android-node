@@ -365,6 +365,7 @@ int main(int argc, char** argv) {
     int threads = std::max(4, static_cast<int>(std::thread::hardware_concurrency()));
 #endif
     int gpu_layers = 0;
+    int gpu_budget_mb = 0; // --gpu-budget-mb: explicit Adreno upload budget (0 = auto-conservative)
     int prio = 0; // --prio N: request nice = -N (best effort; 0 = untouched)
     std::string cpu_mask;
     std::string kv_dir;
@@ -380,6 +381,7 @@ int main(int argc, char** argv) {
         else if (a == "--ctx-size" || a == "-c") ctx_size = std::atoi(next().c_str());
         else if (a == "--threads" || a == "-t") threads = std::atoi(next().c_str());
         else if (a == "--gpu-layers" || a == "-ngl") gpu_layers = std::atoi(next().c_str());
+        else if (a == "--gpu-budget-mb") gpu_budget_mb = std::atoi(next().c_str());
         else if (a == "--cpu-mask") cpu_mask = next();
         else if (a == "--kv-dir") kv_dir = next();
         else if (a == "--uds") uds_path = next();
@@ -409,7 +411,7 @@ int main(int argc, char** argv) {
     std::cerr << "[atmosphere-engine] v0.3.0 (Systematic 5-Stage Agentic FSM + Pinned-Head KV Context + Adreno/NEON Co-Exec) loading " << model_path << "...\n";
     agy::TransformerModel model;
     std::string err;
-    if (!model.load(model_path, ctx_size, threads, gpu_layers, err)) {
+    if (!model.load(model_path, ctx_size, threads, gpu_layers, err, gpu_budget_mb)) {
         std::cerr << "[atmosphere-engine] Load failed: " << err << "\n";
         return 2;
     }
