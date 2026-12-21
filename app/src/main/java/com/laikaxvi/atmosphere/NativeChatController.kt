@@ -3382,7 +3382,7 @@ class NativeChatController(
                 text = lbl
                 typeface = uiTypeface
                 gravity = android.view.Gravity.CENTER
-                setTextColor(palette.textMuted)
+                setTextColor(palette.muted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                 setPadding(dp(2), dp(4), dp(2), dp(4))
                 setOnClickListener {
