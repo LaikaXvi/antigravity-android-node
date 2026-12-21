@@ -3803,6 +3803,19 @@ class NativeChatController(
             refreshModelsAsync()
             navigateSettingsPage("gguf")
         }.apply { setPadding(dp(10), dp(4), dp(10), dp(4)) })
+        ggHeader.addView(uiBtn("Benchmark") {
+            Toast.makeText(activity, "Benchmarking local model (TTFT + tok/s)…", Toast.LENGTH_SHORT).show()
+            bgExec.submit {
+                val result = gg?.benchmark() ?: "Benchmark: engine not running"
+                mainHandler.post {
+                    Toast.makeText(activity, result, Toast.LENGTH_LONG).show()
+                    navigateSettingsPage("gguf")
+                }
+            }
+        }.apply {
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) }
+        })
         if (gg?.isRunning() == true) {
             ggHeader.addView(uiBtn("Unload", danger = true) {
                 bgExec.submit {
@@ -3822,7 +3835,8 @@ class NativeChatController(
             val discoveredGgufs = gg.discoverModels()
             val hasExtAccess = gg.hasExternalStorageAccess()
             val statusTxt = if (gg.isRunning()) {
-                "Loaded: ${gg.loadedModelName} (${gg.loadedBackend})"
+                "Loaded: ${gg.loadedModelName} (${gg.loadedBackend})" +
+                    if (gg.lastBenchmarkText.isNotBlank()) "\n${gg.lastBenchmarkText}" else ""
             } else if (discoveredGgufs.isEmpty() && !hasExtAccess) {
                 // Scoped storage blocks the raw-path scan of Download/Models —
                 // saying "place files in Download/" without this is a dead end.
