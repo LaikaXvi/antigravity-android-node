@@ -771,7 +771,19 @@ class LocalGgufManager(
                     }
                     try {
                         val loadStartMs = System.currentTimeMillis()
-                        val deadline = loadStartMs + 60_000L
+                        // Scale the wait with model size: the engine now runs
+                        // its GPU parity benchmark (min-of-3 timings + pass-B
+                        // uploads) during load, and a 4-8B model on a warm or
+                        // eco-throttled phone can legitimately need well over
+                        // the old flat 60s — which made the harness kill a
+                        // healthy engine and fall back to llama.cpp. Mirrors
+                        // the 90-300s budgets of the llama.cpp path below.
+                        val loadTimeoutMs = when {
+                            file.length() > 3_200_000_000L -> 180_000L
+                            file.length() > 1_500_000_000L -> 120_000L
+                            else -> 90_000L
+                        }
+                        val deadline = loadStartMs + loadTimeoutMs
                         while (System.currentTimeMillis() < deadline) {
                             if (!proc.isAlive) {
                                 val code = try { proc.exitValue() } catch (_: Exception) { -1 }
@@ -793,6 +805,10 @@ class LocalGgufManager(
                                 progressRef.get()?.invoke("Starting engine for ${file.name} (${elapsedSec}s)…")
                             }
                             Thread.sleep(250)
+                        }
+                        if (proc.isAlive) {
+                            lastError = "atmosphere-engine timed out after ${loadTimeoutMs / 1000}s waiting for health; falling back to llama.cpp…"
+                            NodeLog.add("[atmosphere-engine] $lastError")
                         }
                     } finally {
                         progressRef.set(null)
