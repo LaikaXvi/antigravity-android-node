@@ -20,6 +20,9 @@ struct SamplerConfig {
     int top_k = 64;
     float top_p = 0.95f;
     float repeat_penalty = 1.08f;
+    float min_p = 0.0f;              // relative probability floor (0 disables)
+    float frequency_penalty = 0.0f;  // subtract alpha * generated-count
+    float presence_penalty = 0.0f;   // subtract beta once per generated token type
     int max_tokens = 512;
     int pinned_head_tokens = 512;
     // Native OpenAI tool protocol: request carried `tools` (and choice != none).
@@ -31,6 +34,64 @@ struct SamplerConfig {
     std::vector<std::string> stop;
     std::string assistant_prefill;
 };
+
+// --- Sampler helpers (pure, unit-tested in tests/sampler_test.cpp) --------
+struct GeneratedTokenCount {
+    int32_t id = 0;
+    int count = 0;         // occurrences in the whole generated span
+    int recent_count = 0;  // occurrences within the trailing recent window
+};
+
+// Count occurrences of each token in toks[0..n), tracking the trailing
+// `recent_window` tokens separately (repeat-penalty scope). Writes up to
+// `cap` unique entries to out (first-seen order); returns the unique count
+// (truncated at cap).
+inline size_t count_generated_tokens(const int32_t* toks, size_t n, size_t recent_window,
+                                     GeneratedTokenCount* out, size_t cap) {
+    const size_t recent_start = (n > recent_window) ? (n - recent_window) : 0;
+    size_t uniq = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t tid = toks[i];
+        size_t k = 0;
+        while (k < uniq && out[k].id != tid) ++k;
+        if (k == uniq) {
+            if (uniq >= cap) continue;
+            out[uniq++] = GeneratedTokenCount{tid, 1, (i >= recent_start) ? 1 : 0};
+        } else {
+            out[k].count += 1;
+            if (i >= recent_start) out[k].recent_count += 1;
+        }
+    }
+    return uniq;
+}
+
+inline float penalize_logit(float orig, const GeneratedTokenCount& c,
+                            float frequency_penalty, float presence_penalty,
+                            float repeat_penalty) {
+    float adj = orig;
+    if (frequency_penalty != 0.0f) adj -= frequency_penalty * static_cast<float>(c.count);
+    if (presence_penalty != 0.0f) adj -= presence_penalty;
+    if (repeat_penalty > 1.001f && c.recent_count > 0) {
+        adj = (adj > 0.0f) ? (adj / repeat_penalty) : (adj * repeat_penalty);
+    }
+    return adj;
+}
+
+// Nucleus (top_p) + min_p cutoff over normalized probabilities sorted in
+// descending order. Returns the kept prefix length; cum_out receives the
+// probability mass of the kept prefix (the sampling range).
+inline size_t sampler_cutoff(const float* probs_desc, size_t n, float top_p,
+                             float min_p, double& cum_out) {
+    cum_out = 0.0;
+    if (n == 0) return 0;
+    const float thresh = (min_p > 0.0f) ? probs_desc[0] * min_p : 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0 && min_p > 0.0f && probs_desc[i] < thresh) return i;
+        cum_out += static_cast<double>(probs_desc[i]);
+        if (cum_out >= static_cast<double>(top_p)) return i + 1;
+    }
+    return n;
+}
 
 struct ModelConfig {
     std::string arch;
