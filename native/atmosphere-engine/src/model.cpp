@@ -1216,9 +1216,38 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         const int max_prompt_pre = std::max(1, cfg_.max_ctx - 64);
         size_t pinned = 0;
         while (pinned < work_msgs.size() && work_msgs[pinned].role == "system") ++pinned;
-        while (static_cast<int>(prompt.size()) > max_prompt_pre && work_msgs.size() > pinned + 1) {
-            work_msgs.erase(work_msgs.begin() + static_cast<long>(pinned));
+        const size_t droppable = (work_msgs.size() > pinned + 1) ? (work_msgs.size() - pinned - 1) : 0;
+        if (static_cast<int>(prompt.size()) > max_prompt_pre && droppable > 0) {
+            // Binary-search the smallest drop count whose formatted prompt
+            // fits, instead of the old one-turn-at-a-time loop that
+            // re-tokenized the entire prompt once per dropped turn
+            // (O(dropped x prompt) formats on exactly the long agentic
+            // histories that overflow). Prompt length is non-increasing in
+            // the drop count for every template in format_chat: dropping a
+            // turn removes its header/content, and Gemma/Mistral system
+            // text merely relocates to the next turn. The sequential
+            // fallback after the search guarantees termination at a fitting
+            // prompt even if a future template breaks monotonicity.
+            auto format_dropping = [&](size_t k) {
+                std::vector<ChatMessage> sub;
+                sub.reserve(work_msgs.size() - k);
+                for (size_t i = 0; i < pinned; ++i) sub.push_back(work_msgs[i]);
+                for (size_t i = pinned + k; i < work_msgs.size(); ++i) sub.push_back(work_msgs[i]);
+                return tokenizer_.format_chat(sub, cfg_.arch, sampler.assistant_prefill);
+            };
+            size_t lo = 1, hi = droppable;
+            while (lo < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                if (static_cast<int>(format_dropping(mid).size()) <= max_prompt_pre) hi = mid;
+                else lo = mid + 1;
+            }
+            work_msgs.erase(work_msgs.begin() + static_cast<long>(pinned),
+                            work_msgs.begin() + static_cast<long>(pinned + lo));
             prompt = tokenizer_.format_chat(work_msgs, cfg_.arch, sampler.assistant_prefill);
+            while (static_cast<int>(prompt.size()) > max_prompt_pre && work_msgs.size() > pinned + 1) {
+                work_msgs.erase(work_msgs.begin() + static_cast<long>(pinned));
+                prompt = tokenizer_.format_chat(work_msgs, cfg_.arch, sampler.assistant_prefill);
+            }
         }
         if (static_cast<int>(prompt.size()) > max_prompt_pre && on_progress) {
             on_progress("Prompt too large: dropped " + std::to_string(messages.size() - work_msgs.size()) +
@@ -1434,34 +1463,55 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             break;
         }
 
-        int32_t draft[3];
+        // Adaptive speculation: only pay for a multi-token verification
+        // batch when recent n-gram drafts are actually being accepted.
+        // A wasted batch costs ~2x a single decode step to produce 1 token;
+        // on prose-heavy turns acceptance collapses and always-on drafting
+        // made decode *slower*. The EMA (persisted across turns) shrinks the
+        // draft to 2/1/0 as acceptance falls, with a periodic full probe.
+        const int want_draft = spec_draft_len(
+            spec_accept_ema_.load(std::memory_order_relaxed), spec_skip_streak_);
+        int32_t draft[3] = {-1, -1, -1};
+        const bool ngram_found =
+            (pos + 2 <= cfg_.max_ctx) &&
+            (generated + 1 < sampler.max_tokens) &&
+            find_ngram_draft(cached_tokens_, cur_tok, draft);
+        auto draft_ok = [&](int n) {
+            if (n <= 0) return false;
+            for (int i = 0; i < n; ++i) {
+                if (draft[i] < 0 || draft[i] >= cfg_.vocab_size || tokenizer_.is_eos(draft[i])) return false;
+            }
+            return true;
+        };
         const bool have_draft =
-            (pos + 4 <= cfg_.max_ctx) &&
-            (generated + 3 < sampler.max_tokens) &&
-            find_ngram_draft(cached_tokens_, cur_tok, draft) &&
-            draft[0] >= 0 && draft[0] < cfg_.vocab_size && !tokenizer_.is_eos(draft[0]) &&
-            draft[1] >= 0 && draft[1] < cfg_.vocab_size && !tokenizer_.is_eos(draft[1]) &&
-            draft[2] >= 0 && draft[2] < cfg_.vocab_size && !tokenizer_.is_eos(draft[2]);
+            ngram_found && want_draft > 0 &&
+            (pos + want_draft + 1 <= cfg_.max_ctx) &&
+            (generated + want_draft < sampler.max_tokens) &&
+            draft_ok(want_draft);
 
         if (!have_draft) {
+            if (ngram_found && want_draft == 0 && draft_ok(1)) ++spec_skip_streak_;
             forward_token(cur_tok, pos, true);
             cached_tokens_.push_back(cur_tok);
             ++pos;
             have_logits = true;
             continue;
         }
+        const int draft_len = want_draft;
+        const int accepted_before = spec_accepted;
+        const int drafted_before = spec_drafted;
 
         if (spec_logits_.size() < V * 4) {
             spec_logits_.resize(V * 4);
         }
         int32_t batch_toks[4] = { cur_tok, draft[0], draft[1], draft[2] };
-        forward_batch_logits(batch_toks, pos, 4, spec_logits_.data());
+        forward_batch_logits(batch_toks, pos, draft_len + 1, spec_logits_.data());
         cached_tokens_.push_back(cur_tok);
         ++pos;
 
         bool stop_loop = false;
         bool mismatched = false;
-        for (int d = 0; d < 3; ++d) {
+        for (int d = 0; d < draft_len; ++d) {
             ++spec_drafted;
             std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(d) * V, V * sizeof(float));
             int32_t actual = sample_logits(sampler, prompt_len);
@@ -1488,10 +1538,20 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                 break;
             }
         }
+        {
+            const int round_drafted = spec_drafted - drafted_before;
+            const int round_accepted = spec_accepted - accepted_before;
+            if (round_drafted > 0) {
+                const double obs = static_cast<double>(round_accepted) / static_cast<double>(round_drafted);
+                const double ema = spec_accept_ema_.load(std::memory_order_relaxed);
+                spec_accept_ema_.store(0.8 * ema + 0.2 * obs, std::memory_order_relaxed);
+                spec_skip_streak_ = 0;  // we probed/speculated this round
+            }
+        }
         if (stop_loop) break;
         if (mismatched) continue;
 
-        std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(3) * V, V * sizeof(float));
+        std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(draft_len) * V, V * sizeof(float));
         have_logits = true;
     }
 
@@ -1506,7 +1566,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     auto t1 = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(t1 - t0).count();
     if (generated > 0 && secs > 1e-4) {
-        last_tok_per_sec_ = static_cast<double>(generated) / secs;
+        last_tok_per_sec_.store(static_cast<double>(generated) / secs, std::memory_order_relaxed);
     }
     if (spec_drafted > 0) {
         std::cerr << "[atmosphere-engine] Speculative N-gram: accepted " << spec_accepted
