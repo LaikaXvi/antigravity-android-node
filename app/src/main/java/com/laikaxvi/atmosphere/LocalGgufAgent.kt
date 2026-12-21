@@ -449,11 +449,13 @@ class LocalGgufAgent(
         // NOT in the system prompt: per-message volatile text inside the system
         // prompt invalidated the engine's KV prefix cache every turn, forcing
         // a full multi-thousand-token re-prefill for a one-line reply.
-        // Quick turns use the compact .agents prompt (same sources, budgeted).
+        // Keep the user's system prompt as the primary controller on casual/quick turns:
+        // do not dump compat tool schemas into the text prompt unless the turn actually needs tools.
+        val includeToolsInPrompt = useCompat && !isPureChat && !isQuickTier
         val sysPrompt = if (isQuickTier) {
-            agy.toolkit.buildCompactSystemPrompt(includeCompatTools = useCompat)
+            agy.toolkit.buildCompactSystemPrompt(includeCompatTools = includeToolsInPrompt)
         } else {
-            agy.toolkit.buildSystemPrompt(includeCompatTools = useCompat)
+            agy.toolkit.buildSystemPrompt(includeCompatTools = includeToolsInPrompt)
         }
         var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = agy.toolkit.toolDefinitions()
