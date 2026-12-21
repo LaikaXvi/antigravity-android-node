@@ -2686,7 +2686,10 @@ inline float32x4_t fast_tanh_f32x4(float32x4_t x) {
         vfmaq_f32(vdupq_n_f32(62370.0f), z2,
                   vfmaq_f32(vdupq_n_f32(3150.0f), z2, vdupq_n_f32(28.0f)))
     );
-    const float32x4_t pade = vminq_f32(vmaxq_f32(vdivq_f32(num, den), vdupq_n_f32(-1.0f)), vdupq_n_f32(1.0f));
+    float32x4_t inv_den = vrecpeq_f32(den);
+    inv_den = vmulq_f32(inv_den, vrecpsq_f32(den, inv_den));
+    inv_den = vmulq_f32(inv_den, vrecpsq_f32(den, inv_den));
+    const float32x4_t pade = vminq_f32(vmaxq_f32(vmulq_f32(num, inv_den), vdupq_n_f32(-1.0f)), vdupq_n_f32(1.0f));
     const uint32x4_t sat = vcgeq_f32(vabsq_f32(x), vdupq_n_f32(4.95f));
     const float32x4_t sign1 = vbslq_f32(vcltq_f32(x, vdupq_n_f32(0.0f)), vdupq_n_f32(-1.0f), vdupq_n_f32(1.0f));
     return vbslq_f32(sat, sign1, pade);
@@ -2754,10 +2757,26 @@ void ffn_act_quant_q8_k(ThreadPool& pool, float* gate, const float* up, BlockQ8_
 }
 
 void softmax_inplace(float* x, int n) {
+    if (n <= 0) return;
     float maxv = x[0];
+#if defined(AGY_USE_NEON)
+    int mi = 0;
+    if (n >= 4) {
+        float32x4_t mv = vld1q_f32(x);
+        mi = 4;
+        for (; mi + 4 <= n; mi += 4) {
+            mv = vmaxq_f32(mv, vld1q_f32(x + mi));
+        }
+        maxv = vmaxvq_f32(mv);
+    }
+    for (; mi < n; ++mi) {
+        if (x[mi] > maxv) maxv = x[mi];
+    }
+#else
     for (int i = 1; i < n; ++i) {
         if (x[i] > maxv) maxv = x[i];
     }
+#endif
     double sum = 0.0;
     for (int i = 0; i < n; ++i) {
         float e = std::exp(x[i] - maxv);
@@ -2765,7 +2784,16 @@ void softmax_inplace(float* x, int n) {
         sum += e;
     }
     const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+#if defined(AGY_USE_NEON)
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    int si = 0;
+    for (; si + 4 <= n; si += 4) {
+        vst1q_f32(x + si, vmulq_f32(vld1q_f32(x + si), vinv));
+    }
+    for (; si < n; ++si) x[si] *= inv;
+#else
     for (int i = 0; i < n; ++i) x[i] *= inv;
+#endif
 }
 
 float dot_f32_q8_0_blocks(const float* q, const BlockQ8_0_F32* k, int n_blocks) {
