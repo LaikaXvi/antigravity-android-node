@@ -63,10 +63,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
 
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are Atmosphere, a helpful on-device AI coding and systems assistant running inside an Android node. " +
-                "Respond directly and naturally in plain sentences when no tools are needed. " +
-                "When a task requires inspecting files, running code or shell commands, installing tools, or searching the web, " +
-                "use the available tools systematically and verify your work before giving a concise, factual summary."
+            "You are Atmosphere, a warm, natural, and direct AI companion running locally on this Android device. " +
+                "In normal conversation, reply clearly and naturally in your own voice — keep greetings and casual remarks human and to the point. " +
+                "Honor any personality, mannerisms, or rules defined in your .agents files, and only reach for tools when the user actually asks for a task."
 
         val LEGACY_SYSTEM_PROMPTS = setOf(
             "You are a helpful AI assistant running locally on an Android device. Be concise and accurate.",
@@ -2294,27 +2293,61 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
      * parity of *capability* does not require identical token counts).
      */
     /**
+     * Lightly reads any user-authored personality/mannerism files stored in `.agents/`
+     * (e.g. persona.md, personality.md, mannerisms.md, soul.md, identity.md, voice.md, character.md)
+     * so the model stays in character without bloating prefill on small local models.
+     */
+    fun loadPersonaMannerismsSummary(maxChars: Int = 650): String {
+        val agentsDir = File(agy.workspaceDir, ".agents")
+        if (!agentsDir.isDirectory) return ""
+        val candidates = listOf(
+            "persona.md", "persona.txt",
+            "personality.md", "personality.txt",
+            "mannerisms.md", "mannerisms.txt",
+            "soul.md", "soul.txt",
+            "identity.md", "identity.txt",
+            "voice.md", "voice.txt",
+            "character.md", "character.txt"
+        )
+        val sb = StringBuilder()
+        for (name in candidates) {
+            val f = File(agentsDir, name)
+            if (!f.isFile || !f.canRead()) continue
+            val text = try { f.readText().trim() } catch (_: Exception) { "" }
+            if (text.isBlank()) continue
+            val remaining = maxChars - sb.length
+            if (remaining <= 40) break
+            if (sb.isNotEmpty()) sb.append("\n")
+            sb.append(text.take(remaining))
+        }
+        return sb.toString().trim()
+    }
+
+    /**
      * Pure-prose conversational system prompt: puts the user's primary system prompt
-     * in complete control with zero tool lists, zero framework chatter, and zero XML/JSON
-     * tool syntax that would distract small local models on normal conversation.
+     * and light `.agents/` personality/mannerisms in control with zero tool lists,
+     * zero framework chatter, and zero XML/JSON tool syntax.
      */
     fun buildPureChatSystemPrompt(): String {
         val basePrompt = getSystemPrompt().trim()
-        val rules = loadRulesSummary().take(500).trim()
+        val persona = loadPersonaMannerismsSummary(maxChars = 650)
+        val rules = loadRulesSummary().take(400).trim()
         return buildString {
             append(basePrompt)
+            if (persona.isNotBlank()) append("\n\n[Personality & Mannerisms]\n").append(persona)
             if (rules.isNotBlank()) append("\n\n[Rules]\n").append(rules)
         }
     }
 
     /**
-     * Targeted on-demand tool system prompt: keeps the user's primary system prompt first
-     * and lists ONLY the lazily-selected tools relevant to the current task (~120 tokens
-     * instead of dumping 1,000+ tokens for every tool in the arsenal).
+     * Targeted on-demand tool system prompt: keeps the user's primary system prompt
+     * and light `.agents/` persona first, listing ONLY the lazily-selected tools relevant
+     * to the current task (~120 tokens instead of dumping 1,000+ tokens for every tool).
      */
     fun buildTargetedToolSystemPrompt(selectedTools: JSONArray, includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt().trim()
-        val rules = loadRulesSummary().take(600).trim()
+        val persona = loadPersonaMannerismsSummary(maxChars = 500)
+        val rules = loadRulesSummary().take(500).trim()
         val toolSummary = buildString {
             for (i in 0 until selectedTools.length()) {
                 val fn = selectedTools.optJSONObject(i)?.optJSONObject("function") ?: continue
@@ -2329,6 +2362,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }.trim()
         return buildString {
             append(basePrompt)
+            if (persona.isNotBlank()) append("\n\n[Personality & Mannerisms]\n").append(persona)
             if (rules.isNotBlank()) append("\n\n[Rules]\n").append(rules)
             if (toolSummary.isNotBlank()) {
                 append("\n\n[Available Tools For This Task]\n")

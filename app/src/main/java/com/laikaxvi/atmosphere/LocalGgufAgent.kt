@@ -1187,15 +1187,16 @@ class LocalGgufAgent(
                         useAssistantPrefill -> 0.15
                         useToolListPrefill -> 0.25
                         echoRetryCount > 0 -> 0.45
-                        bufferFinalProse -> 0.3
+                        toolsLog.length() > 0 -> 0.3
+                        isPureChat -> 0.75
                         else -> 0.65
                     }
                     put("temperature", stepTemp)
                     put("top_k", 64)
                     put("repeat_penalty", when {
-                        echoRetryCount > 0 -> 1.16
-                        isPureChat || isQuickTier -> 1.14
-                        else -> 1.08
+                        echoRetryCount > 0 -> 1.12
+                        isPureChat || isQuickTier -> 1.03
+                        else -> 1.06
                     })
                     put("top_p", 0.95)
                     // Pacing-tier token budgets mirroring the remote path's tiers,
