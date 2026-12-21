@@ -116,6 +116,10 @@ struct ModelConfig {
     float rope_global_scale = 1.0f;
     int sliding_window = 0;
     int global_layer_period = 6; // Gemma-3: every 6th layer is global attention
+
+    // Mixture-of-Experts (MoE) metadata (0 for dense models)
+    int n_expert = 0;
+    int n_expert_used = 0;
 };
 
 struct LayerWeights {
@@ -133,6 +137,12 @@ struct LayerWeights {
     const TensorView* w_gate = nullptr;
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
+
+    // Optional MoE routed expert tensors (used when cfg_.n_expert > 0)
+    const TensorView* ffn_gate_inp = nullptr;
+    const TensorView* ffn_gate_exps = nullptr;
+    const TensorView* ffn_up_exps = nullptr;
+    const TensorView* ffn_down_exps = nullptr;
 };
 
 class TransformerModel {

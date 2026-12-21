@@ -697,6 +697,47 @@ class AgentMemoryStore(private val workspaceDir: File) {
     }
 
     /**
+     * Produces a compacted chat transcript consisting of a single compacted summary message
+     * for older turns plus the last [keptVerbatimCount] verbatim messages.
+     */
+    fun compactChatTranscript(
+        priorMessages: JSONArray?,
+        keptVerbatimCount: Int = 8,
+        maxSummaryBullets: Int = 16,
+        maxSummaryChars: Int = 2400
+    ): Pair<JSONArray, String> {
+        val out = JSONArray()
+        if (priorMessages == null || priorMessages.length() == 0) return out to ""
+
+        val summary = buildOverflowSummary(
+            priorMessages = priorMessages,
+            keptVerbatimCount = keptVerbatimCount,
+            maxBullets = maxSummaryBullets,
+            maxChars = maxSummaryChars
+        )
+        val md = StringBuilder()
+        if (summary.isNotBlank()) {
+            val block = "[Compacted earlier transcript]\n$summary"
+            out.put(JSONObject().put("role", "system").put("content", block))
+            md.append("## Compacted Earlier Transcript\n").append(summary).append("\n\n")
+        }
+
+        val start = (priorMessages.length() - keptVerbatimCount).coerceAtLeast(0)
+        if (start < priorMessages.length()) {
+            md.append("## Recent Turns (Verbatim)\n")
+        }
+        for (i in start until priorMessages.length()) {
+            val pm = priorMessages.optJSONObject(i) ?: continue
+            val role = pm.optString("role")
+            val content = pm.optString("content").trim()
+            if (content.isBlank()) continue
+            out.put(JSONObject().put("role", role).put("content", content))
+            md.append("**").append(role.replaceFirstChar { it.uppercase() }).append(":** ").append(content).append("\n\n")
+        }
+        return out to md.toString().trim()
+    }
+
+    /**
      * Builds the compact continuity block injected right before the current user turn (AFTER cached
      * history so the system prompt & history KV-cache prefix stays byte-stable!).
      */

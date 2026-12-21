@@ -120,10 +120,11 @@ size_t TransformerModel::avail_ram_mb() const {
 
 void TransformerModel::ensure_kv_capacity(int needed_tokens) {
     if (needed_tokens <= kv_cap_) return;
+    if (cfg_.max_ctx > 0 && kv_cap_ >= cfg_.max_ctx) return;
     int next_cap = std::max(256, kv_cap_);
     while (next_cap < needed_tokens) next_cap += 256;
-    next_cap = std::min(next_cap, cfg_.max_ctx);
-    if (needed_tokens > next_cap) next_cap = needed_tokens;
+    if (cfg_.max_ctx > 0) next_cap = std::min(next_cap, cfg_.max_ctx);
+    if (next_cap <= kv_cap_) return;
     const size_t new_elems = static_cast<size_t>(next_cap) * static_cast<size_t>(kv_blocks_per_pos_);
     for (int l = 0; l < cfg_.n_layers; ++l) {
         k_cache_[l].resize(new_elems);
@@ -158,6 +159,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
     cfg_.n_embd = static_cast<int>(gguf_.get_int(k("embedding_length"), 0));
     cfg_.n_layers = static_cast<int>(gguf_.get_int(k("block_count"), 0));
+    cfg_.n_expert = static_cast<int>(gguf_.get_int(k("expert_count"), 0));
+    cfg_.n_expert_used = static_cast<int>(gguf_.get_int(k("expert_used_count"), 0));
     cfg_.n_heads = static_cast<int>(gguf_.get_int(k("attention.head_count"), 0));
     cfg_.n_kv_heads = static_cast<int>(gguf_.get_int(k("attention.head_count_kv"), cfg_.n_heads));
     cfg_.head_dim = static_cast<int>(gguf_.get_int(k("attention.key_length"),

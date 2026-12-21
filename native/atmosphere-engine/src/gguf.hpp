@@ -32,9 +32,12 @@ enum class GgmlType : uint32_t {
     IQ2_S   = 22,
     IQ4_XS  = 23,
     BF16    = 30,
-    TQ1_0   = 34,   // ternary 1.6875 bpw (BitNet/Bonsai-style)
-    TQ2_0   = 35,   // ternary 2.0625 bpw
-    PTQ1_0  = 143,  // ternary, group-128 scales (1.75 bpw)
+    TQ1_0    = 34,   // ternary 1.6875 bpw (BitNet/Bonsai-style)
+    TQ2_0    = 35,   // ternary 2.0625 bpw
+    TQ9_128  = 44,   // Ternii TR: 9-level (2 trits/wt), fp16 scale per 128
+    TQ27_128 = 45,   // Ternii TR: 27-level (3 trits/wt), fp16 scale per 128
+    TQ81_128 = 46,   // Ternii TR: 81-level (4 trits/wt), fp16 scale per 128
+    PTQ1_0   = 143,  // ternary, group-128 scales (1.75 bpw)
 };
 
 struct TensorView {
