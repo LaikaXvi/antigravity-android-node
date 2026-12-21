@@ -176,6 +176,9 @@ size_t GgufFile::block_size(GgmlType t) {
         case GgmlType::Q6_K:
         case GgmlType::Q8_K:
         case GgmlType::IQ4_XS: return 256;
+        case GgmlType::TQ1_0:
+        case GgmlType::TQ2_0: return 256;
+        case GgmlType::PTQ1_0: return 128;
         case GgmlType::IQ4_NL: return 32;
         default: return 1;
     }
@@ -197,6 +200,9 @@ size_t GgufFile::type_size(GgmlType t) {
         case GgmlType::Q8_K: return 292;
         case GgmlType::IQ4_NL: return 18;
         case GgmlType::IQ4_XS: return 136;
+        case GgmlType::TQ1_0: return 54;   // qs[48] + qh[4] + fp16 scale
+        case GgmlType::TQ2_0: return 66;   // qs[64] (2bpw) + fp16 scale
+        case GgmlType::PTQ1_0: return 28;  // qs[24] + qh[2] + fp16 scale
         default: return 0;
     }
 }
