@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <queue>
 #include <sstream>
+#include <utility>
 
 namespace agy {
 
@@ -30,6 +32,85 @@ size_t utf8_char_len(unsigned char c) {
     if ((c & 0xF0) == 0xE0) return 3;
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
+}
+
+
+// ---------------------------------------------------------------------------
+// BPE merge loop, optimized.
+//
+// The original implementation rescanned every adjacent pair (building a
+// concatenated lookup string per pair) after every single merge: O(n^2)
+// string constructions + hash lookups for one long chunk. That is fine for
+// ordinary words (chunks are split on spaces), but a long spaceless blob —
+// base64, minified JS, a long URL/string literal in code — made prompt
+// tokenization take seconds-to-minutes on device.
+//
+// This is the classic linked-list + lazy-heap formulation, and it makes
+// *exactly the same merge choices* as the rescan version:
+//   * key_of(a,b) is the priority of merging a+b (merge rank for BPE paths,
+//     negative SentencePiece score for the score path); kNoMerge = no merge.
+//   * The heap pops the smallest (key, left_index); left_index order is the
+//     original left-to-right position, reproducing the rescan's
+//     first-best-wins tie-breaking.
+//   * Only the merged node and its left neighbour get new pair keys; stale
+//     heap entries are skipped by checking the node's current key.
+// Complexity: O((n + merges) log n) lookups instead of O(n * merges).
+// ---------------------------------------------------------------------------
+constexpr float kNoMergeKey = 1e30f;
+
+template <typename KeyFn>
+std::vector<std::string> bpe_merge_symbols(std::vector<std::string> syms, KeyFn&& key_of) {
+    const int n = static_cast<int>(syms.size());
+    if (n < 2) return syms;
+    std::vector<int> next(static_cast<size_t>(n)), prev(static_cast<size_t>(n));
+    std::vector<char> alive(static_cast<size_t>(n), 1);
+    for (int i = 0; i < n; ++i) {
+        next[static_cast<size_t>(i)] = (i + 1 < n) ? i + 1 : -1;
+        prev[static_cast<size_t>(i)] = i - 1;
+    }
+    std::vector<float> pair_key(static_cast<size_t>(n), kNoMergeKey);
+    using Item = std::pair<float, int>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap;
+    auto compute_key = [&](int i) -> float {
+        const int j = next[static_cast<size_t>(i)];
+        if (j < 0) return kNoMergeKey;
+        return key_of(syms[static_cast<size_t>(i)], syms[static_cast<size_t>(j)]);
+    };
+    auto refresh = [&](int i) {
+        float k = compute_key(i);
+        pair_key[static_cast<size_t>(i)] = k;
+        if (k < kNoMergeKey * 0.5f) heap.emplace(k, i);
+    };
+    for (int i = 0; i + 1 < n; ++i) refresh(i);
+
+    while (!heap.empty()) {
+        const auto [key, left] = heap.top();
+        heap.pop();
+        if (!alive[static_cast<size_t>(left)]) continue;
+        const int right = next[static_cast<size_t>(left)];
+        if (right < 0) continue;
+        if (pair_key[static_cast<size_t>(left)] != key) continue;  // stale entry
+        syms[static_cast<size_t>(left)] += syms[static_cast<size_t>(right)];
+        alive[static_cast<size_t>(right)] = 0;
+        const int nr = next[static_cast<size_t>(right)];
+        next[static_cast<size_t>(left)] = nr;
+        if (nr >= 0) prev[static_cast<size_t>(nr)] = left;
+        refresh(left);
+        const int p = prev[static_cast<size_t>(left)];
+        if (p >= 0) refresh(p);
+    }
+
+    std::vector<std::string> out;
+    out.reserve(syms.size());
+    for (int i = 0; i < n; ++i) {
+        if (alive[static_cast<size_t>(i)] && prev[static_cast<size_t>(i)] < 0) {
+            for (int j = i; j >= 0; j = next[static_cast<size_t>(j)]) {
+                out.push_back(std::move(syms[static_cast<size_t>(j)]));
+            }
+            break;
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -184,7 +265,6 @@ bool Tokenizer::init(const GgufFile& gguf, const std::string& arch, std::string&
 void Tokenizer::encode_segment_bpe(const std::string& seg, std::vector<int32_t>& out) const {
     if (seg.empty()) return;
     std::vector<std::string> syms;
-    std::string pair;
     auto flush_chunk = [&](size_t s0, size_t s1) {
         if (s0 >= s1) return;
         syms.clear();
@@ -192,22 +272,14 @@ void Tokenizer::encode_segment_bpe(const std::string& seg, std::vector<int32_t>&
         for (size_t k = s0; k < s1; ++k) {
             syms.push_back(byte_to_utf8_[static_cast<unsigned char>(seg[k])]);
         }
-        while (syms.size() >= 2) {
-            int32_t best_rank = std::numeric_limits<int32_t>::max();
-            size_t best_idx = std::string::npos;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                pair.assign(syms[i]);
-                pair.push_back(' ');
-                pair.append(syms[i + 1]);
-                auto it = merge_rank_.find(pair);
-                if (it != merge_rank_.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = i;
-                }
-            }
-            if (best_idx == std::string::npos) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        if (syms.size() >= 2) {
+            syms = bpe_merge_symbols(std::move(syms), [&](const std::string& a, const std::string& b) {
+                std::string pair_str = a;
+                pair_str.push_back(' ');
+                pair_str += b;
+                auto it = merge_rank_.find(pair_str);
+                return (it == merge_rank_.end()) ? kNoMergeKey : static_cast<float>(it->second);
+            });
         }
         // Collapse consecutive metaspace symbols ("▁") into Gemma multi-space indentation tokens when present in vocab
         {
@@ -279,7 +351,6 @@ void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>&
     if (seg.empty()) return;
     std::string sp;
     std::vector<std::string> syms;
-    std::string pair;
 
     auto flush_chunk = [&](size_t s0, size_t s1) {
         if (s0 >= s1) return;
@@ -337,41 +408,24 @@ void Tokenizer::encode_segment_spm(const std::string& seg, std::vector<int32_t>&
 
         if (!merge_rank_.empty()) {
             // Gemma-3 BPE merges over SentencePiece symbols
-            while (syms.size() >= 2) {
-                int32_t best_rank = std::numeric_limits<int32_t>::max();
-                size_t best_idx = std::string::npos;
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    pair.assign(syms[i]);
-                    pair.push_back(' ');
-                    pair.append(syms[i + 1]);
-                    auto it = merge_rank_.find(pair);
-                    if (it != merge_rank_.end() && it->second < best_rank) {
-                        best_rank = it->second;
-                        best_idx = i;
-                    }
-                }
-                if (best_idx == std::string::npos) break;
-                syms[best_idx] += syms[best_idx + 1];
-                syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-            }
+            syms = bpe_merge_symbols(std::move(syms), [&](const std::string& a, const std::string& b) {
+                std::string pair_str = a;
+                pair_str.push_back(' ');
+                pair_str += b;
+                auto it = merge_rank_.find(pair_str);
+                return (it == merge_rank_.end()) ? kNoMergeKey : static_cast<float>(it->second);
+            });
         } else if (!scores_.empty()) {
-            // Classic SentencePiece highest-score merge
-            while (syms.size() >= 2) {
-                float best_score = -1e30f;
-                size_t best_idx = std::string::npos;
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    pair.assign(syms[i]);
-                    pair.append(syms[i + 1]);
-                    int32_t id = find_token(pair);
-                    if (id >= 0 && static_cast<size_t>(id) < scores_.size() && scores_[id] > best_score) {
-                        best_score = scores_[id];
-                        best_idx = i;
-                    }
-                }
-                if (best_idx == std::string::npos) break;
-                syms[best_idx] += syms[best_idx + 1];
-                syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-            }
+            // Classic SentencePiece highest-score merge (negated score as the
+            // heap key: smallest key wins, leftmost on ties — same choices
+            // as the old left-to-right rescan).
+            syms = bpe_merge_symbols(std::move(syms), [&](const std::string& a, const std::string& b) {
+                std::string pair_str = a;
+                pair_str += b;
+                int32_t id = find_token(pair_str);
+                if (id >= 0 && static_cast<size_t>(id) < scores_.size()) return -scores_[static_cast<size_t>(id)];
+                return kNoMergeKey;
+            });
         }
 
         for (const auto& s : syms) {
