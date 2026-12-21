@@ -3337,6 +3337,65 @@ class NativeChatController(
         mindCard.addView(outreachCbRef)
         mindCard.addView(mindEnergyBar)
         mindCard.addView(mindInfoTv)
+        val mindPrefs = activity.getSharedPreferences("atmosphere_node", android.content.Context.MODE_PRIVATE)
+        val initialIntervalMs = mindPrefs.getLong("mind_interval_ms", AutonomousMindLoop.DEFAULT_REMOTE_PACE_MS)
+            .coerceIn(AutonomousMindLoop.MIN_INTERVAL_MS, AutonomousMindLoop.MAX_INTERVAL_MS)
+        val intervalLabelTv = TextView(activity).apply {
+            text = "Autonomy interval: ${AutonomousMindLoop.formatIntervalLabel(initialIntervalMs)}"
+            typeface = uiTypeface
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(2)
+            }
+        }
+        mindCard.addView(intervalLabelTv)
+        val intervalSeekBar = android.widget.SeekBar(activity).apply {
+            max = 1000
+            progress = AutonomousMindLoop.intervalToProgress(initialIntervalMs, 1000)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(4)
+            }
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                    val ms = AutonomousMindLoop.progressToIntervalMs(progress, 1000)
+                    intervalLabelTv.text = "Autonomy interval: ${AutonomousMindLoop.formatIntervalLabel(ms)}"
+                }
+                override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) {
+                    val ms = AutonomousMindLoop.progressToIntervalMs(seekBar?.progress ?: 0, 1000)
+                    mindPrefs.edit().putLong("mind_interval_ms", ms).apply()
+                    runMindAction("toggle", JSONObject().put("intervalMs", ms))
+                }
+            })
+        }
+        mindCard.addView(intervalSeekBar)
+        val milestoneRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        for ((lbl, ms) in AutonomousMindLoop.INTERVAL_MILESTONES_MS) {
+            val pill = TextView(activity).apply {
+                text = lbl
+                typeface = uiTypeface
+                gravity = android.view.Gravity.CENTER
+                setTextColor(palette.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setPadding(dp(2), dp(4), dp(2), dp(4))
+                setOnClickListener {
+                    intervalSeekBar.progress = AutonomousMindLoop.intervalToProgress(ms, 1000)
+                    intervalLabelTv.text = "Autonomy interval: ${AutonomousMindLoop.formatIntervalLabel(ms)}"
+                    mindPrefs.edit().putLong("mind_interval_ms", ms).apply()
+                    runMindAction("toggle", JSONObject().put("intervalMs", ms))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            milestoneRow.addView(pill)
+        }
+        mindCard.addView(milestoneRow)
         val mindBtnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {

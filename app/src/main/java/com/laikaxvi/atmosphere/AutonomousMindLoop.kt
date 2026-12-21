@@ -77,6 +77,83 @@ class AutonomousMindLoop(
         const val MIN_BATTERY_UNPLUGGED = 15
         const val DEFAULT_SLEEP_MINUTES = 60
 
+        /** Scalable autonomy interval bounds: 3 seconds up to 6 days. */
+        const val MIN_INTERVAL_MS = 3_000L
+        const val MAX_INTERVAL_MS = 6L * 24L * 3600L * 1000L // 6 days (518,400,000 ms)
+
+        /** Selectable milestone stops along the interval slider track. */
+        val INTERVAL_MILESTONES_MS: List<Pair<String, Long>> = listOf(
+            "3s" to 3_000L,
+            "1m" to 60_000L,
+            "1h" to 3_600_000L,
+            "6h" to 21_600_000L,
+            "12h" to 43_200_000L,
+            "24h" to 86_400_000L,
+            "3d" to 259_200_000L,
+            "6d" to MAX_INTERVAL_MS
+        )
+
+        /** Maps an interval in [MIN_INTERVAL_MS, MAX_INTERVAL_MS] logarithmically onto [0, maxProgress]. */
+        fun intervalToProgress(intervalMs: Long, maxProgress: Int = 1000): Int {
+            val clamped = intervalMs.coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS).toDouble()
+            val logMin = kotlin.math.ln(MIN_INTERVAL_MS.toDouble())
+            val logMax = kotlin.math.ln(MAX_INTERVAL_MS.toDouble())
+            val t = ((kotlin.math.ln(clamped) - logMin) / (logMax - logMin)).coerceIn(0.0, 1.0)
+            return kotlin.math.round(t * maxProgress).toInt().coerceIn(0, maxProgress)
+        }
+
+        /** Maps slider progress [0, maxProgress] logarithmically back to an interval in ms. */
+        fun progressToIntervalMs(progress: Int, maxProgress: Int = 1000): Long {
+            val t = (progress.toDouble() / maxProgress.coerceAtLeast(1)).coerceIn(0.0, 1.0)
+            val logMin = kotlin.math.ln(MIN_INTERVAL_MS.toDouble())
+            val logMax = kotlin.math.ln(MAX_INTERVAL_MS.toDouble())
+            val raw = kotlin.math.exp(logMin + t * (logMax - logMin)).toLong()
+            return raw.coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+        }
+
+        /** Formats an autonomy interval cleanly for UI display. */
+        fun formatIntervalLabel(intervalMs: Long): String {
+            val sec = (intervalMs.coerceAtLeast(MIN_INTERVAL_MS) / 1000L)
+            return when {
+                sec < 60L -> "${sec}s"
+                sec < 3600L -> {
+                    val m = sec / 60L
+                    val s = sec % 60L
+                    if (s == 0L || m >= 5L) "${m}m" else "${m}m ${s}s"
+                }
+                sec < 86400L -> {
+                    val h = sec / 3600L
+                    val m = (sec % 3600L) / 60L
+                    if (m == 0L || h >= 6L) "${h}h" else "${h}h ${m}m"
+                }
+                else -> {
+                    val d = sec / 86400L
+                    val h = (sec % 86400L) / 3600L
+                    if (h == 0L) "${d}d" else "${d}d ${h}h"
+                }
+            }
+        }
+
+        /**
+         * Classifies autonomous thinking effort ("low", "medium", or "high") based on the
+         * phase and complexity of the agent's current focus so simple one-sentence moments
+         * never burn max-effort API reasoning budgets.
+         */
+        fun classifyThinkingLevel(phase: CognitivePhase, currentFocus: String): String {
+            val f = currentFocus.trim().lowercase(Locale.US)
+            val complexKeywords = listOf(
+                "code", "debug", "refactor", "implement", "build", "compile",
+                "architect", "analyze", "research", "experiment", "algorithm",
+                "script", "test", "fix", "patch", "multi-step", "plan"
+            )
+            val hasComplexIntent = f.length >= 120 || complexKeywords.any { f.contains(it) }
+            return when {
+                phase == CognitivePhase.EXPERIMENTING || hasComplexIntent -> "high"
+                phase == CognitivePhase.EXPLORING || phase == CognitivePhase.REFLECTING || f.length >= 48 -> "medium"
+                else -> "low"
+            }
+        }
+
         /**
          * Felt-sense idle drift (purely informational awareness for the agent, never forces actions).
          */
@@ -905,9 +982,15 @@ class AutonomousMindLoop(
             val before = memoryStore.updateMindState { st ->
                 st.copy(phase = phase.name, nextWakeAtMs = 0L, nextWakeReason = "")
             }
-            NodeLog.add("[mind] Autonomous moment #${before.pulseCount + 1} (${phase.name}, energy ${(before.energy * 100).toInt()}%) via $modelSpec…")
+            val thinkingLevel = classifyThinkingLevel(phase, before.currentFocus)
+            NodeLog.add("[mind] Autonomous moment #${before.pulseCount + 1} (${phase.name}, thinking=$thinkingLevel, energy ${(before.energy * 100).toInt()}%) via $modelSpec…")
 
-            val prompt = buildPulsePrompt(phase, before, t0)
+            val budgetDirective = when (thinkingLevel) {
+                "low" -> "\n\n[Thinking budget: LOW — keep internal reasoning brief and direct for this simple moment; respond in a sentence or skip if nothing needs doing.]"
+                "medium" -> "\n\n[Thinking budget: MEDIUM — use concise, focused reasoning proportional to this task.]"
+                else -> "\n\n[Thinking budget: HIGH — full reasoning available for this complex task or experiment.]"
+            }
+            val prompt = buildPulsePrompt(phase, before, t0) + budgetDirective
             val isCancelledFn = { activePulseCancel.get() || userTurnsInFlight.get() > 0 || !started }
             val tel = try { hardware.getTelemetry() } catch (_: Exception) { JSONObject() }
             // Unbounded tool chaining (0 = no artificial tool-step allowance; outreach nudge still unbounded if tools needed)
