@@ -120,6 +120,23 @@ struct ModelConfig {
     // Mixture-of-Experts (MoE) metadata (0 for dense models)
     int n_expert = 0;
     int n_expert_used = 0;
+    int n_ff_exp = 0;
+    int n_ff_shexp = 0;
+};
+
+struct GatedDeltaNetState {
+    int n_heads = 0;
+    int head_dim = 0;
+    // Recurrent state matrix S: [n_heads * head_dim * head_dim]
+    std::vector<float> s;
+    void init(int heads, int dim) {
+        n_heads = heads;
+        head_dim = dim;
+        s.assign(static_cast<size_t>(heads) * static_cast<size_t>(dim) * static_cast<size_t>(dim), 0.0f);
+    }
+    void reset() {
+        std::fill(s.begin(), s.end(), 0.0f);
+    }
 };
 
 struct LayerWeights {
@@ -138,11 +155,22 @@ struct LayerWeights {
     const TensorView* w_up = nullptr;
     const TensorView* w_down = nullptr;
 
-    // Optional MoE routed expert tensors (used when cfg_.n_expert > 0)
+    // Optional MoE routed & shared expert tensors (used when cfg_.n_expert > 0)
     const TensorView* ffn_gate_inp = nullptr;
     const TensorView* ffn_gate_exps = nullptr;
     const TensorView* ffn_up_exps = nullptr;
     const TensorView* ffn_down_exps = nullptr;
+    const TensorView* ffn_gate_shexp = nullptr;
+    const TensorView* ffn_up_shexp = nullptr;
+    const TensorView* ffn_down_shexp = nullptr;
+
+    // Optional Gated DeltaNet linear-attention tensors (Qwen3.5/3.6/4 hybrid layers)
+    bool is_deltanet = false;
+    const TensorView* ssm_in = nullptr;
+    const TensorView* ssm_out = nullptr;
+    const TensorView* ssm_a = nullptr;
+    const TensorView* ssm_dt = nullptr;
+    const TensorView* ssm_conv1d = nullptr;
 };
 
 class TransformerModel {
@@ -196,7 +224,14 @@ private:
     int kv_cap_ = 0;
     std::vector<std::vector<BlockQ8_0_F32>> k_cache_;
     std::vector<std::vector<BlockQ8_0_F32>> v_cache_;
+    std::vector<GatedDeltaNetState> deltanet_states_;
     std::vector<int32_t> cached_tokens_;
+
+    void run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out);
+    static void gated_deltanet_step(GatedDeltaNetState& state,
+                                    const float* q, const float* k, const float* v,
+                                    const float* decay, const float* beta,
+                                    float* out);
 
     // Reusable activation scratchpads (allocated once on load -> zero per-token malloc)
     std::vector<float> x_;

@@ -94,7 +94,7 @@ jobs:
             app/src/main/jniLibs/arm64-v8a/libllama*.so
             app/src/main/jniLibs/arm64-v8a/libggml*.so
             app/src/main/jniLibs/arm64-v8a/libmtmd*.so
-          key: llama-server-arm64-adreno-opencl-rpc-v6
+          key: llama-server-arm64-adreno-opencl-rpc-v7
 
       - name: Build native Android Bionic ARM64 llama-server + rpc-server (Adreno OpenCL GPU + KleidiAI + RPC)
         if: steps.llama-cache.outputs.cache-hit != 'true'

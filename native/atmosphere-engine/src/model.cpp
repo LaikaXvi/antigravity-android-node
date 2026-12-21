@@ -161,6 +161,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     cfg_.n_layers = static_cast<int>(gguf_.get_int(k("block_count"), 0));
     cfg_.n_expert = static_cast<int>(gguf_.get_int(k("expert_count"), 0));
     cfg_.n_expert_used = static_cast<int>(gguf_.get_int(k("expert_used_count"), 0));
+    cfg_.n_ff_exp = static_cast<int>(gguf_.get_int(k("expert_feed_forward_length"), 0));
+    cfg_.n_ff_shexp = static_cast<int>(gguf_.get_int(k("expert_shared_feed_forward_length"), 0));
     cfg_.n_heads = static_cast<int>(gguf_.get_int(k("attention.head_count"), 0));
     cfg_.n_kv_heads = static_cast<int>(gguf_.get_int(k("attention.head_count_kv"), cfg_.n_heads));
     cfg_.head_dim = static_cast<int>(gguf_.get_int(k("attention.key_length"),
@@ -217,10 +219,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             return false;
         }
         if (cfg_.n_expert > 0) {
-            lw.ffn_gate_inp  = gguf_.find_tensor(p + "ffn_gate_inp.weight");
-            lw.ffn_gate_exps = gguf_.find_tensor(p + "ffn_gate_exps.weight");
-            lw.ffn_up_exps   = gguf_.find_tensor(p + "ffn_up_exps.weight");
-            lw.ffn_down_exps = gguf_.find_tensor(p + "ffn_down_exps.weight");
+            lw.ffn_gate_inp   = gguf_.find_tensor(p + "ffn_gate_inp.weight");
+            lw.ffn_gate_exps  = gguf_.find_tensor(p + "ffn_gate_exps.weight");
+            lw.ffn_up_exps    = gguf_.find_tensor(p + "ffn_up_exps.weight");
+            lw.ffn_down_exps  = gguf_.find_tensor(p + "ffn_down_exps.weight");
+            lw.ffn_gate_shexp = gguf_.find_tensor(p + "ffn_gate_shexp.weight");
+            lw.ffn_up_shexp   = gguf_.find_tensor(p + "ffn_up_shexp.weight");
+            lw.ffn_down_shexp = gguf_.find_tensor(p + "ffn_down_shexp.weight");
             if (!lw.ffn_gate_inp || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps) {
                 // Fall back to dense FFN if this layer is dense (hybrid MoE models)
                 lw.w_gate = gguf_.require_tensor(p + "ffn_gate.weight", err);
@@ -233,6 +238,20 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             lw.w_up   = gguf_.require_tensor(p + "ffn_up.weight", err);
             lw.w_down = gguf_.require_tensor(p + "ffn_down.weight", err);
             if (!lw.w_gate || !lw.w_up || !lw.w_down) return false;
+        }
+        // Optional Gated DeltaNet linear-attention tensors (Qwen3.5/3.6/4 hybrid layers)
+        lw.ssm_in     = gguf_.find_tensor(p + "ssm_in.weight");
+        lw.ssm_out    = gguf_.find_tensor(p + "ssm_out.weight");
+        lw.ssm_a      = gguf_.find_tensor(p + "ssm_a");
+        lw.ssm_dt     = gguf_.find_tensor(p + "ssm_dt.bias");
+        lw.ssm_conv1d = gguf_.find_tensor(p + "ssm_conv1d.weight");
+        lw.is_deltanet = (lw.ssm_in != nullptr && lw.ssm_out != nullptr);
+    }
+
+    deltanet_states_.resize(static_cast<size_t>(cfg_.n_layers));
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        if (layers_[l].is_deltanet) {
+            deltanet_states_[l].init(cfg_.n_heads, cfg_.head_dim);
         }
     }
 
@@ -631,6 +650,148 @@ void TransformerModel::linear(const TensorView& W,
     matvec(*pool_, W, x, x_q8, x_q8k, y, rows, cols);
 }
 
+void TransformerModel::gated_deltanet_step(GatedDeltaNetState& state,
+                                           const float* q, const float* k, const float* v,
+                                           const float* decay, const float* beta,
+                                           float* out) {
+    // Gated DeltaNet recurrent delta-rule update per head:
+    //   S_t = decay_h * S_{t-1} + beta_h * (v_t - S_{t-1}^T k_t) k_t^T
+    //   o_t = S_t^T q_t
+    const int H = state.n_heads;
+    const int D = state.head_dim;
+    if (H <= 0 || D <= 0) return;
+    for (int h = 0; h < H; ++h) {
+        float* S = state.s.data() + static_cast<size_t>(h) * D * D;
+        const float* qh = q + h * D;
+        const float* kh = k + h * D;
+        const float* vh = v + h * D;
+        float* oh = out + h * D;
+        const float g = decay ? decay[h] : 0.99f;
+        const float b = beta ? beta[h] : 1.0f;
+
+        // 1. Decay S and retrieve v_hat = S^T @ k
+        std::vector<float> v_hat(static_cast<size_t>(D), 0.0f);
+        for (int r = 0; r < D; ++r) {
+            float* sr = S + r * D;
+            const float kr = kh[r];
+            for (int c = 0; c < D; ++c) {
+                sr[c] *= g;
+                v_hat[c] += sr[c] * kr;
+            }
+        }
+        // 2. Delta update: S += b * (v - v_hat) * k^T, and readout o = S^T @ q
+        std::fill(oh, oh + D, 0.0f);
+        for (int r = 0; r < D; ++r) {
+            float* sr = S + r * D;
+            const float kr_b = kh[r] * b;
+            const float qr = qh[r];
+            for (int c = 0; c < D; ++c) {
+                const float updated = sr[c] + kr_b * (vh[c] - v_hat[c]);
+                sr[c] = updated;
+                oh[c] += updated * qr;
+            }
+        }
+    }
+}
+
+void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out) {
+    const int E = cfg_.n_embd;
+    const int n_exp = cfg_.n_expert;
+    const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
+    const int n_ff_e = (cfg_.n_ff_exp > 0) ? cfg_.n_ff_exp
+                     : (lw.ffn_gate_exps && lw.ffn_gate_exps->ne(1) > 0
+                            ? static_cast<int>(lw.ffn_gate_exps->ne(1))
+                            : cfg_.n_ff);
+
+    std::fill(out, out + E, 0.0f);
+    if (!lw.ffn_gate_inp || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps || n_exp <= 0) return;
+
+    // 1. Quantize x_norm once for router + all active experts
+    quantize_row_q8_0(x_norm, q8_buf_.data(), E);
+    quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
+
+    // 2. Router logits -> softmax -> top-K selection + renormalization
+    std::vector<float> router_logits(static_cast<size_t>(n_exp), 0.0f);
+    matvec(*pool_, *lw.ffn_gate_inp, x_norm, q8_buf_.data(), q8k_buf_.data(), router_logits.data(), n_exp, E);
+    softmax_inplace(router_logits.data(), n_exp);
+
+    std::vector<int> idx(static_cast<size_t>(n_exp));
+    for (int i = 0; i < n_exp; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
+                      [&](int a, int b) { return router_logits[a] > router_logits[b]; });
+
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) w_sum += router_logits[idx[k]];
+    const float inv_w = (w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k));
+
+    auto slice_expert = [](const TensorView* base, int e, int n_experts) -> TensorView {
+        TensorView tv = *base;
+        const size_t exp_bytes = base->nbytes / static_cast<size_t>(std::max(1, n_experts));
+        tv.data = base->data + static_cast<size_t>(e) * exp_bytes;
+        tv.offset = base->offset + static_cast<size_t>(e) * exp_bytes;
+        tv.nbytes = exp_bytes;
+        tv.n_dims = 2;
+        tv.dims[2] = 1;
+        return tv;
+    };
+
+    // Prefetch active expert slices from flash/page cache before computing
+    for (int k = 0; k < top_k; ++k) {
+        const int e = idx[k];
+        const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+        const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+        gguf_.warmup_range(ge.offset, ge.nbytes);
+        gguf_.warmup_range(ue.offset, ue.nbytes);
+        gguf_.warmup_range(de.offset, de.nbytes);
+    }
+
+    std::vector<float> eg(static_cast<size_t>(n_ff_e));
+    std::vector<float> eu(static_cast<size_t>(n_ff_e));
+    std::vector<float> ed(static_cast<size_t>(E));
+    std::vector<BlockQ8_0_F32> eq8(static_cast<size_t>((n_ff_e + 31) / 32));
+    std::vector<BlockQ8_K> eq8k(static_cast<size_t>((n_ff_e + 255) / 256));
+
+    // 3. Execute only the top-K active routed experts
+    for (int k = 0; k < top_k; ++k) {
+        const int e = idx[k];
+        const float wt = router_logits[e] * inv_w;
+        const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+        const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+
+        matvec(*pool_, ge, x_norm, q8_buf_.data(), q8k_buf_.data(), eg.data(), n_ff_e, E);
+        matvec(*pool_, ue, x_norm, q8_buf_.data(), q8k_buf_.data(), eu.data(), n_ff_e, E);
+        if (cfg_.use_geglu) geglu_mul(eg.data(), eu.data(), n_ff_e);
+        else silu_mul(eg.data(), eu.data(), n_ff_e);
+
+        quantize_row_q8_0(eg.data(), eq8.data(), n_ff_e);
+        if ((n_ff_e % 256) == 0) quantize_row_q8_k(eg.data(), eq8k.data(), n_ff_e);
+        matvec(*pool_, de, eg.data(), eq8.data(), (n_ff_e % 256) == 0 ? eq8k.data() : nullptr, ed.data(), E, n_ff_e);
+        for (int i = 0; i < E; ++i) out[i] += wt * ed[i];
+    }
+
+    // 4. Optional shared expert (Qwen3.6 / Qwen4 MoE)
+    if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
+        const int n_ff_sh = (cfg_.n_ff_shexp > 0) ? cfg_.n_ff_shexp
+                          : static_cast<int>(lw.ffn_gate_shexp->ne(1));
+        if (n_ff_sh > 0) {
+            std::vector<float> sg(static_cast<size_t>(n_ff_sh));
+            std::vector<float> su(static_cast<size_t>(n_ff_sh));
+            std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>((n_ff_sh + 31) / 32));
+            std::vector<BlockQ8_K> sq8k(static_cast<size_t>((n_ff_sh + 255) / 256));
+            matvec(*pool_, *lw.ffn_gate_shexp, x_norm, q8_buf_.data(), q8k_buf_.data(), sg.data(), n_ff_sh, E);
+            matvec(*pool_, *lw.ffn_up_shexp,   x_norm, q8_buf_.data(), q8k_buf_.data(), su.data(), n_ff_sh, E);
+            if (cfg_.use_geglu) geglu_mul(sg.data(), su.data(), n_ff_sh);
+            else silu_mul(sg.data(), su.data(), n_ff_sh);
+            quantize_row_q8_0(sg.data(), sq8.data(), n_ff_sh);
+            if ((n_ff_sh % 256) == 0) quantize_row_q8_k(sg.data(), sq8k.data(), n_ff_sh);
+            matvec(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), (n_ff_sh % 256) == 0 ? sq8k.data() : nullptr, ed.data(), E, n_ff_sh);
+            for (int i = 0; i < E; ++i) out[i] += ed[i];
+        }
+    }
+}
+
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
     ensure_kv_capacity(pos + 1);
     if (token_id < 0 || token_id >= cfg_.vocab_size) token_id = 0;
@@ -754,8 +915,11 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         }
         add_inplace(x_.data(), xb2_.data(), cfg_.n_embd);
 
-        // 6. FFN: RMSNorm -> concurrent GPU w_up || CPU w_gate -> SwiGLU/GeGLU -> Down -> residual
+        // 6. FFN: MoE routed experts (when present) OR dense SwiGLU/GeGLU
         rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        if (lw.ffn_gate_inp != nullptr) {
+            run_moe_ffn(lw, xb_.data(), xb2_.data());
+        } else {
         if (!cl_.matvec_dual(lw.w_gate, lw.w_up, xb_.data(), h1_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd)) {
             const bool coexec_up = cl_.has_tensor(lw.w_up) && !cl_.has_tensor(lw.w_gate)
                                 && cl_.start_matvec_async(lw.w_up, xb_.data(), cfg_.n_ff, cfg_.n_embd);
@@ -798,6 +962,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             }
         }
         linear(*lw.w_down, h1_.data(), q8_buf_.data(), q8k_buf_.data(), xb2_.data(), cfg_.n_embd, cfg_.n_ff);
+        }
         if (!lw.post_ffn_norm.empty()) {
             rms_norm(xb2_.data(), xb2_.data(), lw.post_ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         }
@@ -1015,9 +1180,10 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
 
         batch_lin(*lw.wo, Xb.data(), wo_k ? nullptr : Xq8.data(), wo_k ? Xq8k.data() : nullptr, Xb2.data(), E, q_dim);
 
-        const bool ffn_gpu = cl_.has_tensor(lw.w_gate) && cl_.has_tensor(lw.w_up);
-        const bool ffn_need_k = !ffn_gpu && (uses_q8k(lw.w_gate) || uses_q8k(lw.w_up));
-        const bool ffn_need_0 = !ffn_gpu && (!uses_q8k(lw.w_gate) || !uses_q8k(lw.w_up));
+        const bool is_moe_layer = (lw.ffn_gate_inp != nullptr);
+        const bool ffn_gpu = !is_moe_layer && cl_.has_tensor(lw.w_gate) && cl_.has_tensor(lw.w_up);
+        const bool ffn_need_k = !is_moe_layer && !ffn_gpu && (uses_q8k(lw.w_gate) || uses_q8k(lw.w_up));
+        const bool ffn_need_0 = !is_moe_layer && !ffn_gpu && (!uses_q8k(lw.w_gate) || !uses_q8k(lw.w_up));
         pool_->parallel_for(B, [&](int b0, int b1) {
             for (int b = b0; b < b1; ++b) {
                 float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;
@@ -1033,26 +1199,32 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
             }
         });
 
-        const BlockQ8_0_F32* pq8_ffn  = ffn_need_0 ? Xq8.data()  : nullptr;
-        const BlockQ8_K*     pq8k_ffn = ffn_need_k ? Xq8k.data() : nullptr;
-        batch_lin(*lw.w_gate, Xb.data(), pq8_ffn, pq8k_ffn, H1.data(), cfg_.n_ff, E);
-        batch_lin(*lw.w_up,   Xb.data(), pq8_ffn, pq8k_ffn, H2.data(), cfg_.n_ff, E);
-
-        const bool down_gpu = cl_.has_tensor(lw.w_down);
-        const bool down_k = uses_q8k(lw.w_down);
-        pool_->parallel_for(B, [&](int b0, int b1) {
-            for (int b = b0; b < b1; ++b) {
-                float* g_b = H1.data() + static_cast<size_t>(b) * cfg_.n_ff;
-                const float* u_b = H2.data() + static_cast<size_t>(b) * cfg_.n_ff;
-                if (cfg_.use_geglu) geglu_mul(g_b, u_b, cfg_.n_ff);
-                else silu_mul(g_b, u_b, cfg_.n_ff);
-                if (!down_gpu) {
-                    if (down_k) quantize_row_q8_k(g_b, Xq8k.data() + static_cast<size_t>(b) * f_q8k_stride, cfg_.n_ff);
-                    else        quantize_row_q8_0(g_b, Xq8.data()  + static_cast<size_t>(b) * f_q8_stride, cfg_.n_ff);
-                }
+        if (is_moe_layer) {
+            for (int b = 0; b < B; ++b) {
+                run_moe_ffn(lw, Xb.data() + static_cast<size_t>(b) * E, Xb2.data() + static_cast<size_t>(b) * E);
             }
-        });
-        batch_lin(*lw.w_down, H1.data(), down_k ? nullptr : Xq8.data(), down_k ? Xq8k.data() : nullptr, Xb2.data(), E, cfg_.n_ff);
+        } else {
+            const BlockQ8_0_F32* pq8_ffn  = ffn_need_0 ? Xq8.data()  : nullptr;
+            const BlockQ8_K*     pq8k_ffn = ffn_need_k ? Xq8k.data() : nullptr;
+            batch_lin(*lw.w_gate, Xb.data(), pq8_ffn, pq8k_ffn, H1.data(), cfg_.n_ff, E);
+            batch_lin(*lw.w_up,   Xb.data(), pq8_ffn, pq8k_ffn, H2.data(), cfg_.n_ff, E);
+
+            const bool down_gpu = cl_.has_tensor(lw.w_down);
+            const bool down_k = uses_q8k(lw.w_down);
+            pool_->parallel_for(B, [&](int b0, int b1) {
+                for (int b = b0; b < b1; ++b) {
+                    float* g_b = H1.data() + static_cast<size_t>(b) * cfg_.n_ff;
+                    const float* u_b = H2.data() + static_cast<size_t>(b) * cfg_.n_ff;
+                    if (cfg_.use_geglu) geglu_mul(g_b, u_b, cfg_.n_ff);
+                    else silu_mul(g_b, u_b, cfg_.n_ff);
+                    if (!down_gpu) {
+                        if (down_k) quantize_row_q8_k(g_b, Xq8k.data() + static_cast<size_t>(b) * f_q8k_stride, cfg_.n_ff);
+                        else        quantize_row_q8_0(g_b, Xq8.data()  + static_cast<size_t>(b) * f_q8_stride, cfg_.n_ff);
+                    }
+                }
+            });
+            batch_lin(*lw.w_down, H1.data(), down_k ? nullptr : Xq8.data(), down_k ? Xq8k.data() : nullptr, Xb2.data(), E, cfg_.n_ff);
+        }
         pool_->parallel_for(B, [&](int b0, int b1) {
             for (int b = b0; b < b1; ++b) {
                 float* xb2_b = Xb2.data() + static_cast<size_t>(b) * E;
