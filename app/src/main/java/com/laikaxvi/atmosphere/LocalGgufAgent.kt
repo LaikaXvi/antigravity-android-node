@@ -1207,7 +1207,10 @@ class LocalGgufAgent(
                     if (compat) {
                         put("stop", JSONArray().put("</tool_call>").put("</write_file>").put("</edit_file>"))
                     }
-                    if (useAssistantPrefill) {
+                    val isCasualGreeting = prompt.trim().length <= 16 &&
+                        Regex("^(hi|hey|hello|yo|sup|hola|howdy|greetings|good\\s+(morning|afternoon|evening))[!?.\\s]*$", RegexOption.IGNORE_CASE)
+                            .matches(prompt.trim())
+                    if (useAssistantPrefill && !isCasualGreeting) {
                         put("assistant_prefill", activeToolPrefill)
                         if (compat && gguf.engineBackend == "atmosphere-engine") {
                             if (activeToolPrefill.startsWith("<write_file", ignoreCase = true) ||
@@ -1218,7 +1221,7 @@ class LocalGgufAgent(
                                 put("agy_mode", "tool_json")
                             }
                         }
-                    } else if (useToolListPrefill) {
+                    } else if (useToolListPrefill && !isCasualGreeting) {
                         put("assistant_prefill", "Here are my on-device tools:\n- ")
                     }
                     put("cache_prompt", true)
@@ -1726,6 +1729,33 @@ class LocalGgufAgent(
 
         closeActivePhase()
         planFinalize()
+        // Guard against small local models accidentally echoing replies inside a JSON wrapper.
+        run {
+            val trimmed = finalReply.trim()
+            val unfenced = trimmed
+                .removePrefix("```json")
+                .removePrefix("```JSON")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            if (unfenced.startsWith("{") && unfenced.endsWith("}")) {
+                try {
+                    val obj = JSONObject(unfenced)
+                    val inner = obj.optString("response").ifBlank {
+                        obj.optString("reply").ifBlank {
+                            obj.optString("message").ifBlank {
+                                obj.optString("text")
+                            }
+                        }
+                    }.trim()
+                    if (inner.isNotBlank() && (obj.has("status") || obj.has("details") || obj.length() <= 3)) {
+                        finalReply = inner
+                    }
+                } catch (_: Exception) {
+                    // Not a valid JSON wrapper; keep original reply
+                }
+            }
+        }
         finalReply = ConversationalHarness.normalizeLegibleFormatting(
             ThoughtChainFramework.compactSpiralParagraphs(finalReply)
         )
