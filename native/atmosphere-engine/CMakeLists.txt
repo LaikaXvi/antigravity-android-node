@@ -45,3 +45,16 @@ target_link_libraries(atmosphere-engine PRIVATE Threads::Threads)
 if(ANDROID)
     target_link_libraries(atmosphere-engine PRIVATE m dl)
 endif()
+
+# Host-side unit tests (header-only logic: request parsing + speculation
+# budget). DEFAULT OFF so the Android CI build is unchanged.
+option(AGY_BUILD_TESTS "Build atmosphere-engine host unit tests" OFF)
+if(AGY_BUILD_TESTS)
+    enable_testing()
+    add_executable(request_parse_test tests/request_parse_test.cpp)
+    target_include_directories(request_parse_test PRIVATE src)
+    add_test(NAME request_parse_test COMMAND request_parse_test)
+    add_executable(tokenizer_test tests/tokenizer_test.cpp src/tokenizer.cpp src/gguf.cpp)
+    target_include_directories(tokenizer_test PRIVATE src)
+    add_test(NAME tokenizer_test COMMAND tokenizer_test)
+endif()
