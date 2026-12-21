@@ -463,6 +463,15 @@ class LocalGgufAgent(
         val toolsDef = agy.toolkit.toolDefinitions()
         // Casual chat still gets the self-directed agency subset (sleep, pacing, memory, diary, intentions)
         val agencyToolsDef = AgenticToolkit.filterToolDefinitions(toolsDef, AgenticToolkit.AGENCY_TOOL_NAMES)
+        // Turn diagnostics: when a turn feels inexplicably slow (e.g. a
+        // ~2-minute prefill on a greeting), this one line in the node log
+        // separates prompt-size problems (sys/user/history chars, tier)
+        // from engine-speed problems (backend/model) at a glance.
+        NodeLog.add(
+            "[gguf-turn] kind=${intentPlan.kind} tier=${pacingProfile.tier} model=$modelKey " +
+                "backend=${gguf.engineBackend} compat=$useCompat sysChars=${sysPrompt.length} " +
+                "userChars=${effectiveUserPrompt.length} histMsgs=${rawHistory.size} pureChat=$isPureChat quick=$isQuickTier"
+        )
         var finalReply = ""
         var replyEmitted = false
         val seenToolCalls = HashSet<String>()
@@ -1116,7 +1125,13 @@ class LocalGgufAgent(
             if (toolsLog.length() > 0 && !forceToolCallPrefill) planSummaryStart()
 
             val usePrefillNow = (step == 0 && isImperativeToolRequest && toolsLog.length() == 0) || forceToolCallPrefill
-            val bufferFinalProse = toolsLog.length() > 0
+            // Buffer pure/quick conversational replies too (not just post-tool
+            // summaries): their answers are short, and buffering lets the
+            // degenerate-echo check below reject rambling/looping first
+            // attempts and retry at lower temperature BEFORE the user sees
+            // them. Streamed replies bypassed that check entirely, so a
+            // loopy "salesman" greeting went straight to the user.
+            val bufferFinalProse = toolsLog.length() > 0 || isPureChat || isQuickTier
 
             fun buildReq(compat: Boolean): JSONObject {
                 // Same full .agents system prompt + interpretation block as the
@@ -1174,7 +1189,11 @@ class LocalGgufAgent(
                     }
                     put("temperature", stepTemp)
                     put("top_k", 64)
-                    put("repeat_penalty", if (echoRetryCount > 0) 1.16 else 1.08)
+                    put("repeat_penalty", when {
+                        echoRetryCount > 0 -> 1.16
+                        isPureChat || isQuickTier -> 1.14
+                        else -> 1.08
+                    })
                     put("top_p", 0.95)
                     // Pacing-tier token budgets mirroring the remote path's tiers,
                     // clamped to local ctx reality (remote: QUICK 1536 / STANDARD
@@ -1182,6 +1201,7 @@ class LocalGgufAgent(
                     val maxTok = when {
                         isCodeWritePrefill -> 1536
                         useAssistantPrefill -> 768
+                        isPureChat -> 256
                         autonomousMode -> 2048
                         pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.QUICK_CONVERSATIONAL -> 1024
                         pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1536
