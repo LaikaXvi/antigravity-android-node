@@ -57,6 +57,8 @@ private:
     void* k_q8_0_gemm_ = nullptr;
     void* k_q4_k_gemm_ = nullptr;
     void* k_q6_k_gemm_ = nullptr;
+    void* k_tq2_0_ = nullptr;
+    void* k_tq2_0_gemm_ = nullptr;
     void* x_buf_ = nullptr;
     void* y_buf_ = nullptr;
     void* y2_buf_ = nullptr;
