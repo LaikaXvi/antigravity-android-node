@@ -915,44 +915,53 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
         // Causal attention grouped by KV head for every token in the batch
         const bool wo_gpu = cl_.has_tensor(lw.wo);
         const bool wo_k = uses_q8k(lw.wo);
-        for (int b = 0; b < B; ++b) {
-            const int pos = start_pos + b;
-            const int t_start = (!is_global && cfg_.sliding_window > 0 && pos >= cfg_.sliding_window)
-                                ? (pos - cfg_.sliding_window + 1) : 0;
-            const int t_len = pos - t_start + 1;
-            const float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
-            float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
-
-            pool_->parallel_for(cfg_.n_kv_heads, [&](int kv0, int kv1) {
-                for (int kvh = kv0; kvh < kv1; ++kvh) {
+        // Causal attention grouped by KV head for every token in the batch.
+        // Parallelized as ONE flattened (token x kv-head) dispatch per layer:
+        // the old shape launched a pool barrier per token per layer
+        // (256 tokens x 36 layers = 9216 barriers per prefill chunk), each
+        // with spin/parking overhead on every worker. Items are independent
+        // (disjoint output head slices) and use a per-thread score scratch
+        // instead of the shared att_ buffer, so results are identical.
+        {
+            const int n_attn_items = B * cfg_.n_kv_heads;
+            pool_->parallel_for(n_attn_items, [&](int i0, int i1) {
+                thread_local std::vector<float> att_scratch;
+                for (int item = i0; item < i1; ++item) {
+                    const int b = item / cfg_.n_kv_heads;
+                    const int kvh = item % cfg_.n_kv_heads;
+                    const int pos = start_pos + b;
+                    const int t_start = (!is_global && cfg_.sliding_window > 0 && pos >= cfg_.sliding_window)
+                                        ? (pos - cfg_.sliding_window + 1) : 0;
+                    const int t_len = pos - t_start + 1;
+                    const float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
+                    float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
                     const int h_base = kvh * gqa_ratio;
-                    for (int t = t_start; t <= pos; ++t) {
-                        const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
-                        for (int g = 0; g < gqa_ratio; ++g) {
-                            const int h = h_base + g;
-                            const float* qh = qb + h * cfg_.head_dim;
-                            float* att_h = att_.data() + static_cast<size_t>(h) * cfg_.max_ctx;
-                            att_h[t - t_start] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
-                        }
-                    }
+                    if (static_cast<int>(att_scratch.size()) < t_len) att_scratch.resize(static_cast<size_t>(t_len));
                     for (int g = 0; g < gqa_ratio; ++g) {
                         const int h = h_base + g;
-                        softmax_inplace(att_.data() + static_cast<size_t>(h) * cfg_.max_ctx, t_len);
-                        std::memset(out_b + h * cfg_.head_dim, 0, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
-                    }
-                    for (int t = t_start; t <= pos; ++t) {
-                        const BlockQ8_0_F32* vt = v_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
-                        for (int g = 0; g < gqa_ratio; ++g) {
-                            const int h = h_base + g;
-                            const float a = att_[static_cast<size_t>(h) * cfg_.max_ctx + (t - t_start)];
-                            mad_f32_q8_0_blocks(out_b + h * cfg_.head_dim, a, vt, head_blocks);
+                        const float* qh = qb + h * cfg_.head_dim;
+                        for (int t = t_start; t <= pos; ++t) {
+                            const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                            att_scratch[static_cast<size_t>(t - t_start)] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
+                        }
+                        softmax_inplace(att_scratch.data(), t_len);
+                        float* out_h = out_b + h * cfg_.head_dim;
+                        std::memset(out_h, 0, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+                        for (int t = t_start; t <= pos; ++t) {
+                            const BlockQ8_0_F32* vt = v_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                            mad_f32_q8_0_blocks(out_h, att_scratch[static_cast<size_t>(t - t_start)], vt, head_blocks);
                         }
                     }
                 }
             });
             if (!wo_gpu) {
-                if (wo_k) quantize_row_q8_k(out_b, Xq8k.data() + static_cast<size_t>(b) * q_q8k_stride, q_dim);
-                else      quantize_row_q8_0(out_b, Xq8.data()  + static_cast<size_t>(b) * q_q8_stride, q_dim);
+                pool_->parallel_for(B, [&](int b0, int b1) {
+                    for (int b = b0; b < b1; ++b) {
+                        float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
+                        if (wo_k) quantize_row_q8_k(out_b, Xq8k.data() + static_cast<size_t>(b) * q_q8k_stride, q_dim);
+                        else      quantize_row_q8_0(out_b, Xq8.data()  + static_cast<size_t>(b) * q_q8_stride, q_dim);
+                    }
+                });
             }
         }
 
