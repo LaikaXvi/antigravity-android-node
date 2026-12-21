@@ -79,7 +79,7 @@ public:
     TransformerModel() = default;
     ~TransformerModel();
 
-    bool load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err);
+    bool load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err, int gpu_budget_mb = 0);
 
     int generate(const std::vector<ChatMessage>& messages,
                  const SamplerConfig& sampler,
