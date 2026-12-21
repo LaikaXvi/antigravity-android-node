@@ -398,16 +398,23 @@ void GgufFile::release_pages(const TensorView* tv) {
     }
 }
 
-void GgufFile::set_normal_access() {
-    if (mmap_base_ && file_size_ > 0) {
-        // MADV_SEQUENTIAL: both prefill (layer-by-layer per chunk) and decode
-        // (layer-by-layer per token) stream through the file in order. When
-        // pages must come from flash, kernel readahead under SEQUENTIAL is
-        // the difference between streaming and per-page fault storms
-        // (observed: 641-token prefill at 6.5 tok/s under MADV_NORMAL).
-        // (Earlier HUGEPAGE/WILLNEED experiments were removed as harmful.)
-        ::madvise(mmap_base_, file_size_, MADV_SEQUENTIAL);
-    }
+void GgufFile::set_normal_access(bool prefer_resident) {
+    if (!mmap_base_ || file_size_ == 0) return;
+    // Decode re-reads every weight on every token, and prefill re-reads
+    // them once per chunk. Which madvise wins depends on whether the file
+    // can stay resident in page cache:
+    //  - Fits in RAM (prefer_resident): MADV_NORMAL. Pages faulted in once
+    //    stay cached across tokens/passes and decode runs at DRAM speed.
+    //    MADV_SEQUENTIAL here is catastrophic: its drop-behind eviction
+    //    discards each tensor's pages right after use, so EVERY token
+    //    re-faults the full weights from UFS flash (observed Gemma-3 4B:
+    //    0.6 tok/s ~= 2.4 GB/token at flash speed, vs DRAM-resident decode).
+    //  - File >> RAM (streaming): MADV_SEQUENTIAL. The file cannot stay
+    //    resident either way; aggressive readahead hides flash latency
+    //    and drop-behind keeps cache space for upcoming tensors (the
+    //    original observation behind this function: sequential prefill
+    //    streaming far ahead of fault-at-a-time NORMAL access).
+    ::madvise(mmap_base_, file_size_, prefer_resident ? MADV_NORMAL : MADV_SEQUENTIAL);
 }
 
 void GgufFile::warmup_range(size_t offset, size_t length) const {
