@@ -352,6 +352,12 @@ class LocalGgufAgent(
             maxMessages = if (histQuick) 4 else 10,
             maxPerMessageChars = if (histQuick) 600 else 1200,
             maxTotalChars = if (histQuick) 2000 else 5000,
+            // Prefix-stable window: a sliding-by-one window shifts the whole
+            // prompt every turn and busts the engine KV prefix cache, forcing
+            // a full history re-prefill (tens of seconds on-device) per turn.
+            // Quantizing the window start keeps the prefix byte-identical for
+            // stretches of turns so only new tokens prefill.
+            stableWindowAlign = 8,
             includeToolsMemory = false,
             assistantCleaner = { agy.toolkit.stripPromptLeakArtifacts(it) }
         ).toMutableList()
