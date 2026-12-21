@@ -700,6 +700,68 @@ inline float dot_ptq1_0_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, in
     return sumf;
 }
 
+inline float dot_tr128_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb, int trits_per_wt) {
+    // Symmetric balanced-ternary grids:
+    //   2 trits (TQ9_128):  9 levels  -> range [-4..+4], 2 bits/elem packed in 32B (4/byte)
+    //   3 trits (TQ27_128): 27 levels -> range [-13..+13], 3 bits/elem packed in 48B
+    //   4 trits (TQ81_128): 81 levels -> range [-40..+40], 4 bits/elem packed in 64B (2/byte)
+    const size_t data_bytes = static_cast<size_t>(trits_per_wt) * 16u;
+    const size_t blk_bytes = data_bytes + 2u;
+    const int bias = (trits_per_wt == 2) ? 4 : (trits_per_wt == 3 ? 13 : 40);
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + static_cast<size_t>(i) * blk_bytes;
+        const float d = tq_block_scale(blk, data_bytes);
+        const BlockQ8_0_F32* xb = x_q8 + i * 4;
+        if (trits_per_wt == 2) {
+            for (int g = 0; g < 4; ++g) {
+                const uint8_t* p = blk + g * 8;
+                const int8_t* qx = xb[g].qs;
+                int32_t dot = 0;
+                for (int m = 0; m < 8; ++m) {
+                    const uint8_t b = p[m];
+                    dot += (static_cast<int32_t>(b & 0x03u) - bias) * qx[m * 4 + 0];
+                    dot += (static_cast<int32_t>((b >> 2) & 0x03u) - bias) * qx[m * 4 + 1];
+                    dot += (static_cast<int32_t>((b >> 4) & 0x03u) - bias) * qx[m * 4 + 2];
+                    dot += (static_cast<int32_t>((b >> 6) & 0x03u) - bias) * qx[m * 4 + 3];
+                }
+                sumf += d * xb[g].d * static_cast<float>(dot);
+            }
+        } else if (trits_per_wt == 4) {
+            for (int g = 0; g < 4; ++g) {
+                const uint8_t* p = blk + g * 16;
+                const int8_t* qx = xb[g].qs;
+                int32_t dot = 0;
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t b = p[m];
+                    dot += (static_cast<int32_t>(b & 0x0Fu) - bias) * qx[m * 2 + 0];
+                    dot += (static_cast<int32_t>(b >> 4) - bias) * qx[m * 2 + 1];
+                }
+                sumf += d * xb[g].d * static_cast<float>(dot);
+            }
+        } else {
+            // 3 trits/wt: 48 bytes = 384 bits = 128 x 3-bit codes
+            for (int g = 0; g < 4; ++g) {
+                const int8_t* qx = xb[g].qs;
+                int32_t dot = 0;
+                for (int m = 0; m < 32; ++m) {
+                    const int bit_off = (g * 32 + m) * 3;
+                    const int byte_off = bit_off >> 3;
+                    const int shift = bit_off & 7;
+                    uint32_t word = blk[byte_off];
+                    if (byte_off + 1 < static_cast<int>(data_bytes)) {
+                        word |= static_cast<uint32_t>(blk[byte_off + 1]) << 8;
+                    }
+                    const int32_t q = static_cast<int32_t>((word >> shift) & 0x07u) - bias;
+                    dot += q * qx[m];
+                }
+                sumf += d * xb[g].d * static_cast<float>(dot);
+            }
+        }
+    }
+    return sumf;
+}
+
 inline float dot_tq_f32(GgmlType type, const uint8_t* row_ptr, const float* x, int cols) {
     thread_local std::vector<float> buf;
     if (static_cast<int>(buf.size()) < cols) buf.resize(static_cast<size_t>(cols));
@@ -722,6 +784,12 @@ inline float eval_row(GgmlType type, const uint8_t* row_ptr, const float* x, con
             return x_q8 ? dot_tq1_0_q8_0(row_ptr, x_q8, nb) : dot_tq_f32(type, row_ptr, x, cols);
         case GgmlType::TQ2_0:
             return x_q8 ? dot_tq2_0_q8_0(row_ptr, x_q8, nb) : dot_tq_f32(type, row_ptr, x, cols);
+        case GgmlType::TQ9_128:
+            return x_q8 ? dot_tr128_q8_0(row_ptr, x_q8, nb, 2) : dot_tq_f32(type, row_ptr, x, cols);
+        case GgmlType::TQ27_128:
+            return x_q8 ? dot_tr128_q8_0(row_ptr, x_q8, nb, 3) : dot_tq_f32(type, row_ptr, x, cols);
+        case GgmlType::TQ81_128:
+            return x_q8 ? dot_tr128_q8_0(row_ptr, x_q8, nb, 4) : dot_tq_f32(type, row_ptr, x, cols);
         case GgmlType::PTQ1_0:
             return x_q8 ? dot_ptq1_0_q8_0(row_ptr, x_q8, nb) : dot_tq_f32(type, row_ptr, x, cols);
         case GgmlType::F16: {

@@ -213,11 +213,26 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         lw.wk = gguf_.require_tensor(p + "attn_k.weight", err);
         lw.wv = gguf_.require_tensor(p + "attn_v.weight", err);
         lw.wo = gguf_.require_tensor(p + "attn_output.weight", err);
-        lw.w_gate = gguf_.require_tensor(p + "ffn_gate.weight", err);
-        lw.w_up   = gguf_.require_tensor(p + "ffn_up.weight", err);
-        lw.w_down = gguf_.require_tensor(p + "ffn_down.weight", err);
-        if (!lw.wq || !lw.wk || !lw.wv || !lw.wo || !lw.w_gate || !lw.w_up || !lw.w_down) {
+        if (!lw.wq || !lw.wk || !lw.wv || !lw.wo) {
             return false;
+        }
+        if (cfg_.n_expert > 0) {
+            lw.ffn_gate_inp  = gguf_.find_tensor(p + "ffn_gate_inp.weight");
+            lw.ffn_gate_exps = gguf_.find_tensor(p + "ffn_gate_exps.weight");
+            lw.ffn_up_exps   = gguf_.find_tensor(p + "ffn_up_exps.weight");
+            lw.ffn_down_exps = gguf_.find_tensor(p + "ffn_down_exps.weight");
+            if (!lw.ffn_gate_inp || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps) {
+                // Fall back to dense FFN if this layer is dense (hybrid MoE models)
+                lw.w_gate = gguf_.require_tensor(p + "ffn_gate.weight", err);
+                lw.w_up   = gguf_.require_tensor(p + "ffn_up.weight", err);
+                lw.w_down = gguf_.require_tensor(p + "ffn_down.weight", err);
+                if (!lw.w_gate || !lw.w_up || !lw.w_down) return false;
+            }
+        } else {
+            lw.w_gate = gguf_.require_tensor(p + "ffn_gate.weight", err);
+            lw.w_up   = gguf_.require_tensor(p + "ffn_up.weight", err);
+            lw.w_down = gguf_.require_tensor(p + "ffn_down.weight", err);
+            if (!lw.w_gate || !lw.w_up || !lw.w_down) return false;
         }
     }
 
