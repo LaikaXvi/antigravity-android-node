@@ -506,11 +506,25 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             std::cerr << "[atmosphere-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON CPU\n";
         }
     }
-    gguf_.set_normal_access();
     const size_t init_avail = avail_ram_mb();
-    if (init_avail > 0) {
-        std::cerr << "[atmosphere-engine] Normal readahead mmap active; MemAvailable=" << init_avail
-                  << " MB (RAM floor=750 MB)\n";
+    {
+        // Resident-vs-streaming weight access (see GgufFile::set_normal_access):
+        // keep pages cached between tokens only when the file comfortably
+        // fits available RAM (<=60% of MemAvailable, leaving headroom for
+        // Android, activations, KV cache, and any GPU DMA-BUF already
+        // uploaded). On an 8-12 GB phone a 2-3 GB model qualifies easily;
+        // an 8B model on a low-RAM phone keeps sequential streaming.
+        const size_t weight_bytes = gguf_.file_size();
+        const bool prefer_resident = init_avail > 0 &&
+            weight_bytes <= (init_avail * 1024ULL * 1024ULL * 3ULL) / 5ULL;
+        gguf_.set_normal_access(prefer_resident);
+        std::cerr << "[atmosphere-engine] Weight access: "
+                  << (prefer_resident ? "resident (MADV_NORMAL)" : "streaming (MADV_SEQUENTIAL)")
+                  << " file=" << (weight_bytes >> 20) << "MB MemAvailable=" << init_avail << "MB\n";
+        if (init_avail > 0) {
+            std::cerr << "[atmosphere-engine] mmap active; MemAvailable=" << init_avail
+                      << " MB (RAM floor=750 MB)\n";
+        }
     }
     stop_warmup_.store(false, std::memory_order_release);
     if (warmup_thread_.joinable()) {
@@ -1650,6 +1664,9 @@ void TransformerModel::save_kv_snapshot_async(const std::string& path) {
     }
     try {
         std::thread([path, hdr, toks = std::move(toks), k_copy = std::move(k_copy), v_copy = std::move(v_copy)]() mutable {
+            // Background writer must not compete with the next turn's
+            // weight page-faults for UFS bandwidth at default priority.
+            ::setpriority(PRIO_PROCESS, 0, 10);
             write_kv_snapshot_file(path, hdr, toks, k_copy, v_copy);
         }).detach();
     } catch (...) {
