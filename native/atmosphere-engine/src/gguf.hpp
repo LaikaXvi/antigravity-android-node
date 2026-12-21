@@ -88,7 +88,11 @@ public:
     uint32_t version() const { return version_; }
 
     void release_pages(const TensorView* tv);
-    void set_normal_access();
+    // Switch the weight mapping from load-time streaming to its generation
+    // pattern: resident (MADV_NORMAL, pages stay cached between tokens)
+    // when the caller decides the file fits available RAM, otherwise
+    // streaming (MADV_SEQUENTIAL readahead + drop-behind).
+    void set_normal_access(bool prefer_resident);
     void warmup_range(size_t offset, size_t length) const;
     void warmup_tensor(const TensorView* tv) const;
 
