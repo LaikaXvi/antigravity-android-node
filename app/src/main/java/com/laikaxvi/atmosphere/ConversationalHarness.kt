@@ -1101,6 +1101,11 @@ object ConversationalHarness {
         maxMessages: Int = 10,
         maxPerMessageChars: Int = 1200,
         maxTotalChars: Int = 5000,
+        // >1: quantize the window start to multiples of this many messages
+        // so the prompt prefix stays byte-identical for stretches of turns
+        // (sliding by one message per turn busts the local engine's KV
+        // prefix cache and forces a full history re-prefill every turn).
+        stableWindowAlign: Int = 1,
         includeToolsMemory: Boolean = false,
         assistantCleaner: (String) -> String = { it }
     ): List<JSONObject> {
@@ -1179,20 +1184,41 @@ object ConversationalHarness {
         }
         if (valid.isEmpty()) return emptyList()
 
-        val recentSlice = if (valid.size > maxMessages) valid.subList(valid.size - maxMessages, valid.size) else valid
         val selectedReversed = mutableListOf<Pair<String, String>>()
-        var totalChars = 0
-        for (idx in recentSlice.size - 1 downTo 0) {
-            val (role, content) = recentSlice[idx]
-            val clipped = content.take(maxPerMessageChars)
-            if (totalChars + clipped.length > maxTotalChars) {
-                if (selectedReversed.isEmpty() && maxTotalChars > 0) {
-                    selectedReversed.add(role to clipped.take(maxTotalChars))
-                }
-                break
+        if (stableWindowAlign > 1) {
+            // Prefix-stable selection: start index quantized to align
+            // multiples, advanced only when the char budget requires it.
+            val clippedAll = valid.map { (role, content) -> role to content.take(maxPerMessageChars) }
+            val prefixSums = LongArray(clippedAll.size + 1)
+            for (i in clippedAll.indices) prefixSums[i + 1] = prefixSums[i] + clippedAll[i].second.length
+            var start = if (clippedAll.size > maxMessages) {
+                ((clippedAll.size - maxMessages) / stableWindowAlign) * stableWindowAlign
+            } else 0
+            while (start < clippedAll.size - 1 &&
+                (prefixSums[clippedAll.size] - prefixSums[start]) > maxTotalChars) {
+                start += stableWindowAlign
             }
-            totalChars += clipped.length
-            selectedReversed.add(role to clipped)
+            // Oversize fallback (single huge messages): advance by one.
+            while (start < clippedAll.size - 1 &&
+                (prefixSums[clippedAll.size] - prefixSums[start]) > maxTotalChars) {
+                start++
+            }
+            for (idx in clippedAll.size - 1 downTo start) selectedReversed.add(clippedAll[idx])
+        } else {
+            val recentSlice = if (valid.size > maxMessages) valid.subList(valid.size - maxMessages, valid.size) else valid
+            var totalChars = 0
+            for (idx in recentSlice.size - 1 downTo 0) {
+                val (role, content) = recentSlice[idx]
+                val clipped = content.take(maxPerMessageChars)
+                if (totalChars + clipped.length > maxTotalChars) {
+                    if (selectedReversed.isEmpty() && maxTotalChars > 0) {
+                        selectedReversed.add(role to clipped.take(maxTotalChars))
+                    }
+                    break
+                }
+                totalChars += clipped.length
+                selectedReversed.add(role to clipped)
+            }
         }
         selectedReversed.reverse()
 
