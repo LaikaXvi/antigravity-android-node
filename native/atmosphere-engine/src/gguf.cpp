@@ -400,13 +400,13 @@ void GgufFile::release_pages(const TensorView* tv) {
 
 void GgufFile::set_normal_access() {
     if (mmap_base_ && file_size_ > 0) {
-        // MADV_NORMAL only. The old code added MADV_HUGEPAGE (khugepaged
-        // collapse stalls + huge fault costs on file-backed mappings) and a
-        // whole-file POSIX_FADV_WILLNEED (reads the entire model from SSD
-        // up front, competing with the paced warmup pass). Readahead for
-        // sequential per-token layer streaming is handled by the kernel
-        // under MADV_NORMAL for this access pattern.
-        ::madvise(mmap_base_, file_size_, MADV_NORMAL);
+        // MADV_SEQUENTIAL: both prefill (layer-by-layer per chunk) and decode
+        // (layer-by-layer per token) stream through the file in order. When
+        // pages must come from flash, kernel readahead under SEQUENTIAL is
+        // the difference between streaming and per-page fault storms
+        // (observed: 641-token prefill at 6.5 tok/s under MADV_NORMAL).
+        // (Earlier HUGEPAGE/WILLNEED experiments were removed as harmful.)
+        ::madvise(mmap_base_, file_size_, MADV_SEQUENTIAL);
     }
 }
 
