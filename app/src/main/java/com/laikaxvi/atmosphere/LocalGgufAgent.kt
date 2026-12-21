@@ -400,6 +400,11 @@ class LocalGgufAgent(
             )
         } else ""
         val effectiveUserPrompt = when {
+            isPureChat && !needsTools && !isRuntimeCapabilityQuestion && !isToolListQuestion -> {
+                // Normal prose conversation: send ONLY the user's message so small local models
+                // never echo timestamps, cognitive scaffolds, or tool-scale instructions.
+                prompt.take(16000)
+            }
             isRuntimeCapabilityQuestion && !autonomousMode -> {
                 "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, ffmpeg, curl, jq, sqlite3, and agy. Not pre-bundled (but installable via the Arch Linux ARM `pkg` / `install_tool` framework when needed): node, npm, go, rust, gcc, java, ruby. Answer the user's question directly and concisely in plain sentences without calling tools."
             }
@@ -443,24 +448,25 @@ class LocalGgufAgent(
         val userMsgObj = JSONObject().put("role", "user").put("content", effectiveUserPrompt)
         rawHistory.add(userMsgObj)
 
-        // Shared toolkit system prompt from .agents (persona + rules + skills +
-        // registered tools/man pages + cognitive protocol). The interpretation
-        // block now lives in the user preamble tail (see interpretCtx above),
-        // NOT in the system prompt: per-message volatile text inside the system
-        // prompt invalidated the engine's KV prefix cache every turn, forcing
-        // a full multi-thousand-token re-prefill for a one-line reply.
-        // Keep the user's system prompt as the primary controller on casual/quick turns:
-        // do not dump compat tool schemas into the text prompt unless the turn actually needs tools.
-        val includeToolsInPrompt = useCompat && !isPureChat && !isQuickTier
-        val sysPrompt = if (isQuickTier) {
-            agy.toolkit.buildCompactSystemPrompt(includeCompatTools = includeToolsInPrompt)
-        } else {
-            agy.toolkit.buildSystemPrompt(includeCompatTools = includeToolsInPrompt)
-        }
-        var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = agy.toolkit.toolDefinitions()
-        // Casual chat still gets the self-directed agency subset (sleep, pacing, memory, diary, intentions)
-        val agencyToolsDef = AgenticToolkit.filterToolDefinitions(toolsDef, AgenticToolkit.AGENCY_TOOL_NAMES)
+        // Lazily select ONLY the tools relevant to this task when tools are actually needed.
+        val selectedToolsDef = if (needsTools) {
+            AgenticToolkit.selectRelevantToolDefinitions(toolsDef, prompt, autonomousMode)
+        } else {
+            JSONArray()
+        }
+        // System prompt stays primary: normal-prose chat gets ONLY the user's system prompt
+        // (zero tool dump), and task turns get ONLY the lazily matched tools for that task.
+        val sysPrompt = when {
+            !needsTools && !autonomousMode -> agy.toolkit.buildPureChatSystemPrompt()
+            else -> agy.toolkit.buildTargetedToolSystemPrompt(selectedToolsDef, includeCompatTools = useCompat)
+        }
+        var activeToolPrefill = if (needsTools) intentPlan.initialPrefill else ""
+        val agencyToolsDef = if (autonomousMode) {
+            AgenticToolkit.filterToolDefinitions(toolsDef, AgenticToolkit.AGENCY_TOOL_NAMES)
+        } else {
+            JSONArray()
+        }
         // Turn diagnostics: when a turn feels inexplicably slow (e.g. a
         // ~2-minute prefill on a greeting), this one line in the node log
         // separates prompt-size problems (sys/user/history chars, tier)
@@ -1139,8 +1145,8 @@ class LocalGgufAgent(
                 // mid-turn after a rejection, rebuild the prompt for the new
                 // mode including the interpretation block, like AblAgent does.
                 val effectiveSysPrompt = if (compat == useCompat) sysPrompt else {
-                    if (isQuickTier) agy.toolkit.buildCompactSystemPrompt(includeCompatTools = compat)
-                    else agy.toolkit.buildSystemPrompt(includeCompatTools = compat)
+                    if (!needsTools && !autonomousMode) agy.toolkit.buildPureChatSystemPrompt()
+                    else agy.toolkit.buildTargetedToolSystemPrompt(selectedToolsDef, includeCompatTools = compat)
                 }
                 val msgs = agy.toolkit.buildNormalizedMessages(
                     effectiveSysPrompt,
@@ -1168,10 +1174,10 @@ class LocalGgufAgent(
                     put("conversation_id", cid)
                     put("messages", msgs)
                     if (!compat && !forcePlainText && !isPureCapabilitiesQuestion) {
-                        if (needsTools) {
-                            put("tools", toolsDef)
+                        if (needsTools && selectedToolsDef.length() > 0) {
+                            put("tools", selectedToolsDef)
                             put("tool_choice", "auto")
-                        } else if (agencyToolsDef.length() > 0) {
+                        } else if (autonomousMode && agencyToolsDef.length() > 0) {
                             put("tools", agencyToolsDef)
                             put("tool_choice", "auto")
                         }

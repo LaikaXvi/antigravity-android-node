@@ -109,6 +109,59 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             return out
         }
 
+        /**
+         * Lazily selects only the tool names relevant to [prompt] so single-tool requests
+         * (e.g. "run a python script") never dump 1,000+ tokens of unrelated tool schemas.
+         */
+        fun selectRelevantToolNames(prompt: String, autonomousMode: Boolean = false): Set<String> {
+            val p = prompt.lowercase(java.util.Locale.US)
+            val chosen = LinkedHashSet<String>()
+
+            if (Regex("\\b(python|py|script|calculate|compute|math|plot|pandas|numpy)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("run_python", "read_file", "write_file"))
+            }
+            if (Regex("\\b(bash|shell|command|terminal|cmd|pip|pkg|install|git|curl|ffmpeg|adb|shizuku)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("run_command", "install_tool", "run_tool", "read_man"))
+                if (p.contains("adb") || p.contains("shizuku")) chosen.add("adb_shell")
+            }
+            if (Regex("\\b(file|folder|dir|directory|workspace|read|write|edit|code|patch|search|grep|find|ls)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("list_dir", "search_files", "read_file", "write_file", "edit_file"))
+            }
+            if (Regex("\\b(web|search|google|internet|url|http|https|fetch|browse|news|weather|price|lookup)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("web_search", "fetch_url"))
+            }
+            if (Regex("\\b(battery|ram|memory usage|storage|cpu|temp|temperature|device|hardware|specs|time|date|clock)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("device_info", "get_time"))
+            }
+            if (Regex("\\b(remember|recall|memorize|diary|journal|sleep|nap|rest|wake|intention|goal)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("remember_memory", "recall_memory", "append_diary", "update_intentions", "go_to_sleep", "set_next_wakeup"))
+            }
+            if (Regex("\\b(image|photo|picture|draw|paint|illustrate|vision|ocr|audio|voice|speak|speech|tts|transcribe|video)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("inspect_image", "generate_image", "edit_image", "generate_audio", "generate_speech", "transcribe_audio"))
+            }
+            if (Regex("\\b(skill|manual|manpage)\\b").containsMatchIn(p)) {
+                chosen.addAll(listOf("read_skill", "write_skill", "read_man"))
+            }
+            if (Regex("\\b(minecraft|block|mine|craft|inventory|mob|villager)\\b").containsMatchIn(p)) {
+                chosen.addAll(MinecraftWorldBridge.MC_TOOL_NAMES)
+            }
+            if (autonomousMode) {
+                chosen.addAll(listOf("remember_memory", "recall_memory", "append_diary", "update_intentions", "go_to_sleep", "set_next_wakeup", "send_message_to_user"))
+            }
+            // Compact core fallback if an action intent didn't match a specific domain
+            if (chosen.isEmpty()) {
+                chosen.addAll(listOf("run_python", "run_command", "read_file", "write_file", "edit_file", "list_dir"))
+            }
+            return chosen
+        }
+
+        /** Filters [defs] down to only the tools lazily matched for [prompt]. */
+        fun selectRelevantToolDefinitions(defs: JSONArray, prompt: String, autonomousMode: Boolean = false): JSONArray {
+            val names = selectRelevantToolNames(prompt, autonomousMode)
+            val filtered = filterToolDefinitions(defs, names)
+            return if (filtered.length() > 0) filtered else defs
+        }
+
         val AGENCY_CALL_IN_TEXT_REGEX = Regex(
             "(?i)\\b(?:go_to_sleep|set_next_wakeup|remember_memory|recall_memory|append_diary|update_intentions|send_message_to_user|send_followup|ask_user|check_dependencies|learn_from_answer|logic_chain|think_chain|mc_[a-z_]+|jvm_[a-z_]+)\\s*(?::|=|\\()"
         )
@@ -2240,6 +2293,54 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
      * QUICK_CONVERSATIONAL on every backend (remote models don't need it, but
      * parity of *capability* does not require identical token counts).
      */
+    /**
+     * Pure-prose conversational system prompt: puts the user's primary system prompt
+     * in complete control with zero tool lists, zero framework chatter, and zero XML/JSON
+     * tool syntax that would distract small local models on normal conversation.
+     */
+    fun buildPureChatSystemPrompt(): String {
+        val basePrompt = getSystemPrompt().trim()
+        val rules = loadRulesSummary().take(500).trim()
+        return buildString {
+            append(basePrompt)
+            if (rules.isNotBlank()) append("\n\n[Rules]\n").append(rules)
+        }
+    }
+
+    /**
+     * Targeted on-demand tool system prompt: keeps the user's primary system prompt first
+     * and lists ONLY the lazily-selected tools relevant to the current task (~120 tokens
+     * instead of dumping 1,000+ tokens for every tool in the arsenal).
+     */
+    fun buildTargetedToolSystemPrompt(selectedTools: JSONArray, includeCompatTools: Boolean = false): String {
+        val basePrompt = getSystemPrompt().trim()
+        val rules = loadRulesSummary().take(600).trim()
+        val toolSummary = buildString {
+            for (i in 0 until selectedTools.length()) {
+                val fn = selectedTools.optJSONObject(i)?.optJSONObject("function") ?: continue
+                val name = fn.optString("name").trim()
+                val desc = fn.optString("description").trim().lineSequence().firstOrNull()?.take(110) ?: ""
+                if (name.isNotBlank()) {
+                    append("- ").append(name)
+                    if (desc.isNotBlank()) append(": ").append(desc)
+                    append("\n")
+                }
+            }
+        }.trim()
+        return buildString {
+            append(basePrompt)
+            if (rules.isNotBlank()) append("\n\n[Rules]\n").append(rules)
+            if (toolSummary.isNotBlank()) {
+                append("\n\n[Available Tools For This Task]\n")
+                append(toolSummary)
+                append("\nUse tools only when needed for the user's task, then reply cleanly in plain text.")
+            }
+            if (includeCompatTools) {
+                append("\n\nTool-call format: <write_file path=\"...\">raw code</write_file>, <edit_file path=\"...\"><target>exact</target><replacement>new</replacement></edit_file>, or <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. Emit one tool action at a time.")
+            }
+        }
+    }
+
     fun buildCompactSystemPrompt(includeCompatTools: Boolean = false): String {
         val basePrompt = getSystemPrompt()
         val rules = loadRulesSummary().take(900)
