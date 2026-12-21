@@ -388,7 +388,10 @@ class LocalGgufAgent(
                 .orEmpty()
             else -> agy.toolkit.interpretPromptForContext(prompt, interpretBudget)
         }
-        val temporalCtx = if (!autonomousMode) {
+        // Pure chat excludes the temporal block too: its wake/sleep rhythm
+        // lines ("woke Xm ago after Ym sleep") primed greetings into
+        // "I was just waking up" non-sequiturs instead of a reply.
+        val temporalCtx = if (!autonomousMode && !isPureChat) {
             agy.toolkit.memoryStore.buildTemporalContextBlock(
                 nowMs = turnStartSyncedMs,
                 priorMessages = priorMessages
