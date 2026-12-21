@@ -2253,6 +2253,35 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         }
     }
 
+    /**
+     * Lean resident system prompt for LOCAL backends on quick turns. Same
+     * .agents sources as the full prompt (persona file, rules, skills,
+     * registered tools) compressed to ~350 tokens: on-device prefill is
+     * compute-bound (a 4B model prefills only ~5-30 tok/s on a phone CPU),
+     * so a 2,500-token system prompt costs minutes before the first token
+     * and drowns the actual instruction for small models. Everything in
+     * .agents remains fully accessible via tools (read_file, recall_memory,
+     * read_skill); this is a prompt-budget choice, not a capability cut.
+     */
+    fun buildLocalSystemPrompt(includeCompatTools: Boolean = false): String {
+        val basePrompt = getSystemPrompt()
+        val rules = loadRulesSummary().take(500)
+        val skillNames = loadSkillNames().joinToString(", ").ifBlank { "none" }
+        val extBrief = extTools.listInstalledToolsBrief()
+        return buildString {
+            append(basePrompt)
+            if (rules.isNotBlank()) append("\n\n[Rules]\n").append(rules)
+            append("\n\nYou live in /workspace/ (").append(agy.workspaceDir.absolutePath).append(") on this Android device. .agents/ holds your identity and memory: system_prompt.txt (your persona, above), rules/, skills/, memory.md, diary.md, intentions.md, env. Read them with read_file/recall_memory/read_skill whenever they matter.\n")
+            append("Tools: list_dir/read_file/write_file/edit_file/search_files for files; run_command/run_python in proot ARM64 Arch Linux (bash, pip, pkg, curl, ffmpeg, jq, sqlite3); web_search/fetch_url; device_info; remember_memory/recall_memory/append_diary/update_intentions for memory; read_skill/write_skill; install_tool/run_tool/read_man for extensible tools; browser/DOM, senses, and adb_shell tools as defined. Verify work with real tool output and summarize cleanly without raw logs.\n")
+            append("Registered tools: ").append(extBrief).append("\n")
+            append("Installed skills: ").append(skillNames).append("\n")
+            append("Answer the user's latest message directly and in character. Use tools only when the task needs them.")
+            if (includeCompatTools) {
+                append("\n\nCompat tool-call format: write files with <write_file path=\"...\">raw code</write_file>, replace blocks with <edit_file path=\"...\"><target>exact</target><replacement>new</replacement></edit_file>, other tools as <tool_call>{\"name\":\"TOOL\",\"arguments\":{...}}</tool_call>. Emit one action at a time.")
+            }
+        }
+    }
+
     fun performWebSearch(query: String): Pair<Boolean, String> {
         val q = query.trim()
         if (q.isBlank()) return false to "Empty search query"
