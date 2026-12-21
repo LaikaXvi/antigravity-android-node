@@ -1250,6 +1250,14 @@ object ConversationalHarness {
                 if (overlap >= 0.72) return true
             }
         }
+        // Intra-reply loop: the same sentence repeated 3+ times within one
+        // reply (greeting monologues circling on identical exclamations).
+        // Exact-duplicate only — paraphrase drift is left to temperature /
+        // repetition-penalty tuning, not this deterministic guard.
+        val sentences = normCand.split(Regex("[.!?]+"))
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+        if (sentences.size >= 4 && sentences.groupingBy { it }.eachCount().values.any { it >= 3 }) return true
         return false
     }
 
