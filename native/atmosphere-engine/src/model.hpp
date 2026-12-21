@@ -89,7 +89,10 @@ public:
                  const std::function<bool(const ToolCallEvent& ev)>& on_tool_call = nullptr);
 
     const ModelConfig& config() const { return cfg_; }
-    double last_tok_per_sec() const { return last_tok_per_sec_; }
+    double last_tok_per_sec() const { return last_tok_per_sec_.load(std::memory_order_relaxed); }
+    // EMA of speculative-draft acceptance (0..1), surfaced on /health so the
+    // harness can see whether speculation is earning its keep on this model.
+    double spec_accept_rate() const { return spec_accept_ema_.load(std::memory_order_relaxed); }
     int gpu_layers_loaded() const { return gpu_layers_loaded_; }
     std::string gpu_device_name() const { return cl_.is_ready() ? cl_.device_name() : ""; }
     size_t cached_token_count() const { return cached_tokens_.size(); }
@@ -161,7 +164,13 @@ private:
 
     int meminfo_fd_ = -1;
     bool ram_guard_logged_ = false;
-    double last_tok_per_sec_ = 0.0;
+    std::atomic<double> last_tok_per_sec_{0.0};
+    // Adaptive speculative decoding state (see spec_draft_len below). The
+    // EMA starts optimistic (0.45) so speculation is tried immediately and
+    // throttled within a few rounds if this model's n-gram hit rate is poor
+    // (a wasted 4-token batch costs ~2x a single decode step for 1 token).
+    std::atomic<double> spec_accept_ema_{0.45};
+    int spec_skip_streak_ = 0;
     std::thread warmup_thread_;
     std::atomic<bool> stop_warmup_{false};
     std::atomic<bool> in_flight_gen_{false};
@@ -179,5 +188,19 @@ private:
     void forward_batch_logits(const int32_t* token_ids, int start_pos, int count, float* out_logits);
     int32_t sample_logits(const SamplerConfig& sc, size_t gen_start_pos = 0);
 };
+
+// How many n-gram draft tokens to verify in one speculative batch, given
+// the recent acceptance EMA. draft_len=0 means "plain decode this token";
+// after kSpecProbeAfter consecutive skipped rounds the budget resets to a
+// full 3-token probe so a conversation that turns repetitive (code, lists,
+// quoted text) re-enables speculation instead of staying off forever.
+inline constexpr int kSpecProbeAfter = 24;
+inline int spec_draft_len(double accept_ema, int skip_streak) {
+    if (skip_streak >= kSpecProbeAfter) return 3;
+    if (accept_ema >= 0.34) return 3;
+    if (accept_ema >= 0.20) return 2;
+    if (accept_ema >= 0.10) return 1;
+    return 0;
+}
 
 } // namespace agy
