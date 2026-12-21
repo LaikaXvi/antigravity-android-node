@@ -1075,7 +1075,7 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
             val mcCtx = MinecraftWorldBridge.buildPromptContextBlock()
             if (mcCtx.isNotBlank()) append(mcCtx).append("\n")
             append("\n[Systematic & Compound Problem-Solving Protocol]\n")
-            append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked.\n")
+            append("1. [Latest Turn Scope & Continuity] Respond ONLY to the user's most recent message while carrying forward your continuous lived memory and emotional thread seamlessly—never re-introduce yourself mid-conversation, never re-answer earlier questions, and never re-run tools for already-resolved points unless explicitly asked. Timestamps (e.g. `[Dec 21, 1:20 PM]`) and sender tags (e.g. `[From user]:`) are system-injected metadata for tracking time and identifying speakers in multi-user chats: never echo or mimic those tags in your reply, and never repeat or parrot the user's question back to them—answer it directly.\n")
             append("2. Only inspect workspace files (`list_dir`, `search_files`, `read_file`) when the user's latest request actually requires reading or modifying files in the workspace. Never list or dump workspace files unprompted.\n")
             append("3. [Proportional Effort & Time Awareness] Match your tool usage, planning depth, and reply length strictly to the scope of the user's message. Answer simple one-sentence remarks, questions, or quick checks directly (0–2 quick tool calls, zero `logic_chain` or `update_steps` ceremony). Only call `update_steps` (3–8 concise steps) and `update_focus` on genuinely multi-step engineering or research tasks. Monitor `[Temporal Sense]` and `[Turn elapsed: ...]` on tool results: if a live turn approaches ~60 seconds, wrap up with a clear answer/check-in or offload heavy work asynchronously via `spawn_task(title, command)` instead of keeping the user waiting for minutes.\n")
             append("4. **Analyze -> Install or Ask -> Learn -> Complete:** Before starting an unfamiliar project or when a command fails with a missing dependency/CLI, call `check_dependencies(...)` to inspect what's installed vs missing. Install small missing CLI/Python packages autonomously with `install_tool(name, kind=\"pkg\"|\"pip\", source=\"pkg1 pkg2\")`. Whenever you hit a genuine prerequisite needing human help (API key, account login, Shizuku/browser/hardware permission, large runtime download approval, or an ambiguous design choice), **ask the user clearly** with `ask_user(question, goal, kind, why, options, install_after_approval)`. When they reply, distill what you learned with `learn_from_answer(request_id, takeaway)` and use it to finish the goal!\n")
@@ -1109,6 +1109,13 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         s = s.replace(Regex("(?im)^\\s*\\[Clock:[^\\n]*Turn elapsed:[^\\n]*\\]\\s*\\n?"), "")
         s = s.replace(Regex("(?im)^\\s*\\[(?:Time Check-In|Cycle Pacing|Action Guard)[^\\]]*\\]:?[^\\n]*\\n?"), "")
         s = s.replace(Regex("(?im)^\\s*\\[Tools used:[^\\n]*\\]\\s*\\n?"), "")
+        val echoedPrefixRegex = Regex(
+            "^\\s*(?:\\[(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+\\d{1,2},\\s*\\d{1,2}:\\d{2}\\s*[AP]M\\]|\\[From\\s+[^\\]]+\\]:)\\s*",
+            RegexOption.IGNORE_CASE
+        )
+        while (echoedPrefixRegex.containsMatchIn(s)) {
+            s = s.replaceFirst(echoedPrefixRegex, "")
+        }
         s = s.replace(Regex("\\n*Skills\\s*\\(\\.agents/skills/<name>/SKILL\\.md\\):[^\\n]*(?:\\n+Hello\\??)?\\s*$", RegexOption.IGNORE_CASE), "")
         return s.trim()
     }
