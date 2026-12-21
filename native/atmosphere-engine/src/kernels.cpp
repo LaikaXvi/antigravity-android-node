@@ -589,12 +589,141 @@ inline float dot_q4_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
     return sumf;
 }
 
+// ---- Ternary quantization (TQ1_0 / TQ2_0 / PTQ1_0) ----------------------
+// Weight layouts follow ggml (block_tq1_0/tq2_0/ptq1_0): values in
+// {-1,0,+1} scaled by a per-block fp16 scale. TQ1_0 packs 5 trits/byte
+// (base-3) in staged planes; TQ2_0 packs 2 bits/element in lane planes;
+// PTQ1_0 is TQ1_0 with 128-wide blocks. The loops below emit elements in
+// exactly ggml's dequantize_row order, so dots match dequantized GEMV.
+inline int tq_trit(uint8_t byte, int plane) {
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    const uint8_t q = static_cast<uint8_t>(byte * pow3[plane]);
+    const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3) >> 8);
+    return static_cast<int>(xi) - 1;
+}
+
+inline float tq_block_scale(const uint8_t* blk, int d_off) {
+    uint16_t dh = 0;
+    std::memcpy(&dh, blk + d_off, 2);
+    return fp16_to_fp32(dh);
+}
+
+inline float dot_tq2_0_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
+    float sumf = 0.0f;
+#if defined(AGY_USE_NEON)
+    float32x4_t vf = vdupq_n_f32(0.0f);
+    const uint8x16_t m2b = vdupq_n_u8(0x03);
+    const int8x16_t vone = vdupq_n_s8(1);
+    const int32x4_t z = vdupq_n_s32(0);
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + i * 66;
+        const float d = tq_block_scale(blk, 64);
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+        for (int g = 0; g < 2; ++g) {
+            for (int l = 0; l < 4; ++l) {
+                const BlockQ8_0_F32* xqb = xb + g * 4 + l;
+                const int8x16_t neg_shift = vdupq_n_s8(static_cast<int8_t>(-2 * l));
+                for (int m0 = 0; m0 < 32; m0 += 16) {
+                    const uint8x16_t bytes = vld1q_u8(blk + g * 32 + m0);
+                    const int8x16_t w = vsubq_s8(
+                        vreinterpretq_s8_u8(vandq_u8(vshlq_u8(bytes, neg_shift), m2b)), vone);
+                    const int32x4_t acc = vdotq_s32(z, w, vld1q_s8(xqb->qs + m0));
+                    vf = vfmaq_n_f32(vf, vcvtq_f32_s32(acc), d * xqb->d);
+                }
+            }
+        }
+    }
+    sumf = vaddvq_f32(vf);
+#else
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + i * 66;
+        const float d = tq_block_scale(blk, 64);
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+        for (int g = 0; g < 2; ++g) {
+            for (int l = 0; l < 4; ++l) {
+                const BlockQ8_0_F32* xqb = xb + g * 4 + l;
+                int32_t dot = 0;
+                for (int m = 0; m < 32; ++m) {
+                    const int q = static_cast<int>((blk[g * 32 + m] >> (l * 2)) & 3) - 1;
+                    dot += q * xqb->qs[m];
+                }
+                sumf += d * xqb->d * static_cast<float>(dot);
+            }
+        }
+    }
+#endif
+    return sumf;
+}
+
+inline float dot_tq1_0_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + i * 54;
+        const uint8_t* qs = blk;
+        const uint8_t* qh = blk + 48;
+        const float d = tq_block_scale(blk, 52);
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+        auto seg = [&](const uint8_t* bytes, int count, int plane,
+                       const BlockQ8_0_F32* xqb, int off) {
+            int32_t dot = 0;
+            for (int m = 0; m < count; ++m) dot += tq_trit(bytes[m], plane) * xqb->qs[off + m];
+            return d * xqb->d * static_cast<float>(dot);
+        };
+        for (int n = 0; n < 5; ++n) sumf += seg(qs, 32, n, xb + n, 0);
+        for (int n = 0; n < 5; ++n) sumf += seg(qs + 32, 16, n, xb + 5 + n / 2, (n % 2) * 16);
+        for (int n = 0; n < 4; ++n) sumf += seg(qh, 4, n, xb + 7, 16 + n * 4);
+    }
+    return sumf;
+}
+
+inline float dot_ptq1_0_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + i * 28;
+        const uint8_t* qs = blk;
+        const uint8_t* qh = blk + 24;
+        const float d = tq_block_scale(blk, 26);
+        const BlockQ8_0_F32* xb = x_q8 + i * 4;
+        auto seg = [&](const uint8_t* bytes, int count, int plane,
+                       const BlockQ8_0_F32* xqb, int off) {
+            int32_t dot = 0;
+            for (int m = 0; m < count; ++m) dot += tq_trit(bytes[m], plane) * xqb->qs[off + m];
+            return d * xqb->d * static_cast<float>(dot);
+        };
+        for (int n = 0; n < 5; ++n) sumf += seg(qs, 16, n, xb + n / 2, (n % 2) * 16);
+        for (int n = 0; n < 5; ++n) {
+            if (n < 2) sumf += seg(qs + 16, 8, n, xb + 2, 16 + n * 8);
+            else sumf += seg(qs + 16, 8, n, xb + 3, (n - 2) * 8);
+        }
+        for (int n = 0; n < 4; ++n) sumf += seg(qh, 2, n, xb + 3, 24 + n * 2);
+    }
+    return sumf;
+}
+
+inline float dot_tq_f32(GgmlType type, const uint8_t* row_ptr, const float* x, int cols) {
+    thread_local std::vector<float> buf;
+    if (static_cast<int>(buf.size()) < cols) buf.resize(static_cast<size_t>(cols));
+    TensorView tv{};
+    tv.type = type;
+    tv.data = row_ptr;
+    dequantize_row(tv, 0, buf.data(), cols);
+    float s = 0.0f;
+    for (int c = 0; c < cols; ++c) s += buf[static_cast<size_t>(c)] * x[c];
+    return s;
+}
+
 inline float eval_row(GgmlType type, const uint8_t* row_ptr, const float* x, const BlockQ8_0_F32* x_q8, int cols, int nb) {
     switch (type) {
         case GgmlType::Q4_0: return dot_q4_0_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q8_0: return dot_q8_0_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q6_K: return dot_q6_k_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q4_K: return dot_q4_k_q8_0(row_ptr, x_q8, nb);
+        case GgmlType::TQ1_0:
+            return x_q8 ? dot_tq1_0_q8_0(row_ptr, x_q8, nb) : dot_tq_f32(type, row_ptr, x, cols);
+        case GgmlType::TQ2_0:
+            return x_q8 ? dot_tq2_0_q8_0(row_ptr, x_q8, nb) : dot_tq_f32(type, row_ptr, x, cols);
+        case GgmlType::PTQ1_0:
+            return x_q8 ? dot_ptq1_0_q8_0(row_ptr, x_q8, nb) : dot_tq_f32(type, row_ptr, x, cols);
         case GgmlType::F16: {
             const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptr);
             float s = 0.0f;
@@ -2041,6 +2170,57 @@ void dequantize_row(const TensorView& tv, int row, float* dst, int cols) {
                     for (int l = 0; l < 32; ++l) out[j + 32 + l] = d2 * (q[l] >> 4) - min2;
                     q += 32; is += 2;
                 }
+            }
+            return;
+        }
+        case GgmlType::TQ2_0: {
+            const int nb = cols / 256;
+            for (int i = 0; i < nb; ++i) {
+                const uint8_t* blk = src + i * 66;
+                const float d = tq_block_scale(blk, 64);
+                float* out = dst + i * 256;
+                for (int g = 0; g < 2; ++g) {
+                    for (int l = 0; l < 4; ++l) {
+                        for (int m = 0; m < 32; ++m) {
+                            const int q = static_cast<int>((blk[g * 32 + m] >> (l * 2)) & 3) - 1;
+                            out[g * 128 + l * 32 + m] = static_cast<float>(q) * d;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::TQ1_0: {
+            const int nb = cols / 256;
+            for (int i = 0; i < nb; ++i) {
+                const uint8_t* blk = src + i * 54;
+                const uint8_t* qs = blk;
+                const uint8_t* qh = blk + 48;
+                const float d = tq_block_scale(blk, 52);
+                float* out = dst + i * 256;
+                for (int n = 0; n < 5; ++n)
+                    for (int m = 0; m < 32; ++m) out[n * 32 + m] = static_cast<float>(tq_trit(qs[m], n)) * d;
+                for (int n = 0; n < 5; ++n)
+                    for (int m = 0; m < 16; ++m) out[160 + n * 16 + m] = static_cast<float>(tq_trit(qs[32 + m], n)) * d;
+                for (int n = 0; n < 4; ++n)
+                    for (int j = 0; j < 4; ++j) out[240 + n * 4 + j] = static_cast<float>(tq_trit(qh[j], n)) * d;
+            }
+            return;
+        }
+        case GgmlType::PTQ1_0: {
+            const int nb = cols / 128;
+            for (int i = 0; i < nb; ++i) {
+                const uint8_t* blk = src + i * 28;
+                const uint8_t* qs = blk;
+                const uint8_t* qh = blk + 24;
+                const float d = tq_block_scale(blk, 26);
+                float* out = dst + i * 128;
+                for (int n = 0; n < 5; ++n)
+                    for (int m = 0; m < 16; ++m) out[n * 16 + m] = static_cast<float>(tq_trit(qs[m], n)) * d;
+                for (int n = 0; n < 5; ++n)
+                    for (int m = 0; m < 8; ++m) out[80 + n * 8 + m] = static_cast<float>(tq_trit(qs[16 + m], n)) * d;
+                for (int n = 0; n < 4; ++n)
+                    for (int j = 0; j < 2; ++j) out[120 + n * 2 + j] = static_cast<float>(tq_trit(qh[j], n)) * d;
             }
             return;
         }
