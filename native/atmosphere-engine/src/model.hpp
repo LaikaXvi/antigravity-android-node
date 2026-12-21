@@ -226,11 +226,11 @@ private:
     int meminfo_fd_ = -1;
     bool ram_guard_logged_ = false;
     std::atomic<double> last_tok_per_sec_{0.0};
-    // Adaptive speculative decoding state (see spec_draft_len below). The
-    // EMA starts optimistic (0.45) so speculation is tried immediately and
-    // throttled within a few rounds if this model's n-gram hit rate is poor
-    // (a wasted 4-token batch costs ~2x a single decode step for 1 token).
-    std::atomic<double> spec_accept_ema_{0.45};
+    // Start conservative (0.08 -> plain decode) so short prose/chat turns
+    // do not pay ~2x decode cost for speculative verification batches before
+    // n-gram acceptance is proven. Periodic probes (kSpecProbeAfter) still
+    // ramp up to draft=3 on repetitive code/lists.
+    std::atomic<double> spec_accept_ema_{0.08};
     int spec_skip_streak_ = 0;
     std::thread warmup_thread_;
     std::atomic<bool> stop_warmup_{false};

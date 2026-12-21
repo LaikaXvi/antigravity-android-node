@@ -474,6 +474,16 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                         if (tv && cl_.uploaded_bytes() + tv->nbytes <= budget_bytes && cl_.upload_tensor(tv)) ++tensors_uploaded;
                     }
                 }
+                // Offload lm_head (output_weight_) if remaining GPU budget fits it;
+                // on large-vocab models (Gemma-3 256k / Qwen 152k) it is the single
+                // biggest per-token matvec.
+                if (output_weight_ && !cl_.has_tensor(output_weight_) &&
+                    cl_.uploaded_bytes() + output_weight_->nbytes <= budget_bytes &&
+                    cl_.upload_tensor(output_weight_)) {
+                    ++tensors_uploaded;
+                    std::cerr << "[atmosphere-engine] Offloaded lm_head ("
+                              << (output_weight_->nbytes / (1024 * 1024)) << " MB) to GPU\n";
+                }
 
                 for (int l = 0; l < target_layers; ++l) {
                     if (cl_.has_tensor(layers_[l].wq) || cl_.has_tensor(layers_[l].w_up)) {
@@ -785,13 +795,15 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     if (compute_logits) {
         auto th0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         rms_norm(xb_.data(), x_.data(), output_norm_.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
-        const bool out_k = uses_q8k(output_weight_);
-        if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), cfg_.n_embd);
-        else quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
-        matvec(*pool_, *output_weight_, xb_.data(),
-               out_k ? nullptr : q8_buf_.data(),
-               out_k ? q8k_buf_.data() : nullptr,
-               logits_.data(), cfg_.vocab_size, cfg_.n_embd);
+        if (!(cl_.has_tensor(output_weight_) && cl_.matvec(output_weight_, xb_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd))) {
+            const bool out_k = uses_q8k(output_weight_);
+            if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), cfg_.n_embd);
+            else quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+            matvec(*pool_, *output_weight_, xb_.data(),
+                   out_k ? nullptr : q8_buf_.data(),
+                   out_k ? q8k_buf_.data() : nullptr,
+                   logits_.data(), cfg_.vocab_size, cfg_.n_embd);
+        }
         if (do_time) {
             head_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
             ++s_tok_timings;
@@ -1040,13 +1052,15 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
     if (compute_last_logits) {
         const float* last_x = X.data() + static_cast<size_t>(B - 1) * E;
         rms_norm(xb_.data(), last_x, output_norm_.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
-        const bool out_k = uses_q8k(output_weight_);
-        if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
-        else       quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
-        matvec(*pool_, *output_weight_, xb_.data(),
-               out_k ? nullptr : q8_buf_.data(),
-               out_k ? q8k_buf_.data() : nullptr,
-               logits_.data(), cfg_.vocab_size, E);
+        if (!(cl_.has_tensor(output_weight_) && cl_.matvec(output_weight_, xb_.data(), logits_.data(), cfg_.vocab_size, E))) {
+            const bool out_k = uses_q8k(output_weight_);
+            if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
+            else       quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+            matvec(*pool_, *output_weight_, xb_.data(),
+                   out_k ? nullptr : q8_buf_.data(),
+                   out_k ? q8k_buf_.data() : nullptr,
+                   logits_.data(), cfg_.vocab_size, E);
+        }
     }
 }
 
@@ -1059,7 +1073,8 @@ void TransformerModel::forward_batch_logits(const int32_t* token_ids, int start_
     }
     forward_batch(token_ids, start_pos, B, false);
     const int E = cfg_.n_embd;
-    const bool out_k = uses_q8k(output_weight_);
+    const bool out_gpu = cl_.has_tensor(output_weight_);
+    const bool out_k = !out_gpu && uses_q8k(output_weight_);
     const int e_q8_stride  = E / 32;
     const int e_q8k_stride = E / 256;
     pool_->parallel_for(B, [&](int b0, int b1) {
@@ -1067,10 +1082,30 @@ void TransformerModel::forward_batch_logits(const int32_t* token_ids, int start_
             float* xb_b = b_xb_.data() + static_cast<size_t>(b) * E;
             rms_norm(xb_b, b_x_.data() + static_cast<size_t>(b) * E,
                      output_norm_.data(), E, cfg_.rms_eps, cfg_.rms_add_one);
-            if (out_k) quantize_row_q8_k(xb_b, b_xq8k_.data() + static_cast<size_t>(b) * e_q8k_stride, E);
-            else       quantize_row_q8_0(xb_b, b_xq8_.data()  + static_cast<size_t>(b) * e_q8_stride, E);
+            if (!out_gpu) {
+                if (out_k) quantize_row_q8_k(xb_b, b_xq8k_.data() + static_cast<size_t>(b) * e_q8k_stride, E);
+                else       quantize_row_q8_0(xb_b, b_xq8_.data()  + static_cast<size_t>(b) * e_q8_stride, E);
+            }
         }
     });
+    if (out_gpu && cl_.matmul_batch(output_weight_, b_xb_.data(), out_logits, B, cfg_.vocab_size, E)) {
+        return;
+    }
+    if (out_gpu) {
+        const bool fallback_k = uses_q8k(output_weight_);
+        pool_->parallel_for(B, [&](int b0, int b1) {
+            for (int b = b0; b < b1; ++b) {
+                float* xb_b = b_xb_.data() + static_cast<size_t>(b) * E;
+                if (fallback_k) quantize_row_q8_k(xb_b, b_xq8k_.data() + static_cast<size_t>(b) * e_q8k_stride, E);
+                else            quantize_row_q8_0(xb_b, b_xq8_.data()  + static_cast<size_t>(b) * e_q8_stride, E);
+            }
+        });
+        matmul_batch(*pool_, *output_weight_, b_xb_.data(),
+                     fallback_k ? nullptr : b_xq8_.data(),
+                     fallback_k ? b_xq8k_.data() : nullptr,
+                     out_logits, B, cfg_.vocab_size, E);
+        return;
+    }
     matmul_batch(*pool_, *output_weight_, b_xb_.data(),
                  out_k ? nullptr : b_xq8_.data(),
                  out_k ? b_xq8k_.data() : nullptr,
