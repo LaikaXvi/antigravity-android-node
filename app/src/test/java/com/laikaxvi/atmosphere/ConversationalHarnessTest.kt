@@ -1248,4 +1248,31 @@ print("hi")
         assertTrue(res.promptBlock.contains("gentle warm-up"))
         assertTrue(res.memoryEcho.isNotBlank())
     }
+
+    @Test
+    fun stableWindowKeepsPrefixAcrossTurns() {
+        fun history(pairs: Int): JSONArray {
+            val arr = JSONArray()
+            for (i in 0 until pairs) {
+                arr.put(JSONObject().put("role", "user").put("content", "user-$i"))
+                arr.put(JSONObject().put("role", "assistant").put("content", "assistant-$i"))
+            }
+            return arr
+        }
+        fun firstContent(pairs: Int, align: Int): String {
+            val window = ConversationalHarness.buildRecentHistoryWindow(
+                priorMessages = history(pairs),
+                maxMessages = 10,
+                maxPerMessageChars = 1200,
+                maxTotalChars = 100000,
+                stableWindowAlign = align
+            )
+            assertTrue(window.isNotEmpty())
+            return window[0].optString("content")
+        }
+        // Default sliding window: first message shifts as history grows.
+        assertNotEquals(firstContent(10, 1), firstContent(11, 1))
+        // Stable window: same start across a turn boundary (align=8).
+        assertEquals(firstContent(10, 8), firstContent(11, 8))
+    }
 }
