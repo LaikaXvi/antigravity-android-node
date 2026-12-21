@@ -401,9 +401,9 @@ class LocalGgufAgent(
         } else ""
         val effectiveUserPrompt = when {
             isPureChat && !needsTools && !isRuntimeCapabilityQuestion && !isToolListQuestion -> {
-                // Normal prose conversation: send ONLY the user's message so small local models
-                // never echo timestamps, cognitive scaffolds, or tool-scale instructions.
-                prompt.take(16000)
+                // Normal prose conversation: send ONLY the user's clean message (no [From ...] tag,
+                // no timestamps, no cognitive scaffolds, no tool-scale instructions).
+                cleanUserText.ifBlank { prompt }.take(16000)
             }
             isRuntimeCapabilityQuestion && !autonomousMode -> {
                 "${if (temporalCtx.isNotBlank()) "$temporalCtx\n\n" else ""}${prompt.take(2200)}\n\nEnvironment facts: Pre-bundled locally are Python 3.14 (via run_python or run_command), pip, bash, sh, ffmpeg, curl, jq, sqlite3, and agy. Not pre-bundled (but installable via the Arch Linux ARM `pkg` / `install_tool` framework when needed): node, npm, go, rust, gcc, java, ruby. Answer the user's question directly and concisely in plain sentences without calling tools."
@@ -1135,7 +1135,7 @@ class LocalGgufAgent(
             // attempts and retry at lower temperature BEFORE the user sees
             // them. Streamed replies bypassed that check entirely, so a
             // loopy "salesman" greeting went straight to the user.
-            val bufferFinalProse = toolsLog.length() > 0 || isPureChat || isQuickTier
+            val bufferFinalProse = toolsLog.length() > 0
 
             fun buildReq(compat: Boolean): JSONObject {
                 // Same full .agents system prompt + interpretation block as the

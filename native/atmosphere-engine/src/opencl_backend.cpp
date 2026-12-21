@@ -244,16 +244,23 @@ __kernel void q4_k_gemv_f32(
     const int idx = tid & 3;
     float sum = 0.0f;
 
-    if (row < rows) {
-        const ulong row_off = (ulong)row * (ulong)nb * 144UL;
-        const int xoff_tid = tid * 32;
-        for (int b = 0; b < nb; ++b) {
+    __local float lx[256];
+    const ulong row_off = (ulong)row * (ulong)nb * 144UL;
+    const int xoff_tid = tid * 32;
+
+    for (int b = 0; b < nb; ++b) {
+        // All 64 work-items cooperatively load 256 floats of X (4 floats each) into local memory
+        const float4 xload = vload4(lid, X + b * 256);
+        vstore4(xload, lid, lx);
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (row < rows) {
             __global const uchar* blk = W + row_off + (ulong)b * 144UL;
             const float d    = load_fp16_as_f32(blk);
             const float dmin = load_fp16_as_f32(blk + 2);
             __global const uchar* scales = blk + 4;
             __global const uchar* q = blk + 16 + grp * 32;
-            __global const float* xp = X + b * 256 + xoff_tid;
+            __local const float* xp = lx + xoff_tid;
 
             uint sc, m;
             if (tid < 4) {
@@ -279,6 +286,7 @@ __kernel void q4_k_gemv_f32(
             }
             sum = fma(sc_f, sub_qx, fma(-m_f, sub_x, sum));
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     __local float lsum[8][8];
@@ -408,16 +416,22 @@ __kernel void q6_k_gemv_f32(
     const int sc_off = 192 + grp * 8 + sub * 2;
     float sum = 0.0f;
 
-    if (row < rows) {
-        const ulong row_off = (ulong)row * (ulong)nb * 210UL;
-        const int xoff_tid = tid * 32;
-        for (int b = 0; b < nb; ++b) {
+    __local float lx[256];
+    const ulong row_off = (ulong)row * (ulong)nb * 210UL;
+    const int xoff_tid = tid * 32;
+
+    for (int b = 0; b < nb; ++b) {
+        const float4 xload = vload4(lid, X + b * 256);
+        vstore4(xload, lid, lx);
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (row < rows) {
             __global const uchar* blk = W + row_off + (ulong)b * 210UL;
             __global const uchar* ql = blk + ql_off;
             __global const uchar* qh = blk + qh_off;
             __global const char* sc  = (__global const char*)(blk + sc_off);
             const float d = load_fp16_as_f32(blk + 208);
-            __global const float* xp = X + b * 256 + xoff_tid;
+            __local const float* xp = lx + xoff_tid;
 
             const float s0 = d * (float)sc[0];
             const float s1 = d * (float)sc[1];
@@ -436,6 +450,7 @@ __kernel void q6_k_gemv_f32(
             }
             sum = fma(s0, p0, fma(s1, p1, sum));
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     __local float lsum[8][8];
