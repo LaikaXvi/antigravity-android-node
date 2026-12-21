@@ -97,7 +97,13 @@ ThreadPool::ThreadPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
         const int target_core = (static_cast<size_t>(tid) < pinned_cores_.size()) ? pinned_cores_[tid] : -1;
         workers_.emplace_back([this, target_core]() {
             if (target_core >= 0) pin_current_thread_to_core(target_core);
-            constexpr int kSpinIters = 2500;
+            // Long spin before parking: decode does ~200 barriers/token with
+            // microsecond-scale gaps (quantize/norms between matvecs). Parking
+            // on the condition variable at 2.5k spins made futex wake latency
+            // a measurable fraction of every token; 30k yields (~sub-ms)
+            // keeps workers hot through a token while still parking promptly
+            // between turns.
+            constexpr int kSpinIters = 30000;
             uint64_t my_gen = 0;
             for (;;) {
                 if (stop_.load(std::memory_order_relaxed)) return;
@@ -188,7 +194,7 @@ void ThreadPool::run_parallel(int n_items, const void* ctx, TaskFn fn) {
         fn(ctx, start, end);
     }
 
-    constexpr int kWaitSpin = 2500;
+    constexpr int kWaitSpin = 30000;
     for (int spin = 0; spin < kWaitSpin; ++spin) {
         if (active_.load(std::memory_order_acquire) == 0) return;
         cpu_relax();
