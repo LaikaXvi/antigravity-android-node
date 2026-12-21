@@ -143,7 +143,7 @@ void TransformerModel::maybe_trim_layer_cache(int layer_idx) {
     (void)layer_idx;
 }
 
-bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err) {
+bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_threads, int gpu_layers, std::string& err, int gpu_budget_mb) {
     if (!gguf_.open(gguf_path, err)) return false;
 
     cfg_.arch = gguf_.get_str("general.architecture", "qwen3");
@@ -429,9 +429,11 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 const size_t avail_mb = avail_ram_mb();
                 // Adreno shares unified RAM; budget tracks headroom above a
                 // 1.2 GB floor for Android UI + KV cache + activations.
-                const size_t budget_mb = (avail_mb > 1700)
-                    ? std::min<size_t>(900, ((avail_mb - 1200) * 60) / 100)
-                    : 0;
+                // An explicit --gpu-budget-mb (turbo profile, computed from
+                // device RAM by the harness) overrides the conservative cap.
+                const size_t budget_mb = gpu_budget_mb > 0
+                    ? static_cast<size_t>(gpu_budget_mb)
+                    : (avail_mb > 1700 ? std::min<size_t>(900, ((avail_mb - 1200) * 60) / 100) : 0);
                 const size_t budget_bytes = budget_mb * 1024ULL * 1024ULL;
                 int tensors_uploaded = 2; // l0.wq + l0.w_up already uploaded
 
