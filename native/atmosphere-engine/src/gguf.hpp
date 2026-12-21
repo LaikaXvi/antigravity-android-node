@@ -32,6 +32,9 @@ enum class GgmlType : uint32_t {
     IQ2_S   = 22,
     IQ4_XS  = 23,
     BF16    = 30,
+    TQ1_0   = 34,   // ternary 1.6875 bpw (BitNet/Bonsai-style)
+    TQ2_0   = 35,   // ternary 2.0625 bpw
+    PTQ1_0  = 143,  // ternary, group-128 scales (1.75 bpw)
 };
 
 struct TensorView {
