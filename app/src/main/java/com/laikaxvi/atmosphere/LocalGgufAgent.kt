@@ -377,27 +377,14 @@ class LocalGgufAgent(
             pacingProfile.tier == ThoughtChainFramework.TurnEffortTier.STANDARD_TASK -> 1600
             else -> Int.MAX_VALUE
         }
-        // Quick turns: relevant memory SNIPPETS (recall search) instead of
-        // dumping continuity/interpretation blocks — same .agents memory,
-        // ~600 chars instead of ~4k, and only what matches this message.
-        val interpretCtx = when {
-            isPureChat -> ""
-            isQuickTier -> agy.toolkit.memoryStore.recallMemory(cleanUserText, 3)
-                .takeIf { it.isNotBlank() && !it.startsWith("(No saved") }
-                ?.let { "[Relevant memory]\n" + it.take(600) }
-                .orEmpty()
-            else -> agy.toolkit.interpretPromptForContext(prompt, interpretBudget)
-        }
-        // Pure chat excludes the temporal block too: its wake/sleep rhythm
-        // lines ("woke Xm ago after Ym sleep") primed greetings into
-        // "I was just waking up" non-sequiturs instead of a reply.
-        val temporalCtx = if (!autonomousMode && !isPureChat) {
+        val interpretCtx = agy.toolkit.interpretPromptForContext(prompt, interpretBudget)
+        val temporalCtx = if (!autonomousMode) {
             agy.toolkit.memoryStore.buildTemporalContextBlock(
                 nowMs = turnStartSyncedMs,
                 priorMessages = priorMessages
             )
         } else ""
-        val continuityCtx = if (isPureChat) "" else agy.toolkit.memoryStore.buildContinuityContextBlock(
+        val continuityCtx = agy.toolkit.memoryStore.buildContinuityContextBlock(
             conversationId = cid,
             priorMessages = priorMessages,
             keptVerbatimCount = rawHistory.size,
@@ -463,10 +450,10 @@ class LocalGgufAgent(
         // prompt invalidated the engine's KV prefix cache every turn, forcing
         // a full multi-thousand-token re-prefill for a one-line reply.
         // Quick turns use the compact .agents prompt (same sources, budgeted).
-        val sysPrompt = when {
-            isPureChat -> agy.toolkit.getSystemPrompt()
-            isQuickTier -> agy.toolkit.buildLocalSystemPrompt(includeCompatTools = useCompat)
-            else -> agy.toolkit.buildSystemPrompt(includeCompatTools = useCompat)
+        val sysPrompt = if (isQuickTier) {
+            agy.toolkit.buildCompactSystemPrompt(includeCompatTools = useCompat)
+        } else {
+            agy.toolkit.buildSystemPrompt(includeCompatTools = useCompat)
         }
         var activeToolPrefill = intentPlan.initialPrefill
         val toolsDef = agy.toolkit.toolDefinitions()
@@ -1149,10 +1136,9 @@ class LocalGgufAgent(
                 // the turns where identity matters most). If compat flipped
                 // mid-turn after a rejection, rebuild the prompt for the new
                 // mode including the interpretation block, like AblAgent does.
-                val effectiveSysPrompt = if (compat == useCompat) sysPrompt else when {
-                    isPureChat -> agy.toolkit.getSystemPrompt()
-                    isQuickTier -> agy.toolkit.buildLocalSystemPrompt(includeCompatTools = compat)
-                    else -> agy.toolkit.buildSystemPrompt(includeCompatTools = compat)
+                val effectiveSysPrompt = if (compat == useCompat) sysPrompt else {
+                    if (isQuickTier) agy.toolkit.buildCompactSystemPrompt(includeCompatTools = compat)
+                    else agy.toolkit.buildSystemPrompt(includeCompatTools = compat)
                 }
                 val msgs = agy.toolkit.buildNormalizedMessages(
                     effectiveSysPrompt,
