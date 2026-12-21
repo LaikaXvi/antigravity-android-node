@@ -256,19 +256,6 @@ class LocalGgufAgent(
         // handling in the loop below flips and caches useCompat=true).
         var useCompat = compatModeModels[modelKey] ?: false
 
-        // Build history from prior turns (backward scan so newest paired turns stay intact without merging old prompts)
-        val rawHistory = ConversationalHarness.buildRecentHistoryWindow(
-            priorMessages = priorMessages,
-            maxMessages = 10,
-            maxPerMessageChars = 1200,
-            maxTotalChars = 5000,
-            includeToolsMemory = false,
-            assistantCleaner = { agy.toolkit.stripPromptLeakArtifacts(it) }
-        ).toMutableList()
-        val lastPriorAssistantText: String? = rawHistory
-            .lastOrNull { it.optString("role") == "assistant" }
-            ?.optString("content")
-            ?.takeIf { it.isNotBlank() }
         val cleanUserText = prompt.substringAfterLast("[User message]\n")
             .replace(Regex("^\\[From [^\\]]+\\]:\\s*"), "")
             .trim()
@@ -356,6 +343,22 @@ class LocalGgufAgent(
         // Dumping framework context here made a 4B model take minutes to
         // prefill and then ignore the actual message (roleplay continuation).
         val isPureChat = intentPlan.kind == ConversationalHarness.IntentKind.PURE_CHAT && !autonomousMode
+        // History window sized by tier AFTER pacing is known: quick/pure turns
+        // previously carried a 10-message/5000-char window (~600+ tokens) into
+        // prefill for a one-word reply. Quick/pure cap at 4 messages/2000 chars.
+        val histQuick = isPureChat || isQuickTier
+        val rawHistory = ConversationalHarness.buildRecentHistoryWindow(
+            priorMessages = priorMessages,
+            maxMessages = if (histQuick) 4 else 10,
+            maxPerMessageChars = if (histQuick) 600 else 1200,
+            maxTotalChars = if (histQuick) 2000 else 5000,
+            includeToolsMemory = false,
+            assistantCleaner = { agy.toolkit.stripPromptLeakArtifacts(it) }
+        ).toMutableList()
+        val lastPriorAssistantText: String? = rawHistory
+            .lastOrNull { it.optString("role") == "assistant" }
+            ?.optString("content")
+            ?.takeIf { it.isNotBlank() }
         val continuityBudget = when {
             autonomousMode -> 2200
             isQuickTier -> 900
