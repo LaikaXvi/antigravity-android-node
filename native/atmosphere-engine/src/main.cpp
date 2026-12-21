@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "request_parse.hpp"
 
 #include <arpa/inet.h>
 #include <chrono>
@@ -19,6 +20,8 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <mutex>
+#include <sys/time.h>
 
 namespace {
 
@@ -47,257 +50,20 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-// Minimal JSON string extractor starting at opening '"'
-bool parse_json_string(const std::string& s, size_t& pos, std::string& out) {
-    if (pos >= s.size() || s[pos] != '"') return false;
-    ++pos;
-    out.clear();
-    while (pos < s.size()) {
-        char c = s[pos++];
-        if (c == '"') return true;
-        if (c == '\\' && pos < s.size()) {
-            char e = s[pos++];
-            switch (e) {
-                case '"':  out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/':  out.push_back('/'); break;
-                case 'b':  out.push_back('\b'); break;
-                case 'f':  out.push_back('\f'); break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-                case 't':  out.push_back('\t'); break;
-                case 'u':
-                    if (pos + 4 <= s.size()) {
-                        unsigned int cp = 0;
-                        std::sscanf(s.substr(pos, 4).c_str(), "%x", &cp);
-                        pos += 4;
-                        if (cp < 0x80) out.push_back(static_cast<char>(cp));
-                        else if (cp < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        }
-                    }
-                    break;
-                default: out.push_back(e); break;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return false;
-}
+// Request-JSON extraction lives in request_parse.hpp (top-level-key aware;
+// see that header for why substring search over the raw body was unsafe).
 
-void skip_ws(const std::string& s, size_t& pos) {
-    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
-}
 
-double extract_json_number(const std::string& body, const std::string& key, double def) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return def;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return def;
-    ++p;
-    skip_ws(body, p);
-    char* end = nullptr;
-    double v = std::strtod(body.c_str() + p, &end);
-    return (end != body.c_str() + p) ? v : def;
-}
-
-std::string extract_json_string(const std::string& body, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return "";
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return "";
-    ++p;
-    skip_ws(body, p);
-    std::string out;
-    if (parse_json_string(body, p, out)) return out;
-    return "";
-}
-
-std::vector<std::string> extract_json_stop(const std::string& body) {
-    std::vector<std::string> out;
-    size_t search_from = 0;
-    while (search_from < body.size()) {
-        size_t p = body.find("\"stop\"", search_from);
-        if (p == std::string::npos) break;
-        search_from = p + 6;
-        if (p > 0 && body[p - 1] == '\\') continue;
-        size_t colon = p + 6;
-        skip_ws(body, colon);
-        if (colon >= body.size() || body[colon] != ':') continue;
-        size_t v = colon + 1;
-        skip_ws(body, v);
-        if (v < body.size() && body[v] == '[') {
-            ++v;
-            while (v < body.size()) {
-                skip_ws(body, v);
-                if (v >= body.size() || body[v] == ']') break;
-                if (body[v] == ',') { ++v; continue; }
-                if (body[v] == '"') {
-                    std::string s;
-                    if (parse_json_string(body, v, s) && !s.empty()) out.push_back(std::move(s));
-                } else {
-                    break;
-                }
-            }
-            return out;
-        } else if (v < body.size() && body[v] == '"') {
-            std::string s;
-            if (parse_json_string(body, v, s) && !s.empty()) out.push_back(std::move(s));
-            return out;
-        }
-    }
-    return out;
-}
-
-std::string sanitize_id(const std::string& raw) {
-    std::string out;
-    for (char c : raw) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
-// Collect (name, arguments) entries from a raw OpenAI tool_calls JSON array:
-// [{"id":...,"type":"function","function":{"name":N,"arguments":A}}, ...]
-std::vector<std::pair<std::string, std::string>> extract_tool_call_entries(const std::string& arr) {
-    std::vector<std::pair<std::string, std::string>> out;
-    size_t p = 0;
-    while (true) {
-        size_t b = arr.find('{', p);
-        if (b == std::string::npos) break;
-        size_t e = agy::agy_detail::json_balanced_end(arr, b);
-        if (e == std::string::npos) break;
-        std::string elem = arr.substr(b, e - b);
-        // The function object carries name/arguments; fall back to the element itself.
-        std::string target = elem;
-        size_t fp = 0;
-        if (agy::agy_detail::json_object_value_pos(elem, "function", fp)) {
-            size_t fe = agy::agy_detail::json_balanced_end(elem, fp);
-            if (fe != std::string::npos) target = elem.substr(fp, fe - fp);
-        }
-        agy::ToolCallEvent ev;
-        if (agy::agy_detail::parse_tool_call_object(target, ev) && !ev.name.empty()) {
-            out.emplace_back(ev.name, ev.arguments);
-        }
-        p = e;
-    }
-    return out;
-}
-
-// Tool function names from a request `tools` array (for native-tool validation).
-std::vector<std::string> extract_tool_names(const std::string& body) {
-    std::vector<std::string> names;
-    size_t p = body.find("\"tools\"");
-    if (p == std::string::npos) return names;
-    p = body.find('[', p);
-    if (p == std::string::npos) return names;
-    size_t e = agy::agy_detail::json_balanced_end(body, p);
-    if (e == std::string::npos) return names;
-    std::string arr = body.substr(p, e - p);
-    size_t q = 0;
-    while (true) {
-        size_t b = arr.find('{', q);
-        if (b == std::string::npos) break;
-        size_t be = agy::agy_detail::json_balanced_end(arr, b);
-        if (be == std::string::npos) break;
-        std::string elem = arr.substr(b, be - b);
-        size_t fp = 0;
-        std::string target = elem;
-        if (agy::agy_detail::json_object_value_pos(elem, "function", fp)) {
-            size_t fe = agy::agy_detail::json_balanced_end(elem, fp);
-            if (fe != std::string::npos) target = elem.substr(fp, fe - fp);
-        }
-        size_t np = 0;
-        std::string nm;
-        if (agy::agy_detail::json_object_value_pos(target, "name", np) && agy::agy_detail::json_string_value(target, np, nm) && !nm.empty()) {
-            names.push_back(nm);
-        }
-        q = be;
-    }
-    return names;
-}
-
-std::vector<agy::ChatMessage> extract_messages(const std::string& body) {
-    std::vector<agy::ChatMessage> msgs;
-    size_t p = body.find("\"messages\"");
-    if (p == std::string::npos) return msgs;
-    p = body.find('[', p);
-    if (p == std::string::npos) return msgs;
-    ++p;
-
-    while (p < body.size()) {
-        skip_ws(body, p);
-        if (p >= body.size() || body[p] == ']') break;
-        if (body[p] == ',') { ++p; continue; }
-        if (body[p] != '{') { ++p; continue; }
-        ++p;
-
-        agy::ChatMessage m;
-        int depth = 1;
-        while (p < body.size() && depth > 0) {
-            skip_ws(body, p);
-            if (p >= body.size()) break;
-            if (body[p] == '}') { --depth; ++p; break; }
-            if (body[p] == ',') { ++p; continue; }
-            if (body[p] != '"') { ++p; continue; }
-
-            std::string k;
-            if (!parse_json_string(body, p, k)) break;
-            skip_ws(body, p);
-            if (p < body.size() && body[p] == ':') ++p;
-            skip_ws(body, p);
-
-            if (p < body.size() && body[p] == '"') {
-                std::string val;
-                parse_json_string(body, p, val);
-                if (k == "role") m.role = std::move(val);
-                else if (k == "content") m.content = std::move(val);
-            } else if (k == "tool_calls" && p < body.size() && body[p] == '[') {
-                // Capture raw array, parse entries after the message loop below
-                // (store temporarily in content-independent field via tool_calls).
-                size_t e = agy::agy_detail::json_balanced_end(body, p);
-                if (e != std::string::npos) {
-                    m.tool_calls = extract_tool_call_entries(body.substr(p, e - p));
-                    p = e;
-                } else {
-                    break;
-                }
-            } else {
-                // Skip non-string value (nested object/array/primitive)
-                int sub = 0;
-                while (p < body.size()) {
-                    char ch = body[p];
-                    if (ch == '"') {
-                        std::string dummy;
-                        parse_json_string(body, p, dummy);
-                        continue;
-                    }
-                    if (ch == '{' || ch == '[') ++sub;
-                    else if (ch == '}' || ch == ']') {
-                        if (sub == 0) break;
-                        --sub;
-                    } else if (ch == ',' && sub == 0) {
-                        break;
-                    }
-                    ++p;
-                }
-            }
-        }
-        if (!m.role.empty() && (!m.content.empty() || !m.tool_calls.empty())) {
-            msgs.push_back(std::move(m));
-        }
-    }
-    return msgs;
+// Bound every accepted socket so a stalled/slow-loris client cannot park
+// the single generation pipeline forever. 120s is far above normal
+// header/body transfer and inter-token gaps (progress heartbeats are
+// emitted far more often), but finite.
+inline void set_sock_timeouts(int fd, int sec = 120) {
+    timeval tv{};
+    tv.tv_sec = sec;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 bool send_all(int fd, const char* data, size_t len) {
@@ -347,6 +113,8 @@ void pin_cpu_mask(const std::string& hex_mask) {
 }
 
 } // namespace
+
+using namespace agy::req;
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
@@ -469,6 +237,7 @@ int main(int argc, char** argv) {
 
     std::string active_conv_id;
 
+    std::recursive_mutex gen_mutex;
     auto handle_chat_generation = [&](
         int cli,
         const std::string& body,
@@ -476,6 +245,7 @@ int main(int argc, char** argv) {
         const std::function<void(const std::string&, const std::string&)>& emit_status,
         const std::function<bool(const std::string& id, const std::string& name, const std::string& arguments)>& emit_tool_call
     ) -> std::string {
+        std::lock_guard<std::recursive_mutex> gen_lock(gen_mutex);
         auto msgs = extract_messages(body);
         std::string req_cid = sanitize_id(extract_json_string(body, "conversation_id"));
         agy::SamplerConfig sc;
@@ -528,19 +298,13 @@ int main(int argc, char** argv) {
         return req_cid;
     };
 
-    for (;;) {
-        pollfd pfds[2];
-        nfds_t nfds = 1;
-        pfds[0] = {srv, POLLIN, 0};
-        if (srv_uds >= 0) {
-            pfds[1] = {srv_uds, POLLIN, 0};
-            nfds = 2;
-        }
-        if (::poll(pfds, nfds, -1) <= 0) continue;
-
-        if (srv_uds >= 0 && (pfds[1].revents & POLLIN)) {
-            int ucli = ::accept(srv_uds, nullptr, nullptr);
-            if (ucli >= 0) {
+    // Per-connection handlers run on detached threads: generation itself
+    // is serialized by gen_mutex inside handle_chat_generation, but
+    // /health and /v1/models no longer queue behind a minutes-long
+    // generation (the old single-threaded accept loop made the Kotlin
+    // harness's 1s health check time out mid-turn, which it treated as
+    // a dead engine and restarted it).
+    auto handle_uds_client = [&](int ucli) {
                 uint32_t net_len = 0;
                 if (recv_all(ucli, reinterpret_cast<char*>(&net_len), 4)) {
                     uint32_t blen = ntohl(net_len);
@@ -569,20 +333,18 @@ int main(int argc, char** argv) {
                             send_bin_frame(ucli, 0x04, "");
                             ::close(ucli);
                             if (!kv_dir.empty() && !ucid.empty()) {
+                                std::lock_guard<std::recursive_mutex> lock(gen_mutex);
                                 model.save_kv_snapshot_async(kv_dir + "/" + ucid + ".kv");
                             }
-                            continue;
+                            return;
                         }
                     }
                 }
                 send_bin_frame(ucli, 0x05, "Invalid binary IPC request");
                 ::close(ucli);
-            }
-        }
+    };
 
-        if (!(pfds[0].revents & POLLIN)) continue;
-        int cli = ::accept(srv, nullptr, nullptr);
-        if (cli < 0) continue;
+    auto handle_tcp_client = [&](int cli) {
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
@@ -598,7 +360,7 @@ int main(int argc, char** argv) {
         }
         if (hdr_end == std::string::npos) {
             ::close(cli);
-            continue;
+            return;
         }
 
         std::string headers = req.substr(0, hdr_end);
@@ -612,16 +374,42 @@ int main(int argc, char** argv) {
                 content_len = static_cast<size_t>(std::strtoull(lower.c_str() + cl + 15, nullptr, 10));
             }
         }
-        while (body.size() < content_len && body.size() < 8 * 1024 * 1024) {
+        constexpr size_t kMaxBodyBytes = 8 * 1024 * 1024;
+        if (content_len > kMaxBodyBytes) {
+            std::string err_body = "{\"error\":\"Request body too large\"}";
+            std::ostringstream resp;
+            resp << "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\n"
+                 << "Access-Control-Allow-Origin: *\r\nContent-Length: "
+                 << err_body.size() << "\r\nConnection: close\r\n\r\n" << err_body;
+            send_str(cli, resp.str());
+            ::close(cli);
+            return;
+        }
+        bool body_complete = true;
+        while (body.size() < content_len) {
             ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
-            if (n <= 0) break;
+            if (n <= 0) { body_complete = false; break; }
             body.append(buf, static_cast<size_t>(n));
+        }
+        if (!body_complete) {
+            // Client vanished mid-body (or hit the socket timeout): never
+            // generate from a truncated prompt.
+            std::string err_body = "{\"error\":\"Incomplete request body\"}";
+            std::ostringstream resp;
+            resp << "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                 << "Access-Control-Allow-Origin: *\r\nContent-Length: "
+                 << err_body.size() << "\r\nConnection: close\r\n\r\n" << err_body;
+            send_str(cli, resp.str());
+            ::close(cli);
+            return;
         }
 
         // Parse request line
         std::istringstream rl(headers.substr(0, headers.find("\r\n")));
         std::string method, path;
         rl >> method >> path;
+        // Tolerate query strings ("/health?probe=1") from generic clients.
+        if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
 
         if (method == "OPTIONS") {
             std::string pre =
@@ -632,7 +420,7 @@ int main(int argc, char** argv) {
                 "Connection: close\r\n\r\n";
             send_str(cli, pre);
             ::close(cli);
-            continue;
+            return;
         }
 
         auto is_authorized = [&]() -> bool {
@@ -660,6 +448,7 @@ int main(int argc, char** argv) {
                << ",\"auth_required\":" << (api_key.empty() ? "false" : "true")
                << ",\"gpu_layers\":" << model.gpu_layers_loaded()
                << ",\"tok_per_sec\":" << model.last_tok_per_sec()
+               << ",\"spec_accept_rate\":" << model.spec_accept_rate()
                << ",\"agentic_features\":[\"kv_prefix_rollback\",\"pinned_head_ctx\",\"tool_json_fsm\",\"code_tag_guard\",\"plan_mode\"]}";
             std::string payload = js.str();
             std::ostringstream resp;
@@ -668,7 +457,7 @@ int main(int argc, char** argv) {
                  << payload.size() << "\r\nConnection: close\r\n\r\n" << payload;
             send_str(cli, resp.str());
             ::close(cli);
-            continue;
+            return;
         }
 
         if (!is_authorized()) {
@@ -679,7 +468,7 @@ int main(int argc, char** argv) {
                  << err_body.size() << "\r\nConnection: close\r\n\r\n" << err_body;
             send_str(cli, resp.str());
             ::close(cli);
-            continue;
+            return;
         }
 
         if (method == "GET" && path == "/v1/models") {
@@ -693,7 +482,7 @@ int main(int argc, char** argv) {
                  << payload.size() << "\r\nConnection: close\r\n\r\n" << payload;
             send_str(cli, resp.str());
             ::close(cli);
-            continue;
+            return;
         }
 
         if (method == "POST" && path == "/v1/chat/completions") {
@@ -704,7 +493,7 @@ int main(int argc, char** argv) {
                 "Connection: close\r\n\r\n";
             if (!send_str(cli, sse_hdr)) {
                 ::close(cli);
-                continue;
+                return;
             }
             bool sent_tool_call = false;
             int tool_call_index = 0;
@@ -740,14 +529,50 @@ int main(int argc, char** argv) {
             ::close(cli);
             // Persist updated KV cache snapshot AFTER closing client socket -> zero user-facing latency!
             if (!kv_dir.empty() && !req_cid.empty()) {
+                std::lock_guard<std::recursive_mutex> lock(gen_mutex);
                 model.save_kv_snapshot_async(kv_dir + "/" + req_cid + ".kv");
             }
-            continue;
+            return;
         }
 
         std::string nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
         send_str(cli, nf);
         ::close(cli);
+    };
+
+    for (;;) {
+        pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0] = {srv, POLLIN, 0};
+        if (srv_uds >= 0) {
+            pfds[1] = {srv_uds, POLLIN, 0};
+            nfds = 2;
+        }
+        if (::poll(pfds, nfds, -1) <= 0) continue;
+
+        if (srv_uds >= 0 && (pfds[1].revents & POLLIN)) {
+            int ucli = ::accept(srv_uds, nullptr, nullptr);
+            if (ucli >= 0) {
+                set_sock_timeouts(ucli);
+                try {
+                    std::thread([h = handle_uds_client, ucli]() { h(ucli); }).detach();
+                } catch (...) {
+                    handle_uds_client(ucli);
+                }
+            }
+        }
+
+        if (pfds[0].revents & POLLIN) {
+            int cli = ::accept(srv, nullptr, nullptr);
+            if (cli >= 0) {
+                set_sock_timeouts(cli);
+                try {
+                    std::thread([h = handle_tcp_client, cli]() { h(cli); }).detach();
+                } catch (...) {
+                    handle_tcp_client(cli);
+                }
+            }
+        }
     }
     return 0;
 }
