@@ -512,9 +512,13 @@ class LocalGgufManager(
             "eco" -> "eco"
             "balanced" -> "balanced"
             else -> {
-                val hot = (tempC ?: 34.0) >= 41.0
-                val warm = (tempC ?: 34.0) >= 38.0
-                val lowBat = !charging && (batteryPct ?: 80) <= 20
+                // tempC is BATTERY temperature: 41C is normal-warm under sustained
+                // load, so the old >=41C eco trigger locked AUTO into 2-thread eco
+                // after the first long turn (slower -> hotter -> still eco).
+                // Eco is now a genuinely-hot/low-battery state only.
+                val hot = (tempC ?: 34.0) >= 45.0
+                val warm = (tempC ?: 34.0) >= 42.0
+                val lowBat = !charging && (batteryPct ?: 80) <= 15
                 when {
                     hot || lowBat -> "eco"
                     warm -> "balanced"
@@ -529,7 +533,7 @@ class LocalGgufManager(
             // LITTLE cluster's streaming bandwidth unused. Balanced keeps the
             // perf-core set; eco stays minimal.
             "turbo" -> PerfTuning("turbo", threadsGen = allCores(), threadsBatch = allCores(), pollLevel = 0, batchSize = 512, ubatchSize = 512, ctxSize = 2048, prio = 2)
-            "eco" -> PerfTuning("eco", threadsGen = 2, threadsBatch = 3, pollLevel = 0, batchSize = 256, ubatchSize = 256, ctxSize = 1536, prio = -1)
+            "eco" -> PerfTuning("eco", threadsGen = 3, threadsBatch = 4, pollLevel = 0, batchSize = 256, ubatchSize = 256, ctxSize = 1536, prio = -1)
             else -> PerfTuning("balanced", threadsGen = 4, threadsBatch = 4, pollLevel = 0, batchSize = 512, ubatchSize = 256, ctxSize = 2048, prio = 2)
         }
     }
