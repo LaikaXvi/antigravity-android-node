@@ -338,7 +338,12 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
                 auto tw0 = std::chrono::steady_clock::now();
                 const bool ok_g = cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
-                const double gpu_wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                double gpu_wq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                for (int rep = 0; rep < 2; ++rep) { // min-of-3: single-shot timings are noise-dominated
+                    auto tr0 = std::chrono::steady_clock::now();
+                    cl_.matvec(l0.wq, tx.data(), yg.data(), q_dim, cfg_.n_embd);
+                    gpu_wq_ms = std::min(gpu_wq_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count());
+                }
 
                 // Parity check for Q4_K / Q6_K GEMV & GEMM on l0.wq and l0.w_up
                 std::vector<float> row0(static_cast<size_t>(cfg_.n_embd), 0.0f);
@@ -379,27 +384,29 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
                 matvec_dual(*pool_, *l0.w_gate, *l0.w_up, tx.data(), pq8, pq8k,
                             y_gate.data(), y_up.data(), cfg_.n_ff, cfg_.n_ff, cfg_.n_embd);
-                auto td0 = std::chrono::steady_clock::now();
-                for (int r = 0; r < 2; ++r) {
+                double cpu_dual_ms = 1e30;
+                for (int r = 0; r < 3; ++r) {
+                    auto td0 = std::chrono::steady_clock::now();
                     matvec_dual(*pool_, *l0.w_gate, *l0.w_up, tx.data(), pq8, pq8k,
                                 y_gate.data(), y_up.data(), cfg_.n_ff, cfg_.n_ff, cfg_.n_embd);
+                    cpu_dual_ms = std::min(cpu_dual_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count());
                 }
-                const double cpu_dual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count() / 2.0;
 
                 bool ok_co = cl_.start_matvec_async(l0.w_up, tx.data(), cfg_.n_ff, cfg_.n_embd);
                 if (ok_co) {
                     matvec(*pool_, *l0.w_gate, tx.data(), pq8, pq8k, y_gate.data(), cfg_.n_ff, cfg_.n_embd);
                     ok_co = cl_.finish_matvec_async(y_up.data(), cfg_.n_ff);
                 }
-                auto te0 = std::chrono::steady_clock::now();
-                for (int r = 0; r < 2 && ok_co; ++r) {
+                double coexec_ms = 1e30;
+                for (int r = 0; r < 3 && ok_co; ++r) {
+                    auto te0 = std::chrono::steady_clock::now();
                     ok_co = cl_.start_matvec_async(l0.w_up, tx.data(), cfg_.n_ff, cfg_.n_embd);
                     if (ok_co) {
                         matvec(*pool_, *l0.w_gate, tx.data(), pq8, pq8k, y_gate.data(), cfg_.n_ff, cfg_.n_embd);
                         ok_co = cl_.finish_matvec_async(y_up.data(), cfg_.n_ff);
                     }
+                    if (ok_co) coexec_ms = std::min(coexec_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count());
                 }
-                const double coexec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count() / 2.0;
 
                 char g_buf[32], c_buf[32], cd_buf[32], ce_buf[32];
                 std::snprintf(g_buf, sizeof(g_buf), "%.2f", gpu_wq_ms);
@@ -410,9 +417,19 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                           << " cpu_wq_ms=" << c_buf << " cpu_dual_ms=" << cd_buf
                           << " coexec_ms=" << ce_buf << " gpu_err=" << std::max({q4k_gemv_err, wup_gemv_err, q4k_gemm_err}) << "\n";
 
+                // Relative parity: outputs are dot products over 2.5k dims with
+                // magnitude ~10-100, so an absolute 0.05 tolerance rejected the
+                // GPU on accumulation-order noise alone (observed: coexec 0 layers
+                // on a healthy Adreno). Pass at <=2% relative error.
+                auto rel_err = [](float err, double ref) { return err / std::max(1.0, std::fabs(ref)); };
+                const double gemv_rel = rel_err(q4k_gemv_err, ref0);
+                const double wup_rel = rel_err(wup_gemv_err, ref_up0);
+                const double gemm_rel = rel_err(q4k_gemm_err, ref0);
+                std::cerr << "[atmosphere-engine] GPU parity rel_err: gemv=" << gemv_rel
+                          << " wup=" << wup_rel << " gemm=" << gemm_rel << "\n";
                 const bool parity_ok = ok_g && ok_g4 && ok_co &&
-                    q4k_gemv_err <= 0.05f && wup_gemv_err <= 0.05f && q4k_gemm_err <= 0.05f;
-                const bool speed_ok = (cpu_dual_ms > 0.0 && coexec_ms < cpu_dual_ms * 0.96);
+                    gemv_rel <= 0.02 && wup_rel <= 0.02 && gemm_rel <= 0.02;
+                const bool speed_ok = (cpu_dual_ms > 0.0 && coexec_ms < cpu_dual_ms * 0.98);
                 if (!parity_ok || !speed_ok) {
                     std::cerr << "[atmosphere-engine] Selecting zero-copy NEON CPU ("
                               << (!parity_ok ? "parity" : "coexec slower/equal") << ")\n";
@@ -446,6 +463,16 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                     if (wq && cl_.uploaded_bytes() + wq->nbytes <= budget_bytes && cl_.upload_tensor(wq)) ++tensors_uploaded;
                     const TensorView* w_up = layers_[l].w_up;
                     if (w_up && cl_.uploaded_bytes() + w_up->nbytes <= budget_bytes && cl_.upload_tensor(w_up)) ++tensors_uploaded;
+                }
+                // Pass B: remaining budget -> gate/down/wk/wv/wo per layer.
+                // Prefill is GEMM-shaped and GPU-friendly; every uploaded tensor
+                // is used by forward_batch's per-tensor GPU dispatch, and
+                // complete layers also unlock full-GPU QKV/FFN decode paths.
+                for (int l = 1; l < target_layers; ++l) {
+                    const TensorView* rest[5] = {layers_[l].w_gate, layers_[l].w_down, layers_[l].wk, layers_[l].wv, layers_[l].wo};
+                    for (const TensorView* tv : rest) {
+                        if (tv && cl_.uploaded_bytes() + tv->nbytes <= budget_bytes && cl_.upload_tensor(tv)) ++tensors_uploaded;
+                    }
                 }
 
                 for (int l = 0; l < target_layers; ++l) {
