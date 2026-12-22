@@ -345,6 +345,60 @@ class AblAgent(
                 else toolkit.buildSystemPrompt(includeCompatTools = compatMode)
             }
 
+            // --- Abliteration upstream-error handling -----------------------------------
+            // A 502 {"error":{"code":"model-provider_error",...}} means Abliteration's
+            // gateway got no valid response from ITS model provider. /models and key
+            // validation use a different path, so those can pass while every chat
+            // completion 502s. The client cannot fix the provider, but it must not
+            // kill the turn on the first 502: retry the identical request (transient
+            // provider hiccups are common), then degrade tools->compat, then probe
+            // with a minimal payload. If the minimal probe also 502s, the failure is
+            // provably upstream/account-side, not our request shape -- say so plainly
+            // instead of showing a bare truncated error body.
+            fun ablErrorDetail(res: AgenticToolkit.StreamedTurnResult): String {
+                val raw = res.errorText.trim()
+                if (raw.isBlank()) return "(empty error body)"
+                try {
+                    val err = JSONObject(raw).optJSONObject("error")
+                    if (err != null) {
+                        val code = err.optString("code", "").trim()
+                        val type = err.optString("type", "").trim()
+                        val msg = err.optString("message", "").trim()
+                        return buildString {
+                            append("{\"error\":{")
+                            if (code.isNotBlank()) append("\"code\":\"").append(code).append("\",")
+                            if (type.isNotBlank()) append("\"type\":\"").append(type).append("\",")
+                            append("\"message\":\"").append(msg.take(220)).append("\"}}")
+                        }
+                    }
+                } catch (_: Exception) {}
+                // Cloudflare-style HTML 502 page: keep one readable line, not raw markup.
+                return raw.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim().take(280)
+                    .ifBlank { raw.take(280) }
+            }
+
+            fun isTransientAblError(res: AgenticToolkit.StreamedTurnResult): Boolean =
+                !res.streamedDeltas && res.content.isBlank() && (
+                    res.httpCode == 429 || res.httpCode == 500 || res.httpCode == 502 ||
+                        res.httpCode == 503 || res.httpCode == 504 ||
+                        res.errorText.contains("provider_error", ignoreCase = true) ||
+                        res.errorText.contains("bad gateway", ignoreCase = true) ||
+                        res.errorText.contains("service unavailable", ignoreCase = true)
+                    )
+
+            fun ablBackoffSleep(preferredMs: Long) {
+                if (isCancelled()) return
+                val waitMs = when {
+                    preferredMs > 0L -> preferredMs.coerceIn(1_000L, 15_000L)
+                    else -> 1_500L
+                }
+                val deadline = System.currentTimeMillis() + waitMs
+                while (!isCancelled() && System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(200L) } catch (_: InterruptedException) { break }
+                }
+                onHeartbeat?.invoke()
+            }
+
             fun synthesizeFinalReply(reason: String): String {
                 if (isCancelled()) return ""
                 planSummaryStart()
@@ -387,6 +441,7 @@ class AblAgent(
                     if (res.httpCode in 200..299) {
                         toolkit.stripPromptLeakArtifacts(toolkit.stripLeadingMetaPreamble(res.content)).trim()
                     } else {
+                        NodeLog.add("[abl] synthesizeFinalReply failed HTTP ${res.httpCode} model=$ablModelId: ${ablErrorDetail(res)}")
                         ""
                     }
                 } catch (_: Exception) {
@@ -444,64 +499,92 @@ class AblAgent(
                 }
 
                 val turnRes = try {
-                    var res = toolkit.callChatCompletionsStream(
-                        reqBody = buildReq(useCompat),
-                        endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
-                        bearerToken = gguf.ablApiKey,
-                        isCancelled = isCancelled,
-                        onHeartbeat = onHeartbeat,
-                        holdAllProseDeltas = useCompat && !isPureCapabilitiesQuestion,
-                        stopOnCompleteToolCall = useCompat && !isPureCapabilitiesQuestion,
-                        bufferAllProse = false,
-                        onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
-                    ) { tok ->
-                        onEvent(JSONObject().put("delta", tok))
+                    var deltasEmitted = false
+                    fun callAbl(req: JSONObject, holdStop: Boolean): AgenticToolkit.StreamedTurnResult {
+                        deltasEmitted = false
+                        return toolkit.callChatCompletionsStream(
+                            reqBody = req,
+                            endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
+                            bearerToken = gguf.ablApiKey,
+                            isCancelled = isCancelled,
+                            onHeartbeat = onHeartbeat,
+                            holdAllProseDeltas = holdStop,
+                            stopOnCompleteToolCall = holdStop,
+                            bufferAllProse = false,
+                            onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
+                        ) { tok ->
+                            deltasEmitted = true
+                            onEvent(JSONObject().put("delta", tok))
+                        }
                     }
+                    var res = callAbl(buildReq(useCompat), useCompat && !isPureCapabilitiesQuestion)
                     val penaltyRejection = !(noPenaltyModels[modelSpec] ?: false) &&
                         (res.httpCode == 400 || res.httpCode == 422) &&
                         res.errorText.contains("penalty", ignoreCase = true)
                     if (penaltyRejection) {
                         noPenaltyModels[modelSpec] = true
-                        res = toolkit.callChatCompletionsStream(
-                            reqBody = buildReq(useCompat, includePenalties = false),
-                            endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
-                            bearerToken = gguf.ablApiKey,
-                            isCancelled = isCancelled,
-                            onHeartbeat = onHeartbeat,
-                            holdAllProseDeltas = useCompat && !isPureCapabilitiesQuestion,
-                            stopOnCompleteToolCall = useCompat && !isPureCapabilitiesQuestion,
-                            bufferAllProse = false,
-                            onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
-                        ) { tok ->
-                            onEvent(JSONObject().put("delta", tok))
-                        }
+                        res = callAbl(buildReq(useCompat, includePenalties = false), useCompat && !isPureCapabilitiesQuestion)
                     }
-                    val toolRejection = !useCompat && (
-                        res.httpCode == 400 ||
-                        res.httpCode == 422 ||
-                        res.errorText.contains("function", ignoreCase = true) ||
-                        res.errorText.contains("tool", ignoreCase = true)
-                    )
+                    // Only a real 400/422 is a tool-schema rejection. The old check also
+                    // fired on ANY error body containing "tool"/"function" (incl. 502
+                    // provider_error bodies), masking transient upstream failures.
+                    val toolRejection = !useCompat &&
+                        (res.httpCode == 400 || res.httpCode == 422) &&
+                        (res.errorText.contains("function", ignoreCase = true) ||
+                            res.errorText.contains("tool", ignoreCase = true) ||
+                            res.errorText.contains("tool_choice", ignoreCase = true))
                     if (toolRejection) {
-                        NodeLog.add("[abl] Endpoint rejected native tools (HTTP ${res.httpCode}: ${res.errorText.take(120)}); switching $ablModelId to compat mode.")
+                        NodeLog.add("[abl] Endpoint rejected native tools (HTTP ${res.httpCode}: ${ablErrorDetail(res)}); switching $ablModelId to compat mode.")
                         useCompat = true
                         compatModeModels[modelSpec] = true
-                        res = toolkit.callChatCompletionsStream(
-                            reqBody = buildReq(true),
-                            endpointUrl = "${gguf.ablBaseUrl}/chat/completions",
-                            bearerToken = gguf.ablApiKey,
-                            isCancelled = isCancelled,
-                            onHeartbeat = onHeartbeat,
-                            holdAllProseDeltas = true,
-                            stopOnCompleteToolCall = true,
-                            bufferAllProse = false,
-                            onEngineStatus = { st -> onEvent(JSONObject().put("status", st)) }
-                        ) { tok ->
-                            onEvent(JSONObject().put("delta", tok))
+                        res = callAbl(buildReq(true), true)
+                    }
+                    // Transient upstream ladder (502 model-provider_error / 503 / 504 / 429).
+                    // Safe to retry: isTransientAblError requires no deltas streamed and
+                    // no content, which is exactly the HTTP-error return path. Each rung
+                    // distinguishes "provider hiccup" (rung 1-2 succeed) from "our payload
+                    // trips the provider" (compat/minimal succeed) from "Abliteration-side
+                    // outage" (even the minimal probe 502s -> surfaced plainly below).
+                    if (isTransientAblError(res) && !deltasEmitted && !isCancelled()) {
+                        NodeLog.add("[abl] HTTP ${res.httpCode} model=$ablModelId compat=$useCompat step=$step: ${ablErrorDetail(res)} -- retrying same request")
+                        onEvent(JSONObject().put("status", "Abliteration upstream busy — retrying…"))
+                        ablBackoffSleep(res.retryAfterMs)
+                        res = callAbl(buildReq(useCompat, includePenalties = !(noPenaltyModels[modelSpec] ?: false)), useCompat && !isPureCapabilitiesQuestion)
+                    }
+                    if (isTransientAblError(res) && !deltasEmitted && !useCompat && !isCancelled()) {
+                        NodeLog.add("[abl] HTTP ${res.httpCode} persisted for $ablModelId; retrying in compat mode (no native tools, no penalties)")
+                        onEvent(JSONObject().put("status", "Abliteration upstream busy — retrying without native tools…"))
+                        // Turn-local only: unlike a real tool-schema rejection, a transient
+                        // 502 must not permanently demote this model to compat mode.
+                        useCompat = true
+                        ablBackoffSleep(res.retryAfterMs)
+                        res = callAbl(buildReq(true, includePenalties = false), true)
+                    }
+                    if (isTransientAblError(res) && !deltasEmitted && !isCancelled()) {
+                        val lastUser = rawHistory.lastOrNull { it.optString("role") == "user" }?.optString("content", "")?.take(4000).orEmpty()
+                        NodeLog.add("[abl] HTTP ${res.httpCode} persisted for $ablModelId; probing with minimal payload (compact prompt, last user message only, max_tokens=1024)")
+                        onEvent(JSONObject().put("status", "Abliteration upstream busy — probing with a minimal request…"))
+                        ablBackoffSleep(res.retryAfterMs)
+                        val minimalReq = JSONObject().apply {
+                            put("model", ablModelId)
+                            put("messages", JSONArray()
+                                .put(JSONObject().put("role", "system").put("content", toolkit.buildCompactSystemPrompt(includeCompatTools = true)))
+                                .put(JSONObject().put("role", "user").put("content", lastUser.ifBlank { prompt.take(4000) })))
+                            put("temperature", 0.48)
+                            put("max_tokens", 1024)
+                            put("stream", true)
                         }
+                        res = callAbl(minimalReq, true)
                     }
                     if (res.httpCode !in 200..299) {
-                        throw RuntimeException("Abliteration.ai HTTP ${res.httpCode}: ${res.errorText.take(300)}")
+                        val detail = ablErrorDetail(res)
+                        NodeLog.add("[abl] Giving up after retries: HTTP ${res.httpCode} model=$ablModelId compat=$useCompat step=$step: $detail")
+                        val hint = if (res.httpCode == 502 || res.httpCode == 503 || res.httpCode == 504 || isTransientAblError(res)) {
+                            " Abliteration's upstream model provider failed (502 model-provider_error) even on a minimal probe — your API key validated fine (/models works), so this is on Abliteration's side, not your key or network. Wait a few minutes and send again, or switch to a local GGUF model meanwhile."
+                        } else if (res.httpCode == 401 || res.httpCode == 403) {
+                            " Abliteration rejected the API key — re-validate it in Settings → Host this world → Abliteration.ai."
+                        } else ""
+                        throw RuntimeException("Abliteration.ai HTTP ${res.httpCode}: $detail$hint")
                     }
                     res
                 } catch (e: Exception) {
