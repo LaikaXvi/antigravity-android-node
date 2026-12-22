@@ -93,6 +93,7 @@ public:
     const TensorView* require_tensor(const std::string& name, std::string& err) const;
 
     size_t file_size() const { return file_size_; }
+    size_t data_offset() const { return data_offset_; }
     uint32_t version() const { return version_; }
 
     void release_pages(const TensorView* tv);
@@ -103,7 +104,9 @@ public:
     void set_normal_access(bool prefer_resident);
     void set_random_access();
     void warmup_range(size_t offset, size_t length) const;
+    void warmup_data_range(uint64_t data_rel_offset, size_t length) const;
     void warmup_tensor(const TensorView* tv) const;
+    bool pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const;
 
     static size_t block_size(GgmlType t);
     static size_t type_size(GgmlType t);

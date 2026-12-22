@@ -325,8 +325,141 @@ private:
     PleConvState ple_state_;
     std::vector<int32_t> cached_tokens_;
 
-    void run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out);
-    void run_moe_ffn_batch(const LayerWeights& lw, const float* X_norm, float* Out, int B);
+    // Fixed-budget in-RAM LRU cache for streaming MoE expert slices (Ternii-style pread cache).
+    // Prevents Android's mmap page cache from evicting hot experts/shared weights under low RAM.
+    struct MoEExpertCache {
+        struct Slot {
+            uint64_t key = UINT64_MAX;
+            int prev = -1;
+            int next = -1;
+            std::vector<uint8_t> buf;
+            size_t off1 = 0;
+            size_t off2 = 0;
+        };
+        std::vector<Slot> slots;
+        std::unordered_map<uint64_t, int> map;
+        int head = -1; // most recently used
+        int tail = -1; // least recently used
+        int used = 0;
+        size_t max_slots = 0;
+        size_t budget_bytes = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+
+        bool enabled() const { return max_slots > 0; }
+        void clear() {
+            slots.clear();
+            map.clear();
+            head = tail = -1;
+            used = 0;
+            max_slots = 0;
+            budget_bytes = 0;
+            hits = misses = 0;
+        }
+        void init(size_t budget, size_t expert_bytes) {
+            clear();
+            if (budget == 0 || expert_bytes == 0) return;
+            size_t n = budget / expert_bytes;
+            if (n < 8) return;
+            max_slots = n;
+            budget_bytes = n * expert_bytes;
+            slots.resize(n);
+            map.reserve(n * 2);
+        }
+        void touch_front(int s) {
+            if (s == head) return;
+            // unlink
+            if (slots[s].prev >= 0) slots[slots[s].prev].next = slots[s].next;
+            if (slots[s].next >= 0) slots[slots[s].next].prev = slots[s].prev;
+            if (tail == s) tail = slots[s].prev;
+            // link at head
+            slots[s].prev = -1;
+            slots[s].next = head;
+            if (head >= 0) slots[head].prev = s;
+            head = s;
+            if (tail < 0) tail = s;
+        }
+        bool contains(int layer_idx, int expert_id) const {
+            if (max_slots == 0) return false;
+            const uint64_t k = (static_cast<uint64_t>(layer_idx) << 20) | static_cast<uint64_t>(expert_id);
+            return map.find(k) != map.end();
+        }
+        // Resolves an expert's TensorViews into in-RAM cached pointers (loading via pread on miss).
+        void resolve(const GgufFile& gguf, int layer_idx, int expert_id,
+                     bool fused_gu,
+                     TensorView* gue, TensorView* ge, TensorView* ue, TensorView* de) {
+            if (max_slots == 0) return;
+            const uint64_t k = (static_cast<uint64_t>(layer_idx) << 20) | static_cast<uint64_t>(expert_id);
+            auto it = map.find(k);
+            if (it != map.end()) {
+                const int s = it->second;
+                touch_front(s);
+                ++hits;
+                const uint8_t* base = slots[s].buf.data();
+                if (fused_gu) {
+                    if (gue) gue->data = base;
+                    if (de)  de->data  = base + slots[s].off1;
+                } else {
+                    if (ge) ge->data = base;
+                    if (ue) ue->data = base + slots[s].off1;
+                    if (de) de->data = base + slots[s].off2;
+                }
+                return;
+            }
+            ++misses;
+            int s = -1;
+            if (used < static_cast<int>(max_slots)) {
+                s = used++;
+                slots[s].prev = -1;
+                slots[s].next = head;
+                if (head >= 0) slots[head].prev = s;
+                head = s;
+                if (tail < 0) tail = s;
+            } else {
+                s = tail;
+                if (slots[s].key != UINT64_MAX) map.erase(slots[s].key);
+                touch_front(s);
+            }
+            const size_t b0 = fused_gu ? (gue ? gue->nbytes : 0) : (ge ? ge->nbytes : 0);
+            const size_t b1 = fused_gu ? (de  ? de->nbytes  : 0) : (ue ? ue->nbytes : 0);
+            const size_t b2 = fused_gu ? 0                       : (de ? de->nbytes : 0);
+            const size_t total = b0 + b1 + b2;
+            if (slots[s].buf.size() < total) slots[s].buf.resize(total);
+            uint8_t* base = slots[s].buf.data();
+            bool ok = true;
+            if (fused_gu) {
+                if (gue && b0 > 0) ok = ok && gguf.pread_tensor_slice(gue->offset, base, b0);
+                if (de  && b1 > 0) ok = ok && gguf.pread_tensor_slice(de->offset,  base + b0, b1);
+                slots[s].off1 = b0;
+                slots[s].off2 = total;
+            } else {
+                if (ge && b0 > 0) ok = ok && gguf.pread_tensor_slice(ge->offset, base, b0);
+                if (ue && b1 > 0) ok = ok && gguf.pread_tensor_slice(ue->offset, base + b0, b1);
+                if (de && b2 > 0) ok = ok && gguf.pread_tensor_slice(de->offset, base + b0 + b1, b2);
+                slots[s].off1 = b0;
+                slots[s].off2 = b0 + b1;
+            }
+            if (ok) {
+                slots[s].key = k;
+                map[k] = s;
+                if (fused_gu) {
+                    if (gue) gue->data = base;
+                    if (de)  de->data  = base + slots[s].off1;
+                } else {
+                    if (ge) ge->data = base;
+                    if (ue) ue->data = base + slots[s].off1;
+                    if (de) de->data = base + slots[s].off2;
+                }
+            } else {
+                slots[s].key = UINT64_MAX;
+            }
+        }
+    };
+    MoEExpertCache expert_cache_;
+
+    void prefetch_layer_dense(int layer_idx) const;
+    void run_moe_ffn(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
+    void run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B);
     void run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
     void run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B);
     void run_hc_mix(const float* x_hc, const std::vector<float>& w_norm,

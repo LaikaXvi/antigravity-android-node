@@ -30,6 +30,7 @@ public:
                                      const std::string& assistant_prefill = "") const;
 
     bool is_eos(int32_t id) const { return eos_ids_.count(id) > 0; }
+    int32_t find_token(const std::string& s) const;
     bool has_token(const std::string& s) const { return find_token(s) >= 0; }
     int32_t bos_id() const { return bos_id_; }
     int32_t eos_id() const { return eos_id_; }
@@ -59,7 +60,6 @@ private:
     void init_gpt2_byte_map();
     void encode_segment_bpe(const std::string& seg, std::vector<int32_t>& out) const;
     void encode_segment_spm(const std::string& seg, std::vector<int32_t>& out) const;
-    int32_t find_token(const std::string& s) const;
 };
 
 } // namespace agy

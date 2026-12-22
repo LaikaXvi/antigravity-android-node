@@ -23,7 +23,8 @@ namespace agy {
 namespace {
 
 inline bool uses_q8k(const TensorView* tv) {
-    return tv && (tv->type == GgmlType::Q4_K || tv->type == GgmlType::Q6_K);
+    return tv && (tv->type == GgmlType::Q4_K || tv->type == GgmlType::Q6_K ||
+                  tv->type == GgmlType::TQ9_128 || tv->type == GgmlType::TQ27_128 || tv->type == GgmlType::TQ81_128);
 }
 
 bool find_ngram_draft(const std::vector<int32_t>& hist,
@@ -765,6 +766,37 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             std::cerr << "[atmosphere-engine] mmap active; MemAvailable=" << init_avail
                       << " MB (RAM floor=750 MB)\n";
         }
+        expert_cache_.clear();
+        if (streaming_moe_ && cfg_.n_expert > 0) {
+            size_t max_exp_bytes = 0;
+            for (const auto& lw : layers_) {
+                if (!lw.ffn_gate_inp) continue;
+                size_t b = 0;
+                if (lw.ffn_gate_up_exps) b += lw.ffn_gate_up_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
+                else {
+                    if (lw.ffn_gate_exps) b += lw.ffn_gate_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
+                    if (lw.ffn_up_exps)   b += lw.ffn_up_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
+                }
+                if (lw.ffn_down_exps) b += lw.ffn_down_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
+                if (b > max_exp_bytes) max_exp_bytes = b;
+            }
+            size_t budget_mb = 0;
+            if (const char* env_mb = std::getenv("AGY_EXPERT_CACHE_MB")) {
+                const long v = std::atol(env_mb);
+                if (v > 0) budget_mb = static_cast<size_t>(v);
+            } else if (init_avail > 900) {
+                budget_mb = std::clamp<size_t>((init_avail - 650) * 55 / 100, 128, 1536);
+            }
+            if (budget_mb > 0 && max_exp_bytes > 0) {
+                expert_cache_.init(budget_mb * 1024ULL * 1024ULL, max_exp_bytes);
+                if (expert_cache_.enabled()) {
+                    std::cerr << "[atmosphere-engine] MoE LRU expert cache enabled: "
+                              << expert_cache_.max_slots << " slots ("
+                              << (expert_cache_.budget_bytes >> 20) << " MB, "
+                              << (max_exp_bytes >> 10) << " KB/expert)\n";
+                }
+            }
+        }
     }
     stop_warmup_.store(false, std::memory_order_release);
     if (warmup_thread_.joinable()) {
@@ -1357,7 +1389,25 @@ int32_t TransformerModel::predict_mtp_token(const float* hidden_state, int32_t p
     return best_id;
 }
 
-void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out) {
+void TransformerModel::prefetch_layer_dense(int layer_idx) const {
+    if (!streaming_moe_ || layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return;
+    const auto& lw = layers_[static_cast<size_t>(layer_idx)];
+    gguf_.warmup_tensor(lw.wqkv_z);
+    gguf_.warmup_tensor(lw.wqkv);
+    gguf_.warmup_tensor(lw.wqkv_gate);
+    gguf_.warmup_tensor(lw.ssm_beta_alpha);
+    gguf_.warmup_tensor(lw.ssm_out);
+    gguf_.warmup_tensor(lw.wq);
+    gguf_.warmup_tensor(lw.wk);
+    gguf_.warmup_tensor(lw.wv);
+    gguf_.warmup_tensor(lw.wo);
+    gguf_.warmup_tensor(lw.ffn_gate_inp);
+    gguf_.warmup_tensor(lw.ffn_gate_shexp);
+    gguf_.warmup_tensor(lw.ffn_up_shexp);
+    gguf_.warmup_tensor(lw.ffn_down_shexp);
+}
+
+void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out) {
     const int E = cfg_.n_embd;
     const int n_exp = cfg_.n_expert;
     const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
@@ -1408,20 +1458,21 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
         return tv;
     };
 
-    // Async lookahead prefetch all top-K active expert slices in monotonic file offset order
+    // Async lookahead prefetch only for experts NOT already resident in RAM expert cache
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
+        if (expert_cache_.contains(layer_idx, e)) continue;
         if (fused_gu) {
             const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
-            gguf_.warmup_range(gue.offset, gue.nbytes);
+            gguf_.warmup_data_range(gue.offset, gue.nbytes);
         } else {
             const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
             const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
-            gguf_.warmup_range(ge.offset, ge.nbytes);
-            gguf_.warmup_range(ue.offset, ue.nbytes);
+            gguf_.warmup_data_range(ge.offset, ge.nbytes);
+            gguf_.warmup_data_range(ue.offset, ue.nbytes);
         }
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-        gguf_.warmup_range(de.offset, de.nbytes);
+        gguf_.warmup_data_range(de.offset, de.nbytes);
     }
 
     // Reusable scratchpads (zero heap alloc/free per layer!)
@@ -1440,20 +1491,24 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
 
     const bool ff_q8k = (n_ff_e % 256) == 0;
 
-    // 3. Execute only the top-K active routed experts
+    // 3. Execute only the top-K active routed experts (served from RAM LRU cache when hot)
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
         const float wt = router_logits[e] * inv_w;
         float* act_ptr = nullptr;
+        TensorView gue{}, ge{}, ue{};
+        TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         if (fused_gu) {
-            const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+            gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+            expert_cache_.resolve(gguf_, layer_idx, e, true, &gue, nullptr, nullptr, &de);
             matvec(*pool_, gue, x_norm, q8_buf_.data(), pq8k, egu.data(), 2 * n_ff_e, E);
             act_ptr = egu.data();
             if (cfg_.use_geglu) geglu_mul(act_ptr, act_ptr + n_ff_e, n_ff_e);
             else silu_mul(act_ptr, act_ptr + n_ff_e, n_ff_e);
         } else {
-            const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-            const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+            ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+            expert_cache_.resolve(gguf_, layer_idx, e, false, nullptr, &ge, &ue, &de);
             matvec_dual(*pool_, ge, ue, x_norm, q8_buf_.data(), pq8k, eg.data(), eu.data(), n_ff_e, n_ff_e, E);
             act_ptr = eg.data();
             if (cfg_.use_geglu) geglu_mul(act_ptr, eu.data(), n_ff_e);
@@ -1462,7 +1517,6 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
 
         quantize_row_q8_0(act_ptr, eq8.data(), n_ff_e);
         if (ff_q8k) quantize_row_q8_k(act_ptr, eq8k.data(), n_ff_e);
-        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         matvec(*pool_, de, act_ptr, eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), E, n_ff_e);
         for (int i = 0; i < E; ++i) out[i] += wt * ed[i];
     }
@@ -1685,7 +1739,8 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         }
         if (lw.ffn_gate_inp != nullptr) {
-            run_moe_ffn(lw, xb_.data(), xb2_.data());
+            prefetch_layer_dense(l + 1);
+            run_moe_ffn(l, lw, xb_.data(), xb2_.data());
         } else {
         if (!cl_.matvec_dual(lw.w_gate, lw.w_up, xb_.data(), h1_.data(), h2_.data(), cfg_.n_ff, cfg_.n_embd)) {
             const bool coexec_up = cl_.has_tensor(lw.w_up) && !cl_.has_tensor(lw.w_gate)
@@ -2042,7 +2097,7 @@ void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeight
     matmul_batch(*pool_, *lw.ssm_out, SsmYAll.data(), Oq8.data(), o_q8k ? Oq8k.data() : nullptr, Out, B, E, out_cols);
 }
 
-void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_norm, float* Out, int B) {
+void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B) {
     const int E = cfg_.n_embd;
     const int n_exp = cfg_.n_expert;
     const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
@@ -2124,20 +2179,22 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
 
     for (size_t ai = 0; ai < active_exps.size(); ++ai) {
         const int e = active_exps[ai];
-        // Async lookahead prefetch of next active expert while CPU computes current expert
+        // Async lookahead prefetch of next active expert (only if not already in RAM expert cache)
         if (ai + 1 < active_exps.size()) {
             const int ne_next = active_exps[ai + 1];
-            if (fused_gu) {
-                const TensorView ng = slice_expert(lw.ffn_gate_up_exps, ne_next, n_exp);
-                gguf_.warmup_range(ng.offset, ng.nbytes);
-            } else {
-                const TensorView ng = slice_expert(lw.ffn_gate_exps, ne_next, n_exp);
-                const TensorView nu = slice_expert(lw.ffn_up_exps, ne_next, n_exp);
-                gguf_.warmup_range(ng.offset, ng.nbytes);
-                gguf_.warmup_range(nu.offset, nu.nbytes);
+            if (!expert_cache_.contains(layer_idx, ne_next)) {
+                if (fused_gu) {
+                    const TensorView ng = slice_expert(lw.ffn_gate_up_exps, ne_next, n_exp);
+                    gguf_.warmup_data_range(ng.offset, ng.nbytes);
+                } else {
+                    const TensorView ng = slice_expert(lw.ffn_gate_exps, ne_next, n_exp);
+                    const TensorView nu = slice_expert(lw.ffn_up_exps, ne_next, n_exp);
+                    gguf_.warmup_data_range(ng.offset, ng.nbytes);
+                    gguf_.warmup_data_range(nu.offset, nu.nbytes);
+                }
+                const TensorView nd = slice_expert(lw.ffn_down_exps, ne_next, n_exp);
+                gguf_.warmup_data_range(nd.offset, nd.nbytes);
             }
-            const TensorView nd = slice_expert(lw.ffn_down_exps, ne_next, n_exp);
-            gguf_.warmup_range(nd.offset, nd.nbytes);
         }
 
         const auto& grp = buckets[static_cast<size_t>(e)];
@@ -2154,10 +2211,20 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
             }
         }
 
+        TensorView gue{}, ge{}, ue{};
+        TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+        if (fused_gu) {
+            gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+            expert_cache_.resolve(gguf_, layer_idx, e, true, &gue, nullptr, nullptr, &de);
+        } else {
+            ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+            expert_cache_.resolve(gguf_, layer_idx, e, false, nullptr, &ge, &ue, &de);
+        }
+
         eg.resize(static_cast<size_t>(M) * n_ff_e);
         if (fused_gu) {
             egu.resize(static_cast<size_t>(M) * (2 * n_ff_e));
-            const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
             matmul_batch(*pool_, gue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, egu.data(), M, 2 * n_ff_e, E);
             for (int m = 0; m < M; ++m) {
                 float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
@@ -2168,8 +2235,6 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
             }
         } else {
             eu.resize(static_cast<size_t>(M) * n_ff_e);
-            const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-            const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
             matmul_batch(*pool_, ge, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eg.data(), M, n_ff_e, E);
             matmul_batch(*pool_, ue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eu.data(), M, n_ff_e, E);
             for (int m = 0; m < M; ++m) {
@@ -2189,7 +2254,6 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
         }
 
         ed.resize(static_cast<size_t>(M) * E);
-        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         matmul_batch(*pool_, de, eg.data(), eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), M, E, n_ff_e);
 
         for (int m = 0; m < M; ++m) {
@@ -2418,7 +2482,8 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
 
         // 5. Batched Expert-Grouped MoE FFN
         if (lw.ffn_gate_inp != nullptr) {
-            run_moe_ffn_batch(lw, Xb.data(), Xb2.data(), B);
+            prefetch_layer_dense(l + 1);
+            run_moe_ffn_batch(l, lw, Xb.data(), Xb2.data(), B);
         } else {
             for (int b = 0; b < B; ++b) {
                 // Dense fallback if hybrid layer has no router
@@ -2680,7 +2745,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
 
         if (is_moe_layer) {
             for (int b = 0; b < B; ++b) {
-                run_moe_ffn(lw, Xb.data() + static_cast<size_t>(b) * E, Xb2.data() + static_cast<size_t>(b) * E);
+                run_moe_ffn(l, lw, Xb.data() + static_cast<size_t>(b) * E, Xb2.data() + static_cast<size_t>(b) * E);
             }
         } else {
             const BlockQ8_0_F32* pq8_ffn  = ffn_need_0 ? Xq8.data()  : nullptr;
@@ -3117,8 +3182,46 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     }
 
     const size_t V = static_cast<size_t>(cfg_.vocab_size);
+    const int32_t think_start_id = tokenizer_.find_token("<think>");
+    const int32_t think_end_id   = tokenizer_.find_token("</think>");
+    bool in_think = false;
+    std::string utf8_pending;
+    auto split_complete_utf8 = [&](const std::string& raw) -> std::string {
+        utf8_pending += raw;
+        const size_t n = utf8_pending.size();
+        if (n == 0) return {};
+        // Check if the tail ends with an incomplete multi-byte UTF-8 sequence (1..3 bytes)
+        size_t cut = n;
+        for (size_t back = 1; back <= 3 && back <= n; ++back) {
+            const unsigned char c = static_cast<unsigned char>(utf8_pending[n - back]);
+            if ((c & 0xC0u) == 0x80u) continue; // continuation byte
+            size_t need = 1;
+            if ((c & 0xE0u) == 0xC0u) need = 2;
+            else if ((c & 0xF0u) == 0xE0u) need = 3;
+            else if ((c & 0xF8u) == 0xF0u) need = 4;
+            if (back < need) cut = n - back;
+            break;
+        }
+        std::string ready = utf8_pending.substr(0, cut);
+        utf8_pending.erase(0, cut);
+        return ready;
+    };
     auto emit_token = [&](int32_t tid) -> bool {
-        std::string piece = tokenizer_.decode_token(tid);
+        if (think_start_id >= 0 && tid == think_start_id) {
+            in_think = true;
+            ++generated;
+            return true;
+        }
+        if (think_end_id >= 0 && tid == think_end_id) {
+            in_think = false;
+            ++generated;
+            return true;
+        }
+        if (in_think) {
+            ++generated;
+            return !tokenizer_.is_eos(tid);
+        }
+        std::string piece = split_complete_utf8(tokenizer_.decode_token(tid));
         if (generated < 3) {
             std::cerr << "[atmosphere-engine] tok[" << generated << "] id=" << tid
                       << " eos=" << (tokenizer_.is_eos(tid) ? 1 : 0)
@@ -3220,6 +3323,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             spec_accept_ema_.load(std::memory_order_relaxed), spec_skip_streak_);
         int32_t draft[3] = {-1, -1, -1};
         const bool ngram_found =
+            !cfg_.is_qwen4 &&
             (pos + 2 <= cfg_.max_ctx) &&
             (generated + 1 < sampler.max_tokens) &&
             find_ngram_draft(cached_tokens_, cur_tok, draft);
@@ -3318,6 +3422,13 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     if (spec_drafted > 0) {
         std::cerr << "[atmosphere-engine] Speculative N-gram: accepted " << spec_accepted
                   << "/" << spec_drafted << " (" << (100 * spec_accepted / spec_drafted) << "%)\n";
+    }
+    if (expert_cache_.enabled() && (expert_cache_.hits + expert_cache_.misses) > 0) {
+        const uint64_t total_lu = expert_cache_.hits + expert_cache_.misses;
+        std::cerr << "[atmosphere-engine] MoE expert cache: " << expert_cache_.hits
+                  << "/" << total_lu << " hits (" << (100ULL * expert_cache_.hits / total_lu)
+                  << "%), slots=" << expert_cache_.used << "/" << expert_cache_.max_slots
+                  << " (" << (expert_cache_.budget_bytes >> 20) << " MB)\n";
     }
     if (on_progress) {
         const double done_tps = (generated > 0 && secs > 1e-4) ? (static_cast<double>(generated) / secs) : 0.0;
