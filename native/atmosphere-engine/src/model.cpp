@@ -752,14 +752,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         prefer_resident = init_avail == 0 ||
             weight_bytes <= (init_avail * 1024ULL * 1024ULL * 6ULL) / 5ULL;
         streaming_moe_ = (!prefer_resident && cfg_.n_expert > 0);
-        if (streaming_moe_) {
-            gguf_.set_random_access();
-        } else {
-            gguf_.set_normal_access(prefer_resident);
-        }
+        // For sparse MoE models larger than RAM, use MADV_NORMAL (128KB batched UFS readahead
+        // + standard LRU cache retention for hot shared weights/experts). MADV_RANDOM forces
+        // 4KB page-at-a-time UFS faults (3x slower!), and MADV_SEQUENTIAL drop-behind evicts hot weights.
+        gguf_.set_normal_access(prefer_resident || streaming_moe_);
         std::cerr << "[atmosphere-engine] Weight access: "
                   << (prefer_resident ? "resident (MADV_NORMAL)"
-                                      : (streaming_moe_ ? "sparse-moe (MADV_RANDOM + targeted WILLNEED)"
+                                      : (streaming_moe_ ? "sparse-moe (MADV_NORMAL + targeted WILLNEED)"
                                                         : "streaming (MADV_SEQUENTIAL)"))
                   << " file=" << (weight_bytes >> 20) << "MB MemAvailable=" << init_avail << "MB\n";
         if (init_avail > 0) {
@@ -1439,9 +1438,6 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
     eq8.resize(static_cast<size_t>((n_ff_e + 31) / 32));
     eq8k.resize(static_cast<size_t>((n_ff_e + 255) / 256));
 
-    // Under RAM pressure on streaming MoE models, release cold routed expert pages right after use
-    // so Linux keeps the ~1.5 GB of HOT shared weights (attention, DeltaNet, HC, shared expert, lm_head) resident!
-    const bool evict_cold_exps = streaming_moe_ && (avail_ram_mb() > 0 && avail_ram_mb() < 1100);
     const bool ff_q8k = (n_ff_e % 256) == 0;
 
     // 3. Execute only the top-K active routed experts
@@ -1452,7 +1448,6 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
         if (fused_gu) {
             const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
             matvec(*pool_, gue, x_norm, q8_buf_.data(), pq8k, egu.data(), 2 * n_ff_e, E);
-            if (evict_cold_exps) gguf_.release_pages(&gue);
             act_ptr = egu.data();
             if (cfg_.use_geglu) geglu_mul(act_ptr, act_ptr + n_ff_e, n_ff_e);
             else silu_mul(act_ptr, act_ptr + n_ff_e, n_ff_e);
@@ -1460,10 +1455,6 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
             const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
             const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
             matvec_dual(*pool_, ge, ue, x_norm, q8_buf_.data(), pq8k, eg.data(), eu.data(), n_ff_e, n_ff_e, E);
-            if (evict_cold_exps) {
-                gguf_.release_pages(&ge);
-                gguf_.release_pages(&ue);
-            }
             act_ptr = eg.data();
             if (cfg_.use_geglu) geglu_mul(act_ptr, eu.data(), n_ff_e);
             else silu_mul(act_ptr, eu.data(), n_ff_e);
@@ -1473,7 +1464,6 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
         if (ff_q8k) quantize_row_q8_k(act_ptr, eq8k.data(), n_ff_e);
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         matvec(*pool_, de, act_ptr, eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), E, n_ff_e);
-        if (evict_cold_exps) gguf_.release_pages(&de);
         for (int i = 0; i < E; ++i) out[i] += wt * ed[i];
     }
 
@@ -2165,12 +2155,10 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
         }
 
         eg.resize(static_cast<size_t>(M) * n_ff_e);
-        const bool evict_cold_exps = streaming_moe_ && (avail_ram_mb() > 0 && avail_ram_mb() < 1100);
         if (fused_gu) {
             egu.resize(static_cast<size_t>(M) * (2 * n_ff_e));
             const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
             matmul_batch(*pool_, gue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, egu.data(), M, 2 * n_ff_e, E);
-            if (evict_cold_exps) gguf_.release_pages(&gue);
             for (int m = 0; m < M; ++m) {
                 float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
                 const float* src = egu.data() + static_cast<size_t>(m) * (2 * n_ff_e);
@@ -2184,10 +2172,6 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
             const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
             matmul_batch(*pool_, ge, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eg.data(), M, n_ff_e, E);
             matmul_batch(*pool_, ue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eu.data(), M, n_ff_e, E);
-            if (evict_cold_exps) {
-                gguf_.release_pages(&ge);
-                gguf_.release_pages(&ue);
-            }
             for (int m = 0; m < M; ++m) {
                 float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
                 const float* um = eu.data() + static_cast<size_t>(m) * n_ff_e;
@@ -2207,7 +2191,6 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
         ed.resize(static_cast<size_t>(M) * E);
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         matmul_batch(*pool_, de, eg.data(), eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), M, E, n_ff_e);
-        if (evict_cold_exps) gguf_.release_pages(&de);
 
         for (int m = 0; m < M; ++m) {
             const int b = grp[static_cast<size_t>(m)].b;
