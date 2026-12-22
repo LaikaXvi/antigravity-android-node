@@ -109,7 +109,10 @@ bool read_meta_value(Cursor& c, uint32_t type, const std::string& key, MetaValue
                          key == "tokenizer.ggml.scores" ||
                          key == "tokenizer.ggml.token_type" ||
                          key.find("attention.head_count") != std::string::npos ||
-                         key.find("feed_forward_length") != std::string::npos);
+                         key.find("feed_forward_length") != std::string::npos ||
+                         key.find(".ple.") != std::string::npos ||
+                         key.find("rope.dimension_sections") != std::string::npos ||
+                         key.find("attention.compress_ratios") != std::string::npos);
             if (!want) {
                 keep = false;
                 for (uint64_t i = 0; i < count; ++i) {
@@ -140,6 +143,16 @@ bool read_meta_value(Cursor& c, uint32_t type, const std::string& key, MetaValue
                     int32_t v = 0;
                     if (!c.read(v)) return false;
                     mv.iarr[i] = v;
+                }
+                return true;
+            }
+            if (elem_type == MT_INT64 || elem_type == MT_UINT64) {
+                mv.kind = MetaValue::Kind::UINT64_ARRAY;
+                mv.uarr.resize(static_cast<size_t>(count));
+                for (uint64_t i = 0; i < count; ++i) {
+                    uint64_t v = 0;
+                    if (!c.read(v)) return false;
+                    mv.uarr[i] = v;
                 }
                 return true;
             }
@@ -389,6 +402,11 @@ const std::vector<float>* GgufFile::get_float_array(const std::string& key) cons
 const std::vector<int32_t>* GgufFile::get_int_array(const std::string& key) const {
     auto it = meta_.find(key);
     return (it != meta_.end() && it->second.kind == MetaValue::Kind::INT_ARRAY) ? &it->second.iarr : nullptr;
+}
+
+const std::vector<uint64_t>* GgufFile::get_uint64_array(const std::string& key) const {
+    auto it = meta_.find(key);
+    return (it != meta_.end() && it->second.kind == MetaValue::Kind::UINT64_ARRAY) ? &it->second.uarr : nullptr;
 }
 
 const TensorView* GgufFile::find_tensor(const std::string& name) const {

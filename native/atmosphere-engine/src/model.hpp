@@ -97,6 +97,7 @@ struct ModelConfig {
     std::string arch;
     bool is_gemma = false;
     bool is_gemma3 = false;
+    bool is_qwen4 = false;
     bool rms_add_one = false;
     bool use_geglu = false;
     float embd_scale = 1.0f;
@@ -122,20 +123,73 @@ struct ModelConfig {
     int n_expert_used = 0;
     int n_ff_exp = 0;
     int n_ff_shexp = 0;
+    float expert_weights_scale = 1.0f;
+
+    // Qwen4 Hyper-Connections & Gated DeltaNet metadata
+    int hc_mult = 1;
+    int hc_low_rank = 0;
+    int ssm_conv_kernel = 4;
+    int ssm_d_inner = 0;
+    int ssm_d_state = 0;
+    int ssm_dt_rank = 0;
+    int ssm_n_group = 0;
+
+    // Qwen4 Per-Layer N-Gram Hash Embedding (PLE) metadata
+    int ple_layer = -1;
+    int ple_ngram_size = 0;
+    int ple_heads_per_ngram = 0;
+    int ple_n_heads = 0;
+    int ple_conv_kernel = 0;
+    int ple_eos_token_id = 0;
+    int ple_n_embd = 0;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab_sizes;
 };
 
 struct GatedDeltaNetState {
     int n_heads = 0;
+    int num_k_heads = 0;
     int head_dim = 0;
+    int conv_kernel = 0;
+    int conv_channels = 0;
     // Recurrent state matrix S: [n_heads * head_dim * head_dim]
     std::vector<float> s;
-    void init(int heads, int dim) {
-        n_heads = heads;
+    // Causal 1D depthwise conv history: [(conv_kernel - 1) * conv_channels]
+    std::vector<float> conv_state;
+    void init(int v_heads, int dim, int k_heads = 0, int conv_k = 0, int conv_ch = 0) {
+        n_heads = v_heads;
+        num_k_heads = (k_heads > 0) ? k_heads : v_heads;
         head_dim = dim;
-        s.assign(static_cast<size_t>(heads) * static_cast<size_t>(dim) * static_cast<size_t>(dim), 0.0f);
+        conv_kernel = conv_k;
+        conv_channels = conv_ch;
+        s.assign(static_cast<size_t>(v_heads) * static_cast<size_t>(dim) * static_cast<size_t>(dim), 0.0f);
+        if (conv_k > 1 && conv_ch > 0) {
+            conv_state.assign(static_cast<size_t>(conv_k - 1) * static_cast<size_t>(conv_ch), 0.0f);
+        } else {
+            conv_state.clear();
+        }
     }
     void reset() {
         std::fill(s.begin(), s.end(), 0.0f);
+        std::fill(conv_state.begin(), conv_state.end(), 0.0f);
+    }
+};
+
+struct PleConvState {
+    int hist = 0;
+    int hc_dim = 0;
+    std::vector<float> buf;        // [hist * hc_dim], oldest-first
+    std::vector<int32_t> tok_hist; // sequence token history for n-gram hash
+    void init(int h, int dim) {
+        hist = std::max(0, h);
+        hc_dim = std::max(0, dim);
+        buf.assign(static_cast<size_t>(hist) * static_cast<size_t>(hc_dim), 0.0f);
+        tok_hist.clear();
+    }
+    void reset() {
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        tok_hist.clear();
     }
 };
 
@@ -147,6 +201,19 @@ struct LayerWeights {
     std::vector<float> q_norm;
     std::vector<float> k_norm;
 
+    // Qwen4 4-way Hyper-Connections
+    std::vector<float> hc_attn_norm;
+    const TensorView* hc_attn_down = nullptr;
+    const TensorView* hc_attn_up = nullptr;
+    const TensorView* hc_attn_inject = nullptr;
+    const TensorView* hc_attn_down_inject = nullptr;
+    std::vector<float> hc_ffn_norm;
+    const TensorView* hc_ffn_down = nullptr;
+    const TensorView* hc_ffn_up = nullptr;
+    const TensorView* hc_ffn_inject = nullptr;
+    const TensorView* hc_ffn_down_inject = nullptr;
+
+    bool has_gated_q = false; // Qwen4 full-attn packs [Q, gate] per head in wq
     const TensorView* wq = nullptr;
     const TensorView* wk = nullptr;
     const TensorView* wv = nullptr;
@@ -159,7 +226,9 @@ struct LayerWeights {
     const TensorView* ffn_gate_inp = nullptr;
     const TensorView* ffn_gate_exps = nullptr;
     const TensorView* ffn_up_exps = nullptr;
+    const TensorView* ffn_gate_up_exps = nullptr; // fused [gate, up] experts
     const TensorView* ffn_down_exps = nullptr;
+    const TensorView* ffn_gate_inp_shexp = nullptr; // shared expert sigmoid gate
     const TensorView* ffn_gate_shexp = nullptr;
     const TensorView* ffn_up_shexp = nullptr;
     const TensorView* ffn_down_shexp = nullptr;
@@ -167,10 +236,28 @@ struct LayerWeights {
     // Optional Gated DeltaNet linear-attention tensors (Qwen3.5/3.6/4 hybrid layers)
     bool is_deltanet = false;
     const TensorView* ssm_in = nullptr;
+    const TensorView* wqkv_z = nullptr;     // blk.L.attn_qkv_gate.weight
+    const TensorView* wqkv = nullptr;       // blk.L.attn_qkv.weight
+    const TensorView* wqkv_gate = nullptr;  // blk.L.attn_gate.weight
+    const TensorView* ssm_beta_alpha = nullptr; // blk.L.ssm_beta_alpha.weight
+    const TensorView* ssm_beta = nullptr;   // blk.L.ssm_beta.weight
+    const TensorView* ssm_alpha = nullptr;  // blk.L.ssm_alpha.weight
     const TensorView* ssm_out = nullptr;
     const TensorView* ssm_a = nullptr;
     const TensorView* ssm_dt = nullptr;
     const TensorView* ssm_conv1d = nullptr;
+    std::vector<float> ssm_a_vec;
+    std::vector<float> ssm_dt_vec;
+    std::vector<float> ssm_norm_vec;
+    std::vector<float> ssm_conv1d_vec;
+
+    // Optional Qwen4 PLE (Per-Layer N-Gram Hash Embedding) tensors
+    const TensorView* ple_key = nullptr;
+    const TensorView* ple_value = nullptr;
+    std::vector<float> ple_norm_key;
+    std::vector<float> ple_norm_query;
+    std::vector<float> ple_norm_conv;
+    std::vector<float> ple_conv1d;
 };
 
 class TransformerModel {
@@ -216,10 +303,14 @@ private:
     const TensorView* tok_embd_ = nullptr;
     const TensorView* output_weight_ = nullptr;
     const TensorView* ngram_embd_ = nullptr;  // Qwen4 20B on-disk n-gram table (mmap row lookup)
+    float per_layer_embd_scale_ = 1.0f;
     const TensorView* mtp_norm_ = nullptr;    // Qwen3.6/4 Multi-Token Prediction head
     const TensorView* mtp_fc_ = nullptr;
     const TensorView* mtp_lm_head_ = nullptr;
     std::vector<float> output_norm_;
+    std::vector<float> hc_head_norm_;
+    const TensorView* hc_head_down_ = nullptr;
+    const TensorView* hc_head_up_ = nullptr;
     std::vector<LayerWeights> layers_;
 
     // Quantized Q8_0 KV Cache: [layer][pos * kv_dim_blocks] (grown lazily in 256-token chunks)
@@ -229,10 +320,17 @@ private:
     std::vector<std::vector<BlockQ8_0_F32>> k_cache_;
     std::vector<std::vector<BlockQ8_0_F32>> v_cache_;
     std::vector<GatedDeltaNetState> deltanet_states_;
+    PleConvState ple_state_;
     std::vector<int32_t> cached_tokens_;
 
     void run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out);
     void run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
+    void run_hc_mix(const float* x_hc, const std::vector<float>& w_norm,
+                    const TensorView* w_down, const TensorView* w_up,
+                    const TensorView* w_inject, const TensorView* w_down_inject,
+                    float* out_mixed, float* out_inject);
+    void run_hc_combine(float* x_hc, const float* block_out, const float* inject);
+    void run_ple_layer(int layer_idx, int32_t token_id, float* x_hc);
     int32_t predict_mtp_token(const float* hidden_state, int32_t prev_token);
     static void gated_deltanet_step(GatedDeltaNetState& state,
                                     const float* q, const float* k, const float* v,
@@ -241,9 +339,11 @@ private:
 
     // Reusable activation scratchpads (allocated once on load -> zero per-token malloc)
     std::vector<float> x_;
+    std::vector<float> x_hc_;
     std::vector<float> xb_;
     std::vector<float> xb2_;
     std::vector<float> q_;
+    std::vector<float> q_gate_;
     std::vector<float> k_;
     std::vector<float> v_;
     std::vector<float> att_;

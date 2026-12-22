@@ -54,7 +54,7 @@ struct TensorView {
 };
 
 struct MetaValue {
-    enum class Kind { UINT, INT, FLOAT, BOOL, STRING, STRING_ARRAY, FLOAT_ARRAY, INT_ARRAY };
+    enum class Kind { UINT, INT, FLOAT, BOOL, STRING, STRING_ARRAY, FLOAT_ARRAY, INT_ARRAY, UINT64_ARRAY };
     Kind kind = Kind::INT;
     uint64_t uval = 0;
     int64_t ival = 0;
@@ -64,6 +64,7 @@ struct MetaValue {
     std::vector<std::string> sarr;
     std::vector<float> farr;
     std::vector<int32_t> iarr;
+    std::vector<uint64_t> uarr;
 };
 
 class GgufFile {
@@ -86,6 +87,7 @@ public:
     const std::vector<std::string>* get_str_array(const std::string& key) const;
     const std::vector<float>* get_float_array(const std::string& key) const;
     const std::vector<int32_t>* get_int_array(const std::string& key) const;
+    const std::vector<uint64_t>* get_uint64_array(const std::string& key) const;
 
     const TensorView* find_tensor(const std::string& name) const;
     const TensorView* require_tensor(const std::string& name, std::string& err) const;

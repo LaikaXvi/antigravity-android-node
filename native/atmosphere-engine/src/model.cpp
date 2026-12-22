@@ -57,6 +57,20 @@ bool load_norm_vec(const GgufFile& gguf, const std::string& name, int expected, 
     return true;
 }
 
+bool load_tensor_f32(const GgufFile& gguf, const std::string& name, std::vector<float>& out) {
+    const auto* tv = gguf.find_tensor(name);
+    if (!tv) return false;
+    const uint64_t row_cols = tv->ne(0);
+    const uint64_t total = tv->numel();
+    if (row_cols == 0 || total == 0) return false;
+    const uint64_t n_rows = total / row_cols;
+    out.resize(static_cast<size_t>(total));
+    for (uint64_t r = 0; r < n_rows; ++r) {
+        dequantize_row(*tv, static_cast<int>(r), out.data() + static_cast<size_t>(r * row_cols), static_cast<int>(row_cols));
+    }
+    return true;
+}
+
 std::string json_escape_local(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -127,6 +141,7 @@ void TransformerModel::ensure_kv_capacity(int needed_tokens) {
     if (next_cap <= kv_cap_) return;
     const size_t new_elems = static_cast<size_t>(next_cap) * static_cast<size_t>(kv_blocks_per_pos_);
     for (int l = 0; l < cfg_.n_layers; ++l) {
+        if (l < static_cast<int>(layers_.size()) && layers_[l].is_deltanet) continue;
         k_cache_[l].resize(new_elems);
         v_cache_[l].resize(new_elems);
     }
@@ -150,24 +165,39 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     cfg_.arch = gguf_.get_str("general.architecture", "qwen3");
     cfg_.is_gemma  = cfg_.arch.find("gemma") != std::string::npos;
     cfg_.is_gemma3 = cfg_.arch.find("gemma3") != std::string::npos;
+    cfg_.is_qwen4  = cfg_.arch.find("qwen4") != std::string::npos;
     // GGUF Gemma-3 norm weights already have +1 baked in by llama.cpp convert_hf_to_gguf.py;
     // only raw HF weights need +1, so keep rms_add_one = false for standard GGUF files.
     cfg_.rms_add_one = false;
     cfg_.use_geglu = cfg_.is_gemma;
 
     auto k = [&](const std::string& suffix) { return cfg_.arch + "." + suffix; };
+    auto get_int_or_max = [&](const std::string& key, int def) -> int {
+        int v = static_cast<int>(gguf_.get_int(key, -1));
+        if (v >= 0) return v;
+        if (const auto* arr = gguf_.get_int_array(key)) {
+            int best = 0;
+            for (int32_t x : *arr) {
+                if (x > best) best = x;
+            }
+            if (best > 0) return best;
+        }
+        return def;
+    };
 
     cfg_.n_embd = static_cast<int>(gguf_.get_int(k("embedding_length"), 0));
     cfg_.n_layers = static_cast<int>(gguf_.get_int(k("block_count"), 0));
     cfg_.n_expert = static_cast<int>(gguf_.get_int(k("expert_count"), 0));
     cfg_.n_expert_used = static_cast<int>(gguf_.get_int(k("expert_used_count"), 0));
-    cfg_.n_ff_exp = static_cast<int>(gguf_.get_int(k("expert_feed_forward_length"), 0));
+    cfg_.n_ff_exp = get_int_or_max(k("expert_feed_forward_length"), 0);
     cfg_.n_ff_shexp = static_cast<int>(gguf_.get_int(k("expert_shared_feed_forward_length"), 0));
-    cfg_.n_heads = static_cast<int>(gguf_.get_int(k("attention.head_count"), 0));
-    cfg_.n_kv_heads = static_cast<int>(gguf_.get_int(k("attention.head_count_kv"), cfg_.n_heads));
+    cfg_.expert_weights_scale = static_cast<float>(gguf_.get_float(k("expert_weights_scale"), 1.0));
+    cfg_.n_heads = get_int_or_max(k("attention.head_count"), 0);
+    cfg_.n_kv_heads = get_int_or_max(k("attention.head_count_kv"), cfg_.n_heads);
     cfg_.head_dim = static_cast<int>(gguf_.get_int(k("attention.key_length"),
                                                    cfg_.n_heads > 0 ? cfg_.n_embd / cfg_.n_heads : 0));
-    cfg_.n_ff = static_cast<int>(gguf_.get_int(k("feed_forward_length"), 0));
+    cfg_.n_ff = get_int_or_max(k("feed_forward_length"), 0);
+    if (cfg_.n_ff <= 0 && cfg_.n_ff_exp > 0) cfg_.n_ff = cfg_.n_ff_exp;
     cfg_.rms_eps = static_cast<float>(gguf_.get_float(k("attention.layer_norm_rms_epsilon"), 1e-6));
     cfg_.rope_freq_base = static_cast<float>(gguf_.get_float(k("rope.freq_base"), 1000000.0));
     cfg_.rope_local_freq_base = static_cast<float>(gguf_.get_float(k("rope.local_freq_base"), 10000.0));
@@ -175,6 +205,41 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     cfg_.sliding_window = static_cast<int>(gguf_.get_int(k("attention.sliding_window"), cfg_.is_gemma3 ? 1024 : 0));
     cfg_.max_ctx = std::max(256, max_ctx);
     cfg_.embd_scale = cfg_.is_gemma ? std::sqrt(static_cast<float>(cfg_.n_embd)) : 1.0f;
+
+    // Qwen4 Hyper-Connections, Gated DeltaNet, and PLE metadata
+    cfg_.hc_mult = std::max(1, static_cast<int>(gguf_.get_int(k("hyper_connection.count"), 1)));
+    cfg_.hc_low_rank = static_cast<int>(gguf_.get_int(k("hyper_connection.low_rank"), 0));
+    cfg_.ssm_conv_kernel = static_cast<int>(gguf_.get_int(k("ssm.conv_kernel"), 4));
+    cfg_.ssm_d_inner = static_cast<int>(gguf_.get_int(k("ssm.inner_size"), 0));
+    cfg_.ssm_d_state = static_cast<int>(gguf_.get_int(k("ssm.state_size"), 0));
+    cfg_.ssm_dt_rank = static_cast<int>(gguf_.get_int(k("ssm.time_step_rank"), 0));
+    cfg_.ssm_n_group = static_cast<int>(gguf_.get_int(k("ssm.group_count"), 0));
+
+    cfg_.ple_layer = -1;
+    cfg_.ple_n_heads = 0;
+    if (const auto* ple_layers = gguf_.get_int_array(k("ple.layers")); ple_layers && !ple_layers->empty()) {
+        cfg_.ple_layer = (*ple_layers)[0];
+        cfg_.ple_ngram_size = static_cast<int>(gguf_.get_int(k("ple.ngram_size"), 0));
+        cfg_.ple_heads_per_ngram = static_cast<int>(gguf_.get_int(k("ple.heads_per_ngram"), 0));
+        cfg_.ple_conv_kernel = static_cast<int>(gguf_.get_int(k("ple.conv_kernel"), 0));
+        cfg_.ple_eos_token_id = static_cast<int>(gguf_.get_int(k("ple.eos_token_id"), 0));
+        cfg_.ple_n_embd = static_cast<int>(gguf_.get_int(k("embedding_length_per_layer"), 0));
+        if (cfg_.ple_ngram_size >= 2 && cfg_.ple_heads_per_ngram > 0) {
+            cfg_.ple_n_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+        }
+        auto load_u64_meta = [&](const std::string& mkey, std::vector<uint64_t>& dst) {
+            dst.clear();
+            if (const auto* u = gguf_.get_uint64_array(mkey)) {
+                dst = *u;
+            } else if (const auto* i32 = gguf_.get_int_array(mkey)) {
+                dst.reserve(i32->size());
+                for (int32_t v : *i32) dst.push_back(static_cast<uint64_t>(static_cast<uint32_t>(v)));
+            }
+        };
+        load_u64_meta(k("ple.layer_multipliers"), cfg_.ple_multipliers);
+        load_u64_meta(k("ple.head_offsets"), cfg_.ple_head_offsets);
+        load_u64_meta(k("ple.head_vocab_sizes"), cfg_.ple_head_vocab_sizes);
+    }
 
     if (cfg_.n_embd <= 0 || cfg_.n_layers <= 0 || cfg_.n_heads <= 0 || cfg_.head_dim <= 0) {
         err = "Unsupported or incomplete GGUF metadata for arch: " + cfg_.arch;
@@ -189,10 +254,21 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     output_weight_ = gguf_.find_tensor("output.weight");
     if (!output_weight_) output_weight_ = tok_embd_; // tied embeddings (Gemma-3 / Qwen)
 
-    if (!load_norm_vec(gguf_, "output_norm.weight", cfg_.n_embd, output_norm_) &&
-        !load_norm_vec(gguf_, "final_norm.weight", cfg_.n_embd, output_norm_) &&
-        !load_norm_vec(gguf_, "norm.weight", cfg_.n_embd, output_norm_) &&
-        !load_norm_vec(gguf_, "output_norm.0.weight", cfg_.n_embd, output_norm_)) {
+    hc_head_norm_.clear();
+    hc_head_down_ = nullptr;
+    hc_head_up_ = nullptr;
+    if (cfg_.is_qwen4 && cfg_.hc_mult > 1) {
+        if (!load_tensor_f32(gguf_, "output_hc_norm.weight", hc_head_norm_)) {
+            err = "Missing output_hc_norm.weight for qwen4exp";
+            return false;
+        }
+        hc_head_down_ = gguf_.require_tensor("output_hc_down.weight", err);
+        hc_head_up_   = gguf_.require_tensor("output_hc_up.weight", err);
+        if (!hc_head_down_ || !hc_head_up_) return false;
+    } else if (!load_norm_vec(gguf_, "output_norm.weight", cfg_.n_embd, output_norm_) &&
+               !load_norm_vec(gguf_, "final_norm.weight", cfg_.n_embd, output_norm_) &&
+               !load_norm_vec(gguf_, "norm.weight", cfg_.n_embd, output_norm_) &&
+               !load_norm_vec(gguf_, "output_norm.0.weight", cfg_.n_embd, output_norm_)) {
         std::cerr << "[atmosphere-engine] Warning: output_norm.weight not found for arch=" << cfg_.arch
                   << "; defaulting to unit norm vector\n";
         output_norm_.assign(static_cast<size_t>(cfg_.n_embd), 1.0f);
@@ -202,34 +278,72 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     for (int l = 0; l < cfg_.n_layers; ++l) {
         auto& lw = layers_[l];
         const std::string p = "blk." + std::to_string(l) + ".";
-        if (!load_norm_vec(gguf_, p + "attn_norm.weight", cfg_.n_embd, lw.attn_norm)) {
-            err = "Missing " + p + "attn_norm.weight";
-            return false;
-        }
-        load_norm_vec(gguf_, p + "post_attention_norm.weight", cfg_.n_embd, lw.post_attn_norm);
-        if (!load_norm_vec(gguf_, p + "ffn_norm.weight", cfg_.n_embd, lw.ffn_norm)) {
-            if (!lw.post_attn_norm.empty()) {
-                // Qwen3.5/3.6/4 MoE stores pre-FFN norm as post_attention_norm.weight
-                lw.ffn_norm = lw.post_attn_norm;
-                lw.post_attn_norm.clear();
-            } else {
-                err = "Missing " + p + "ffn_norm.weight";
+        if (cfg_.is_qwen4 && cfg_.hc_mult > 1) {
+            if (!load_tensor_f32(gguf_, p + "hc_attn_norm.weight", lw.hc_attn_norm)) {
+                err = "Missing " + p + "hc_attn_norm.weight";
                 return false;
             }
+            lw.hc_attn_up = gguf_.require_tensor(p + "hc_attn_up.weight", err);
+            if (!lw.hc_attn_up) return false;
+            lw.hc_attn_down_inject = gguf_.find_tensor(p + "hc_attn_down_inject.weight");
+            if (!lw.hc_attn_down_inject) {
+                lw.hc_attn_down   = gguf_.require_tensor(p + "hc_attn_down.weight", err);
+                lw.hc_attn_inject = gguf_.require_tensor(p + "hc_attn_inject.weight", err);
+                if (!lw.hc_attn_down || !lw.hc_attn_inject) return false;
+            }
+            if (!load_tensor_f32(gguf_, p + "hc_ffn_norm.weight", lw.hc_ffn_norm)) {
+                err = "Missing " + p + "hc_ffn_norm.weight";
+                return false;
+            }
+            lw.hc_ffn_up = gguf_.require_tensor(p + "hc_ffn_up.weight", err);
+            if (!lw.hc_ffn_up) return false;
+            lw.hc_ffn_down_inject = gguf_.find_tensor(p + "hc_ffn_down_inject.weight");
+            if (!lw.hc_ffn_down_inject) {
+                lw.hc_ffn_down   = gguf_.require_tensor(p + "hc_ffn_down.weight", err);
+                lw.hc_ffn_inject = gguf_.require_tensor(p + "hc_ffn_inject.weight", err);
+                if (!lw.hc_ffn_down || !lw.hc_ffn_inject) return false;
+            }
+        } else {
+            if (!load_norm_vec(gguf_, p + "attn_norm.weight", cfg_.n_embd, lw.attn_norm)) {
+                err = "Missing " + p + "attn_norm.weight";
+                return false;
+            }
+            load_norm_vec(gguf_, p + "post_attention_norm.weight", cfg_.n_embd, lw.post_attn_norm);
+            if (!load_norm_vec(gguf_, p + "ffn_norm.weight", cfg_.n_embd, lw.ffn_norm)) {
+                if (!lw.post_attn_norm.empty()) {
+                    // Qwen3.5/3.6/4 MoE stores pre-FFN norm as post_attention_norm.weight
+                    lw.ffn_norm = lw.post_attn_norm;
+                    lw.post_attn_norm.clear();
+                } else {
+                    err = "Missing " + p + "ffn_norm.weight";
+                    return false;
+                }
+            }
+            load_norm_vec(gguf_, p + "post_ffw_norm.weight", cfg_.n_embd, lw.post_ffn_norm);
         }
-        load_norm_vec(gguf_, p + "post_ffw_norm.weight", cfg_.n_embd, lw.post_ffn_norm);
         load_norm_vec(gguf_, p + "attn_q_norm.weight", cfg_.head_dim, lw.q_norm);
         load_norm_vec(gguf_, p + "attn_k_norm.weight", cfg_.head_dim, lw.k_norm);
 
         // Detect Gated DeltaNet linear-attention layers first (Qwen3.5/3.6/4 hybrid layers)
-        lw.ssm_in     = gguf_.find_tensor(p + "ssm_in.weight");
-        lw.ssm_out    = gguf_.find_tensor(p + "ssm_out.weight");
-        lw.ssm_a      = gguf_.find_tensor(p + "ssm_a");
-        lw.ssm_dt     = gguf_.find_tensor(p + "ssm_dt.bias");
-        lw.ssm_conv1d = gguf_.find_tensor(p + "ssm_conv1d.weight");
-        lw.is_deltanet = (lw.ssm_in != nullptr && lw.ssm_out != nullptr);
+        lw.ssm_in         = gguf_.find_tensor(p + "ssm_in.weight");
+        lw.wqkv_z         = gguf_.find_tensor(p + "attn_qkv_gate.weight");
+        lw.wqkv           = gguf_.find_tensor(p + "attn_qkv.weight");
+        lw.wqkv_gate      = gguf_.find_tensor(p + "attn_gate.weight");
+        lw.ssm_beta_alpha = gguf_.find_tensor(p + "ssm_beta_alpha.weight");
+        lw.ssm_beta       = gguf_.find_tensor(p + "ssm_beta.weight");
+        lw.ssm_alpha      = gguf_.find_tensor(p + "ssm_alpha.weight");
+        lw.ssm_out        = gguf_.find_tensor(p + "ssm_out.weight");
+        lw.ssm_a          = gguf_.find_tensor(p + "ssm_a");
+        lw.ssm_dt         = gguf_.find_tensor(p + "ssm_dt.bias");
+        lw.ssm_conv1d     = gguf_.find_tensor(p + "ssm_conv1d.weight");
+        lw.is_deltanet    = (lw.ssm_out != nullptr && (lw.ssm_in != nullptr || lw.wqkv_z != nullptr || lw.wqkv != nullptr));
 
-        if (!lw.is_deltanet) {
+        if (lw.is_deltanet) {
+            load_tensor_f32(gguf_, p + "ssm_a", lw.ssm_a_vec);
+            load_tensor_f32(gguf_, p + "ssm_dt.bias", lw.ssm_dt_vec);
+            load_tensor_f32(gguf_, p + "ssm_norm.weight", lw.ssm_norm_vec);
+            load_tensor_f32(gguf_, p + "ssm_conv1d.weight", lw.ssm_conv1d_vec);
+        } else {
             lw.wq = gguf_.require_tensor(p + "attn_q.weight", err);
             lw.wk = gguf_.require_tensor(p + "attn_k.weight", err);
             lw.wv = gguf_.require_tensor(p + "attn_v.weight", err);
@@ -237,16 +351,32 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             if (!lw.wq || !lw.wk || !lw.wv || !lw.wo) {
                 return false;
             }
+            lw.has_gated_q = (lw.wq->ne(1) == static_cast<uint64_t>(2 * cfg_.n_heads * cfg_.head_dim));
         }
+
+        // Optional Qwen4 PLE tensors on the designated PLE layer
+        if (cfg_.is_qwen4 && l == cfg_.ple_layer) {
+            lw.ple_key   = gguf_.find_tensor(p + "ple_key.weight");
+            lw.ple_value = gguf_.find_tensor(p + "ple_value.weight");
+            load_tensor_f32(gguf_, p + "ple_norm_key.weight", lw.ple_norm_key);
+            load_tensor_f32(gguf_, p + "ple_norm_query.weight", lw.ple_norm_query);
+            load_tensor_f32(gguf_, p + "ple_norm_conv.weight", lw.ple_norm_conv);
+            load_tensor_f32(gguf_, p + "ple_conv1d.weight", lw.ple_conv1d);
+        }
+
         if (cfg_.n_expert > 0) {
-            lw.ffn_gate_inp   = gguf_.find_tensor(p + "ffn_gate_inp.weight");
-            lw.ffn_gate_exps  = gguf_.find_tensor(p + "ffn_gate_exps.weight");
-            lw.ffn_up_exps    = gguf_.find_tensor(p + "ffn_up_exps.weight");
-            lw.ffn_down_exps  = gguf_.find_tensor(p + "ffn_down_exps.weight");
-            lw.ffn_gate_shexp = gguf_.find_tensor(p + "ffn_gate_shexp.weight");
-            lw.ffn_up_shexp   = gguf_.find_tensor(p + "ffn_up_shexp.weight");
-            lw.ffn_down_shexp = gguf_.find_tensor(p + "ffn_down_shexp.weight");
-            if (!lw.ffn_gate_inp || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps) {
+            lw.ffn_gate_inp       = gguf_.find_tensor(p + "ffn_gate_inp.weight");
+            lw.ffn_gate_exps      = gguf_.find_tensor(p + "ffn_gate_exps.weight");
+            lw.ffn_up_exps        = gguf_.find_tensor(p + "ffn_up_exps.weight");
+            lw.ffn_gate_up_exps   = gguf_.find_tensor(p + "ffn_gate_up_exps.weight");
+            lw.ffn_down_exps      = gguf_.find_tensor(p + "ffn_down_exps.weight");
+            lw.ffn_gate_inp_shexp = gguf_.find_tensor(p + "ffn_gate_inp_shexp.weight");
+            lw.ffn_gate_shexp     = gguf_.find_tensor(p + "ffn_gate_shexp.weight");
+            lw.ffn_up_shexp       = gguf_.find_tensor(p + "ffn_up_shexp.weight");
+            lw.ffn_down_shexp     = gguf_.find_tensor(p + "ffn_down_shexp.weight");
+            const bool has_routed = lw.ffn_gate_inp && lw.ffn_down_exps &&
+                                    (lw.ffn_gate_up_exps || (lw.ffn_gate_exps && lw.ffn_up_exps));
+            if (!has_routed) {
                 // Fall back to dense FFN if this layer is dense (hybrid MoE models)
                 lw.w_gate = gguf_.require_tensor(p + "ffn_gate.weight", err);
                 lw.w_up   = gguf_.require_tensor(p + "ffn_up.weight", err);
@@ -261,19 +391,44 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         }
     }
 
-    // Optional Qwen4 on-disk N-Gram embedding table (mmap zero-copy row lookup) & MTP head
-    ngram_embd_  = gguf_.find_tensor("ngram_embd.weight");
-    if (!ngram_embd_) ngram_embd_ = gguf_.find_tensor("per_layer_token_embd.weight");
+    // Optional Qwen4 on-disk N-Gram / PLE embedding table (mmap zero-copy row lookup) & MTP head
+    ngram_embd_ = gguf_.find_tensor("per_layer_token_embd.weight");
+    if (!ngram_embd_) ngram_embd_ = gguf_.find_tensor("ngram_embd.weight");
+    per_layer_embd_scale_ = 1.0f;
+    {
+        std::vector<float> svec;
+        if (load_tensor_f32(gguf_, "per_layer_token_embd.scale", svec) && !svec.empty()) {
+            per_layer_embd_scale_ = svec[0];
+        }
+    }
     mtp_norm_    = gguf_.find_tensor("mtp.norm.weight");
     mtp_fc_      = gguf_.find_tensor("mtp.fc.weight");
     mtp_lm_head_ = gguf_.find_tensor("mtp.lm_head.weight");
     if (!mtp_lm_head_) mtp_lm_head_ = output_weight_;
 
     deltanet_states_.resize(static_cast<size_t>(cfg_.n_layers));
+    int n_deltanet_layers = 0;
     for (int l = 0; l < cfg_.n_layers; ++l) {
         if (layers_[l].is_deltanet) {
-            deltanet_states_[l].init(cfg_.n_heads, cfg_.head_dim);
+            ++n_deltanet_layers;
+            const int v_heads = (cfg_.ssm_dt_rank > 0) ? cfg_.ssm_dt_rank : cfg_.n_heads;
+            const int k_heads = (cfg_.ssm_n_group > 0) ? cfg_.ssm_n_group : v_heads;
+            const int s_dim   = (cfg_.ssm_d_state > 0) ? cfg_.ssm_d_state : cfg_.head_dim;
+            const int conv_ch = 2 * k_heads * s_dim + v_heads * s_dim;
+            deltanet_states_[l].init(v_heads, s_dim, k_heads, cfg_.ssm_conv_kernel, conv_ch);
         }
+    }
+    if (cfg_.is_qwen4 && cfg_.ple_layer >= 0 && cfg_.ple_conv_kernel > 0 && cfg_.ple_ngram_size > 0) {
+        const int ple_hist = (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size;
+        ple_state_.init(ple_hist, cfg_.hc_mult * cfg_.n_embd);
+    } else {
+        ple_state_.init(0, 0);
+    }
+    if (cfg_.is_qwen4) {
+        std::cerr << "[atmosphere-engine] Qwen4Exp native mode: layers=" << cfg_.n_layers
+                  << " deltanet=" << n_deltanet_layers << " hc=" << cfg_.hc_mult
+                  << " experts=" << cfg_.n_expert << "x" << cfg_.n_expert_used
+                  << " ple_layer=" << cfg_.ple_layer << "\n";
     }
 
     // Allocate Q8_0 KV cache lazily in 256-token chunks (~20 MB initial vs 160 MB upfront -> keeps GGUF hot!)
@@ -294,18 +449,22 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
 
     // Allocate reusable scratch buffers once
     const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int hc_dim = cfg_.hc_mult * cfg_.n_embd;
+    const int max_act = std::max({cfg_.n_embd, q_dim, cfg_.n_ff, hc_dim});
     x_.resize(static_cast<size_t>(cfg_.n_embd));
+    x_hc_.resize(static_cast<size_t>(hc_dim));
     xb_.resize(static_cast<size_t>(std::max(cfg_.n_embd, q_dim)));
     xb2_.resize(static_cast<size_t>(cfg_.n_embd));
     q_.resize(static_cast<size_t>(q_dim));
+    q_gate_.resize(static_cast<size_t>(q_dim));
     k_.resize(static_cast<size_t>(kv_dim_));
     v_.resize(static_cast<size_t>(kv_dim_));
     att_.resize(static_cast<size_t>(cfg_.n_heads) * static_cast<size_t>(cfg_.max_ctx));
-    h1_.resize(static_cast<size_t>(cfg_.n_ff));
-    h2_.resize(static_cast<size_t>(cfg_.n_ff));
+    h1_.resize(static_cast<size_t>(std::max(1, cfg_.n_ff)));
+    h2_.resize(static_cast<size_t>(std::max(1, cfg_.n_ff)));
     logits_.resize(static_cast<size_t>(cfg_.vocab_size));
-    q8_buf_.resize(static_cast<size_t>(std::max({cfg_.n_embd, q_dim, cfg_.n_ff}) / 32 + 1));
-    q8k_buf_.resize(static_cast<size_t>(std::max({cfg_.n_embd, q_dim, cfg_.n_ff}) / 256 + 1));
+    q8_buf_.resize(static_cast<size_t>(max_act / 32 + 2));
+    q8k_buf_.resize(static_cast<size_t>(max_act / 256 + 2));
 
     const int half_head = cfg_.head_dim / 2;
     rope_inv_global_.resize(static_cast<size_t>(half_head));
@@ -575,6 +734,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         }
     }
     const size_t init_avail = avail_ram_mb();
+    bool prefer_resident = true;
     {
         // Resident-vs-streaming weight access (see GgufFile::set_normal_access):
         // keep pages cached between tokens only when the file plausibly
@@ -587,7 +747,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         // pressure. (Observed on-device: 60% threshold left a 2.4GB model
         // on a ~3GB-avail phone in SEQUENTIAL -> ~0.6 tok/s decode.)
         const size_t weight_bytes = gguf_.file_size();
-        const bool prefer_resident = init_avail == 0 ||
+        prefer_resident = init_avail == 0 ||
             weight_bytes <= (init_avail * 1024ULL * 1024ULL * 6ULL) / 5ULL;
         gguf_.set_normal_access(prefer_resident);
         std::cerr << "[atmosphere-engine] Weight access: "
@@ -604,7 +764,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         warmup_thread_.join();
         stop_warmup_.store(false, std::memory_order_release);
     }
-    if (init_avail > 1400 && gguf_.file_size() > 0) {
+    if (prefer_resident && init_avail > 1400 && gguf_.file_size() > 0) {
         warmup_thread_ = std::thread([this]() {
             ::setpriority(PRIO_PROCESS, 0, 19);
             const size_t total = gguf_.file_size();
@@ -715,21 +875,387 @@ void TransformerModel::gated_deltanet_step(GatedDeltaNetState& state,
     }
 }
 
+static inline float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + std::exp(-x));
+}
+
+static inline float silu_f32(float x) {
+    return x / (1.0f + std::exp(-x));
+}
+
+static inline float softplus_f32(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return std::exp(x);
+    return std::log1p(std::exp(x));
+}
+
+void TransformerModel::run_hc_mix(const float* x_hc, const std::vector<float>& w_norm,
+                                  const TensorView* w_down, const TensorView* w_up,
+                                  const TensorView* w_inject, const TensorView* w_down_inject,
+                                  float* out_mixed, float* out_inject) {
+    const int E = cfg_.n_embd;
+    const int hc = cfg_.hc_mult;
+    const int hc_dim = hc * E;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+
+    std::vector<float> xn(static_cast<size_t>(hc_dim));
+    for (int c = 0; c < hc; ++c) {
+        const float* src = x_hc + static_cast<size_t>(c) * E;
+        const float* wn = (w_norm.size() >= static_cast<size_t>(hc_dim))
+                              ? (w_norm.data() + static_cast<size_t>(c) * E)
+                              : w_norm.data();
+        rms_norm(xn.data() + static_cast<size_t>(c) * E, src, wn, E, cfg_.rms_eps, false);
+    }
+
+    const bool need_k = ((w_down_inject && uses_q8k(w_down_inject)) ||
+                         (w_down && uses_q8k(w_down)) ||
+                         (w_inject && uses_q8k(w_inject))) && (hc_dim % 256 == 0);
+    if (need_k) quantize_row_q8_k(xn.data(), q8k_buf_.data(), hc_dim);
+    quantize_row_q8_0(xn.data(), q8_buf_.data(), hc_dim);
+    const BlockQ8_K* pq8k = need_k ? q8k_buf_.data() : nullptr;
+
+    std::vector<float> lo;
+    if (w_down_inject) {
+        const int total_rows = static_cast<int>(w_down_inject->ne(1));
+        const int n_lo = std::max(1, total_rows - hc);
+        std::vector<float> lo_inj(static_cast<size_t>(total_rows), 0.0f);
+        matvec(*pool_, *w_down_inject, xn.data(), q8_buf_.data(), pq8k, lo_inj.data(), total_rows, hc_dim);
+        for (float& v : lo_inj) v *= inv_hc;
+        lo.assign(lo_inj.begin(), lo_inj.begin() + n_lo);
+        if (out_inject) {
+            for (int c = 0; c < hc && (n_lo + c) < total_rows; ++c) {
+                out_inject[c] = lo_inj[static_cast<size_t>(n_lo + c)];
+            }
+        }
+    } else if (w_down) {
+        const int n_lo = static_cast<int>(w_down->ne(1));
+        lo.assign(static_cast<size_t>(n_lo), 0.0f);
+        matvec(*pool_, *w_down, xn.data(), q8_buf_.data(), pq8k, lo.data(), n_lo, hc_dim);
+        for (float& v : lo) v *= inv_hc;
+        if (w_inject && out_inject) {
+            matvec(*pool_, *w_inject, xn.data(), q8_buf_.data(), pq8k, out_inject, hc, hc_dim);
+            for (int c = 0; c < hc; ++c) out_inject[c] *= inv_hc;
+        }
+    }
+    for (float& v : lo) v = silu_f32(v);
+
+    std::vector<float> gate(static_cast<size_t>(hc_dim), 0.0f);
+    if (w_up && !lo.empty()) {
+        const int n_lo = static_cast<int>(lo.size());
+        std::vector<BlockQ8_0_F32> lq8(static_cast<size_t>((n_lo + 31) / 32));
+        std::vector<BlockQ8_K> lq8k(static_cast<size_t>((n_lo + 255) / 256));
+        quantize_row_q8_0(lo.data(), lq8.data(), n_lo);
+        const bool up_k = uses_q8k(w_up) && (n_lo % 256 == 0);
+        if (up_k) quantize_row_q8_k(lo.data(), lq8k.data(), n_lo);
+        matvec(*pool_, *w_up, lo.data(), lq8.data(), up_k ? lq8k.data() : nullptr, gate.data(), hc_dim, n_lo);
+    }
+
+    std::fill(out_mixed, out_mixed + E, 0.0f);
+    for (int c = 0; c < hc; ++c) {
+        const float* xnc = xn.data() + static_cast<size_t>(c) * E;
+        const float* gc  = gate.data() + static_cast<size_t>(c) * E;
+        for (int i = 0; i < E; ++i) {
+            out_mixed[i] += xnc[i] * sigmoid_f32(gc[i]);
+        }
+    }
+    for (int i = 0; i < E; ++i) out_mixed[i] *= inv_hc;
+}
+
+void TransformerModel::run_hc_combine(float* x_hc, const float* block_out, const float* inject) {
+    const int E = cfg_.n_embd;
+    const int hc = cfg_.hc_mult;
+    for (int c = 0; c < hc; ++c) {
+        const float w = 2.0f * sigmoid_f32(inject[c]);
+        float* dst = x_hc + static_cast<size_t>(c) * E;
+        for (int i = 0; i < E; ++i) {
+            dst[i] += block_out[i] * w;
+        }
+    }
+}
+
+void TransformerModel::run_ple_layer(int layer_idx, int32_t token_id, float* x_hc) {
+    const auto& lw = layers_[static_cast<size_t>(layer_idx)];
+    if (!ngram_embd_ || !lw.ple_key || !lw.ple_value || cfg_.ple_n_heads <= 0 || cfg_.ple_n_embd <= 0) return;
+
+    const int E = cfg_.n_embd;
+    const int hc = cfg_.hc_mult;
+    const int hc_dim = hc * E;
+    const int n_gram = cfg_.ple_ngram_size;
+    const int per_gram = cfg_.ple_heads_per_ngram;
+    const int n_heads = cfg_.ple_n_heads;
+    const int emb_dim = cfg_.ple_n_embd;
+    const int32_t eos = cfg_.ple_eos_token_id;
+
+    // 1. Update token history & compute per-head n-gram hash row indices (1:1 with llama.cpp qwen4exp)
+    ple_state_.tok_hist.push_back(token_id);
+    std::vector<int64_t> ctx(static_cast<size_t>(n_gram), eos);
+    ctx[0] = token_id;
+    bool cut = false;
+    const int hist_len = static_cast<int>(ple_state_.tok_hist.size());
+    for (int s = 1; s < n_gram; ++s) {
+        const int idx_prev = hist_len - 1 - s;
+        const int32_t t = (cut || idx_prev < 0) ? -1 : ple_state_.tok_hist[static_cast<size_t>(idx_prev)];
+        cut = cut || t < 0 || t == eos;
+        ctx[static_cast<size_t>(s)] = cut ? eos : t;
+    }
+
+    const int ple_in_dim = n_heads * emb_dim;
+    std::vector<float> ple_emb(static_cast<size_t>(ple_in_dim), 0.0f);
+    const uint64_t max_rows = ngram_embd_->ne(1);
+    for (int n = 2; n <= n_gram; ++n) {
+        if (cfg_.ple_multipliers.size() < static_cast<size_t>(n)) break;
+        uint64_t mixed = static_cast<uint64_t>(ctx[0]) * cfg_.ple_multipliers[0];
+        for (int j = 1; j < n; ++j) {
+            mixed ^= static_cast<uint64_t>(ctx[static_cast<size_t>(j)]) * cfg_.ple_multipliers[static_cast<size_t>(j)];
+        }
+        const int base = (n - 2) * per_gram;
+        for (int g = 0; g < per_gram; ++g) {
+            const int h_i = base + g;
+            if (static_cast<size_t>(h_i) >= cfg_.ple_head_vocab_sizes.size() ||
+                static_cast<size_t>(h_i) >= cfg_.ple_head_offsets.size()) break;
+            const uint64_t vsz = std::max<uint64_t>(1, cfg_.ple_head_vocab_sizes[static_cast<size_t>(h_i)]);
+            const uint64_t row = (mixed % vsz) + cfg_.ple_head_offsets[static_cast<size_t>(h_i)];
+            if (row < max_rows) {
+                float* dst = ple_emb.data() + static_cast<size_t>(h_i) * emb_dim;
+                dequantize_row(*ngram_embd_, static_cast<int>(row), dst, emb_dim);
+                if (per_layer_embd_scale_ != 1.0f) {
+                    for (int j = 0; j < emb_dim; ++j) dst[j] *= per_layer_embd_scale_;
+                }
+            }
+        }
+    }
+
+    // 2. Project key [hc_dim] and value [E]
+    std::vector<BlockQ8_0_F32> pq8(static_cast<size_t>((ple_in_dim + 31) / 32));
+    std::vector<BlockQ8_K> pq8k(static_cast<size_t>((ple_in_dim + 255) / 256));
+    quantize_row_q8_0(ple_emb.data(), pq8.data(), ple_in_dim);
+    const bool use_k = (ple_in_dim % 256 == 0);
+    if (use_k) quantize_row_q8_k(ple_emb.data(), pq8k.data(), ple_in_dim);
+
+    std::vector<float> key(static_cast<size_t>(hc_dim), 0.0f);
+    std::vector<float> val(static_cast<size_t>(E), 0.0f);
+    matvec(*pool_, *lw.ple_key,   ple_emb.data(), pq8.data(), use_k ? pq8k.data() : nullptr, key.data(), hc_dim, ple_in_dim);
+    matvec(*pool_, *lw.ple_value, ple_emb.data(), pq8.data(), use_k ? pq8k.data() : nullptr, val.data(), E, ple_in_dim);
+
+    // 3. Grouped RMSNorm + signed-sqrt gate per hc stream
+    std::vector<float> gated(static_cast<size_t>(hc_dim), 0.0f);
+    std::vector<float> q_normed(static_cast<size_t>(E));
+    const float inv_sqrt_e = 1.0f / std::sqrt(static_cast<float>(E));
+    for (int c = 0; c < hc; ++c) {
+        float* kc = key.data() + static_cast<size_t>(c) * E;
+        const float* wk = (lw.ple_norm_key.size() >= static_cast<size_t>(hc_dim))
+                              ? (lw.ple_norm_key.data() + static_cast<size_t>(c) * E) : lw.ple_norm_key.data();
+        const float* wq = (lw.ple_norm_query.size() >= static_cast<size_t>(hc_dim))
+                              ? (lw.ple_norm_query.data() + static_cast<size_t>(c) * E) : lw.ple_norm_query.data();
+        rms_norm(kc, kc, wk, E, cfg_.rms_eps, false);
+        rms_norm(q_normed.data(), x_hc + static_cast<size_t>(c) * E, wq, E, cfg_.rms_eps, false);
+        float s = 0.0f;
+        for (int i = 0; i < E; ++i) s += kc[i] * q_normed[i];
+        s *= inv_sqrt_e;
+        const float mag = std::sqrt(std::max(std::fabs(s), 1e-6f));
+        const float gate_c = sigmoid_f32((s >= 0.0f ? 1.0f : -1.0f) * mag);
+        float* gc = gated.data() + static_cast<size_t>(c) * E;
+        for (int i = 0; i < E; ++i) gc[i] = val[i] * gate_c;
+    }
+
+    // 4. Grouped RMSNorm -> dilated causal depthwise 1D conv -> SiLU -> residual add
+    std::vector<float> normed(static_cast<size_t>(hc_dim));
+    for (int c = 0; c < hc; ++c) {
+        const float* wc = (lw.ple_norm_conv.size() >= static_cast<size_t>(hc_dim))
+                              ? (lw.ple_norm_conv.data() + static_cast<size_t>(c) * E) : lw.ple_norm_conv.data();
+        rms_norm(normed.data() + static_cast<size_t>(c) * E,
+                 gated.data() + static_cast<size_t>(c) * E, wc, E, cfg_.rms_eps, false);
+    }
+
+    const int kern = cfg_.ple_conv_kernel;
+    const int dil = cfg_.ple_ngram_size;
+    const int hist = ple_state_.hist;
+    std::vector<float> conv_out(static_cast<size_t>(hc_dim), 0.0f);
+    if (kern > 0 && static_cast<int>(lw.ple_conv1d.size()) >= kern * hc_dim) {
+        for (int ch = 0; ch < hc_dim; ++ch) {
+            const float* w_ch = lw.ple_conv1d.data() + static_cast<size_t>(ch) * kern;
+            float acc = w_ch[kern - 1] * normed[static_cast<size_t>(ch)];
+            for (int k_i = 0; k_i < kern - 1; ++k_i) {
+                const int lag = (kern - 1 - k_i) * dil;
+                const int slot = hist - lag;
+                if (slot >= 0 && slot < hist) {
+                    acc += w_ch[k_i] * ple_state_.buf[static_cast<size_t>(slot) * hc_dim + static_cast<size_t>(ch)];
+                }
+            }
+            conv_out[static_cast<size_t>(ch)] = silu_f32(acc);
+        }
+    }
+    // Shift PLE conv history ring buffer by 1 step
+    if (hist > 0) {
+        if (hist > 1) {
+            std::memmove(ple_state_.buf.data(),
+                         ple_state_.buf.data() + static_cast<size_t>(hc_dim),
+                         static_cast<size_t>(hist - 1) * static_cast<size_t>(hc_dim) * sizeof(float));
+        }
+        std::memcpy(ple_state_.buf.data() + static_cast<size_t>(hist - 1) * hc_dim,
+                    normed.data(), static_cast<size_t>(hc_dim) * sizeof(float));
+    }
+
+    for (int ch = 0; ch < hc_dim; ++ch) {
+        x_hc[ch] += gated[static_cast<size_t>(ch)] + conv_out[static_cast<size_t>(ch)];
+    }
+}
+
 void TransformerModel::run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out) {
     const int E = cfg_.n_embd;
     std::fill(out, out + E, 0.0f);
-    if (!lw.ssm_in || !lw.ssm_out || layer_idx < 0 || layer_idx >= static_cast<int>(deltanet_states_.size())) return;
+    if (!lw.ssm_out || layer_idx < 0 || layer_idx >= static_cast<int>(deltanet_states_.size())) return;
 
     auto& state = deltanet_states_[static_cast<size_t>(layer_idx)];
-    const int in_rows = static_cast<int>(lw.ssm_in->ne(1));
     const int out_cols = static_cast<int>(lw.ssm_out->ne(0));
-    if (in_rows <= 0 || out_cols <= 0) return;
+    if (out_cols <= 0) return;
 
     quantize_row_q8_0(x_norm, q8_buf_.data(), E);
-    quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
+    const bool e_q8k = (E % 256 == 0);
+    if (e_q8k) quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
+    const BlockQ8_K* pq8k = e_q8k ? q8k_buf_.data() : nullptr;
+
+    // Qwen4Exp Gated DeltaNet path (fused attn_qkv_gate or split attn_qkv + attn_gate)
+    if (lw.wqkv_z || lw.wqkv) {
+        const int num_v_heads = state.n_heads;
+        const int num_k_heads = state.num_k_heads;
+        const int D = state.head_dim;
+        const int key_dim = num_k_heads * D;
+        const int val_dim = num_v_heads * D;
+        const int conv_ch = 2 * key_dim + val_dim;
+
+        std::vector<float> qkv_mixed(static_cast<size_t>(conv_ch), 0.0f);
+        std::vector<float> z_vec(static_cast<size_t>(val_dim), 0.0f);
+
+        if (lw.wqkv_z) {
+            const int total_rows = static_cast<int>(lw.wqkv_z->ne(1));
+            std::vector<float> qkvz(static_cast<size_t>(total_rows), 0.0f);
+            matvec(*pool_, *lw.wqkv_z, x_norm, q8_buf_.data(), pq8k, qkvz.data(), total_rows, E);
+            const int n_qkv = std::min(conv_ch, total_rows - val_dim);
+            if (n_qkv > 0) std::memcpy(qkv_mixed.data(), qkvz.data(), static_cast<size_t>(n_qkv) * sizeof(float));
+            if (total_rows >= n_qkv + val_dim) {
+                std::memcpy(z_vec.data(), qkvz.data() + n_qkv, static_cast<size_t>(val_dim) * sizeof(float));
+            }
+        } else {
+            const int n_qkv = std::min(conv_ch, static_cast<int>(lw.wqkv->ne(1)));
+            matvec(*pool_, *lw.wqkv, x_norm, q8_buf_.data(), pq8k, qkv_mixed.data(), n_qkv, E);
+            if (lw.wqkv_gate) {
+                matvec(*pool_, *lw.wqkv_gate, x_norm, q8_buf_.data(), pq8k, z_vec.data(), val_dim, E);
+            }
+        }
+
+        // Beta & Alpha projections -> beta = sigmoid(beta), decay = exp(softplus(alpha + dt) * ssm_a)
+        std::vector<float> beta(static_cast<size_t>(num_v_heads), 1.0f);
+        std::vector<float> alpha(static_cast<size_t>(num_v_heads), 0.0f);
+        if (lw.ssm_beta_alpha) {
+            const int ba_rows = static_cast<int>(lw.ssm_beta_alpha->ne(1));
+            std::vector<float> ba(static_cast<size_t>(ba_rows), 0.0f);
+            matvec(*pool_, *lw.ssm_beta_alpha, x_norm, q8_buf_.data(), pq8k, ba.data(), ba_rows, E);
+            for (int h = 0; h < num_v_heads && h < ba_rows; ++h) beta[static_cast<size_t>(h)] = ba[static_cast<size_t>(h)];
+            for (int h = 0; h < num_v_heads && (num_v_heads + h) < ba_rows; ++h) alpha[static_cast<size_t>(h)] = ba[static_cast<size_t>(num_v_heads + h)];
+        } else {
+            if (lw.ssm_beta)  matvec(*pool_, *lw.ssm_beta,  x_norm, q8_buf_.data(), pq8k, beta.data(),  num_v_heads, E);
+            if (lw.ssm_alpha) matvec(*pool_, *lw.ssm_alpha, x_norm, q8_buf_.data(), pq8k, alpha.data(), num_v_heads, E);
+        }
+
+        std::vector<float> decay(static_cast<size_t>(num_v_heads), 0.99f);
+        for (int h = 0; h < num_v_heads; ++h) {
+            beta[static_cast<size_t>(h)] = sigmoid_f32(beta[static_cast<size_t>(h)]);
+            const float dt_b = (h < static_cast<int>(lw.ssm_dt_vec.size())) ? lw.ssm_dt_vec[static_cast<size_t>(h)] : 0.0f;
+            const float a_val = (h < static_cast<int>(lw.ssm_a_vec.size())) ? lw.ssm_a_vec[static_cast<size_t>(h)] : -0.01f;
+            const float g_log = softplus_f32(alpha[static_cast<size_t>(h)] + dt_b) * a_val;
+            decay[static_cast<size_t>(h)] = std::exp(g_log);
+        }
+
+        // Causal depthwise 1D conv + SiLU
+        const int ck = state.conv_kernel;
+        std::vector<float> conv_out(static_cast<size_t>(conv_ch), 0.0f);
+        if (ck > 1 && static_cast<int>(lw.ssm_conv1d_vec.size()) >= ck * conv_ch &&
+            static_cast<int>(state.conv_state.size()) >= (ck - 1) * conv_ch) {
+            const int hist_len = ck - 1;
+            for (int ch = 0; ch < conv_ch; ++ch) {
+                const float* w_ch = lw.ssm_conv1d_vec.data() + static_cast<size_t>(ch) * ck;
+                float acc = w_ch[ck - 1] * qkv_mixed[static_cast<size_t>(ch)];
+                for (int t = 0; t < hist_len; ++t) {
+                    acc += w_ch[t] * state.conv_state[static_cast<size_t>(t) * conv_ch + static_cast<size_t>(ch)];
+                }
+                conv_out[static_cast<size_t>(ch)] = silu_f32(acc);
+            }
+            // Shift conv_state history
+            if (hist_len > 1) {
+                std::memmove(state.conv_state.data(),
+                             state.conv_state.data() + static_cast<size_t>(conv_ch),
+                             static_cast<size_t>(hist_len - 1) * static_cast<size_t>(conv_ch) * sizeof(float));
+            }
+            std::memcpy(state.conv_state.data() + static_cast<size_t>(hist_len - 1) * conv_ch,
+                        qkv_mixed.data(), static_cast<size_t>(conv_ch) * sizeof(float));
+        } else {
+            for (int ch = 0; ch < conv_ch; ++ch) conv_out[static_cast<size_t>(ch)] = silu_f32(qkv_mixed[static_cast<size_t>(ch)]);
+        }
+
+        // L2-normalize Q and K per head, scale Q by 1/sqrt(D), and expand across V heads if num_v_heads > num_k_heads
+        const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const int head_rep = std::max(1, num_v_heads / std::max(1, num_k_heads));
+        std::vector<float> q_exp(static_cast<size_t>(val_dim));
+        std::vector<float> k_exp(static_cast<size_t>(val_dim));
+        const float* q_raw = conv_out.data();
+        const float* k_raw = conv_out.data() + key_dim;
+        const float* v_raw = conv_out.data() + 2 * key_dim;
+
+        for (int kh = 0; kh < num_k_heads; ++kh) {
+            const float* qh = q_raw + static_cast<size_t>(kh) * D;
+            const float* khp = k_raw + static_cast<size_t>(kh) * D;
+            float q_ss = 0.0f, k_ss = 0.0f;
+            for (int i = 0; i < D; ++i) {
+                q_ss += qh[i] * qh[i];
+                k_ss += khp[i] * khp[i];
+            }
+            const float q_inv = q_scale / std::sqrt(q_ss + cfg_.rms_eps);
+            const float k_inv = 1.0f / std::sqrt(k_ss + cfg_.rms_eps);
+            for (int r = 0; r < head_rep; ++r) {
+                const int vh = kh * head_rep + r;
+                if (vh >= num_v_heads) break;
+                float* qd = q_exp.data() + static_cast<size_t>(vh) * D;
+                float* kd = k_exp.data() + static_cast<size_t>(vh) * D;
+                for (int i = 0; i < D; ++i) {
+                    qd[i] = qh[i] * q_inv;
+                    kd[i] = khp[i] * k_inv;
+                }
+            }
+        }
+
+        // Recurrent DeltaNet update
+        std::vector<float> ssm_y(static_cast<size_t>(std::max(val_dim, out_cols)), 0.0f);
+        gated_deltanet_step(state, q_exp.data(), k_exp.data(), v_raw, decay.data(), beta.data(), ssm_y.data());
+
+        // Gated RMSNorm per head: rms_norm(y_h, ssm_norm) * sigmoid(z_h)
+        for (int vh = 0; vh < num_v_heads; ++vh) {
+            float* yh = ssm_y.data() + static_cast<size_t>(vh) * D;
+            const float* zh = z_vec.data() + static_cast<size_t>(vh) * D;
+            if (static_cast<int>(lw.ssm_norm_vec.size()) >= D) {
+                rms_norm(yh, yh, lw.ssm_norm_vec.data(), D, cfg_.rms_eps, false);
+            }
+            for (int i = 0; i < D; ++i) {
+                yh[i] *= sigmoid_f32(zh[i]);
+            }
+        }
+
+        std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>((out_cols + 31) / 32));
+        std::vector<BlockQ8_K> sq8k(static_cast<size_t>((out_cols + 255) / 256));
+        quantize_row_q8_0(ssm_y.data(), sq8.data(), out_cols);
+        if ((out_cols % 256) == 0) quantize_row_q8_k(ssm_y.data(), sq8k.data(), out_cols);
+        matvec(*pool_, *lw.ssm_out, ssm_y.data(), sq8.data(),
+               (out_cols % 256) == 0 ? sq8k.data() : nullptr, out, E, out_cols);
+        return;
+    }
+
+    // Fallback generic ssm_in -> ssm_out path
+    if (!lw.ssm_in) return;
+    const int in_rows = static_cast<int>(lw.ssm_in->ne(1));
+    if (in_rows <= 0) return;
 
     std::vector<float> proj(static_cast<size_t>(in_rows), 0.0f);
-    matvec(*pool_, *lw.ssm_in, x_norm, q8_buf_.data(), q8k_buf_.data(), proj.data(), in_rows, E);
+    matvec(*pool_, *lw.ssm_in, x_norm, q8_buf_.data(), pq8k, proj.data(), in_rows, E);
 
     const int qkv_dim = state.n_heads * state.head_dim;
     const float* q_ptr = proj.data();
@@ -783,21 +1309,26 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
     const int E = cfg_.n_embd;
     const int n_exp = cfg_.n_expert;
     const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
+    const bool fused_gu = (lw.ffn_gate_up_exps != nullptr);
     const int n_ff_e = (cfg_.n_ff_exp > 0) ? cfg_.n_ff_exp
-                     : (lw.ffn_gate_exps && lw.ffn_gate_exps->ne(1) > 0
-                            ? static_cast<int>(lw.ffn_gate_exps->ne(1))
-                            : cfg_.n_ff);
+                     : (fused_gu ? static_cast<int>(lw.ffn_gate_up_exps->ne(1) / 2)
+                                 : (lw.ffn_gate_exps && lw.ffn_gate_exps->ne(1) > 0
+                                        ? static_cast<int>(lw.ffn_gate_exps->ne(1))
+                                        : cfg_.n_ff));
 
     std::fill(out, out + E, 0.0f);
-    if (!lw.ffn_gate_inp || !lw.ffn_gate_exps || !lw.ffn_up_exps || !lw.ffn_down_exps || n_exp <= 0) return;
+    if (!lw.ffn_gate_inp || !lw.ffn_down_exps || n_exp <= 0 ||
+        (!fused_gu && (!lw.ffn_gate_exps || !lw.ffn_up_exps))) return;
 
     // 1. Quantize x_norm once for router + all active experts
     quantize_row_q8_0(x_norm, q8_buf_.data(), E);
-    quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
+    const bool e_q8k = (E % 256 == 0);
+    if (e_q8k) quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
+    const BlockQ8_K* pq8k = e_q8k ? q8k_buf_.data() : nullptr;
 
     // 2. Router logits -> softmax -> top-K selection + renormalization
     std::vector<float> router_logits(static_cast<size_t>(n_exp), 0.0f);
-    matvec(*pool_, *lw.ffn_gate_inp, x_norm, q8_buf_.data(), q8k_buf_.data(), router_logits.data(), n_exp, E);
+    matvec(*pool_, *lw.ffn_gate_inp, x_norm, q8_buf_.data(), pq8k, router_logits.data(), n_exp, E);
     softmax_inplace(router_logits.data(), n_exp);
 
     std::vector<int> idx(static_cast<size_t>(n_exp));
@@ -807,7 +1338,7 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
 
     float w_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) w_sum += router_logits[idx[k]];
-    const float inv_w = (w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k));
+    const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k))) * cfg_.expert_weights_scale;
 
     auto slice_expert = [](const TensorView* base, int e, int n_experts) -> TensorView {
         TensorView tv = *base;
@@ -823,16 +1354,22 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
     // Prefetch active expert slices from flash/page cache before computing
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
-        const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-        const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+        if (fused_gu) {
+            const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+            gguf_.warmup_range(gue.offset, gue.nbytes);
+        } else {
+            const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+            gguf_.warmup_range(ge.offset, ge.nbytes);
+            gguf_.warmup_range(ue.offset, ue.nbytes);
+        }
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-        gguf_.warmup_range(ge.offset, ge.nbytes);
-        gguf_.warmup_range(ue.offset, ue.nbytes);
         gguf_.warmup_range(de.offset, de.nbytes);
     }
 
     std::vector<float> eg(static_cast<size_t>(n_ff_e));
     std::vector<float> eu(static_cast<size_t>(n_ff_e));
+    std::vector<float> egu(fused_gu ? static_cast<size_t>(2 * n_ff_e) : 0);
     std::vector<float> ed(static_cast<size_t>(E));
     std::vector<BlockQ8_0_F32> eq8(static_cast<size_t>((n_ff_e + 31) / 32));
     std::vector<BlockQ8_K> eq8k(static_cast<size_t>((n_ff_e + 255) / 256));
@@ -841,22 +1378,28 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
         const float wt = router_logits[e] * inv_w;
-        const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-        const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
-        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-
-        matvec(*pool_, ge, x_norm, q8_buf_.data(), q8k_buf_.data(), eg.data(), n_ff_e, E);
-        matvec(*pool_, ue, x_norm, q8_buf_.data(), q8k_buf_.data(), eu.data(), n_ff_e, E);
+        if (fused_gu) {
+            const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+            matvec(*pool_, gue, x_norm, q8_buf_.data(), pq8k, egu.data(), 2 * n_ff_e, E);
+            std::memcpy(eg.data(), egu.data(), static_cast<size_t>(n_ff_e) * sizeof(float));
+            std::memcpy(eu.data(), egu.data() + n_ff_e, static_cast<size_t>(n_ff_e) * sizeof(float));
+        } else {
+            const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+            matvec(*pool_, ge, x_norm, q8_buf_.data(), pq8k, eg.data(), n_ff_e, E);
+            matvec(*pool_, ue, x_norm, q8_buf_.data(), pq8k, eu.data(), n_ff_e, E);
+        }
         if (cfg_.use_geglu) geglu_mul(eg.data(), eu.data(), n_ff_e);
         else silu_mul(eg.data(), eu.data(), n_ff_e);
 
         quantize_row_q8_0(eg.data(), eq8.data(), n_ff_e);
         if ((n_ff_e % 256) == 0) quantize_row_q8_k(eg.data(), eq8k.data(), n_ff_e);
+        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         matvec(*pool_, de, eg.data(), eq8.data(), (n_ff_e % 256) == 0 ? eq8k.data() : nullptr, ed.data(), E, n_ff_e);
         for (int i = 0; i < E; ++i) out[i] += wt * ed[i];
     }
 
-    // 4. Optional shared expert (Qwen3.6 / Qwen4 MoE)
+    // 4. Optional shared expert (Qwen3.6 / Qwen4 MoE, with optional sigmoid gate)
     if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
         const int n_ff_sh = (cfg_.n_ff_shexp > 0) ? cfg_.n_ff_shexp
                           : static_cast<int>(lw.ffn_gate_shexp->ne(1));
@@ -865,14 +1408,20 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
             std::vector<float> su(static_cast<size_t>(n_ff_sh));
             std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>((n_ff_sh + 31) / 32));
             std::vector<BlockQ8_K> sq8k(static_cast<size_t>((n_ff_sh + 255) / 256));
-            matvec(*pool_, *lw.ffn_gate_shexp, x_norm, q8_buf_.data(), q8k_buf_.data(), sg.data(), n_ff_sh, E);
-            matvec(*pool_, *lw.ffn_up_shexp,   x_norm, q8_buf_.data(), q8k_buf_.data(), su.data(), n_ff_sh, E);
+            matvec(*pool_, *lw.ffn_gate_shexp, x_norm, q8_buf_.data(), pq8k, sg.data(), n_ff_sh, E);
+            matvec(*pool_, *lw.ffn_up_shexp,   x_norm, q8_buf_.data(), pq8k, su.data(), n_ff_sh, E);
             if (cfg_.use_geglu) geglu_mul(sg.data(), su.data(), n_ff_sh);
             else silu_mul(sg.data(), su.data(), n_ff_sh);
             quantize_row_q8_0(sg.data(), sq8.data(), n_ff_sh);
             if ((n_ff_sh % 256) == 0) quantize_row_q8_k(sg.data(), sq8k.data(), n_ff_sh);
             matvec(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), (n_ff_sh % 256) == 0 ? sq8k.data() : nullptr, ed.data(), E, n_ff_sh);
-            for (int i = 0; i < E; ++i) out[i] += ed[i];
+            float sh_scale = 1.0f;
+            if (lw.ffn_gate_inp_shexp) {
+                float sg_logit = 0.0f;
+                matvec(*pool_, *lw.ffn_gate_inp_shexp, x_norm, q8_buf_.data(), pq8k, &sg_logit, 1, E);
+                sh_scale = sigmoid_f32(sg_logit);
+            }
+            for (int i = 0; i < E; ++i) out[i] += sh_scale * ed[i];
         }
     }
 }
@@ -881,15 +1430,24 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     ensure_kv_capacity(pos + 1);
     if (token_id < 0 || token_id >= cfg_.vocab_size) token_id = 0;
     dequantize_row(*tok_embd_, token_id, x_.data(), cfg_.n_embd);
-    if (ngram_embd_ && ngram_embd_->ne(0) == static_cast<uint64_t>(cfg_.n_embd) &&
+    if (!cfg_.is_qwen4 && ngram_embd_ && ngram_embd_->ne(0) == static_cast<uint64_t>(cfg_.n_embd) &&
         static_cast<uint64_t>(token_id) < ngram_embd_->ne(1)) {
-        // Qwen4 on-disk N-Gram table: zero-copy mmap single-row lookup (no full-table RAM load)
+        // Standalone on-disk N-Gram table (non-PLE): zero-copy mmap single-row lookup
         dequantize_row(*ngram_embd_, token_id, xb_.data(), cfg_.n_embd);
         add_inplace(x_.data(), xb_.data(), cfg_.n_embd);
     }
     if (cfg_.embd_scale != 1.0f) {
         scale_inplace(x_.data(), cfg_.embd_scale, cfg_.n_embd);
     }
+
+    const bool use_hc = (cfg_.is_qwen4 && cfg_.hc_mult > 1);
+    if (use_hc) {
+        for (int c = 0; c < cfg_.hc_mult; ++c) {
+            std::memcpy(x_hc_.data() + static_cast<size_t>(c) * cfg_.n_embd,
+                        x_.data(), static_cast<size_t>(cfg_.n_embd) * sizeof(float));
+        }
+    }
+    std::vector<float> hc_inject(static_cast<size_t>(cfg_.hc_mult), 0.0f);
 
     const int q_dim = cfg_.n_heads * cfg_.head_dim;
     const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
@@ -906,12 +1464,38 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float* inv_freq = (cfg_.is_gemma3 && !is_global) ? rope_inv_local_.data() : rope_inv_global_.data();
 
-        // 1. Pre-attention RMSNorm -> Gated DeltaNet (if linear-attn layer) OR standard QKV attention
-        rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        // 0. Optional Qwen4 PLE (Per-Layer N-Gram Hash Embedding) before attention mix
+        if (use_hc && l == cfg_.ple_layer) {
+            run_ple_layer(l, token_id, x_hc_.data());
+        }
+
+        // 1. Pre-attention norm / HC mix -> Gated DeltaNet OR full QKV attention
+        if (use_hc) {
+            run_hc_mix(x_hc_.data(), lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
+                       lw.hc_attn_inject, lw.hc_attn_down_inject, xb_.data(), hc_inject.data());
+        } else {
+            rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        }
         if (lw.is_deltanet) {
             run_deltanet_layer(l, lw, xb_.data(), xb2_.data());
         } else {
-        if (!cl_.matvec_qkv(lw.wq, lw.wk, lw.wv, xb_.data(),
+        if (lw.has_gated_q) {
+            // Qwen4 full-attention packs [Q_h, gate_h] per head in lw.wq ([n_embd, 2 * q_dim])
+            const bool need_k = (uses_q8k(lw.wq) || uses_q8k(lw.wk) || uses_q8k(lw.wv)) && (cfg_.n_embd % 256 == 0);
+            if (need_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), cfg_.n_embd);
+            quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
+            const BlockQ8_0_F32* pq8 = q8_buf_.data();
+            const BlockQ8_K* pq8k = need_k ? q8k_buf_.data() : nullptr;
+            std::vector<float> q_full(static_cast<size_t>(2 * q_dim), 0.0f);
+            matvec(*pool_, *lw.wq, xb_.data(), pq8, pq8k, q_full.data(), 2 * q_dim, cfg_.n_embd);
+            matvec(*pool_, *lw.wk, xb_.data(), pq8, pq8k, k_.data(), kv_dim_, cfg_.n_embd);
+            matvec(*pool_, *lw.wv, xb_.data(), pq8, pq8k, v_.data(), kv_dim_, cfg_.n_embd);
+            for (int h = 0; h < cfg_.n_heads; ++h) {
+                const float* src = q_full.data() + static_cast<size_t>(h) * (2 * cfg_.head_dim);
+                std::memcpy(q_.data() + static_cast<size_t>(h) * cfg_.head_dim, src, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+                std::memcpy(q_gate_.data() + static_cast<size_t>(h) * cfg_.head_dim, src + cfg_.head_dim, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+            }
+        } else if (!cl_.matvec_qkv(lw.wq, lw.wk, lw.wv, xb_.data(),
                             q_.data(), q_dim, k_.data(), v_.data(), kv_dim_, cfg_.n_embd)) {
             const bool coexec_q = cl_.has_tensor(lw.wq) && !cl_.has_tensor(lw.wk) && !cl_.has_tensor(lw.wv)
                                && cl_.start_matvec_async(lw.wq, xb_.data(), q_dim, cfg_.n_embd);
@@ -943,7 +1527,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             }
         }
 
-        // 2. Per-head Q/K RMSNorm (Qwen3 & Gemma-3) + shared precomputed RoPE
+        // 2. Per-head Q/K RMSNorm (Qwen3/4 & Gemma-3) + shared precomputed RoPE
         const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
                                ? (static_cast<float>(pos) / cfg_.rope_global_scale)
                                : static_cast<float>(pos);
@@ -998,20 +1582,36 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             }
         });
 
+        // Apply Qwen4 per-head sigmoid output gate before wo
+        if (lw.has_gated_q) {
+            for (int i = 0; i < q_dim; ++i) {
+                xb_[static_cast<size_t>(i)] *= sigmoid_f32(q_gate_[static_cast<size_t>(i)]);
+            }
+        }
+
         // 5. Output projection + optional Gemma-3 post-attention norm + residual
         if (!cl_.has_tensor(lw.wo)) {
-            if (uses_q8k(lw.wo)) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), q_dim);
+            if (uses_q8k(lw.wo) && (q_dim % 256 == 0)) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), q_dim);
             else quantize_row_q8_0(xb_.data(), q8_buf_.data(), q_dim);
         }
-        linear(*lw.wo, xb_.data(), q8_buf_.data(), q8k_buf_.data(), xb2_.data(), cfg_.n_embd, q_dim);
+        linear(*lw.wo, xb_.data(), q8_buf_.data(), (q_dim % 256 == 0) ? q8k_buf_.data() : nullptr, xb2_.data(), cfg_.n_embd, q_dim);
         }
-        if (!lw.post_attn_norm.empty()) {
-            rms_norm(xb2_.data(), xb2_.data(), lw.post_attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        if (use_hc) {
+            run_hc_combine(x_hc_.data(), xb2_.data(), hc_inject.data());
+        } else {
+            if (!lw.post_attn_norm.empty()) {
+                rms_norm(xb2_.data(), xb2_.data(), lw.post_attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+            }
+            add_inplace(x_.data(), xb2_.data(), cfg_.n_embd);
         }
-        add_inplace(x_.data(), xb2_.data(), cfg_.n_embd);
 
         // 6. FFN: MoE routed experts (when present) OR dense SwiGLU/GeGLU
-        rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        if (use_hc) {
+            run_hc_mix(x_hc_.data(), lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up,
+                       lw.hc_ffn_inject, lw.hc_ffn_down_inject, xb_.data(), hc_inject.data());
+        } else {
+            rms_norm(xb_.data(), x_.data(), lw.ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        }
         if (lw.ffn_gate_inp != nullptr) {
             run_moe_ffn(lw, xb_.data(), xb2_.data());
         } else {
@@ -1058,10 +1658,14 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         }
         linear(*lw.w_down, h1_.data(), q8_buf_.data(), q8k_buf_.data(), xb2_.data(), cfg_.n_embd, cfg_.n_ff);
         }
-        if (!lw.post_ffn_norm.empty()) {
-            rms_norm(xb2_.data(), xb2_.data(), lw.post_ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        if (use_hc) {
+            run_hc_combine(x_hc_.data(), xb2_.data(), hc_inject.data());
+        } else {
+            if (!lw.post_ffn_norm.empty()) {
+                rms_norm(xb2_.data(), xb2_.data(), lw.post_ffn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+            }
+            add_inplace(x_.data(), xb2_.data(), cfg_.n_embd);
         }
-        add_inplace(x_.data(), xb2_.data(), cfg_.n_embd);
         if (do_time) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
             if (cl_.has_tensor(lw.w_up) || cl_.has_tensor(lw.wq)) gpu_ms += ms;
@@ -1072,9 +1676,14 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
 
     if (compute_logits) {
         auto th0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        rms_norm(xb_.data(), x_.data(), output_norm_.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        if (use_hc) {
+            run_hc_mix(x_hc_.data(), hc_head_norm_, hc_head_down_, hc_head_up_,
+                       nullptr, nullptr, xb_.data(), nullptr);
+        } else {
+            rms_norm(xb_.data(), x_.data(), output_norm_.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        }
         if (!(cl_.has_tensor(output_weight_) && cl_.matvec(output_weight_, xb_.data(), logits_.data(), cfg_.vocab_size, cfg_.n_embd))) {
-            const bool out_k = uses_q8k(output_weight_);
+            const bool out_k = uses_q8k(output_weight_) && (cfg_.n_embd % 256 == 0);
             if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), cfg_.n_embd);
             else quantize_row_q8_0(xb_.data(), q8_buf_.data(), cfg_.n_embd);
             matvec(*pool_, *output_weight_, xb_.data(),
@@ -1099,6 +1708,15 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
                                      const std::function<void(int done_layers, int total_layers)>& on_layer) {
     if (B <= 1) {
         if (B == 1) forward_token(token_ids[0], start_pos, compute_last_logits);
+        return;
+    }
+    if (cfg_.is_qwen4) {
+        // Qwen4Exp uses 4-way Hyper-Connections + recurrent DeltaNet + PLE + sparse MoE:
+        // sequential token evaluation keeps recurrent/conv states exact and avoids 4x batch RAM bloat.
+        for (int b = 0; b < B; ++b) {
+            forward_token(token_ids[b], start_pos + b, compute_last_logits && (b == B - 1));
+            if (on_layer) on_layer(b + 1, B);
+        }
         return;
     }
     ensure_kv_capacity(start_pos + B);
@@ -1631,17 +2249,24 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     compact_prompt_preserving_head(prompt, max_prompt, std::max(sampler.pinned_head_tokens, max_prompt * 2 / 3));
 
     // Prefix KV-cache reuse: find longest matching prefix with cached_tokens_
+    const size_t prev_cached = cached_tokens_.size();
     size_t common = 0;
-    while (common < prompt.size() && common < cached_tokens_.size() &&
+    while (common < prompt.size() && common < prev_cached &&
            prompt[common] == cached_tokens_[common]) {
         ++common;
     }
     // Always re-evaluate at least the last prompt token so logits_ are populated
     if (common == prompt.size() && common > 0) --common;
 
+    // Recurrent DeltaNet / PLE states cannot roll back to an earlier midpoint:
+    // if the prefix diverged before prev_cached, restart from 0 cleanly.
+    if (cfg_.is_qwen4 && common < prev_cached) {
+        common = 0;
+    }
     cached_tokens_.resize(common);
     if (common == 0) {
         for (auto& st : deltanet_states_) st.reset();
+        ple_state_.reset();
     }
     const size_t n_prefill = prompt.size() - common;
     std::cerr << "[atmosphere-engine] Generate: msgs=" << messages.size()

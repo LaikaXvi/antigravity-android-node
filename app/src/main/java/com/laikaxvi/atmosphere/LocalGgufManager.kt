@@ -676,7 +676,13 @@ class LocalGgufManager(
                 val amAgy = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 val memAgy = ActivityManager.MemoryInfo()
                 amAgy?.getMemoryInfo(memAgy)
-                val (agyNgl, planNote) = if (gpuLayers > 0 && hasAdrenoOpenCL() && memAgy.availMem >= 1_900_000_000L) {
+                val isLargeMoeAgy = file.length() >= 15L * 1024L * 1024L * 1024L ||
+                    file.name.contains("A3B", ignoreCase = true) ||
+                    file.name.contains("MoE", ignoreCase = true) ||
+                    file.name.contains("Qwen4", ignoreCase = true)
+                val (agyNgl, planNote) = if (isLargeMoeAgy) {
+                    0 to "zero-copy-moe-neon (avail=${memAgy.availMem / (1024 * 1024)}MB)"
+                } else if (gpuLayers > 0 && hasAdrenoOpenCL() && memAgy.availMem >= 1_900_000_000L) {
                     34 to "coexec-wq+wup (avail=${memAgy.availMem / (1024 * 1024)}MB)"
                 } else {
                     val (gpuPlan, pNote) = computeGpuLayerPlan(file.length(), gpuLayers)
