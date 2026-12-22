@@ -284,7 +284,7 @@ class NodeForegroundService : Service() {
             // Always refresh the Quick Tunnel once on cold start so Android's initial endpoint
             // routes reliably and never publishes an unverified cold-boot URL to paired clients.
             val hasNamed = getCloudflareToken(this).isNotBlank()
-            startTunnel(refreshOnFirstStart = !hasNamed)
+            startTunnel(refreshOnFirstStart = false)
         } else {
             server?.ensureListening()
         }

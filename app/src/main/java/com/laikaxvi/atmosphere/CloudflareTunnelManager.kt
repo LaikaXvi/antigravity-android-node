@@ -228,6 +228,23 @@ class CloudflareTunnelManager(private val context: Context) {
                                 publishLive(candidate, verifiedLabel = false)
                                 return@schedule
                             }
+                            // Wait for global public DNS (dns.google DoH) to resolve brand-new *.trycloudflare.com
+                            // BEFORE probing or publishing the beacon/pairing code — otherwise paired PCs hit
+                            // NXDOMAIN on their first fetch and their OS/router caches NXDOMAIN for 5 minutes!
+                            if (!useNamed && candidate.contains(".trycloudflare.com")) {
+                                val host = try { URL(candidate).host } catch (_: Exception) { "" }
+                                if (host.isNotBlank()) {
+                                    for (dnsAttempt in 1..12) {
+                                        if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
+                                        if (isScreenOffOrDoze()) {
+                                            publishLive(candidate, verifiedLabel = false)
+                                            return@schedule
+                                        }
+                                        if (probeDohARecord(host, 3_500)) break
+                                        try { Thread.sleep(1500L) } catch (_: InterruptedException) { return@schedule }
+                                    }
+                                }
+                            }
                             var verified = false
                             for (attempt in 1..4) {
                                 if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
@@ -240,7 +257,7 @@ class CloudflareTunnelManager(private val context: Context) {
                                     break
                                 }
                                 if (attempt < 4) {
-                                    try { Thread.sleep(1000L) } catch (_: InterruptedException) { return@schedule }
+                                    try { Thread.sleep(1500L) } catch (_: InterruptedException) { return@schedule }
                                 }
                             }
                             if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
@@ -413,6 +430,28 @@ class CloudflareTunnelManager(private val context: Context) {
 
     private fun probeHealth(urlStr: String, timeoutMs: Int): Boolean =
         probeHealthStatus(urlStr, timeoutMs) == ProbeResult.OK
+
+    private fun probeDohARecord(host: String, timeoutMs: Int): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://dns.google/resolve?name=$host&type=A")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                useCaches = false
+                setRequestProperty("Accept", "application/dns-json")
+                setRequestProperty("Connection", "close")
+            }
+            if (conn.responseCode !in 200..299) return false
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            body.contains("\"Status\":0") && body.contains("\"Answer\"")
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
 
     private fun runWatchdogProbe(fastRecycle: Boolean) {
         if (!wantedRunning) return
