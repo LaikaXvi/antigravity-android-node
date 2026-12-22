@@ -107,6 +107,7 @@ struct ModelConfig {
     int n_heads = 0;
     int n_kv_heads = 0;
     int head_dim = 0;
+    int n_rot = 0; // partial RoPE dimension count (equals head_dim when full RoPE)
     int n_ff = 0;
     int vocab_size = 0;
     int max_ctx = 2048;

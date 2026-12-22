@@ -196,6 +196,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     cfg_.n_kv_heads = get_int_or_max(k("attention.head_count_kv"), cfg_.n_heads);
     cfg_.head_dim = static_cast<int>(gguf_.get_int(k("attention.key_length"),
                                                    cfg_.n_heads > 0 ? cfg_.n_embd / cfg_.n_heads : 0));
+    cfg_.n_rot = static_cast<int>(gguf_.get_int(k("rope.dimension_count"), cfg_.head_dim));
+    if (cfg_.n_rot <= 0 || cfg_.n_rot > cfg_.head_dim) cfg_.n_rot = cfg_.head_dim;
     cfg_.n_ff = get_int_or_max(k("feed_forward_length"), 0);
     if (cfg_.n_ff <= 0 && cfg_.n_ff_exp > 0) cfg_.n_ff = cfg_.n_ff_exp;
     cfg_.rms_eps = static_cast<float>(gguf_.get_float(k("attention.layer_norm_rms_epsilon"), 1e-6));
@@ -466,13 +468,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     q8_buf_.resize(static_cast<size_t>(max_act / 32 + 2));
     q8k_buf_.resize(static_cast<size_t>(max_act / 256 + 2));
 
-    const int half_head = cfg_.head_dim / 2;
-    rope_inv_global_.resize(static_cast<size_t>(half_head));
-    rope_inv_local_.resize(static_cast<size_t>(half_head));
-    rope_cos_.resize(static_cast<size_t>(half_head));
-    rope_sin_.resize(static_cast<size_t>(half_head));
-    for (int i = 0; i < half_head; ++i) {
-        const float exp_f = static_cast<float>(2 * i) / static_cast<float>(cfg_.head_dim);
+    const int half_rot = cfg_.n_rot / 2;
+    rope_inv_global_.resize(static_cast<size_t>(half_rot));
+    rope_inv_local_.resize(static_cast<size_t>(half_rot));
+    rope_cos_.resize(static_cast<size_t>(half_rot));
+    rope_sin_.resize(static_cast<size_t>(half_rot));
+    for (int i = 0; i < half_rot; ++i) {
+        const float exp_f = static_cast<float>(2 * i) / static_cast<float>(cfg_.n_rot);
         rope_inv_global_[static_cast<size_t>(i)] = 1.0f / std::pow(cfg_.rope_freq_base, exp_f);
         rope_inv_local_[static_cast<size_t>(i)]  = 1.0f / std::pow(cfg_.rope_local_freq_base, exp_f);
     }
@@ -1235,11 +1237,10 @@ void TransformerModel::run_deltanet_layer(int layer_idx, const LayerWeights& lw,
             for (int ch = 0; ch < conv_ch; ++ch) conv_out[static_cast<size_t>(ch)] = silu_f32(qkv_mixed[static_cast<size_t>(ch)]);
         }
 
-        // L2-normalize Q and K per head, scale Q by 1/sqrt(D), and expand across V heads if num_v_heads > num_k_heads
+        // L2-normalize Q and K per head, scale Q by 1/sqrt(D), and map vh -> kh = vh % num_k_heads (1:1 with ggml_gated_delta_net)
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
-        const int head_rep = std::max(1, num_v_heads / std::max(1, num_k_heads));
-        std::vector<float> q_exp(static_cast<size_t>(val_dim));
-        std::vector<float> k_exp(static_cast<size_t>(val_dim));
+        std::vector<float> q_normed(static_cast<size_t>(key_dim));
+        std::vector<float> k_normed(static_cast<size_t>(key_dim));
         const float* q_raw = conv_out.data();
         const float* k_raw = conv_out.data() + key_dim;
         const float* v_raw = conv_out.data() + 2 * key_dim;
@@ -1254,16 +1255,19 @@ void TransformerModel::run_deltanet_layer(int layer_idx, const LayerWeights& lw,
             }
             const float q_inv = q_scale / std::sqrt(q_ss + cfg_.rms_eps);
             const float k_inv = 1.0f / std::sqrt(k_ss + cfg_.rms_eps);
-            for (int r = 0; r < head_rep; ++r) {
-                const int vh = kh * head_rep + r;
-                if (vh >= num_v_heads) break;
-                float* qd = q_exp.data() + static_cast<size_t>(vh) * D;
-                float* kd = k_exp.data() + static_cast<size_t>(vh) * D;
-                for (int i = 0; i < D; ++i) {
-                    qd[i] = qh[i] * q_inv;
-                    kd[i] = khp[i] * k_inv;
-                }
+            float* qd = q_normed.data() + static_cast<size_t>(kh) * D;
+            float* kd = k_normed.data() + static_cast<size_t>(kh) * D;
+            for (int i = 0; i < D; ++i) {
+                qd[i] = qh[i] * q_inv;
+                kd[i] = khp[i] * k_inv;
             }
+        }
+        std::vector<float> q_exp(static_cast<size_t>(val_dim));
+        std::vector<float> k_exp(static_cast<size_t>(val_dim));
+        for (int vh = 0; vh < num_v_heads; ++vh) {
+            const int kh = vh % std::max(1, num_k_heads);
+            std::memcpy(q_exp.data() + static_cast<size_t>(vh) * D, q_normed.data() + static_cast<size_t>(kh) * D, static_cast<size_t>(D) * sizeof(float));
+            std::memcpy(k_exp.data() + static_cast<size_t>(vh) * D, k_normed.data() + static_cast<size_t>(kh) * D, static_cast<size_t>(D) * sizeof(float));
         }
 
         // Recurrent DeltaNet update
@@ -1569,20 +1573,20 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             }
         }
 
-        // 2. Per-head Q/K RMSNorm (Qwen3/4 & Gemma-3) + shared precomputed RoPE
+        // 2. Per-head Q/K RMSNorm (Qwen3/4 & Gemma-3) + shared precomputed RoPE (supports partial RoPE n_rot < head_dim)
         const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
                                ? (static_cast<float>(pos) / cfg_.rope_global_scale)
                                : static_cast<float>(pos);
-        compute_rope_cs(rope_cos_.data(), rope_sin_.data(), inv_freq, cfg_.head_dim / 2, rope_pos);
+        compute_rope_cs(rope_cos_.data(), rope_sin_.data(), inv_freq, cfg_.n_rot / 2, rope_pos);
         for (int h = 0; h < cfg_.n_heads; ++h) {
             float* qh = q_.data() + h * cfg_.head_dim;
             if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-            apply_rope_neox_cs(qh, rope_cos_.data(), rope_sin_.data(), cfg_.head_dim);
+            apply_rope_neox_cs(qh, rope_cos_.data(), rope_sin_.data(), cfg_.n_rot);
         }
         for (int h = 0; h < cfg_.n_kv_heads; ++h) {
             float* kh = k_.data() + h * cfg_.head_dim;
             if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-            apply_rope_neox_cs(kh, rope_cos_.data(), rope_sin_.data(), cfg_.head_dim);
+            apply_rope_neox_cs(kh, rope_cos_.data(), rope_sin_.data(), cfg_.n_rot);
         }
 
         // 3. Store quantized K, V into Q8_0 KV Cache
@@ -1913,7 +1917,6 @@ void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeight
     // 3. In-RAM causal conv1d + parallelized NEON recurrent DeltaNet scan over b = 0..B-1 (zero flash I/O!)
     const int ck = state.conv_kernel;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    const int head_rep = std::max(1, num_v_heads / std::max(1, num_k_heads));
     std::vector<float> SsmYAll(static_cast<size_t>(B) * out_cols, 0.0f);
     std::vector<float> conv_out(static_cast<size_t>(conv_ch));
     std::vector<float> q_exp(static_cast<size_t>(val_dim));
@@ -1960,6 +1963,8 @@ void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeight
         const float* q_raw = conv_out.data();
         const float* k_raw = conv_out.data() + key_dim;
         const float* v_raw = conv_out.data() + 2 * key_dim;
+        std::vector<float> q_normed(static_cast<size_t>(key_dim));
+        std::vector<float> k_normed(static_cast<size_t>(key_dim));
         for (int kh = 0; kh < num_k_heads; ++kh) {
             const float* qh = q_raw + static_cast<size_t>(kh) * D;
             const float* khp = k_raw + static_cast<size_t>(kh) * D;
@@ -1970,16 +1975,17 @@ void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeight
             }
             const float q_inv = q_scale / std::sqrt(q_ss + cfg_.rms_eps);
             const float k_inv = 1.0f / std::sqrt(k_ss + cfg_.rms_eps);
-            for (int r = 0; r < head_rep; ++r) {
-                const int vh = kh * head_rep + r;
-                if (vh >= num_v_heads) break;
-                float* qd = q_exp.data() + static_cast<size_t>(vh) * D;
-                float* kd = k_exp.data() + static_cast<size_t>(vh) * D;
-                for (int i = 0; i < D; ++i) {
-                    qd[i] = qh[i] * q_inv;
-                    kd[i] = khp[i] * k_inv;
-                }
+            float* qd = q_normed.data() + static_cast<size_t>(kh) * D;
+            float* kd = k_normed.data() + static_cast<size_t>(kh) * D;
+            for (int i = 0; i < D; ++i) {
+                qd[i] = qh[i] * q_inv;
+                kd[i] = khp[i] * k_inv;
             }
+        }
+        for (int vh = 0; vh < num_v_heads; ++vh) {
+            const int kh = vh % std::max(1, num_k_heads);
+            std::memcpy(q_exp.data() + static_cast<size_t>(vh) * D, q_normed.data() + static_cast<size_t>(kh) * D, static_cast<size_t>(D) * sizeof(float));
+            std::memcpy(k_exp.data() + static_cast<size_t>(vh) * D, k_normed.data() + static_cast<size_t>(kh) * D, static_cast<size_t>(D) * sizeof(float));
         }
 
         gated_deltanet_step(state, q_exp.data(), k_exp.data(), v_raw, decay.data(), beta.data(), y_b, pool_.get());
@@ -2223,7 +2229,6 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
     const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
     const int head_blocks = cfg_.head_dim / 32;
-    const int half_head = cfg_.head_dim / 2;
 
     std::vector<float> X_hc(static_cast<size_t>(B) * hc_dim);
     std::vector<float> Xb(static_cast<size_t>(B) * std::max(E, q_dim));
@@ -2305,22 +2310,23 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
             matmul_batch(*pool_, *lw.wv, Xb.data(), Xq8.data(), pq8k, V.data(), B, kv_dim_, E);
 
             pool_->parallel_for(B, [&](int b0, int b1) {
-                std::vector<float> cvec(static_cast<size_t>(half_head)), svec(static_cast<size_t>(half_head));
+                const int half_rot = cfg_.n_rot / 2;
+                std::vector<float> cvec(static_cast<size_t>(half_rot)), svec(static_cast<size_t>(half_rot));
                 for (int b = b0; b < b1; ++b) {
                     const int pos = start_pos + b;
-                    compute_rope_cs(cvec.data(), svec.data(), rope_inv_global_.data(), half_head, static_cast<float>(pos));
+                    compute_rope_cs(cvec.data(), svec.data(), rope_inv_global_.data(), half_rot, static_cast<float>(pos));
                     float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
                     float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
                     float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;
                     for (int h = 0; h < cfg_.n_heads; ++h) {
                         float* qh = qb + static_cast<size_t>(h) * cfg_.head_dim;
                         if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, false);
-                        apply_rope_neox_cs(qh, cvec.data(), svec.data(), cfg_.head_dim);
+                        apply_rope_neox_cs(qh, cvec.data(), svec.data(), cfg_.n_rot);
                     }
                     for (int h = 0; h < cfg_.n_kv_heads; ++h) {
                         float* kh = kb + static_cast<size_t>(h) * cfg_.head_dim;
                         if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, false);
-                        apply_rope_neox_cs(kh, cvec.data(), svec.data(), cfg_.head_dim);
+                        apply_rope_neox_cs(kh, cvec.data(), svec.data(), cfg_.n_rot);
                     }
                     quantize_row_q8_0(kb, k_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
                     quantize_row_q8_0(vb, v_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
@@ -2551,19 +2557,20 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
                 const float rope_pos = (cfg_.is_gemma3 && is_global && cfg_.rope_global_scale > 1.0f)
                                        ? (static_cast<float>(pos) / cfg_.rope_global_scale)
                                        : static_cast<float>(pos);
-                compute_rope_cs(cptr, sptr, inv_freq, half_head, rope_pos);
+                const int half_rot = cfg_.n_rot / 2;
+                compute_rope_cs(cptr, sptr, inv_freq, half_rot, rope_pos);
                 float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
                 float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
                 float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;
                 for (int h = 0; h < cfg_.n_heads; ++h) {
                     float* qh = qb + h * cfg_.head_dim;
                     if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-                    apply_rope_neox_cs(qh, cptr, sptr, cfg_.head_dim);
+                    apply_rope_neox_cs(qh, cptr, sptr, cfg_.n_rot);
                 }
                 for (int h = 0; h < cfg_.n_kv_heads; ++h) {
                     float* kh = kb + h * cfg_.head_dim;
                     if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, cfg_.rms_add_one);
-                    apply_rope_neox_cs(kh, cptr, sptr, cfg_.head_dim);
+                    apply_rope_neox_cs(kh, cptr, sptr, cfg_.n_rot);
                 }
                 quantize_row_q8_0(kb, k_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
                 quantize_row_q8_0(vb, v_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
