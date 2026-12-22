@@ -834,44 +834,86 @@ void TransformerModel::linear(const TensorView& W,
 void TransformerModel::gated_deltanet_step(GatedDeltaNetState& state,
                                            const float* q, const float* k, const float* v,
                                            const float* decay, const float* beta,
-                                           float* out) {
+                                           float* out, ThreadPool* pool) {
     // Gated DeltaNet recurrent delta-rule update per head:
     //   S_t = decay_h * S_{t-1} + beta_h * (v_t - S_{t-1}^T k_t) k_t^T
     //   o_t = S_t^T q_t
     const int H = state.n_heads;
     const int D = state.head_dim;
     if (H <= 0 || D <= 0) return;
-    for (int h = 0; h < H; ++h) {
-        float* S = state.s.data() + static_cast<size_t>(h) * D * D;
-        const float* qh = q + h * D;
-        const float* kh = k + h * D;
-        const float* vh = v + h * D;
-        float* oh = out + h * D;
-        const float g = decay ? decay[h] : 0.99f;
-        const float b = beta ? beta[h] : 1.0f;
 
-        // 1. Decay S and retrieve v_hat = S^T @ k
-        std::vector<float> v_hat(static_cast<size_t>(D), 0.0f);
-        for (int r = 0; r < D; ++r) {
-            float* sr = S + r * D;
-            const float kr = kh[r];
+    auto run_heads = [&](int h0, int h1) {
+        thread_local std::vector<float> v_hat_buf;
+        thread_local std::vector<float> delta_buf;
+        if (static_cast<int>(v_hat_buf.size()) < D) {
+            v_hat_buf.resize(static_cast<size_t>(D));
+            delta_buf.resize(static_cast<size_t>(D));
+        }
+        float* v_hat = v_hat_buf.data();
+        float* delta = delta_buf.data();
+        for (int h = h0; h < h1; ++h) {
+            float* S = state.s.data() + static_cast<size_t>(h) * D * D;
+            const float* qh = q + static_cast<size_t>(h) * D;
+            const float* kh = k + static_cast<size_t>(h) * D;
+            const float* vh = v + static_cast<size_t>(h) * D;
+            float* oh = out + static_cast<size_t>(h) * D;
+            const float g = decay ? decay[h] : 0.99f;
+            const float b = beta ? beta[h] : 1.0f;
+
+            // 1. Decay S and retrieve v_hat = S^T @ k
+            std::memset(v_hat, 0, static_cast<size_t>(D) * sizeof(float));
+            for (int r = 0; r < D; ++r) {
+                float* sr = S + static_cast<size_t>(r) * D;
+                const float kr = kh[r];
+                int c = 0;
+#ifdef AGY_USE_NEON
+                const float32x4_t vg = vdupq_n_f32(g);
+                const float32x4_t vkr = vdupq_n_f32(kr);
+                for (; c + 3 < D; c += 4) {
+                    float32x4_t vs = vmulq_f32(vld1q_f32(sr + c), vg);
+                    vst1q_f32(sr + c, vs);
+                    float32x4_t vv = vld1q_f32(v_hat + c);
+                    vst1q_f32(v_hat + c, vfmaq_f32(vv, vs, vkr));
+                }
+#endif
+                for (; c < D; ++c) {
+                    sr[c] *= g;
+                    v_hat[c] += sr[c] * kr;
+                }
+            }
             for (int c = 0; c < D; ++c) {
-                sr[c] *= g;
-                v_hat[c] += sr[c] * kr;
+                delta[c] = (vh[c] - v_hat[c]) * b;
+            }
+            // 2. Delta update: S += k * delta^T, and readout o = S^T @ q
+            std::memset(oh, 0, static_cast<size_t>(D) * sizeof(float));
+            for (int r = 0; r < D; ++r) {
+                float* sr = S + static_cast<size_t>(r) * D;
+                const float kr = kh[r];
+                const float qr = qh[r];
+                int c = 0;
+#ifdef AGY_USE_NEON
+                const float32x4_t vkr = vdupq_n_f32(kr);
+                const float32x4_t vqr = vdupq_n_f32(qr);
+                for (; c + 3 < D; c += 4) {
+                    float32x4_t vs = vfmaq_f32(vld1q_f32(sr + c), vld1q_f32(delta + c), vkr);
+                    vst1q_f32(sr + c, vs);
+                    float32x4_t vo = vld1q_f32(oh + c);
+                    vst1q_f32(oh + c, vfmaq_f32(vo, vs, vqr));
+                }
+#endif
+                for (; c < D; ++c) {
+                    const float updated = sr[c] + kr * delta[c];
+                    sr[c] = updated;
+                    oh[c] += updated * qr;
+                }
             }
         }
-        // 2. Delta update: S += b * (v - v_hat) * k^T, and readout o = S^T @ q
-        std::fill(oh, oh + D, 0.0f);
-        for (int r = 0; r < D; ++r) {
-            float* sr = S + r * D;
-            const float kr_b = kh[r] * b;
-            const float qr = qh[r];
-            for (int c = 0; c < D; ++c) {
-                const float updated = sr[c] + kr_b * (vh[c] - v_hat[c]);
-                sr[c] = updated;
-                oh[c] += updated * qr;
-            }
-        }
+    };
+
+    if (pool && H >= 4) {
+        pool->parallel_for(H, run_heads);
+    } else {
+        run_heads(0, H);
     }
 }
 
@@ -1226,7 +1268,7 @@ void TransformerModel::run_deltanet_layer(int layer_idx, const LayerWeights& lw,
 
         // Recurrent DeltaNet update
         std::vector<float> ssm_y(static_cast<size_t>(std::max(val_dim, out_cols)), 0.0f);
-        gated_deltanet_step(state, q_exp.data(), k_exp.data(), v_raw, decay.data(), beta.data(), ssm_y.data());
+        gated_deltanet_step(state, q_exp.data(), k_exp.data(), v_raw, decay.data(), beta.data(), ssm_y.data(), pool_.get());
 
         // Gated RMSNorm per head: rms_norm(y_h, ssm_norm) * sigmoid(z_h)
         for (int vh = 0; vh < num_v_heads; ++vh) {
@@ -1263,7 +1305,7 @@ void TransformerModel::run_deltanet_layer(int layer_idx, const LayerWeights& lw,
     const float* v_ptr = (in_rows >= 3 * qkv_dim) ? (proj.data() + 2 * qkv_dim) : k_ptr;
 
     std::vector<float> ssm_y(static_cast<size_t>(std::max(qkv_dim, out_cols)), 0.0f);
-    gated_deltanet_step(state, q_ptr, k_ptr, v_ptr, nullptr, nullptr, ssm_y.data());
+    gated_deltanet_step(state, q_ptr, k_ptr, v_ptr, nullptr, nullptr, ssm_y.data(), pool_.get());
 
     std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>((out_cols + 31) / 32));
     std::vector<BlockQ8_K> sq8k(static_cast<size_t>((out_cols + 255) / 256));
@@ -1701,6 +1743,691 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     }
 }
 
+void TransformerModel::run_hc_mix_batch(const float* X_hc, const std::vector<float>& w_norm,
+                                        const TensorView* w_down, const TensorView* w_up,
+                                        const TensorView* w_inject, const TensorView* w_down_inject,
+                                        float* Out_mixed, float* Out_inject, int B) {
+    const int E = cfg_.n_embd;
+    const int hc = cfg_.hc_mult;
+    const int hc_dim = hc * E;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+
+    std::vector<float> Xn(static_cast<size_t>(B) * hc_dim);
+    const bool need_k = ((w_down_inject && uses_q8k(w_down_inject)) ||
+                         (w_down && uses_q8k(w_down)) ||
+                         (w_inject && uses_q8k(w_inject))) && (hc_dim % 256 == 0);
+    const int q8_s = hc_dim / 32;
+    const int q8k_s = hc_dim / 256;
+    std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * q8_s);
+    std::vector<BlockQ8_K> Xq8k(need_k ? static_cast<size_t>(B) * q8k_s : 0);
+
+    pool_->parallel_for(B, [&](int b0, int b1) {
+        for (int b = b0; b < b1; ++b) {
+            const float* src_b = X_hc + static_cast<size_t>(b) * hc_dim;
+            float* dst_b = Xn.data() + static_cast<size_t>(b) * hc_dim;
+            for (int c = 0; c < hc; ++c) {
+                const float* wn = (w_norm.size() >= static_cast<size_t>(hc_dim))
+                                      ? (w_norm.data() + static_cast<size_t>(c) * E)
+                                      : w_norm.data();
+                rms_norm(dst_b + static_cast<size_t>(c) * E, src_b + static_cast<size_t>(c) * E, wn, E, cfg_.rms_eps, false);
+            }
+            quantize_row_q8_0(dst_b, Xq8.data() + static_cast<size_t>(b) * q8_s, hc_dim);
+            if (need_k) quantize_row_q8_k(dst_b, Xq8k.data() + static_cast<size_t>(b) * q8k_s, hc_dim);
+        }
+    });
+    const BlockQ8_K* pq8k = need_k ? Xq8k.data() : nullptr;
+
+    int n_lo = 0;
+    std::vector<float> Lo;
+    if (w_down_inject) {
+        const int total_rows = static_cast<int>(w_down_inject->ne(1));
+        n_lo = std::max(1, total_rows - hc);
+        std::vector<float> LoInj(static_cast<size_t>(B) * total_rows, 0.0f);
+        matmul_batch(*pool_, *w_down_inject, Xn.data(), Xq8.data(), pq8k, LoInj.data(), B, total_rows, hc_dim);
+        Lo.resize(static_cast<size_t>(B) * n_lo);
+        for (int b = 0; b < B; ++b) {
+            const float* src = LoInj.data() + static_cast<size_t>(b) * total_rows;
+            float* lo_b = Lo.data() + static_cast<size_t>(b) * n_lo;
+            for (int i = 0; i < n_lo; ++i) lo_b[i] = silu_f32(src[i] * inv_hc);
+            if (Out_inject) {
+                float* inj_b = Out_inject + static_cast<size_t>(b) * hc;
+                for (int c = 0; c < hc && (n_lo + c) < total_rows; ++c) inj_b[c] = src[n_lo + c] * inv_hc;
+            }
+        }
+    } else if (w_down) {
+        n_lo = static_cast<int>(w_down->ne(1));
+        Lo.assign(static_cast<size_t>(B) * n_lo, 0.0f);
+        matmul_batch(*pool_, *w_down, Xn.data(), Xq8.data(), pq8k, Lo.data(), B, n_lo, hc_dim);
+        for (float& v : Lo) v = silu_f32(v * inv_hc);
+        if (w_inject && Out_inject) {
+            matmul_batch(*pool_, *w_inject, Xn.data(), Xq8.data(), pq8k, Out_inject, B, hc, hc_dim);
+            for (int i = 0; i < B * hc; ++i) Out_inject[i] *= inv_hc;
+        }
+    }
+
+    std::vector<float> Gate(static_cast<size_t>(B) * hc_dim, 0.0f);
+    if (w_up && n_lo > 0) {
+        const int lq8_s = (n_lo + 31) / 32;
+        const bool up_k = uses_q8k(w_up) && (n_lo % 256 == 0);
+        const int lq8k_s = up_k ? (n_lo / 256) : 1;
+        std::vector<BlockQ8_0_F32> Lq8(static_cast<size_t>(B) * lq8_s);
+        std::vector<BlockQ8_K> Lq8k(up_k ? static_cast<size_t>(B) * lq8k_s : 0);
+        for (int b = 0; b < B; ++b) {
+            const float* lo_b = Lo.data() + static_cast<size_t>(b) * n_lo;
+            quantize_row_q8_0(lo_b, Lq8.data() + static_cast<size_t>(b) * lq8_s, n_lo);
+            if (up_k) quantize_row_q8_k(lo_b, Lq8k.data() + static_cast<size_t>(b) * lq8k_s, n_lo);
+        }
+        matmul_batch(*pool_, *w_up, Lo.data(), Lq8.data(), up_k ? Lq8k.data() : nullptr, Gate.data(), B, hc_dim, n_lo);
+    }
+
+    pool_->parallel_for(B, [&](int b0, int b1) {
+        for (int b = b0; b < b1; ++b) {
+            float* out_b = Out_mixed + static_cast<size_t>(b) * E;
+            std::memset(out_b, 0, static_cast<size_t>(E) * sizeof(float));
+            const float* xn_b = Xn.data() + static_cast<size_t>(b) * hc_dim;
+            const float* g_b  = Gate.data() + static_cast<size_t>(b) * hc_dim;
+            for (int c = 0; c < hc; ++c) {
+                const float* xnc = xn_b + static_cast<size_t>(c) * E;
+                const float* gc  = g_b  + static_cast<size_t>(c) * E;
+                for (int i = 0; i < E; ++i) out_b[i] += xnc[i] * sigmoid_f32(gc[i]);
+            }
+            for (int i = 0; i < E; ++i) out_b[i] *= inv_hc;
+        }
+    });
+}
+
+void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B) {
+    const int E = cfg_.n_embd;
+    std::memset(Out, 0, static_cast<size_t>(B) * E * sizeof(float));
+    if (!lw.ssm_out || layer_idx < 0 || layer_idx >= static_cast<int>(deltanet_states_.size())) return;
+    if (!lw.wqkv_z && !lw.wqkv) {
+        for (int b = 0; b < B; ++b) {
+            run_deltanet_layer(layer_idx, lw, X_norm + static_cast<size_t>(b) * E, Out + static_cast<size_t>(b) * E);
+        }
+        return;
+    }
+
+    auto& state = deltanet_states_[static_cast<size_t>(layer_idx)];
+    const int out_cols = static_cast<int>(lw.ssm_out->ne(0));
+    const int num_v_heads = state.n_heads;
+    const int num_k_heads = state.num_k_heads;
+    const int D = state.head_dim;
+    const int key_dim = num_k_heads * D;
+    const int val_dim = num_v_heads * D;
+    const int conv_ch = 2 * key_dim + val_dim;
+
+    // 1. Quantize X_norm once for all batched linear projections (wqkv_z, beta/alpha)
+    const int e_q8_s = E / 32;
+    const bool e_q8k = (E % 256 == 0);
+    const int e_q8k_s = e_q8k ? (E / 256) : 1;
+    std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * e_q8_s);
+    std::vector<BlockQ8_K> Xq8k(e_q8k ? static_cast<size_t>(B) * e_q8k_s : 0);
+    pool_->parallel_for(B, [&](int b0, int b1) {
+        for (int b = b0; b < b1; ++b) {
+            const float* xb = X_norm + static_cast<size_t>(b) * E;
+            quantize_row_q8_0(xb, Xq8.data() + static_cast<size_t>(b) * e_q8_s, E);
+            if (e_q8k) quantize_row_q8_k(xb, Xq8k.data() + static_cast<size_t>(b) * e_q8k_s, E);
+        }
+    });
+    const BlockQ8_K* pq8k = e_q8k ? Xq8k.data() : nullptr;
+
+    // 2. Batched input projections (reads weights ONCE for all B tokens!)
+    std::vector<float> QkvMixed(static_cast<size_t>(B) * conv_ch, 0.0f);
+    std::vector<float> ZAll(static_cast<size_t>(B) * val_dim, 0.0f);
+    if (lw.wqkv_z) {
+        const int total_rows = static_cast<int>(lw.wqkv_z->ne(1));
+        std::vector<float> Qkvz(static_cast<size_t>(B) * total_rows, 0.0f);
+        matmul_batch(*pool_, *lw.wqkv_z, X_norm, Xq8.data(), pq8k, Qkvz.data(), B, total_rows, E);
+        const int n_qkv = std::min(conv_ch, total_rows - val_dim);
+        for (int b = 0; b < B; ++b) {
+            const float* src = Qkvz.data() + static_cast<size_t>(b) * total_rows;
+            if (n_qkv > 0) std::memcpy(QkvMixed.data() + static_cast<size_t>(b) * conv_ch, src, static_cast<size_t>(n_qkv) * sizeof(float));
+            if (total_rows >= n_qkv + val_dim) {
+                std::memcpy(ZAll.data() + static_cast<size_t>(b) * val_dim, src + n_qkv, static_cast<size_t>(val_dim) * sizeof(float));
+            }
+        }
+    } else {
+        const int n_qkv = std::min(conv_ch, static_cast<int>(lw.wqkv->ne(1)));
+        matmul_batch(*pool_, *lw.wqkv, X_norm, Xq8.data(), pq8k, QkvMixed.data(), B, n_qkv, E);
+        if (lw.wqkv_gate) {
+            matmul_batch(*pool_, *lw.wqkv_gate, X_norm, Xq8.data(), pq8k, ZAll.data(), B, val_dim, E);
+        }
+    }
+
+    std::vector<float> BetaAll(static_cast<size_t>(B) * num_v_heads, 1.0f);
+    std::vector<float> AlphaAll(static_cast<size_t>(B) * num_v_heads, 0.0f);
+    if (lw.ssm_beta_alpha) {
+        const int ba_rows = static_cast<int>(lw.ssm_beta_alpha->ne(1));
+        std::vector<float> BaAll(static_cast<size_t>(B) * ba_rows, 0.0f);
+        matmul_batch(*pool_, *lw.ssm_beta_alpha, X_norm, Xq8.data(), pq8k, BaAll.data(), B, ba_rows, E);
+        for (int b = 0; b < B; ++b) {
+            const float* src = BaAll.data() + static_cast<size_t>(b) * ba_rows;
+            for (int h = 0; h < num_v_heads && h < ba_rows; ++h) BetaAll[static_cast<size_t>(b) * num_v_heads + h] = src[h];
+            for (int h = 0; h < num_v_heads && (num_v_heads + h) < ba_rows; ++h) AlphaAll[static_cast<size_t>(b) * num_v_heads + h] = src[num_v_heads + h];
+        }
+    } else {
+        if (lw.ssm_beta)  matmul_batch(*pool_, *lw.ssm_beta,  X_norm, Xq8.data(), pq8k, BetaAll.data(),  B, num_v_heads, E);
+        if (lw.ssm_alpha) matmul_batch(*pool_, *lw.ssm_alpha, X_norm, Xq8.data(), pq8k, AlphaAll.data(), B, num_v_heads, E);
+    }
+
+    // 3. In-RAM causal conv1d + parallelized NEON recurrent DeltaNet scan over b = 0..B-1 (zero flash I/O!)
+    const int ck = state.conv_kernel;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int head_rep = std::max(1, num_v_heads / std::max(1, num_k_heads));
+    std::vector<float> SsmYAll(static_cast<size_t>(B) * out_cols, 0.0f);
+    std::vector<float> conv_out(static_cast<size_t>(conv_ch));
+    std::vector<float> q_exp(static_cast<size_t>(val_dim));
+    std::vector<float> k_exp(static_cast<size_t>(val_dim));
+    std::vector<float> beta(static_cast<size_t>(num_v_heads));
+    std::vector<float> decay(static_cast<size_t>(num_v_heads));
+
+    for (int b = 0; b < B; ++b) {
+        const float* qkv_b = QkvMixed.data() + static_cast<size_t>(b) * conv_ch;
+        const float* z_b   = ZAll.data() + static_cast<size_t>(b) * val_dim;
+        const float* bt_b  = BetaAll.data() + static_cast<size_t>(b) * num_v_heads;
+        const float* al_b  = AlphaAll.data() + static_cast<size_t>(b) * num_v_heads;
+        float* y_b         = SsmYAll.data() + static_cast<size_t>(b) * out_cols;
+
+        for (int h = 0; h < num_v_heads; ++h) {
+            beta[static_cast<size_t>(h)] = sigmoid_f32(bt_b[h]);
+            const float dt_b = (h < static_cast<int>(lw.ssm_dt_vec.size())) ? lw.ssm_dt_vec[static_cast<size_t>(h)] : 0.0f;
+            const float a_val = (h < static_cast<int>(lw.ssm_a_vec.size())) ? lw.ssm_a_vec[static_cast<size_t>(h)] : -0.01f;
+            decay[static_cast<size_t>(h)] = std::exp(softplus_f32(al_b[h] + dt_b) * a_val);
+        }
+
+        if (ck > 1 && static_cast<int>(lw.ssm_conv1d_vec.size()) >= ck * conv_ch &&
+            static_cast<int>(state.conv_state.size()) >= (ck - 1) * conv_ch) {
+            const int hist_len = ck - 1;
+            for (int ch = 0; ch < conv_ch; ++ch) {
+                const float* w_ch = lw.ssm_conv1d_vec.data() + static_cast<size_t>(ch) * ck;
+                float acc = w_ch[ck - 1] * qkv_b[ch];
+                for (int t = 0; t < hist_len; ++t) {
+                    acc += w_ch[t] * state.conv_state[static_cast<size_t>(t) * conv_ch + static_cast<size_t>(ch)];
+                }
+                conv_out[static_cast<size_t>(ch)] = silu_f32(acc);
+            }
+            if (hist_len > 1) {
+                std::memmove(state.conv_state.data(),
+                             state.conv_state.data() + static_cast<size_t>(conv_ch),
+                             static_cast<size_t>(hist_len - 1) * static_cast<size_t>(conv_ch) * sizeof(float));
+            }
+            std::memcpy(state.conv_state.data() + static_cast<size_t>(hist_len - 1) * conv_ch,
+                        qkv_b, static_cast<size_t>(conv_ch) * sizeof(float));
+        } else {
+            for (int ch = 0; ch < conv_ch; ++ch) conv_out[static_cast<size_t>(ch)] = silu_f32(qkv_b[ch]);
+        }
+
+        const float* q_raw = conv_out.data();
+        const float* k_raw = conv_out.data() + key_dim;
+        const float* v_raw = conv_out.data() + 2 * key_dim;
+        for (int kh = 0; kh < num_k_heads; ++kh) {
+            const float* qh = q_raw + static_cast<size_t>(kh) * D;
+            const float* khp = k_raw + static_cast<size_t>(kh) * D;
+            float q_ss = 0.0f, k_ss = 0.0f;
+            for (int i = 0; i < D; ++i) {
+                q_ss += qh[i] * qh[i];
+                k_ss += khp[i] * khp[i];
+            }
+            const float q_inv = q_scale / std::sqrt(q_ss + cfg_.rms_eps);
+            const float k_inv = 1.0f / std::sqrt(k_ss + cfg_.rms_eps);
+            for (int r = 0; r < head_rep; ++r) {
+                const int vh = kh * head_rep + r;
+                if (vh >= num_v_heads) break;
+                float* qd = q_exp.data() + static_cast<size_t>(vh) * D;
+                float* kd = k_exp.data() + static_cast<size_t>(vh) * D;
+                for (int i = 0; i < D; ++i) {
+                    qd[i] = qh[i] * q_inv;
+                    kd[i] = khp[i] * k_inv;
+                }
+            }
+        }
+
+        gated_deltanet_step(state, q_exp.data(), k_exp.data(), v_raw, decay.data(), beta.data(), y_b, pool_.get());
+
+        for (int vh = 0; vh < num_v_heads; ++vh) {
+            float* yh = y_b + static_cast<size_t>(vh) * D;
+            const float* zh = z_b + static_cast<size_t>(vh) * D;
+            if (static_cast<int>(lw.ssm_norm_vec.size()) >= D) {
+                rms_norm(yh, yh, lw.ssm_norm_vec.data(), D, cfg_.rms_eps, false);
+            }
+            for (int i = 0; i < D; ++i) yh[i] *= sigmoid_f32(zh[i]);
+        }
+    }
+
+    // 4. Batched output projection ssm_out (reads weights ONCE for all B tokens!)
+    const int o_q8_s = (out_cols + 31) / 32;
+    const bool o_q8k = (out_cols % 256 == 0);
+    const int o_q8k_s = o_q8k ? (out_cols / 256) : 1;
+    std::vector<BlockQ8_0_F32> Oq8(static_cast<size_t>(B) * o_q8_s);
+    std::vector<BlockQ8_K> Oq8k(o_q8k ? static_cast<size_t>(B) * o_q8k_s : 0);
+    pool_->parallel_for(B, [&](int b0, int b1) {
+        for (int b = b0; b < b1; ++b) {
+            const float* yb = SsmYAll.data() + static_cast<size_t>(b) * out_cols;
+            quantize_row_q8_0(yb, Oq8.data() + static_cast<size_t>(b) * o_q8_s, out_cols);
+            if (o_q8k) quantize_row_q8_k(yb, Oq8k.data() + static_cast<size_t>(b) * o_q8k_s, out_cols);
+        }
+    });
+    matmul_batch(*pool_, *lw.ssm_out, SsmYAll.data(), Oq8.data(), o_q8k ? Oq8k.data() : nullptr, Out, B, E, out_cols);
+}
+
+void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_norm, float* Out, int B) {
+    const int E = cfg_.n_embd;
+    const int n_exp = cfg_.n_expert;
+    const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
+    const bool fused_gu = (lw.ffn_gate_up_exps != nullptr);
+    const int n_ff_e = (cfg_.n_ff_exp > 0) ? cfg_.n_ff_exp
+                     : (fused_gu ? static_cast<int>(lw.ffn_gate_up_exps->ne(1) / 2)
+                                 : (lw.ffn_gate_exps && lw.ffn_gate_exps->ne(1) > 0
+                                        ? static_cast<int>(lw.ffn_gate_exps->ne(1))
+                                        : cfg_.n_ff));
+
+    std::memset(Out, 0, static_cast<size_t>(B) * E * sizeof(float));
+    if (!lw.ffn_gate_inp || !lw.ffn_down_exps || n_exp <= 0 ||
+        (!fused_gu && (!lw.ffn_gate_exps || !lw.ffn_up_exps))) return;
+
+    // 1. Quantize X_norm once for router + all routed & shared experts
+    const int e_q8_s = E / 32;
+    const bool e_q8k = (E % 256 == 0);
+    const int e_q8k_s = e_q8k ? (E / 256) : 1;
+    std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * e_q8_s);
+    std::vector<BlockQ8_K> Xq8k(e_q8k ? static_cast<size_t>(B) * e_q8k_s : 0);
+    pool_->parallel_for(B, [&](int b0, int b1) {
+        for (int b = b0; b < b1; ++b) {
+            const float* xb = X_norm + static_cast<size_t>(b) * E;
+            quantize_row_q8_0(xb, Xq8.data() + static_cast<size_t>(b) * e_q8_s, E);
+            if (e_q8k) quantize_row_q8_k(xb, Xq8k.data() + static_cast<size_t>(b) * e_q8k_s, E);
+        }
+    });
+    const BlockQ8_K* pq8k = e_q8k ? Xq8k.data() : nullptr;
+
+    // 2. Batched router -> softmax -> top-K bucketing by expert ID (ascending order = sequential flash I/O!)
+    std::vector<float> RouterAll(static_cast<size_t>(B) * n_exp, 0.0f);
+    matmul_batch(*pool_, *lw.ffn_gate_inp, X_norm, Xq8.data(), pq8k, RouterAll.data(), B, n_exp, E);
+
+    struct ExpertAssign { int b; float wt; };
+    std::vector<std::vector<ExpertAssign>> buckets(static_cast<size_t>(n_exp));
+    std::vector<int> idx(static_cast<size_t>(n_exp));
+    for (int b = 0; b < B; ++b) {
+        float* rl = RouterAll.data() + static_cast<size_t>(b) * n_exp;
+        softmax_inplace(rl, n_exp);
+        for (int i = 0; i < n_exp; ++i) idx[i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
+                          [&](int a, int c) { return rl[a] > rl[c]; });
+        float w_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) w_sum += rl[idx[k]];
+        const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k))) * cfg_.expert_weights_scale;
+        for (int k = 0; k < top_k; ++k) {
+            const int e = idx[k];
+            buckets[static_cast<size_t>(e)].push_back({b, rl[e] * inv_w});
+        }
+    }
+
+    auto slice_expert = [](const TensorView* base, int e, int n_experts) -> TensorView {
+        TensorView tv = *base;
+        const size_t exp_bytes = base->nbytes / static_cast<size_t>(std::max(1, n_experts));
+        tv.data = base->data + static_cast<size_t>(e) * exp_bytes;
+        tv.offset = base->offset + static_cast<size_t>(e) * exp_bytes;
+        tv.nbytes = exp_bytes;
+        tv.n_dims = 2;
+        tv.dims[2] = 1;
+        return tv;
+    };
+
+    std::vector<int> active_exps;
+    active_exps.reserve(static_cast<size_t>(n_exp));
+    for (int e = 0; e < n_exp; ++e) {
+        if (!buckets[static_cast<size_t>(e)].empty()) active_exps.push_back(e);
+    }
+
+    // 3. Execute each active expert ONCE for all tokens routed to it (ascending expert order + lookahead prefetch!)
+    std::vector<float> gx_f32;
+    std::vector<BlockQ8_0_F32> gx_q8;
+    std::vector<BlockQ8_K> gx_q8k;
+    std::vector<float> egu, eg, eu, ed;
+    std::vector<BlockQ8_0_F32> eq8;
+    std::vector<BlockQ8_K> eq8k;
+    const int ff_q8_s = (n_ff_e + 31) / 32;
+    const bool ff_q8k = (n_ff_e % 256 == 0);
+    const int ff_q8k_s = ff_q8k ? (n_ff_e / 256) : 1;
+
+    for (size_t ai = 0; ai < active_exps.size(); ++ai) {
+        const int e = active_exps[ai];
+        // Async lookahead prefetch of next active expert while CPU computes current expert
+        if (ai + 1 < active_exps.size()) {
+            const int ne_next = active_exps[ai + 1];
+            if (fused_gu) {
+                const TensorView ng = slice_expert(lw.ffn_gate_up_exps, ne_next, n_exp);
+                gguf_.warmup_range(ng.offset, ng.nbytes);
+            } else {
+                const TensorView ng = slice_expert(lw.ffn_gate_exps, ne_next, n_exp);
+                const TensorView nu = slice_expert(lw.ffn_up_exps, ne_next, n_exp);
+                gguf_.warmup_range(ng.offset, ng.nbytes);
+                gguf_.warmup_range(nu.offset, nu.nbytes);
+            }
+            const TensorView nd = slice_expert(lw.ffn_down_exps, ne_next, n_exp);
+            gguf_.warmup_range(nd.offset, nd.nbytes);
+        }
+
+        const auto& grp = buckets[static_cast<size_t>(e)];
+        const int M = static_cast<int>(grp.size());
+        gx_f32.resize(static_cast<size_t>(M) * E);
+        gx_q8.resize(static_cast<size_t>(M) * e_q8_s);
+        if (e_q8k) gx_q8k.resize(static_cast<size_t>(M) * e_q8k_s);
+        for (int m = 0; m < M; ++m) {
+            const int b = grp[static_cast<size_t>(m)].b;
+            std::memcpy(gx_f32.data() + static_cast<size_t>(m) * E, X_norm + static_cast<size_t>(b) * E, static_cast<size_t>(E) * sizeof(float));
+            std::memcpy(gx_q8.data() + static_cast<size_t>(m) * e_q8_s, Xq8.data() + static_cast<size_t>(b) * e_q8_s, static_cast<size_t>(e_q8_s) * sizeof(BlockQ8_0_F32));
+            if (e_q8k) {
+                std::memcpy(gx_q8k.data() + static_cast<size_t>(m) * e_q8k_s, Xq8k.data() + static_cast<size_t>(b) * e_q8k_s, static_cast<size_t>(e_q8k_s) * sizeof(BlockQ8_K));
+            }
+        }
+
+        eg.resize(static_cast<size_t>(M) * n_ff_e);
+        if (fused_gu) {
+            egu.resize(static_cast<size_t>(M) * (2 * n_ff_e));
+            const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+            matmul_batch(*pool_, gue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, egu.data(), M, 2 * n_ff_e, E);
+            for (int m = 0; m < M; ++m) {
+                float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
+                const float* src = egu.data() + static_cast<size_t>(m) * (2 * n_ff_e);
+                std::memcpy(gm, src, static_cast<size_t>(n_ff_e) * sizeof(float));
+                if (cfg_.use_geglu) geglu_mul(gm, src + n_ff_e, n_ff_e);
+                else silu_mul(gm, src + n_ff_e, n_ff_e);
+            }
+        } else {
+            eu.resize(static_cast<size_t>(M) * n_ff_e);
+            const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+            matmul_batch(*pool_, ge, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eg.data(), M, n_ff_e, E);
+            matmul_batch(*pool_, ue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eu.data(), M, n_ff_e, E);
+            for (int m = 0; m < M; ++m) {
+                float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
+                const float* um = eu.data() + static_cast<size_t>(m) * n_ff_e;
+                if (cfg_.use_geglu) geglu_mul(gm, um, n_ff_e);
+                else silu_mul(gm, um, n_ff_e);
+            }
+        }
+
+        eq8.resize(static_cast<size_t>(M) * ff_q8_s);
+        if (ff_q8k) eq8k.resize(static_cast<size_t>(M) * ff_q8k_s);
+        for (int m = 0; m < M; ++m) {
+            const float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
+            quantize_row_q8_0(gm, eq8.data() + static_cast<size_t>(m) * ff_q8_s, n_ff_e);
+            if (ff_q8k) quantize_row_q8_k(gm, eq8k.data() + static_cast<size_t>(m) * ff_q8k_s, n_ff_e);
+        }
+
+        ed.resize(static_cast<size_t>(M) * E);
+        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+        matmul_batch(*pool_, de, eg.data(), eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), M, E, n_ff_e);
+
+        for (int m = 0; m < M; ++m) {
+            const int b = grp[static_cast<size_t>(m)].b;
+            const float wt = grp[static_cast<size_t>(m)].wt;
+            float* dst = Out + static_cast<size_t>(b) * E;
+            const float* src = ed.data() + static_cast<size_t>(m) * E;
+            for (int i = 0; i < E; ++i) dst[i] += wt * src[i];
+        }
+    }
+
+    // 4. Batched shared expert (reads shared expert weights ONCE for all B tokens!)
+    if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
+        const int n_ff_sh = (cfg_.n_ff_shexp > 0) ? cfg_.n_ff_shexp
+                          : static_cast<int>(lw.ffn_gate_shexp->ne(1));
+        if (n_ff_sh > 0) {
+            std::vector<float> sg(static_cast<size_t>(B) * n_ff_sh);
+            std::vector<float> su(static_cast<size_t>(B) * n_ff_sh);
+            matmul_batch(*pool_, *lw.ffn_gate_shexp, X_norm, Xq8.data(), pq8k, sg.data(), B, n_ff_sh, E);
+            matmul_batch(*pool_, *lw.ffn_up_shexp,   X_norm, Xq8.data(), pq8k, su.data(), B, n_ff_sh, E);
+            const int sh_q8_s = (n_ff_sh + 31) / 32;
+            const bool sh_q8k = (n_ff_sh % 256 == 0);
+            const int sh_q8k_s = sh_q8k ? (n_ff_sh / 256) : 1;
+            std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>(B) * sh_q8_s);
+            std::vector<BlockQ8_K> sq8k(sh_q8k ? static_cast<size_t>(B) * sh_q8k_s : 0);
+            pool_->parallel_for(B, [&](int b0, int b1) {
+                for (int b = b0; b < b1; ++b) {
+                    float* g_b = sg.data() + static_cast<size_t>(b) * n_ff_sh;
+                    const float* u_b = su.data() + static_cast<size_t>(b) * n_ff_sh;
+                    if (cfg_.use_geglu) geglu_mul(g_b, u_b, n_ff_sh);
+                    else silu_mul(g_b, u_b, n_ff_sh);
+                    quantize_row_q8_0(g_b, sq8.data() + static_cast<size_t>(b) * sh_q8_s, n_ff_sh);
+                    if (sh_q8k) quantize_row_q8_k(g_b, sq8k.data() + static_cast<size_t>(b) * sh_q8k_s, n_ff_sh);
+                }
+            });
+            std::vector<float> sd(static_cast<size_t>(B) * E);
+            matmul_batch(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), sh_q8k ? sq8k.data() : nullptr, sd.data(), B, E, n_ff_sh);
+            std::vector<float> sh_gates(static_cast<size_t>(B), 1.0f);
+            if (lw.ffn_gate_inp_shexp) {
+                matmul_batch(*pool_, *lw.ffn_gate_inp_shexp, X_norm, Xq8.data(), pq8k, sh_gates.data(), B, 1, E);
+                for (float& g : sh_gates) g = sigmoid_f32(g);
+            }
+            for (int b = 0; b < B; ++b) {
+                const float sc = sh_gates[static_cast<size_t>(b)];
+                float* dst = Out + static_cast<size_t>(b) * E;
+                const float* src = sd.data() + static_cast<size_t>(b) * E;
+                for (int i = 0; i < E; ++i) dst[i] += sc * src[i];
+            }
+        }
+    }
+}
+
+void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
+                                           int start_pos,
+                                           int B,
+                                           bool compute_last_logits,
+                                           const std::function<void(int done_layers, int total_layers)>& on_layer) {
+    ensure_kv_capacity(start_pos + B);
+    const int E = cfg_.n_embd;
+    const int hc = cfg_.hc_mult;
+    const int hc_dim = hc * E;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+    const int head_blocks = cfg_.head_dim / 32;
+    const int half_head = cfg_.head_dim / 2;
+
+    std::vector<float> X_hc(static_cast<size_t>(B) * hc_dim);
+    std::vector<float> Xb(static_cast<size_t>(B) * std::max(E, q_dim));
+    std::vector<float> Xb2(static_cast<size_t>(B) * E);
+    std::vector<float> HcInj(static_cast<size_t>(B) * hc, 0.0f);
+
+    std::vector<float> emb_tmp(static_cast<size_t>(E));
+    for (int b = 0; b < B; ++b) {
+        int32_t tid = token_ids[b];
+        if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+        dequantize_row(*tok_embd_, tid, emb_tmp.data(), E);
+        if (cfg_.embd_scale != 1.0f) scale_inplace(emb_tmp.data(), cfg_.embd_scale, E);
+        float* dst_b = X_hc.data() + static_cast<size_t>(b) * hc_dim;
+        for (int c = 0; c < hc; ++c) {
+            std::memcpy(dst_b + static_cast<size_t>(c) * E, emb_tmp.data(), static_cast<size_t>(E) * sizeof(float));
+        }
+    }
+
+    const int e_q8_s = E / 32;
+    const bool e_q8k = (E % 256 == 0);
+    const int e_q8k_s = e_q8k ? (E / 256) : 1;
+    const int q_q8_s = q_dim / 32;
+    const bool q_q8k = (q_dim % 256 == 0);
+    const int q_q8k_s = q_q8k ? (q_dim / 256) : 1;
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[l];
+
+        // 0. PLE layer (runs per-token in sequence order for exact n-gram/conv state)
+        if (l == cfg_.ple_layer) {
+            for (int b = 0; b < B; ++b) {
+                int32_t tid = token_ids[b];
+                if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
+                run_ple_layer(l, tid, X_hc.data() + static_cast<size_t>(b) * hc_dim);
+            }
+        }
+
+        // 1. Batched HC Mix (Attention)
+        run_hc_mix_batch(X_hc.data(), lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
+                         lw.hc_attn_inject, lw.hc_attn_down_inject, Xb.data(), HcInj.data(), B);
+
+        // 2. Batched Gated DeltaNet OR Batched Full Attention (with gated Q)
+        if (lw.is_deltanet) {
+            run_deltanet_layer_batch(l, lw, Xb.data(), Xb2.data(), B);
+        } else {
+            std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * e_q8_s);
+            std::vector<BlockQ8_K> Xq8k(e_q8k ? static_cast<size_t>(B) * e_q8k_s : 0);
+            pool_->parallel_for(B, [&](int b0, int b1) {
+                for (int b = b0; b < b1; ++b) {
+                    const float* xb_b = Xb.data() + static_cast<size_t>(b) * E;
+                    quantize_row_q8_0(xb_b, Xq8.data() + static_cast<size_t>(b) * e_q8_s, E);
+                    if (e_q8k) quantize_row_q8_k(xb_b, Xq8k.data() + static_cast<size_t>(b) * e_q8k_s, E);
+                }
+            });
+            const BlockQ8_K* pq8k = e_q8k ? Xq8k.data() : nullptr;
+
+            std::vector<float> Q(static_cast<size_t>(B) * q_dim);
+            std::vector<float> QGate(lw.has_gated_q ? static_cast<size_t>(B) * q_dim : 0);
+            std::vector<float> K(static_cast<size_t>(B) * kv_dim_);
+            std::vector<float> V(static_cast<size_t>(B) * kv_dim_);
+
+            if (lw.has_gated_q) {
+                std::vector<float> QFull(static_cast<size_t>(B) * (2 * q_dim));
+                matmul_batch(*pool_, *lw.wq, Xb.data(), Xq8.data(), pq8k, QFull.data(), B, 2 * q_dim, E);
+                for (int b = 0; b < B; ++b) {
+                    const float* qfb = QFull.data() + static_cast<size_t>(b) * (2 * q_dim);
+                    float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
+                    float* gb = QGate.data() + static_cast<size_t>(b) * q_dim;
+                    for (int h = 0; h < cfg_.n_heads; ++h) {
+                        const float* src = qfb + static_cast<size_t>(h) * (2 * cfg_.head_dim);
+                        std::memcpy(qb + static_cast<size_t>(h) * cfg_.head_dim, src, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+                        std::memcpy(gb + static_cast<size_t>(h) * cfg_.head_dim, src + cfg_.head_dim, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+                    }
+                }
+            } else {
+                matmul_batch(*pool_, *lw.wq, Xb.data(), Xq8.data(), pq8k, Q.data(), B, q_dim, E);
+            }
+            matmul_batch(*pool_, *lw.wk, Xb.data(), Xq8.data(), pq8k, K.data(), B, kv_dim_, E);
+            matmul_batch(*pool_, *lw.wv, Xb.data(), Xq8.data(), pq8k, V.data(), B, kv_dim_, E);
+
+            pool_->parallel_for(B, [&](int b0, int b1) {
+                std::vector<float> cvec(static_cast<size_t>(half_head)), svec(static_cast<size_t>(half_head));
+                for (int b = b0; b < b1; ++b) {
+                    const int pos = start_pos + b;
+                    compute_rope_cs(cvec.data(), svec.data(), rope_inv_global_.data(), half_head, static_cast<float>(pos));
+                    float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
+                    float* kb = K.data() + static_cast<size_t>(b) * kv_dim_;
+                    float* vb = V.data() + static_cast<size_t>(b) * kv_dim_;
+                    for (int h = 0; h < cfg_.n_heads; ++h) {
+                        float* qh = qb + static_cast<size_t>(h) * cfg_.head_dim;
+                        if (!lw.q_norm.empty()) rms_norm(qh, qh, lw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, false);
+                        apply_rope_neox_cs(qh, cvec.data(), svec.data(), cfg_.head_dim);
+                    }
+                    for (int h = 0; h < cfg_.n_kv_heads; ++h) {
+                        float* kh = kb + static_cast<size_t>(h) * cfg_.head_dim;
+                        if (!lw.k_norm.empty()) rms_norm(kh, kh, lw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, false);
+                        apply_rope_neox_cs(kh, cvec.data(), svec.data(), cfg_.head_dim);
+                    }
+                    quantize_row_q8_0(kb, k_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
+                    quantize_row_q8_0(vb, v_cache_[l].data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
+                }
+            });
+
+            const int n_attn_items = B * cfg_.n_kv_heads;
+            pool_->parallel_for(n_attn_items, [&](int i0, int i1) {
+                thread_local std::vector<float> att_scratch;
+                for (int item = i0; item < i1; ++item) {
+                    const int b = item / cfg_.n_kv_heads;
+                    const int kvh = item % cfg_.n_kv_heads;
+                    const int pos = start_pos + b;
+                    const int t_len = pos + 1;
+                    const float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
+                    float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
+                    const int h_base = kvh * gqa_ratio;
+                    if (static_cast<int>(att_scratch.size()) < t_len) att_scratch.resize(static_cast<size_t>(t_len));
+                    for (int g = 0; g < gqa_ratio; ++g) {
+                        const int h = h_base + g;
+                        const float* qh = qb + static_cast<size_t>(h) * cfg_.head_dim;
+                        for (int t = 0; t <= pos; ++t) {
+                            const BlockQ8_0_F32* kt = k_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                            att_scratch[static_cast<size_t>(t)] = dot_f32_q8_0_blocks(qh, kt, head_blocks) * attn_scale;
+                        }
+                        softmax_inplace(att_scratch.data(), t_len);
+                        float* out_h = out_b + static_cast<size_t>(h) * cfg_.head_dim;
+                        std::memset(out_h, 0, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+                        for (int t = 0; t <= pos; ++t) {
+                            const BlockQ8_0_F32* vt = v_cache_[l].data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                            mad_f32_q8_0_blocks(out_h, att_scratch[static_cast<size_t>(t)], vt, head_blocks);
+                        }
+                    }
+                }
+            });
+
+            std::vector<BlockQ8_0_F32> Oq8(static_cast<size_t>(B) * q_q8_s);
+            std::vector<BlockQ8_K> Oq8k(q_q8k ? static_cast<size_t>(B) * q_q8k_s : 0);
+            pool_->parallel_for(B, [&](int b0, int b1) {
+                for (int b = b0; b < b1; ++b) {
+                    float* out_b = Xb.data() + static_cast<size_t>(b) * q_dim;
+                    if (lw.has_gated_q) {
+                        const float* gb = QGate.data() + static_cast<size_t>(b) * q_dim;
+                        for (int i = 0; i < q_dim; ++i) out_b[i] *= sigmoid_f32(gb[i]);
+                    }
+                    quantize_row_q8_0(out_b, Oq8.data() + static_cast<size_t>(b) * q_q8_s, q_dim);
+                    if (q_q8k) quantize_row_q8_k(out_b, Oq8k.data() + static_cast<size_t>(b) * q_q8k_s, q_dim);
+                }
+            });
+            matmul_batch(*pool_, *lw.wo, Xb.data(), Oq8.data(), q_q8k ? Oq8k.data() : nullptr, Xb2.data(), B, E, q_dim);
+        }
+
+        // 3. HC Combine (Attention)
+        for (int b = 0; b < B; ++b) {
+            run_hc_combine(X_hc.data() + static_cast<size_t>(b) * hc_dim,
+                           Xb2.data() + static_cast<size_t>(b) * E,
+                           HcInj.data() + static_cast<size_t>(b) * hc);
+        }
+
+        // 4. Batched HC Mix (FFN)
+        run_hc_mix_batch(X_hc.data(), lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up,
+                         lw.hc_ffn_inject, lw.hc_ffn_down_inject, Xb.data(), HcInj.data(), B);
+
+        // 5. Batched Expert-Grouped MoE FFN
+        if (lw.ffn_gate_inp != nullptr) {
+            run_moe_ffn_batch(lw, Xb.data(), Xb2.data(), B);
+        } else {
+            for (int b = 0; b < B; ++b) {
+                // Dense fallback if hybrid layer has no router
+                const float* xb_b = Xb.data() + static_cast<size_t>(b) * E;
+                quantize_row_q8_0(xb_b, q8_buf_.data(), E);
+                if (e_q8k) quantize_row_q8_k(xb_b, q8k_buf_.data(), E);
+                const BlockQ8_K* pk = e_q8k ? q8k_buf_.data() : nullptr;
+                matvec(*pool_, *lw.w_gate, xb_b, q8_buf_.data(), pk, h1_.data(), cfg_.n_ff, E);
+                matvec(*pool_, *lw.w_up,   xb_b, q8_buf_.data(), pk, h2_.data(), cfg_.n_ff, E);
+                silu_mul(h1_.data(), h2_.data(), cfg_.n_ff);
+                quantize_row_q8_0(h1_.data(), q8_buf_.data(), cfg_.n_ff);
+                if (cfg_.n_ff % 256 == 0) quantize_row_q8_k(h1_.data(), q8k_buf_.data(), cfg_.n_ff);
+                matvec(*pool_, *lw.w_down, h1_.data(), q8_buf_.data(), (cfg_.n_ff % 256 == 0) ? q8k_buf_.data() : nullptr,
+                       Xb2.data() + static_cast<size_t>(b) * E, E, cfg_.n_ff);
+            }
+        }
+
+        // 6. HC Combine (FFN)
+        for (int b = 0; b < B; ++b) {
+            run_hc_combine(X_hc.data() + static_cast<size_t>(b) * hc_dim,
+                           Xb2.data() + static_cast<size_t>(b) * E,
+                           HcInj.data() + static_cast<size_t>(b) * hc);
+        }
+
+        if (on_layer) on_layer(l + 1, cfg_.n_layers);
+    }
+
+    if (compute_last_logits) {
+        const float* last_hc = X_hc.data() + static_cast<size_t>(B - 1) * hc_dim;
+        run_hc_mix(last_hc, hc_head_norm_, hc_head_down_, hc_head_up_,
+                   nullptr, nullptr, xb_.data(), nullptr);
+        const bool out_k = uses_q8k(output_weight_) && (E % 256 == 0);
+        if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
+        else quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+        matvec(*pool_, *output_weight_, xb_.data(),
+               out_k ? nullptr : q8_buf_.data(),
+               out_k ? q8k_buf_.data() : nullptr,
+               logits_.data(), cfg_.vocab_size, E);
+    }
+}
+
 void TransformerModel::forward_batch(const int32_t* token_ids,
                                      int start_pos,
                                      int B,
@@ -1710,13 +2437,8 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
         if (B == 1) forward_token(token_ids[0], start_pos, compute_last_logits);
         return;
     }
-    if (cfg_.is_qwen4) {
-        // Qwen4Exp uses 4-way Hyper-Connections + recurrent DeltaNet + PLE + sparse MoE:
-        // sequential token evaluation keeps recurrent/conv states exact and avoids 4x batch RAM bloat.
-        for (int b = 0; b < B; ++b) {
-            forward_token(token_ids[b], start_pos + b, compute_last_logits && (b == B - 1));
-            if (on_layer) on_layer(b + 1, B);
-        }
+    if (cfg_.is_qwen4 && cfg_.hc_mult > 1) {
+        forward_batch_qwen4(token_ids, start_pos, B, compute_last_logits, on_layer);
         return;
     }
     ensure_kv_capacity(start_pos + B);

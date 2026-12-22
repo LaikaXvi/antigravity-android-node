@@ -324,18 +324,27 @@ private:
     std::vector<int32_t> cached_tokens_;
 
     void run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out);
+    void run_moe_ffn_batch(const LayerWeights& lw, const float* X_norm, float* Out, int B);
     void run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
+    void run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B);
     void run_hc_mix(const float* x_hc, const std::vector<float>& w_norm,
                     const TensorView* w_down, const TensorView* w_up,
                     const TensorView* w_inject, const TensorView* w_down_inject,
                     float* out_mixed, float* out_inject);
+    void run_hc_mix_batch(const float* X_hc, const std::vector<float>& w_norm,
+                          const TensorView* w_down, const TensorView* w_up,
+                          const TensorView* w_inject, const TensorView* w_down_inject,
+                          float* Out_mixed, float* Out_inject, int B);
     void run_hc_combine(float* x_hc, const float* block_out, const float* inject);
     void run_ple_layer(int layer_idx, int32_t token_id, float* x_hc);
+    void forward_batch_qwen4(const int32_t* token_ids, int start_pos, int B,
+                             bool compute_last_logits,
+                             const std::function<void(int done_layers, int total_layers)>& on_layer);
     int32_t predict_mtp_token(const float* hidden_state, int32_t prev_token);
     static void gated_deltanet_step(GatedDeltaNetState& state,
                                     const float* q, const float* k, const float* v,
                                     const float* decay, const float* beta,
-                                    float* out);
+                                    float* out, ThreadPool* pool = nullptr);
 
     // Reusable activation scratchpads (allocated once on load -> zero per-token malloc)
     std::vector<float> x_;
