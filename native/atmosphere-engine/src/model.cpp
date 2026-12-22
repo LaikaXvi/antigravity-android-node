@@ -189,9 +189,13 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     output_weight_ = gguf_.find_tensor("output.weight");
     if (!output_weight_) output_weight_ = tok_embd_; // tied embeddings (Gemma-3 / Qwen)
 
-    if (!load_norm_vec(gguf_, "output_norm.weight", cfg_.n_embd, output_norm_)) {
-        err = "Missing output_norm.weight";
-        return false;
+    if (!load_norm_vec(gguf_, "output_norm.weight", cfg_.n_embd, output_norm_) &&
+        !load_norm_vec(gguf_, "final_norm.weight", cfg_.n_embd, output_norm_) &&
+        !load_norm_vec(gguf_, "norm.weight", cfg_.n_embd, output_norm_) &&
+        !load_norm_vec(gguf_, "output_norm.0.weight", cfg_.n_embd, output_norm_)) {
+        std::cerr << "[atmosphere-engine] Warning: output_norm.weight not found for arch=" << cfg_.arch
+                  << "; defaulting to unit norm vector\n";
+        output_norm_.assign(static_cast<size_t>(cfg_.n_embd), 1.0f);
     }
 
     layers_.resize(static_cast<size_t>(cfg_.n_layers));
@@ -204,8 +208,14 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         }
         load_norm_vec(gguf_, p + "post_attention_norm.weight", cfg_.n_embd, lw.post_attn_norm);
         if (!load_norm_vec(gguf_, p + "ffn_norm.weight", cfg_.n_embd, lw.ffn_norm)) {
-            err = "Missing " + p + "ffn_norm.weight";
-            return false;
+            if (!lw.post_attn_norm.empty()) {
+                // Qwen3.5/3.6/4 MoE stores pre-FFN norm as post_attention_norm.weight
+                lw.ffn_norm = lw.post_attn_norm;
+                lw.post_attn_norm.clear();
+            } else {
+                err = "Missing " + p + "ffn_norm.weight";
+                return false;
+            }
         }
         load_norm_vec(gguf_, p + "post_ffw_norm.weight", cfg_.n_embd, lw.post_ffn_norm);
         load_norm_vec(gguf_, p + "attn_q_norm.weight", cfg_.head_dim, lw.q_norm);

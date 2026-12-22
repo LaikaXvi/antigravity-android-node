@@ -843,6 +843,9 @@ class LocalGgufManager(
                 try {
                     val isGemma3 = file.name.contains("gemma-3", ignoreCase = true) ||
                         file.name.contains("gemma3", ignoreCase = true)
+                    val isLargeMoe = file.length() >= 15L * 1024L * 1024L * 1024L ||
+                        file.name.contains("A3B", ignoreCase = true) ||
+                        file.name.contains("MoE", ignoreCase = true)
                     val cmd = mutableListOf(
                         binaryFile.absolutePath,
                         "--model", targetPath,
@@ -858,8 +861,13 @@ class LocalGgufManager(
                         "--prio", tuning.prio.toString(),
                         "--no-warmup",
                         "--parallel", "1",
-                        "--jinja"
+                        "--jinja",
+                        "--no-reasoning-preserve"
                     )
+                    if (isLargeMoe) {
+                        // Keep 256 routed MoE experts in clean mmap/CPU instead of pinning GBs of cold experts in Adreno VRAM
+                        cmd.add("--cpu-moe")
+                    }
                     if (hasRpcCluster && ngl > 0) {
                         cmd.addAll(listOf("--rpc", rpcPeers))
                     }
