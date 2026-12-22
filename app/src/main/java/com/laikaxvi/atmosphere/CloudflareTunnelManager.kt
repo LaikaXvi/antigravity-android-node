@@ -212,9 +212,10 @@ class CloudflareTunnelManager(private val context: Context) {
                         }
                         if (!verificationStarted.compareAndSet(false, true)) return
 
-                        // When screen is off / Doze is active (or we already did a verification recycle),
-                        // publish directly after edge registration so Doze-throttled probes never loop-kill cloudflared.
-                        if (isScreenOffOrDoze() || verifyRecycles.get() >= 1) {
+                        // When screen is off / Doze is active, publish directly after edge registration
+                        // so Doze-throttled probes never loop-kill cloudflared. Always run DoH + health
+                        // verification while awake (even after a recycle) so unpropagated URLs never publish.
+                        if (isScreenOffOrDoze()) {
                             publishLive(candidate, verifiedLabel = false)
                             return
                         }
@@ -228,19 +229,24 @@ class CloudflareTunnelManager(private val context: Context) {
                                 publishLive(candidate, verifiedLabel = false)
                                 return@schedule
                             }
-                            // Wait for global public DNS (dns.google DoH) to resolve brand-new *.trycloudflare.com
-                            // BEFORE probing or publishing the beacon/pairing code — otherwise paired PCs hit
-                            // NXDOMAIN on their first fetch and their OS/router caches NXDOMAIN for 5 minutes!
+                            // Wait for BOTH global public DoH resolvers (dns.google + cloudflare-dns.com) to resolve
+                            // brand-new *.trycloudflare.com BEFORE probing or publishing the beacon/pairing code —
+                            // otherwise paired PCs hit NXDOMAIN on their first fetch and cache it for 5+ minutes!
                             if (!useNamed && candidate.contains(".trycloudflare.com")) {
                                 val host = try { URL(candidate).host } catch (_: Exception) { "" }
                                 if (host.isNotBlank()) {
-                                    for (dnsAttempt in 1..12) {
+                                    for (dnsAttempt in 1..15) {
                                         if (!wantedRunning || sessionSeq.get() != mySession || proc !== started) return@schedule
                                         if (isScreenOffOrDoze()) {
                                             publishLive(candidate, verifiedLabel = false)
                                             return@schedule
                                         }
-                                        if (probeDohARecord(host, 3_500)) break
+                                        val gOk = probeDohARecord("https://dns.google/resolve?name=$host&type=A", 3_500)
+                                        val cfOk = probeDohARecord("https://cloudflare-dns.com/dns-query?name=$host&type=A", 3_500)
+                                        if (gOk && cfOk) {
+                                            try { Thread.sleep(2000L) } catch (_: InterruptedException) { return@schedule }
+                                            break
+                                        }
                                         try { Thread.sleep(1500L) } catch (_: InterruptedException) { return@schedule }
                                     }
                                 }
@@ -431,10 +437,10 @@ class CloudflareTunnelManager(private val context: Context) {
     private fun probeHealth(urlStr: String, timeoutMs: Int): Boolean =
         probeHealthStatus(urlStr, timeoutMs) == ProbeResult.OK
 
-    private fun probeDohARecord(host: String, timeoutMs: Int): Boolean {
+    private fun probeDohARecord(dohUrl: String, timeoutMs: Int): Boolean {
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL("https://dns.google/resolve?name=$host&type=A")
+            val url = URL(dohUrl)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
