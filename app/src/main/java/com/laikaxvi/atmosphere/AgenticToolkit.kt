@@ -933,7 +933,10 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val toolCalls: JSONArray,
         val streamedDeltas: Boolean,
         val reasoning: String = "",
-        val finishReason: String = ""
+        val finishReason: String = "",
+        // Server-directed pacing (Retry-After, seconds form) on error responses,
+        // so callers retrying a 429/502/503 don't hammer a struggling upstream.
+        val retryAfterMs: Long = 0L
     )
 
     fun getSystemPrompt(): String {
@@ -1311,8 +1314,9 @@ class AgenticToolkit(private val agy: AgyProcessManager) {
         val code = conn.responseCode
         if (code !in 200..299) {
             val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+            val retryAfterMs = try { conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(0L, 60L)?.times(1000L) ?: 0L } catch (_: Exception) { 0L }
             conn.disconnect()
-            return StreamedTurnResult(code, err, "", JSONArray(), false)
+            return StreamedTurnResult(code, err, "", JSONArray(), false, retryAfterMs = retryAfterMs)
         }
 
         val contentBuf = StringBuilder()
