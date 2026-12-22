@@ -449,6 +449,15 @@ void GgufFile::set_normal_access(bool prefer_resident) {
     ::madvise(mmap_base_, file_size_, prefer_resident ? MADV_NORMAL : MADV_SEQUENTIAL);
 }
 
+void GgufFile::set_random_access() {
+    if (!mmap_base_ || file_size_ == 0) return;
+    // Sparse MoE models larger than RAM touch ~8 scattered experts out of 256 per layer.
+    // MADV_SEQUENTIAL wastes 2-3x flash bandwidth readaheading cold neighboring experts
+    // and drop-behind evicts hot shared weights. MADV_RANDOM disables speculative readahead
+    // while letting explicit MADV_WILLNEED prefetch only the selected active experts.
+    ::madvise(mmap_base_, file_size_, MADV_RANDOM);
+}
+
 void GgufFile::warmup_range(size_t offset, size_t length) const {
     if (!mmap_base_ || offset >= file_size_ || length == 0) return;
     const size_t end = std::min(file_size_, offset + length);

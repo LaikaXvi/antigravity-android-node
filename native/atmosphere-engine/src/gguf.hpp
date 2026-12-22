@@ -101,6 +101,7 @@ public:
     // when the caller decides the file fits available RAM, otherwise
     // streaming (MADV_SEQUENTIAL readahead + drop-behind).
     void set_normal_access(bool prefer_resident);
+    void set_random_access();
     void warmup_range(size_t offset, size_t length) const;
     void warmup_tensor(const TensorView* tv) const;
 

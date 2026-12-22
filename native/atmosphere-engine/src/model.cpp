@@ -751,9 +751,16 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         const size_t weight_bytes = gguf_.file_size();
         prefer_resident = init_avail == 0 ||
             weight_bytes <= (init_avail * 1024ULL * 1024ULL * 6ULL) / 5ULL;
-        gguf_.set_normal_access(prefer_resident);
+        streaming_moe_ = (!prefer_resident && cfg_.n_expert > 0);
+        if (streaming_moe_) {
+            gguf_.set_random_access();
+        } else {
+            gguf_.set_normal_access(prefer_resident);
+        }
         std::cerr << "[atmosphere-engine] Weight access: "
-                  << (prefer_resident ? "resident (MADV_NORMAL)" : "streaming (MADV_SEQUENTIAL)")
+                  << (prefer_resident ? "resident (MADV_NORMAL)"
+                                      : (streaming_moe_ ? "sparse-moe (MADV_RANDOM + targeted WILLNEED)"
+                                                        : "streaming (MADV_SEQUENTIAL)"))
                   << " file=" << (weight_bytes >> 20) << "MB MemAvailable=" << init_avail << "MB\n";
         if (init_avail > 0) {
             std::cerr << "[atmosphere-engine] mmap active; MemAvailable=" << init_avail
@@ -1366,18 +1373,20 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
     if (!lw.ffn_gate_inp || !lw.ffn_down_exps || n_exp <= 0 ||
         (!fused_gu && (!lw.ffn_gate_exps || !lw.ffn_up_exps))) return;
 
-    // 1. Quantize x_norm once for router + all active experts
+    // 1. Quantize x_norm once for router + all active experts + shared expert
     quantize_row_q8_0(x_norm, q8_buf_.data(), E);
     const bool e_q8k = (E % 256 == 0);
     if (e_q8k) quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
     const BlockQ8_K* pq8k = e_q8k ? q8k_buf_.data() : nullptr;
 
     // 2. Router logits -> softmax -> top-K selection + renormalization
-    std::vector<float> router_logits(static_cast<size_t>(n_exp), 0.0f);
+    thread_local std::vector<float> router_logits;
+    thread_local std::vector<int> idx;
+    router_logits.resize(static_cast<size_t>(n_exp));
+    idx.resize(static_cast<size_t>(n_exp));
     matvec(*pool_, *lw.ffn_gate_inp, x_norm, q8_buf_.data(), pq8k, router_logits.data(), n_exp, E);
     softmax_inplace(router_logits.data(), n_exp);
 
-    std::vector<int> idx(static_cast<size_t>(n_exp));
     for (int i = 0; i < n_exp; ++i) idx[i] = i;
     std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
                       [&](int a, int b) { return router_logits[a] > router_logits[b]; });
@@ -1385,6 +1394,9 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
     float w_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) w_sum += router_logits[idx[k]];
     const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k))) * cfg_.expert_weights_scale;
+
+    // Sort the top-K experts in ascending expert ID order so UFS flash reads are monotonic!
+    std::sort(idx.begin(), idx.begin() + top_k);
 
     auto slice_expert = [](const TensorView* base, int e, int n_experts) -> TensorView {
         TensorView tv = *base;
@@ -1397,7 +1409,7 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
         return tv;
     };
 
-    // Prefetch active expert slices from flash/page cache before computing
+    // Async lookahead prefetch all top-K active expert slices in monotonic file offset order
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
         if (fused_gu) {
@@ -1413,35 +1425,55 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
         gguf_.warmup_range(de.offset, de.nbytes);
     }
 
-    std::vector<float> eg(static_cast<size_t>(n_ff_e));
-    std::vector<float> eu(static_cast<size_t>(n_ff_e));
-    std::vector<float> egu(fused_gu ? static_cast<size_t>(2 * n_ff_e) : 0);
-    std::vector<float> ed(static_cast<size_t>(E));
-    std::vector<BlockQ8_0_F32> eq8(static_cast<size_t>((n_ff_e + 31) / 32));
-    std::vector<BlockQ8_K> eq8k(static_cast<size_t>((n_ff_e + 255) / 256));
+    // Reusable scratchpads (zero heap alloc/free per layer!)
+    thread_local std::vector<float> eg, eu, egu, ed;
+    thread_local std::vector<BlockQ8_0_F32> eq8;
+    thread_local std::vector<BlockQ8_K> eq8k;
+    if (fused_gu) {
+        egu.resize(static_cast<size_t>(2 * n_ff_e));
+    } else {
+        eg.resize(static_cast<size_t>(n_ff_e));
+        eu.resize(static_cast<size_t>(n_ff_e));
+    }
+    ed.resize(static_cast<size_t>(E));
+    eq8.resize(static_cast<size_t>((n_ff_e + 31) / 32));
+    eq8k.resize(static_cast<size_t>((n_ff_e + 255) / 256));
+
+    // Under RAM pressure on streaming MoE models, release cold routed expert pages right after use
+    // so Linux keeps the ~1.5 GB of HOT shared weights (attention, DeltaNet, HC, shared expert, lm_head) resident!
+    const bool evict_cold_exps = streaming_moe_ && (avail_ram_mb() > 0 && avail_ram_mb() < 1100);
+    const bool ff_q8k = (n_ff_e % 256) == 0;
 
     // 3. Execute only the top-K active routed experts
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
         const float wt = router_logits[e] * inv_w;
+        float* act_ptr = nullptr;
         if (fused_gu) {
             const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
             matvec(*pool_, gue, x_norm, q8_buf_.data(), pq8k, egu.data(), 2 * n_ff_e, E);
-            std::memcpy(eg.data(), egu.data(), static_cast<size_t>(n_ff_e) * sizeof(float));
-            std::memcpy(eu.data(), egu.data() + n_ff_e, static_cast<size_t>(n_ff_e) * sizeof(float));
+            if (evict_cold_exps) gguf_.release_pages(&gue);
+            act_ptr = egu.data();
+            if (cfg_.use_geglu) geglu_mul(act_ptr, act_ptr + n_ff_e, n_ff_e);
+            else silu_mul(act_ptr, act_ptr + n_ff_e, n_ff_e);
         } else {
             const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
             const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
-            matvec(*pool_, ge, x_norm, q8_buf_.data(), pq8k, eg.data(), n_ff_e, E);
-            matvec(*pool_, ue, x_norm, q8_buf_.data(), pq8k, eu.data(), n_ff_e, E);
+            matvec_dual(*pool_, ge, ue, x_norm, q8_buf_.data(), pq8k, eg.data(), eu.data(), n_ff_e, n_ff_e, E);
+            if (evict_cold_exps) {
+                gguf_.release_pages(&ge);
+                gguf_.release_pages(&ue);
+            }
+            act_ptr = eg.data();
+            if (cfg_.use_geglu) geglu_mul(act_ptr, eu.data(), n_ff_e);
+            else silu_mul(act_ptr, eu.data(), n_ff_e);
         }
-        if (cfg_.use_geglu) geglu_mul(eg.data(), eu.data(), n_ff_e);
-        else silu_mul(eg.data(), eu.data(), n_ff_e);
 
-        quantize_row_q8_0(eg.data(), eq8.data(), n_ff_e);
-        if ((n_ff_e % 256) == 0) quantize_row_q8_k(eg.data(), eq8k.data(), n_ff_e);
+        quantize_row_q8_0(act_ptr, eq8.data(), n_ff_e);
+        if (ff_q8k) quantize_row_q8_k(act_ptr, eq8k.data(), n_ff_e);
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-        matvec(*pool_, de, eg.data(), eq8.data(), (n_ff_e % 256) == 0 ? eq8k.data() : nullptr, ed.data(), E, n_ff_e);
+        matvec(*pool_, de, act_ptr, eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), E, n_ff_e);
+        if (evict_cold_exps) gguf_.release_pages(&de);
         for (int i = 0; i < E; ++i) out[i] += wt * ed[i];
     }
 
@@ -1450,17 +1482,21 @@ void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, 
         const int n_ff_sh = (cfg_.n_ff_shexp > 0) ? cfg_.n_ff_shexp
                           : static_cast<int>(lw.ffn_gate_shexp->ne(1));
         if (n_ff_sh > 0) {
-            std::vector<float> sg(static_cast<size_t>(n_ff_sh));
-            std::vector<float> su(static_cast<size_t>(n_ff_sh));
-            std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>((n_ff_sh + 31) / 32));
-            std::vector<BlockQ8_K> sq8k(static_cast<size_t>((n_ff_sh + 255) / 256));
-            matvec(*pool_, *lw.ffn_gate_shexp, x_norm, q8_buf_.data(), pq8k, sg.data(), n_ff_sh, E);
-            matvec(*pool_, *lw.ffn_up_shexp,   x_norm, q8_buf_.data(), pq8k, su.data(), n_ff_sh, E);
+            thread_local std::vector<float> sg, su;
+            thread_local std::vector<BlockQ8_0_F32> sq8;
+            thread_local std::vector<BlockQ8_K> sq8k;
+            sg.resize(static_cast<size_t>(n_ff_sh));
+            su.resize(static_cast<size_t>(n_ff_sh));
+            sq8.resize(static_cast<size_t>((n_ff_sh + 31) / 32));
+            sq8k.resize(static_cast<size_t>((n_ff_sh + 255) / 256));
+            matvec_dual(*pool_, *lw.ffn_gate_shexp, *lw.ffn_up_shexp, x_norm, q8_buf_.data(), pq8k,
+                        sg.data(), su.data(), n_ff_sh, n_ff_sh, E);
             if (cfg_.use_geglu) geglu_mul(sg.data(), su.data(), n_ff_sh);
             else silu_mul(sg.data(), su.data(), n_ff_sh);
             quantize_row_q8_0(sg.data(), sq8.data(), n_ff_sh);
-            if ((n_ff_sh % 256) == 0) quantize_row_q8_k(sg.data(), sq8k.data(), n_ff_sh);
-            matvec(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), (n_ff_sh % 256) == 0 ? sq8k.data() : nullptr, ed.data(), E, n_ff_sh);
+            const bool sh_q8k = (n_ff_sh % 256) == 0;
+            if (sh_q8k) quantize_row_q8_k(sg.data(), sq8k.data(), n_ff_sh);
+            matvec(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), sh_q8k ? sq8k.data() : nullptr, ed.data(), E, n_ff_sh);
             float sh_scale = 1.0f;
             if (lw.ffn_gate_inp_shexp) {
                 float sg_logit = 0.0f;
@@ -2129,10 +2165,12 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
         }
 
         eg.resize(static_cast<size_t>(M) * n_ff_e);
+        const bool evict_cold_exps = streaming_moe_ && (avail_ram_mb() > 0 && avail_ram_mb() < 1100);
         if (fused_gu) {
             egu.resize(static_cast<size_t>(M) * (2 * n_ff_e));
             const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
             matmul_batch(*pool_, gue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, egu.data(), M, 2 * n_ff_e, E);
+            if (evict_cold_exps) gguf_.release_pages(&gue);
             for (int m = 0; m < M; ++m) {
                 float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
                 const float* src = egu.data() + static_cast<size_t>(m) * (2 * n_ff_e);
@@ -2146,6 +2184,10 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
             const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
             matmul_batch(*pool_, ge, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eg.data(), M, n_ff_e, E);
             matmul_batch(*pool_, ue, gx_f32.data(), gx_q8.data(), e_q8k ? gx_q8k.data() : nullptr, eu.data(), M, n_ff_e, E);
+            if (evict_cold_exps) {
+                gguf_.release_pages(&ge);
+                gguf_.release_pages(&ue);
+            }
             for (int m = 0; m < M; ++m) {
                 float* gm = eg.data() + static_cast<size_t>(m) * n_ff_e;
                 const float* um = eu.data() + static_cast<size_t>(m) * n_ff_e;
@@ -2165,6 +2207,7 @@ void TransformerModel::run_moe_ffn_batch(const LayerWeights& lw, const float* X_
         ed.resize(static_cast<size_t>(M) * E);
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         matmul_batch(*pool_, de, eg.data(), eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), M, E, n_ff_e);
+        if (evict_cold_exps) gguf_.release_pages(&de);
 
         for (int m = 0; m < M; ++m) {
             const int b = grp[static_cast<size_t>(m)].b;

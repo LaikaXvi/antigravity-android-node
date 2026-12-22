@@ -926,14 +926,40 @@ inline float eval_row(GgmlType type, const uint8_t* row_ptr, const float* x, con
         }
         case GgmlType::BF16: {
             const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptr);
+            int c = 0;
+#ifdef AGY_USE_NEON
+            float32x4_t acc0 = vdupq_n_f32(0.0f);
+            float32x4_t acc1 = vdupq_n_f32(0.0f);
+            for (; c + 7 < cols; c += 8) {
+                uint16x4_t b0 = vld1_u16(wp + c);
+                uint16x4_t b1 = vld1_u16(wp + c + 4);
+                float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(b0, 16));
+                float32x4_t w1 = vreinterpretq_f32_u32(vshll_n_u16(b1, 16));
+                acc0 = vfmaq_f32(acc0, w0, vld1q_f32(x + c));
+                acc1 = vfmaq_f32(acc1, w1, vld1q_f32(x + c + 4));
+            }
+            float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
             float s = 0.0f;
-            for (int c = 0; c < cols; ++c) s += bf16_to_fp32(wp[c]) * x[c];
+#endif
+            for (; c < cols; ++c) s += bf16_to_fp32(wp[c]) * x[c];
             return s;
         }
         case GgmlType::F32: {
             const float* wp = reinterpret_cast<const float*>(row_ptr);
+            int c = 0;
+#ifdef AGY_USE_NEON
+            float32x4_t acc0 = vdupq_n_f32(0.0f);
+            float32x4_t acc1 = vdupq_n_f32(0.0f);
+            for (; c + 7 < cols; c += 8) {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(wp + c), vld1q_f32(x + c));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(wp + c + 4), vld1q_f32(x + c + 4));
+            }
+            float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
             float s = 0.0f;
-            for (int c = 0; c < cols; ++c) s += wp[c] * x[c];
+#endif
+            for (; c < cols; ++c) s += wp[c] * x[c];
             return s;
         }
         default: return 0.0f;

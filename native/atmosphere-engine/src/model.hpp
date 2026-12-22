@@ -300,6 +300,7 @@ private:
     std::unique_ptr<ThreadPool> pool_;
     OpenClBackend cl_;
     int gpu_layers_loaded_ = 0;
+    bool streaming_moe_ = false;
 
     const TensorView* tok_embd_ = nullptr;
     const TensorView* output_weight_ = nullptr;
