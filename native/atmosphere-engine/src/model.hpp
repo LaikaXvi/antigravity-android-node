@@ -215,6 +215,10 @@ private:
 
     const TensorView* tok_embd_ = nullptr;
     const TensorView* output_weight_ = nullptr;
+    const TensorView* ngram_embd_ = nullptr;  // Qwen4 20B on-disk n-gram table (mmap row lookup)
+    const TensorView* mtp_norm_ = nullptr;    // Qwen3.6/4 Multi-Token Prediction head
+    const TensorView* mtp_fc_ = nullptr;
+    const TensorView* mtp_lm_head_ = nullptr;
     std::vector<float> output_norm_;
     std::vector<LayerWeights> layers_;
 
@@ -228,6 +232,8 @@ private:
     std::vector<int32_t> cached_tokens_;
 
     void run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out);
+    void run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
+    int32_t predict_mtp_token(const float* hidden_state, int32_t prev_token);
     static void gated_deltanet_step(GatedDeltaNetState& state,
                                     const float* q, const float* k, const float* v,
                                     const float* decay, const float* beta,

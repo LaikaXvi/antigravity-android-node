@@ -198,6 +198,8 @@ size_t GgufFile::type_size(GgmlType t) {
         case GgmlType::Q5_1: return 24;
         case GgmlType::Q8_0: return 34;  // fp16 scale (2) + 32 x int8
         case GgmlType::Q8_1: return 36;
+        case GgmlType::Q2_K: return 84;  // scales[16] + qs[64] + fp16 d + fp16 dmin
+        case GgmlType::Q3_K: return 110; // hmask[32] + qs[64] + scales[12] + fp16 d
         case GgmlType::Q4_K: return 144;
         case GgmlType::Q6_K: return 210;
         case GgmlType::Q8_K: return 292;

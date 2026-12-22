@@ -211,12 +211,22 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         load_norm_vec(gguf_, p + "attn_q_norm.weight", cfg_.head_dim, lw.q_norm);
         load_norm_vec(gguf_, p + "attn_k_norm.weight", cfg_.head_dim, lw.k_norm);
 
-        lw.wq = gguf_.require_tensor(p + "attn_q.weight", err);
-        lw.wk = gguf_.require_tensor(p + "attn_k.weight", err);
-        lw.wv = gguf_.require_tensor(p + "attn_v.weight", err);
-        lw.wo = gguf_.require_tensor(p + "attn_output.weight", err);
-        if (!lw.wq || !lw.wk || !lw.wv || !lw.wo) {
-            return false;
+        // Detect Gated DeltaNet linear-attention layers first (Qwen3.5/3.6/4 hybrid layers)
+        lw.ssm_in     = gguf_.find_tensor(p + "ssm_in.weight");
+        lw.ssm_out    = gguf_.find_tensor(p + "ssm_out.weight");
+        lw.ssm_a      = gguf_.find_tensor(p + "ssm_a");
+        lw.ssm_dt     = gguf_.find_tensor(p + "ssm_dt.bias");
+        lw.ssm_conv1d = gguf_.find_tensor(p + "ssm_conv1d.weight");
+        lw.is_deltanet = (lw.ssm_in != nullptr && lw.ssm_out != nullptr);
+
+        if (!lw.is_deltanet) {
+            lw.wq = gguf_.require_tensor(p + "attn_q.weight", err);
+            lw.wk = gguf_.require_tensor(p + "attn_k.weight", err);
+            lw.wv = gguf_.require_tensor(p + "attn_v.weight", err);
+            lw.wo = gguf_.require_tensor(p + "attn_output.weight", err);
+            if (!lw.wq || !lw.wk || !lw.wv || !lw.wo) {
+                return false;
+            }
         }
         if (cfg_.n_expert > 0) {
             lw.ffn_gate_inp   = gguf_.find_tensor(p + "ffn_gate_inp.weight");
@@ -239,14 +249,15 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             lw.w_down = gguf_.require_tensor(p + "ffn_down.weight", err);
             if (!lw.w_gate || !lw.w_up || !lw.w_down) return false;
         }
-        // Optional Gated DeltaNet linear-attention tensors (Qwen3.5/3.6/4 hybrid layers)
-        lw.ssm_in     = gguf_.find_tensor(p + "ssm_in.weight");
-        lw.ssm_out    = gguf_.find_tensor(p + "ssm_out.weight");
-        lw.ssm_a      = gguf_.find_tensor(p + "ssm_a");
-        lw.ssm_dt     = gguf_.find_tensor(p + "ssm_dt.bias");
-        lw.ssm_conv1d = gguf_.find_tensor(p + "ssm_conv1d.weight");
-        lw.is_deltanet = (lw.ssm_in != nullptr && lw.ssm_out != nullptr);
     }
+
+    // Optional Qwen4 on-disk N-Gram embedding table (mmap zero-copy row lookup) & MTP head
+    ngram_embd_  = gguf_.find_tensor("ngram_embd.weight");
+    if (!ngram_embd_) ngram_embd_ = gguf_.find_tensor("per_layer_token_embd.weight");
+    mtp_norm_    = gguf_.find_tensor("mtp.norm.weight");
+    mtp_fc_      = gguf_.find_tensor("mtp.fc.weight");
+    mtp_lm_head_ = gguf_.find_tensor("mtp.lm_head.weight");
+    if (!mtp_lm_head_) mtp_lm_head_ = output_weight_;
 
     deltanet_states_.resize(static_cast<size_t>(cfg_.n_layers));
     for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -694,6 +705,70 @@ void TransformerModel::gated_deltanet_step(GatedDeltaNetState& state,
     }
 }
 
+void TransformerModel::run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out) {
+    const int E = cfg_.n_embd;
+    std::fill(out, out + E, 0.0f);
+    if (!lw.ssm_in || !lw.ssm_out || layer_idx < 0 || layer_idx >= static_cast<int>(deltanet_states_.size())) return;
+
+    auto& state = deltanet_states_[static_cast<size_t>(layer_idx)];
+    const int in_rows = static_cast<int>(lw.ssm_in->ne(1));
+    const int out_cols = static_cast<int>(lw.ssm_out->ne(0));
+    if (in_rows <= 0 || out_cols <= 0) return;
+
+    quantize_row_q8_0(x_norm, q8_buf_.data(), E);
+    quantize_row_q8_k(x_norm, q8k_buf_.data(), E);
+
+    std::vector<float> proj(static_cast<size_t>(in_rows), 0.0f);
+    matvec(*pool_, *lw.ssm_in, x_norm, q8_buf_.data(), q8k_buf_.data(), proj.data(), in_rows, E);
+
+    const int qkv_dim = state.n_heads * state.head_dim;
+    const float* q_ptr = proj.data();
+    const float* k_ptr = (in_rows >= 2 * qkv_dim) ? (proj.data() + qkv_dim) : q_ptr;
+    const float* v_ptr = (in_rows >= 3 * qkv_dim) ? (proj.data() + 2 * qkv_dim) : k_ptr;
+
+    std::vector<float> ssm_y(static_cast<size_t>(std::max(qkv_dim, out_cols)), 0.0f);
+    gated_deltanet_step(state, q_ptr, k_ptr, v_ptr, nullptr, nullptr, ssm_y.data());
+
+    std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>((out_cols + 31) / 32));
+    std::vector<BlockQ8_K> sq8k(static_cast<size_t>((out_cols + 255) / 256));
+    quantize_row_q8_0(ssm_y.data(), sq8.data(), out_cols);
+    if ((out_cols % 256) == 0) quantize_row_q8_k(ssm_y.data(), sq8k.data(), out_cols);
+    matvec(*pool_, *lw.ssm_out, ssm_y.data(), sq8.data(),
+           (out_cols % 256) == 0 ? sq8k.data() : nullptr, out, E, out_cols);
+}
+
+int32_t TransformerModel::predict_mtp_token(const float* hidden_state, int32_t prev_token) {
+    if (!mtp_fc_ || !mtp_lm_head_ || !tok_embd_) return -1;
+    const int E = cfg_.n_embd;
+    std::vector<float> emb(static_cast<size_t>(E), 0.0f);
+    dequantize_row(*tok_embd_, std::max(0, std::min(prev_token, cfg_.vocab_size - 1)), emb.data(), E);
+    std::vector<float> cat(static_cast<size_t>(2 * E), 0.0f);
+    std::memcpy(cat.data(), hidden_state, static_cast<size_t>(E) * sizeof(float));
+    std::memcpy(cat.data() + E, emb.data(), static_cast<size_t>(E) * sizeof(float));
+
+    const int fc_cols = static_cast<int>(mtp_fc_->ne(0));
+    const float* fc_in = (fc_cols == 2 * E) ? cat.data() : hidden_state;
+    std::vector<BlockQ8_0_F32> cq8(static_cast<size_t>((fc_cols + 31) / 32));
+    std::vector<BlockQ8_K> cq8k(static_cast<size_t>((fc_cols + 255) / 256));
+    quantize_row_q8_0(fc_in, cq8.data(), fc_cols);
+    if ((fc_cols % 256) == 0) quantize_row_q8_k(fc_in, cq8k.data(), fc_cols);
+
+    std::vector<float> h(static_cast<size_t>(E), 0.0f);
+    matvec(*pool_, *mtp_fc_, fc_in, cq8.data(), (fc_cols % 256) == 0 ? cq8k.data() : nullptr, h.data(), E, fc_cols);
+
+    quantize_row_q8_0(h.data(), q8_buf_.data(), E);
+    quantize_row_q8_k(h.data(), q8k_buf_.data(), E);
+    std::vector<float> mtp_logits(static_cast<size_t>(cfg_.vocab_size), 0.0f);
+    matvec(*pool_, *mtp_lm_head_, h.data(), q8_buf_.data(), q8k_buf_.data(), mtp_logits.data(), cfg_.vocab_size, E);
+
+    int32_t best_id = 0;
+    float best_val = mtp_logits[0];
+    for (int32_t i = 1; i < cfg_.vocab_size; ++i) {
+        if (mtp_logits[i] > best_val) { best_val = mtp_logits[i]; best_id = i; }
+    }
+    return best_id;
+}
+
 void TransformerModel::run_moe_ffn(const LayerWeights& lw, const float* x_norm, float* out) {
     const int E = cfg_.n_embd;
     const int n_exp = cfg_.n_expert;
@@ -796,6 +871,12 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
     ensure_kv_capacity(pos + 1);
     if (token_id < 0 || token_id >= cfg_.vocab_size) token_id = 0;
     dequantize_row(*tok_embd_, token_id, x_.data(), cfg_.n_embd);
+    if (ngram_embd_ && ngram_embd_->ne(0) == static_cast<uint64_t>(cfg_.n_embd) &&
+        static_cast<uint64_t>(token_id) < ngram_embd_->ne(1)) {
+        // Qwen4 on-disk N-Gram table: zero-copy mmap single-row lookup (no full-table RAM load)
+        dequantize_row(*ngram_embd_, token_id, xb_.data(), cfg_.n_embd);
+        add_inplace(x_.data(), xb_.data(), cfg_.n_embd);
+    }
     if (cfg_.embd_scale != 1.0f) {
         scale_inplace(x_.data(), cfg_.embd_scale, cfg_.n_embd);
     }
@@ -815,8 +896,11 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         const bool is_global = !cfg_.is_gemma3 || ((l + 1) % cfg_.global_layer_period == 0);
         const float* inv_freq = (cfg_.is_gemma3 && !is_global) ? rope_inv_local_.data() : rope_inv_global_.data();
 
-        // 1. Pre-attention RMSNorm + concurrent GPU wq || CPU wk+wv (or full GPU / full CPU)
+        // 1. Pre-attention RMSNorm -> Gated DeltaNet (if linear-attn layer) OR standard QKV attention
         rms_norm(xb_.data(), x_.data(), lw.attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
+        if (lw.is_deltanet) {
+            run_deltanet_layer(l, lw, xb_.data(), xb2_.data());
+        } else {
         if (!cl_.matvec_qkv(lw.wq, lw.wk, lw.wv, xb_.data(),
                             q_.data(), q_dim, k_.data(), v_.data(), kv_dim_, cfg_.n_embd)) {
             const bool coexec_q = cl_.has_tensor(lw.wq) && !cl_.has_tensor(lw.wk) && !cl_.has_tensor(lw.wv)
@@ -910,6 +994,7 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
             else quantize_row_q8_0(xb_.data(), q8_buf_.data(), q_dim);
         }
         linear(*lw.wo, xb_.data(), q8_buf_.data(), q8k_buf_.data(), xb2_.data(), cfg_.n_embd, q_dim);
+        }
         if (!lw.post_attn_norm.empty()) {
             rms_norm(xb2_.data(), xb2_.data(), lw.post_attn_norm.data(), cfg_.n_embd, cfg_.rms_eps, cfg_.rms_add_one);
         }
@@ -1049,6 +1134,11 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
         if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
         float* row = X.data() + static_cast<size_t>(b) * E;
         dequantize_row(*tok_embd_, tid, row, E);
+        if (ngram_embd_ && ngram_embd_->ne(0) == static_cast<uint64_t>(E) &&
+            static_cast<uint64_t>(tid) < ngram_embd_->ne(1)) {
+            dequantize_row(*ngram_embd_, tid, xb_.data(), E);
+            add_inplace(row, xb_.data(), E);
+        }
         if (cfg_.embd_scale != 1.0f) {
             scale_inplace(row, cfg_.embd_scale, E);
         }
@@ -1072,9 +1162,9 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
             matmul_batch(*pool_, W, Xin, Xq0, Xqk, Yout, B, rows, cols);
         };
 
-        const bool qkv_gpu = cl_.has_tensor(lw.wq) && cl_.has_tensor(lw.wk) && cl_.has_tensor(lw.wv);
-        const bool qkv_need_k = !qkv_gpu && (uses_q8k(lw.wq) || uses_q8k(lw.wk) || uses_q8k(lw.wv));
-        const bool qkv_need_0 = !qkv_gpu && (!uses_q8k(lw.wq) || !uses_q8k(lw.wk) || !uses_q8k(lw.wv));
+        const bool qkv_gpu = !lw.is_deltanet && cl_.has_tensor(lw.wq) && cl_.has_tensor(lw.wk) && cl_.has_tensor(lw.wv);
+        const bool qkv_need_k = !lw.is_deltanet && !qkv_gpu && (uses_q8k(lw.wq) || uses_q8k(lw.wk) || uses_q8k(lw.wv));
+        const bool qkv_need_0 = !lw.is_deltanet && !qkv_gpu && (!uses_q8k(lw.wq) || !uses_q8k(lw.wk) || !uses_q8k(lw.wv));
         pool_->parallel_for(B, [&](int b0, int b1) {
             for (int b = b0; b < b1; ++b) {
                 float* xb_b = Xb.data() + static_cast<size_t>(b) * E;
@@ -1084,6 +1174,11 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
                 if (qkv_need_0) quantize_row_q8_0(xb_b, Xq8.data()  + static_cast<size_t>(b) * e_q8_stride, E);
             }
         });
+        if (lw.is_deltanet) {
+            for (int b = 0; b < B; ++b) {
+                run_deltanet_layer(l, lw, Xb.data() + static_cast<size_t>(b) * E, Xb2.data() + static_cast<size_t>(b) * E);
+            }
+        } else {
         const BlockQ8_0_F32* pq8_attn  = qkv_need_0 ? Xq8.data()  : nullptr;
         const BlockQ8_K*     pq8k_attn = qkv_need_k ? Xq8k.data() : nullptr;
         batch_lin(*lw.wq, Xb.data(), pq8_attn, pq8k_attn, Q.data(), q_dim, E);
@@ -1179,6 +1274,7 @@ void TransformerModel::forward_batch(const int32_t* token_ids,
         }
 
         batch_lin(*lw.wo, Xb.data(), wo_k ? nullptr : Xq8.data(), wo_k ? Xq8k.data() : nullptr, Xb2.data(), E, q_dim);
+        }
 
         const bool is_moe_layer = (lw.ffn_gate_inp != nullptr);
         const bool ffn_gpu = !is_moe_layer && cl_.has_tensor(lw.w_gate) && cl_.has_tensor(lw.w_up);
@@ -1534,6 +1630,9 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     if (common == prompt.size() && common > 0) --common;
 
     cached_tokens_.resize(common);
+    if (common == 0) {
+        for (auto& st : deltanet_states_) st.reset();
+    }
     const size_t n_prefill = prompt.size() - common;
     std::cerr << "[atmosphere-engine] Generate: msgs=" << messages.size()
               << " prompt_tok=" << prompt.size() << " cached=" << common

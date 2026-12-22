@@ -774,10 +774,136 @@ inline float dot_tq_f32(GgmlType type, const uint8_t* row_ptr, const float* x, i
     return s;
 }
 
+inline float dot_q2_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
+    // ggml Q2_K: scales[16] + qs[64] + fp16 d (80..81) + fp16 dmin (82..83) = 84 bytes / 256 elems
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + static_cast<size_t>(i) * 84;
+        const uint8_t* scales = blk;
+        const uint8_t* qs = blk + 16;
+        uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, blk + 80, 2);
+        std::memcpy(&dmh, blk + 82, 2);
+        const float d = fp16_to_fp32(dh);
+        const float dmin = fp16_to_fp32(dmh);
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t* q = qs + (n / 128) * 32;
+            for (int j = 0; j < 4; ++j) {
+                const int shift = j * 2;
+                const BlockQ8_0_F32& x0 = xb[(n + j * 32) / 32];
+                const int sc0 = scales[is] & 0x0F;
+                const int mn0 = scales[is] >> 4;
+                ++is;
+                int32_t dot0 = 0, sumx0 = 0;
+                for (int l = 0; l < 16; ++l) {
+                    const int qv = (q[l] >> shift) & 3;
+                    dot0 += qv * x0.qs[l];
+                    sumx0 += x0.qs[l];
+                }
+                const int sc1 = scales[is] & 0x0F;
+                const int mn1 = scales[is] >> 4;
+                ++is;
+                int32_t dot1 = 0, sumx1 = 0;
+                for (int l = 0; l < 16; ++l) {
+                    const int qv = (q[16 + l] >> shift) & 3;
+                    dot1 += qv * x0.qs[16 + l];
+                    sumx1 += x0.qs[16 + l];
+                }
+                sumf += x0.d * (d * static_cast<float>(sc0 * dot0 + sc1 * dot1)
+                              - dmin * static_cast<float>(mn0 * sumx0 + mn1 * sumx1));
+            }
+        }
+    }
+    return sumf;
+}
+
+inline float dot_q3_k_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
+    // ggml Q3_K: hmask[32] + qs[64] + scales[12] + fp16 d (108..109) = 110 bytes / 256 elems
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + static_cast<size_t>(i) * 110;
+        const uint8_t* hm = blk;
+        const uint8_t* qs = blk + 32;
+        const uint8_t* sc_raw = blk + 96;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk + 108, 2);
+        const float d = fp16_to_fp32(dh);
+
+        int8_t scales[16];
+        for (int j = 0; j < 4; ++j) {
+            scales[j + 0]  = static_cast<int8_t>(((sc_raw[j + 0] & 0x0F) | ((sc_raw[j + 8] & 0x03) << 4)) - 32);
+            scales[j + 4]  = static_cast<int8_t>(((sc_raw[j + 4] & 0x0F) | (((sc_raw[j + 8] >> 2) & 0x03) << 4)) - 32);
+            scales[j + 8]  = static_cast<int8_t>(((sc_raw[j + 0] >> 4)   | (((sc_raw[j + 8] >> 4) & 0x03) << 4)) - 32);
+            scales[j + 12] = static_cast<int8_t>(((sc_raw[j + 4] >> 4)   | (((sc_raw[j + 8] >> 6) & 0x03) << 4)) - 32);
+        }
+
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+        int is = 0;
+        uint8_t m = 1;
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t* q = qs + (n / 128) * 32;
+            for (int j = 0; j < 4; ++j) {
+                const int shift = j * 2;
+                const BlockQ8_0_F32& x0 = xb[(n + j * 32) / 32];
+                int32_t dot0 = 0;
+                for (int l = 0; l < 16; ++l) {
+                    const int qv = ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
+                    dot0 += qv * x0.qs[l];
+                }
+                int32_t dot1 = 0;
+                for (int l = 0; l < 16; ++l) {
+                    const int qv = ((q[16 + l] >> shift) & 3) - ((hm[16 + l] & m) ? 0 : 4);
+                    dot1 += qv * x0.qs[16 + l];
+                }
+                sumf += d * x0.d * static_cast<float>(scales[is] * dot0 + scales[is + 1] * dot1);
+                is += 2;
+                m = static_cast<uint8_t>(m << 1);
+            }
+        }
+    }
+    return sumf;
+}
+
+inline float dot_iq4_xs_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
+    // ggml IQ4_XS: fp16 d (2B) + uint16 scales_h (2B) + scales_l[4] (4B) + qs[128] = 136 bytes / 256 elems
+    static constexpr int8_t kvalues_iq4nl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + static_cast<size_t>(i) * 136;
+        uint16_t dh = 0, scales_h = 0;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&scales_h, blk + 2, 2);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* qs = blk + 8;
+        const float d = fp16_to_fp32(dh);
+        const BlockQ8_0_F32* xb = x_q8 + i * 8;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+            const float dl = d * static_cast<float>(ls - 32);
+            const uint8_t* q = qs + ib * 16;
+            const int8_t* qx = xb[ib].qs;
+            int32_t dot = 0;
+            for (int l = 0; l < 16; ++l) {
+                dot += kvalues_iq4nl[q[l] & 0x0F] * qx[l];
+                dot += kvalues_iq4nl[q[l] >> 4]   * qx[l + 16];
+            }
+            sumf += dl * xb[ib].d * static_cast<float>(dot);
+        }
+    }
+    return sumf;
+}
+
 inline float eval_row(GgmlType type, const uint8_t* row_ptr, const float* x, const BlockQ8_0_F32* x_q8, int cols, int nb) {
     switch (type) {
         case GgmlType::Q4_0: return dot_q4_0_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q8_0: return dot_q8_0_q8_0(row_ptr, x_q8, nb);
+        case GgmlType::Q2_K: return dot_q2_k_q8_0(row_ptr, x_q8, nb);
+        case GgmlType::Q3_K: return dot_q3_k_q8_0(row_ptr, x_q8, nb);
+        case GgmlType::IQ4_XS: return dot_iq4_xs_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q6_K: return dot_q6_k_q8_0(row_ptr, x_q8, nb);
         case GgmlType::Q4_K: return dot_q4_k_q8_0(row_ptr, x_q8, nb);
         case GgmlType::TQ1_0:
