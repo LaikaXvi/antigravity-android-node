@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
 #endif
     int gpu_layers = 0;
     int gpu_budget_mb = 0; // --gpu-budget-mb: explicit Adreno upload budget (0 = auto-conservative)
+    int moe_top_k = 0;     // --moe-top-k N: optional active MoE expert cap (0 = model default)
     int prio = 0; // --prio N: request nice = -N (best effort; 0 = untouched)
     std::string cpu_mask;
     std::string kv_dir;
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads" || a == "-t") threads = std::atoi(next().c_str());
         else if (a == "--gpu-layers" || a == "-ngl") gpu_layers = std::atoi(next().c_str());
         else if (a == "--gpu-budget-mb") gpu_budget_mb = std::atoi(next().c_str());
+        else if (a == "--moe-top-k") moe_top_k = std::atoi(next().c_str());
         else if (a == "--cpu-mask") cpu_mask = next();
         else if (a == "--kv-dir") kv_dir = next();
         else if (a == "--uds") uds_path = next();
@@ -158,7 +160,7 @@ int main(int argc, char** argv) {
     }
 
     if (model_path.empty()) {
-        std::cerr << "[atmosphere-engine] Usage: atmosphere-engine --model <path.gguf> [--host 127.0.0.1] [--port 8767] [--ctx-size 2048] [--threads N] [--gpu-layers 0] [--api-key TOKEN]\n";
+        std::cerr << "[atmosphere-engine] Usage: atmosphere-engine --model <path.gguf> [--host 127.0.0.1] [--port 8767] [--ctx-size 2048] [--threads N] [--gpu-layers 0] [--moe-top-k 0] [--api-key TOKEN]\n";
         return 1;
     }
 
@@ -182,6 +184,9 @@ int main(int argc, char** argv) {
     if (!model.load(model_path, ctx_size, threads, gpu_layers, err, gpu_budget_mb)) {
         std::cerr << "[atmosphere-engine] Load failed: " << err << "\n";
         return 2;
+    }
+    if (moe_top_k > 0) {
+        model.set_moe_top_k_cap(moe_top_k);
     }
     const auto& cfg = model.config();
     std::cerr << "[atmosphere-engine] Ready! arch=" << cfg.arch

@@ -8278,6 +8278,20 @@ class NativeChatController(
                     }
                 }
                 else -> {
+                    if (trimmed.lowercase().startsWith("/topk")) {
+                        val arg = trimmed.substringAfter("/topk").trim()
+                        val n = arg.toIntOrNull()
+                        if (rt == null) {
+                            AgyConsoleHandler.emitRaw("Start Host World first.", "line-err")
+                        } else if (n == null || n < 0 || n > 32) {
+                            val cur = rt.server.localGguf.moeTopKCap
+                            AgyConsoleHandler.emitRaw("MoE top-K cap: ${if (cur == 0) "auto (model default)" else "$cur experts"}. Usage: /topk 6 (or 4, 8, 0=default), then reload model.", "line-ok")
+                        } else {
+                            rt.server.localGguf.moeTopKCap = n
+                            AgyConsoleHandler.emitRaw("Set MoE top-K cap = ${if (n == 0) "auto (model default)" else "$n experts"}. Reload model to apply.", "line-ok")
+                        }
+                        return
+                    }
                     if (rt == null) {
                         AgyConsoleHandler.emitRaw("Start Host World first to run commands.", "line-err")
                     } else {

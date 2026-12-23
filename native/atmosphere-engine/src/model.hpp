@@ -124,9 +124,16 @@ struct ModelConfig {
     // Mixture-of-Experts (MoE) metadata (0 for dense models)
     int n_expert = 0;
     int n_expert_used = 0;
+    int moe_top_k_cap = 0; // optional cap (0 = use full n_expert_used; e.g. 6 or 4 for faster UFS streaming)
     int n_ff_exp = 0;
     int n_ff_shexp = 0;
     float expert_weights_scale = 1.0f;
+    int active_moe_top_k() const {
+        if (n_expert <= 0) return 0;
+        int k = std::max(1, std::min(n_expert_used, n_expert));
+        if (moe_top_k_cap > 0) k = std::min(k, moe_top_k_cap);
+        return k;
+    }
 
     // Qwen4 Hyper-Connections & Gated DeltaNet metadata
     int hc_mult = 1;
@@ -278,6 +285,7 @@ public:
                  const std::function<bool(const ToolCallEvent& ev)>& on_tool_call = nullptr);
 
     const ModelConfig& config() const { return cfg_; }
+    void set_moe_top_k_cap(int k) { cfg_.moe_top_k_cap = std::max(0, k); }
     double last_tok_per_sec() const { return last_tok_per_sec_.load(std::memory_order_relaxed); }
     // EMA of speculative-draft acceptance (0..1), surfaced on /health so the
     // harness can see whether speculation is earning its keep on this model.
@@ -347,6 +355,9 @@ private:
         bool valid() const { return pos > 0 && !s_bf16.empty(); }
     };
     RecurrentCheckpoint recr_ckpt_;
+    RecurrentCheckpoint prefix_ckpt_;
+    void capture_recurrent_ckpt(RecurrentCheckpoint& dst, size_t pos) const;
+    bool restore_recurrent_ckpt(const RecurrentCheckpoint& src);
 
     // Fixed-budget in-RAM frequency-aware LRU cache for streaming MoE expert slices.
     // Keeps Zipf-hot experts pinned in RAM and drops cold pread pages from kernel page cache
@@ -628,11 +639,38 @@ private:
     };
     MoEIoPool moe_io_;
 
+    // Native Qwen4 Layer-40 MTP (Multi-Token Prediction) speculative draft block
+    struct Qwen4MtpBlock {
+        bool loaded = false;
+        int layer_idx = -1;
+        LayerWeights layer;
+        const TensorView* eh_proj = nullptr;
+        std::vector<float> enorm;
+        std::vector<float> hnorm;
+        std::vector<float> hc_head_norm;
+        const TensorView* hc_head_down = nullptr;
+        const TensorView* hc_head_up = nullptr;
+        std::vector<BlockQ8_0_F32> k_cache;
+        std::vector<BlockQ8_0_F32> v_cache;
+        int kv_cap = 0;
+        void clear() {
+            loaded = false;
+            layer_idx = -1;
+            eh_proj = hc_head_down = hc_head_up = nullptr;
+            enorm.clear(); hnorm.clear(); hc_head_norm.clear();
+            k_cache.clear(); v_cache.clear();
+            kv_cap = 0;
+        }
+    };
+    Qwen4MtpBlock qwen4_mtp_;
+    std::vector<float> qwen4_last_hc_; // trunk x_hc_ after last forward_token / forward_batch_qwen4
+
     void prefetch_layer_dense(int layer_idx) const;
     void run_moe_ffn(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
     void run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B);
     void run_deltanet_layer(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
-    void run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B);
+    void run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B,
+                                  RecurrentCheckpoint* step_ckpts = nullptr, int n_step_ckpts = 0);
     void run_hc_mix(const float* x_hc, const std::vector<float>& w_norm,
                     const TensorView* w_down, const TensorView* w_up,
                     const TensorView* w_inject, const TensorView* w_down_inject,
@@ -645,7 +683,12 @@ private:
     void run_ple_layer(int layer_idx, int32_t token_id, float* x_hc);
     void forward_batch_qwen4(const int32_t* token_ids, int start_pos, int B,
                              bool compute_last_logits,
-                             const std::function<void(int done_layers, int total_layers)>& on_layer);
+                             const std::function<void(int done_layers, int total_layers)>& on_layer,
+                             float* out_all_logits = nullptr,
+                             float* out_all_hc = nullptr,
+                             RecurrentCheckpoint* step_ckpts = nullptr,
+                             int n_step_ckpts = 0);
+    int32_t predict_qwen4_mtp_token(const float* h_hc_in, int32_t tok_id, int pos, float* h_hc_out);
     int32_t predict_mtp_token(const float* hidden_state, int32_t prev_token);
     static void gated_deltanet_step(GatedDeltaNetState& state,
                                     const float* q, const float* k, const float* v,

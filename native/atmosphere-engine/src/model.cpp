@@ -438,11 +438,67 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     } else {
         ple_state_.init(0, 0);
     }
+    qwen4_mtp_.clear();
+    if (cfg_.is_qwen4 && cfg_.hc_mult > 1 && n_layers_nextn > 0) {
+        const int ml = cfg_.n_layers;
+        const std::string mp = "blk." + std::to_string(ml) + ".";
+        qwen4_mtp_.layer_idx = ml;
+        qwen4_mtp_.eh_proj = gguf_.find_tensor(mp + "nextn.eh_proj.weight");
+        qwen4_mtp_.hc_head_down = gguf_.find_tensor(mp + "nextn.hc_head_down.weight");
+        qwen4_mtp_.hc_head_up   = gguf_.find_tensor(mp + "nextn.hc_head_up.weight");
+        const bool ok_norms =
+            load_tensor_f32(gguf_, mp + "nextn.enorm.weight", qwen4_mtp_.enorm) &&
+            load_tensor_f32(gguf_, mp + "nextn.hnorm.weight", qwen4_mtp_.hnorm) &&
+            load_tensor_f32(gguf_, mp + "nextn.hc_head_norm.weight", qwen4_mtp_.hc_head_norm);
+        auto& mlw = qwen4_mtp_.layer;
+        const bool ok_hc =
+            load_tensor_f32(gguf_, mp + "hc_attn_norm.weight", mlw.hc_attn_norm) &&
+            load_tensor_f32(gguf_, mp + "hc_ffn_norm.weight", mlw.hc_ffn_norm);
+        mlw.hc_attn_up = gguf_.find_tensor(mp + "hc_attn_up.weight");
+        mlw.hc_attn_down_inject = gguf_.find_tensor(mp + "hc_attn_down_inject.weight");
+        mlw.hc_attn_down = gguf_.find_tensor(mp + "hc_attn_down.weight");
+        mlw.hc_attn_inject = gguf_.find_tensor(mp + "hc_attn_inject.weight");
+        mlw.hc_ffn_up = gguf_.find_tensor(mp + "hc_ffn_up.weight");
+        mlw.hc_ffn_down_inject = gguf_.find_tensor(mp + "hc_ffn_down_inject.weight");
+        mlw.hc_ffn_down = gguf_.find_tensor(mp + "hc_ffn_down.weight");
+        mlw.hc_ffn_inject = gguf_.find_tensor(mp + "hc_ffn_inject.weight");
+        load_norm_vec(gguf_, mp + "attn_q_norm.weight", cfg_.head_dim, mlw.q_norm);
+        load_norm_vec(gguf_, mp + "attn_k_norm.weight", cfg_.head_dim, mlw.k_norm);
+        mlw.wq = gguf_.find_tensor(mp + "attn_q.weight");
+        mlw.wk = gguf_.find_tensor(mp + "attn_k.weight");
+        mlw.wv = gguf_.find_tensor(mp + "attn_v.weight");
+        mlw.wo = gguf_.find_tensor(mp + "attn_output.weight");
+        if (mlw.wq) mlw.has_gated_q = (mlw.wq->ne(1) == static_cast<uint64_t>(2 * cfg_.n_heads * cfg_.head_dim));
+        mlw.ffn_gate_inp       = gguf_.find_tensor(mp + "ffn_gate_inp.weight");
+        mlw.ffn_gate_exps      = gguf_.find_tensor(mp + "ffn_gate_exps.weight");
+        mlw.ffn_up_exps        = gguf_.find_tensor(mp + "ffn_up_exps.weight");
+        mlw.ffn_gate_up_exps   = gguf_.find_tensor(mp + "ffn_gate_up_exps.weight");
+        mlw.ffn_down_exps      = gguf_.find_tensor(mp + "ffn_down_exps.weight");
+        mlw.ffn_gate_inp_shexp = gguf_.find_tensor(mp + "ffn_gate_inp_shexp.weight");
+        mlw.ffn_gate_shexp     = gguf_.find_tensor(mp + "ffn_gate_shexp.weight");
+        mlw.ffn_up_shexp       = gguf_.find_tensor(mp + "ffn_up_shexp.weight");
+        mlw.ffn_down_shexp     = gguf_.find_tensor(mp + "ffn_down_shexp.weight");
+        const bool has_hc_attn = mlw.hc_attn_up && (mlw.hc_attn_down_inject || (mlw.hc_attn_down && mlw.hc_attn_inject));
+        const bool has_hc_ffn  = mlw.hc_ffn_up  && (mlw.hc_ffn_down_inject  || (mlw.hc_ffn_down  && mlw.hc_ffn_inject));
+        const bool has_moe     = mlw.ffn_gate_inp && mlw.ffn_down_exps &&
+                                 (mlw.ffn_gate_up_exps || (mlw.ffn_gate_exps && mlw.ffn_up_exps));
+        if (qwen4_mtp_.eh_proj && qwen4_mtp_.hc_head_down && qwen4_mtp_.hc_head_up &&
+            ok_norms && ok_hc && has_hc_attn && has_hc_ffn &&
+            mlw.wq && mlw.wk && mlw.wv && mlw.wo && has_moe) {
+            qwen4_mtp_.loaded = true;
+        } else {
+            qwen4_mtp_.clear();
+        }
+    }
+    if (const char* env_tk = std::getenv("AGY_MOE_TOP_K")) {
+        const int v = std::atoi(env_tk);
+        if (v > 0) cfg_.moe_top_k_cap = v;
+    }
     if (cfg_.is_qwen4) {
         std::cerr << "[atmosphere-engine] Qwen4Exp native mode: layers=" << cfg_.n_layers
-                  << " (nextn=" << n_layers_nextn << " skipped)"
+                  << " (nextn=" << n_layers_nextn << (qwen4_mtp_.loaded ? " MTP-draft-ready" : " skipped") << ")"
                   << " deltanet=" << n_deltanet_layers << " hc=" << cfg_.hc_mult
-                  << " experts=" << cfg_.n_expert << "x" << cfg_.n_expert_used
+                  << " experts=" << cfg_.n_expert << "x" << cfg_.active_moe_top_k()
                   << " ple_layer=" << cfg_.ple_layer << " ple_embd=" << cfg_.ple_n_embd << "\n";
     }
 
@@ -455,6 +511,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     ensure_kv_capacity(256);
     cached_tokens_.clear();
     recr_ckpt_.clear();
+    prefix_ckpt_.clear();
 
     // Compute lightweight model signature so KV snapshots are only loaded for matching model+dims
     model_sig_ = static_cast<uint64_t>(gguf_.file_size()) ^
@@ -553,6 +610,51 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     if (gpu_layers > 0 && cfg_.n_layers > 0) {
         std::string cl_info;
         if (cl_.init(cl_info)) {
+            if (cfg_.is_qwen4 && output_weight_) {
+                const size_t avail_mb = avail_ram_mb();
+                const size_t out_mb = output_weight_->nbytes >> 20;
+                const size_t budget_mb = gpu_budget_mb > 0
+                    ? static_cast<size_t>(gpu_budget_mb)
+                    : (avail_mb > 1800 ? std::min<size_t>(900, ((avail_mb - 1200) * 60) / 100) : 0);
+                if (out_mb > 0 && out_mb <= budget_mb && cl_.upload_tensor(output_weight_)) {
+                    const int E = cfg_.n_embd;
+                    const int V = cfg_.vocab_size;
+                    std::vector<float> tx(static_cast<size_t>(E));
+                    for (int i = 0; i < E; ++i) tx[i] = static_cast<float>((i % 17) - 8) * 0.125f;
+                    std::vector<float> yg(static_cast<size_t>(V), 0.0f);
+                    std::vector<float> yc(static_cast<size_t>(V), 0.0f);
+                    cl_.matvec(output_weight_, tx.data(), yg.data(), V, E); // JIT warmup
+                    auto tg0 = std::chrono::steady_clock::now();
+                    const bool ok_g = cl_.matvec(output_weight_, tx.data(), yg.data(), V, E);
+                    double gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+
+                    std::vector<BlockQ8_0_F32> tx_q8(static_cast<size_t>(E / 32));
+                    std::vector<BlockQ8_K> tx_q8k(static_cast<size_t>(std::max(1, E / 256)));
+                    const bool out_k = uses_q8k(output_weight_) && (E % 256 == 0);
+                    if (out_k) quantize_row_q8_k(tx.data(), tx_q8k.data(), E);
+                    else quantize_row_q8_0(tx.data(), tx_q8.data(), E);
+                    auto tc0 = std::chrono::steady_clock::now();
+                    matvec(*pool_, *output_weight_, tx.data(), out_k ? nullptr : tx_q8.data(), out_k ? tx_q8k.data() : nullptr, yc.data(), V, E);
+                    double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+
+                    std::vector<float> row0(static_cast<size_t>(E), 0.0f);
+                    dequantize_row(*output_weight_, 0, row0.data(), E);
+                    double ref0 = 0.0;
+                    for (int i = 0; i < E; ++i) ref0 += static_cast<double>(row0[i]) * static_cast<double>(tx[i]);
+                    const double rel = std::fabs(yg[0] - static_cast<float>(ref0)) / std::max(1.0, std::fabs(ref0));
+                    std::cerr << "[atmosphere-engine] Qwen4 OpenCL lm_head probe (" << cl_info << "): gpu_ms="
+                              << static_cast<int>(gpu_ms) << " cpu_ms=" << static_cast<int>(cpu_ms)
+                              << " rel_err=" << rel << "\n";
+                    if (ok_g && rel <= 0.02 && gpu_ms < cpu_ms * 0.95) {
+                        gguf_.release_pages(output_weight_);
+                        std::cerr << "[atmosphere-engine] Qwen4 OpenCL active on lm_head (" << out_mb << " MB)\n";
+                    } else {
+                        cl_.shutdown();
+                    }
+                } else {
+                    cl_.shutdown();
+                }
+            } else {
             const auto& l0 = layers_[0];
             bool use_opencl = (l0.wq && l0.w_up && l0.w_gate)
                            && cl_.upload_tensor(l0.wq)
@@ -744,6 +846,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                     std::cerr << "[atmosphere-engine] Released ~" << (released_bytes / (1024 * 1024))
                               << " MB of duplicate mmap page cache for GPU-resident tensors\n";
                 }
+            }
             }
         } else {
             std::cerr << "[atmosphere-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON CPU\n";
@@ -1472,6 +1575,157 @@ int32_t TransformerModel::predict_mtp_token(const float* hidden_state, int32_t p
     return best_id;
 }
 
+int32_t TransformerModel::predict_qwen4_mtp_token(const float* h_hc_in, int32_t tok_id, int pos, float* h_hc_out) {
+    if (!qwen4_mtp_.loaded || !tok_embd_ || !output_weight_ || !h_hc_in) return -1;
+    const int E = cfg_.n_embd;
+    const int hc = cfg_.hc_mult;
+    const int hc_dim = hc * E;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+    const int head_blocks = cfg_.head_dim / 32;
+
+    if (tok_id < 0 || tok_id >= cfg_.vocab_size) tok_id = 0;
+    // 1. e_norm = rms_norm(tok_embd[tok_id], enorm), h_norm = rms_norm(h_hc_in, hnorm) over full hc_dim
+    std::vector<float> e_norm(static_cast<size_t>(E));
+    std::vector<float> h_norm(static_cast<size_t>(hc_dim));
+    dequantize_row(*tok_embd_, tok_id, e_norm.data(), E);
+    if (cfg_.embd_scale != 1.0f) scale_inplace(e_norm.data(), cfg_.embd_scale, E);
+    rms_norm(e_norm.data(), e_norm.data(), qwen4_mtp_.enorm.data(), E, cfg_.rms_eps, false);
+    rms_norm(h_norm.data(), h_hc_in, qwen4_mtp_.hnorm.data(), hc_dim, cfg_.rms_eps, false);
+
+    // 2. eh_proj([e_norm; h_norm_c]) -> res_hc_c for each stream c = 0..hc-1
+    std::vector<float> res_hc(static_cast<size_t>(hc_dim), 0.0f);
+    std::vector<float> eh_in(static_cast<size_t>(2 * E));
+    std::vector<BlockQ8_0_F32> eh_q8(static_cast<size_t>((2 * E) / 32));
+    const bool eh_k = uses_q8k(qwen4_mtp_.eh_proj) && ((2 * E) % 256 == 0);
+    std::vector<BlockQ8_K> eh_q8k(eh_k ? static_cast<size_t>((2 * E) / 256) : 0);
+    std::memcpy(eh_in.data(), e_norm.data(), static_cast<size_t>(E) * sizeof(float));
+    for (int c = 0; c < hc; ++c) {
+        std::memcpy(eh_in.data() + E, h_norm.data() + static_cast<size_t>(c) * E, static_cast<size_t>(E) * sizeof(float));
+        quantize_row_q8_0(eh_in.data(), eh_q8.data(), 2 * E);
+        if (eh_k) quantize_row_q8_k(eh_in.data(), eh_q8k.data(), 2 * E);
+        matvec(*pool_, *qwen4_mtp_.eh_proj, eh_in.data(), eh_q8.data(),
+               eh_k ? eh_q8k.data() : nullptr,
+               res_hc.data() + static_cast<size_t>(c) * E, E, 2 * E);
+    }
+
+    const auto& mlw = qwen4_mtp_.layer;
+    std::vector<float> hc_inject(static_cast<size_t>(hc), 0.0f);
+
+    // 3. HC Mix (Attn) -> Full gated-Q attention (with its own compact KV cache) -> HC Combine
+    run_hc_mix(res_hc.data(), mlw.hc_attn_norm, mlw.hc_attn_down, mlw.hc_attn_up,
+               mlw.hc_attn_inject, mlw.hc_attn_down_inject, xb_.data(), hc_inject.data());
+
+    const bool qkv_k = (uses_q8k(mlw.wq) || uses_q8k(mlw.wk) || uses_q8k(mlw.wv)) && (E % 256 == 0);
+    if (qkv_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
+    quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+    const BlockQ8_K* pq8k = qkv_k ? q8k_buf_.data() : nullptr;
+
+    if (mlw.has_gated_q) {
+        std::vector<float> q_full(static_cast<size_t>(2 * q_dim), 0.0f);
+        matvec(*pool_, *mlw.wq, xb_.data(), q8_buf_.data(), pq8k, q_full.data(), 2 * q_dim, E);
+        for (int h = 0; h < cfg_.n_heads; ++h) {
+            const float* src = q_full.data() + static_cast<size_t>(h) * (2 * cfg_.head_dim);
+            std::memcpy(q_.data() + static_cast<size_t>(h) * cfg_.head_dim, src, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+            std::memcpy(q_gate_.data() + static_cast<size_t>(h) * cfg_.head_dim, src + cfg_.head_dim, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+        }
+    } else {
+        matvec(*pool_, *mlw.wq, xb_.data(), q8_buf_.data(), pq8k, q_.data(), q_dim, E);
+    }
+    matvec(*pool_, *mlw.wk, xb_.data(), q8_buf_.data(), pq8k, k_.data(), kv_dim_, E);
+    matvec(*pool_, *mlw.wv, xb_.data(), q8_buf_.data(), pq8k, v_.data(), kv_dim_, E);
+
+    compute_rope_cs(rope_cos_.data(), rope_sin_.data(), rope_inv_global_.data(), cfg_.n_rot / 2, static_cast<float>(pos));
+    for (int h = 0; h < cfg_.n_heads; ++h) {
+        float* qh = q_.data() + h * cfg_.head_dim;
+        if (!mlw.q_norm.empty()) rms_norm(qh, qh, mlw.q_norm.data(), cfg_.head_dim, cfg_.rms_eps, false);
+        apply_rope_neox_cs(qh, rope_cos_.data(), rope_sin_.data(), cfg_.n_rot);
+    }
+    for (int h = 0; h < cfg_.n_kv_heads; ++h) {
+        float* kh = k_.data() + h * cfg_.head_dim;
+        if (!mlw.k_norm.empty()) rms_norm(kh, kh, mlw.k_norm.data(), cfg_.head_dim, cfg_.rms_eps, false);
+        apply_rope_neox_cs(kh, rope_cos_.data(), rope_sin_.data(), cfg_.n_rot);
+    }
+
+    if (pos + 1 > qwen4_mtp_.kv_cap) {
+        const int next_cap = std::min(cfg_.max_ctx, std::max(256, ((pos + 256) / 256) * 256));
+        const size_t need = static_cast<size_t>(next_cap) * static_cast<size_t>(kv_blocks_per_pos_);
+        qwen4_mtp_.k_cache.resize(need);
+        qwen4_mtp_.v_cache.resize(need);
+        qwen4_mtp_.kv_cap = next_cap;
+    }
+    quantize_row_q8_0(k_.data(), qwen4_mtp_.k_cache.data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
+    quantize_row_q8_0(v_.data(), qwen4_mtp_.v_cache.data() + static_cast<size_t>(pos) * kv_blocks_per_pos_, kv_dim_);
+
+    // Attend over recent MTP KV window (up to 64 recent draft steps; self-attention at pos is always valid)
+    const int t_start = std::max(0, pos - 63);
+    const int t_len = pos - t_start + 1;
+    pool_->parallel_for(cfg_.n_kv_heads, [&](int kv0, int kv1) {
+        for (int kvh = kv0; kvh < kv1; ++kvh) {
+            const int h_base = kvh * gqa_ratio;
+            for (int t = t_start; t <= pos; ++t) {
+                const BlockQ8_0_F32* kt = qwen4_mtp_.k_cache.data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                for (int g = 0; g < gqa_ratio; ++g) {
+                    const int h = h_base + g;
+                    att_[static_cast<size_t>(h) * cfg_.max_ctx + (t - t_start)] =
+                        dot_f32_q8_0_blocks(q_.data() + h * cfg_.head_dim, kt, head_blocks) * attn_scale;
+                }
+            }
+            for (int g = 0; g < gqa_ratio; ++g) {
+                const int h = h_base + g;
+                softmax_inplace(att_.data() + static_cast<size_t>(h) * cfg_.max_ctx, t_len);
+                std::memset(xb_.data() + h * cfg_.head_dim, 0, static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+            }
+            for (int t = t_start; t <= pos; ++t) {
+                const BlockQ8_0_F32* vt = qwen4_mtp_.v_cache.data() + static_cast<size_t>(t) * kv_blocks_per_pos_ + kvh * head_blocks;
+                for (int g = 0; g < gqa_ratio; ++g) {
+                    const int h = h_base + g;
+                    mad_f32_q8_0_blocks(xb_.data() + h * cfg_.head_dim,
+                                        att_[static_cast<size_t>(h) * cfg_.max_ctx + (t - t_start)], vt, head_blocks);
+                }
+            }
+        }
+    });
+    if (mlw.has_gated_q) {
+        for (int i = 0; i < q_dim; ++i) xb_[static_cast<size_t>(i)] *= sigmoid_f32(q_gate_[static_cast<size_t>(i)]);
+    }
+    const bool wo_k = uses_q8k(mlw.wo) && (q_dim % 256 == 0);
+    if (wo_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), q_dim);
+    quantize_row_q8_0(xb_.data(), q8_buf_.data(), q_dim);
+    matvec(*pool_, *mlw.wo, xb_.data(), q8_buf_.data(), wo_k ? q8k_buf_.data() : nullptr, xb2_.data(), E, q_dim);
+    run_hc_combine(res_hc.data(), xb2_.data(), hc_inject.data());
+
+    // 4. HC Mix (FFN) -> MoE FFN (Layer 40) -> HC Combine
+    run_hc_mix(res_hc.data(), mlw.hc_ffn_norm, mlw.hc_ffn_down, mlw.hc_ffn_up,
+               mlw.hc_ffn_inject, mlw.hc_ffn_down_inject, xb_.data(), hc_inject.data());
+    run_moe_ffn(qwen4_mtp_.layer_idx, mlw, xb_.data(), xb2_.data());
+    run_hc_combine(res_hc.data(), xb2_.data(), hc_inject.data());
+    if (h_hc_out) {
+        std::memcpy(h_hc_out, res_hc.data(), static_cast<size_t>(hc_dim) * sizeof(float));
+    }
+
+    // 5. MTP HC Head -> LM Head -> greedy argmax draft token
+    run_hc_mix(res_hc.data(), qwen4_mtp_.hc_head_norm, qwen4_mtp_.hc_head_down, qwen4_mtp_.hc_head_up,
+               nullptr, nullptr, xb_.data(), nullptr);
+    std::vector<float> mtp_logits(static_cast<size_t>(cfg_.vocab_size), 0.0f);
+    if (!(cl_.has_tensor(output_weight_) && cl_.matvec(output_weight_, xb_.data(), mtp_logits.data(), cfg_.vocab_size, E))) {
+        const bool out_k = uses_q8k(output_weight_) && (E % 256 == 0);
+        if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
+        else quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+        matvec(*pool_, *output_weight_, xb_.data(),
+               out_k ? nullptr : q8_buf_.data(),
+               out_k ? q8k_buf_.data() : nullptr,
+               mtp_logits.data(), cfg_.vocab_size, E);
+    }
+    int32_t best_id = 0;
+    float best_val = mtp_logits[0];
+    for (int32_t i = 1; i < cfg_.vocab_size; ++i) {
+        if (mtp_logits[i] > best_val) { best_val = mtp_logits[i]; best_id = i; }
+    }
+    return best_id;
+}
+
 void TransformerModel::prefetch_layer_dense(int layer_idx) const {
     if (!streaming_moe_ || layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return;
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
@@ -1493,7 +1747,7 @@ void TransformerModel::prefetch_layer_dense(int layer_idx) const {
 void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out) {
     const int E = cfg_.n_embd;
     const int n_exp = cfg_.n_expert;
-    const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
+    const int top_k = cfg_.active_moe_top_k();
     const bool fused_gu = (lw.ffn_gate_up_exps != nullptr);
     const int n_ff_e = (cfg_.n_ff_exp > 0) ? cfg_.n_ff_exp
                      : (fused_gu ? static_cast<int>(lw.ffn_gate_up_exps->ne(1) / 2)
@@ -1963,6 +2217,10 @@ void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_log
         if ((l & 1) == 1) maybe_trim_layer_cache(l);
     }
 
+    if (use_hc && qwen4_mtp_.loaded) {
+        qwen4_last_hc_ = x_hc_;
+    }
+
     if (compute_logits) {
         auto th0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (use_hc) {
@@ -2083,7 +2341,8 @@ void TransformerModel::run_hc_mix_batch(const float* X_hc, const std::vector<flo
     });
 }
 
-void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B) {
+void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B,
+                                                RecurrentCheckpoint* step_ckpts, int n_step_ckpts) {
     const int E = cfg_.n_embd;
     std::memset(Out, 0, static_cast<size_t>(B) * E * sizeof(float));
     if (!lw.ssm_out || layer_idx < 0 || layer_idx >= static_cast<int>(deltanet_states_.size())) return;
@@ -2233,6 +2492,18 @@ void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeight
 
         gated_deltanet_step(state, q_exp.data(), k_exp.data(), v_raw, decay.data(), beta.data(), y_b, pool_.get());
 
+        if (step_ckpts && b < n_step_ckpts) {
+            auto& ck = step_ckpts[b];
+            auto& dst_s = ck.s_bf16[static_cast<size_t>(layer_idx)];
+            dst_s.resize(state.s.size());
+            for (size_t i = 0; i < state.s.size(); ++i) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &state.s[i], sizeof(float));
+                dst_s[i] = static_cast<uint16_t>(bits >> 16);
+            }
+            ck.conv_state[static_cast<size_t>(layer_idx)] = state.conv_state;
+        }
+
         for (int vh = 0; vh < num_v_heads; ++vh) {
             float* yh = y_b + static_cast<size_t>(vh) * D;
             const float* zh = z_b + static_cast<size_t>(vh) * D;
@@ -2262,7 +2533,7 @@ void TransformerModel::run_deltanet_layer_batch(int layer_idx, const LayerWeight
 void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, const float* X_norm, float* Out, int B) {
     const int E = cfg_.n_embd;
     const int n_exp = cfg_.n_expert;
-    const int top_k = std::max(1, std::min(cfg_.n_expert_used, n_exp));
+    const int top_k = cfg_.active_moe_top_k();
     const bool fused_gu = (lw.ffn_gate_up_exps != nullptr);
     const int n_ff_e = (cfg_.n_ff_exp > 0) ? cfg_.n_ff_exp
                      : (fused_gu ? static_cast<int>(lw.ffn_gate_up_exps->ne(1) / 2)
@@ -2328,7 +2599,8 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
         if (!buckets[static_cast<size_t>(e)].empty()) active_exps.push_back(e);
     }
 
-    // 3. Execute each active expert ONCE for all tokens routed to it (ascending expert order + lookahead prefetch!)
+    // 3. Execute each active expert ONCE for all tokens routed to it, using parallel 4-thread
+    //    UFS pread waves (QD=4-8) overlapped with batched shared-expert & hit-expert NEON compute!
     std::vector<float> gx_f32;
     std::vector<BlockQ8_0_F32> gx_q8;
     std::vector<BlockQ8_K> gx_q8k;
@@ -2339,24 +2611,8 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
     const bool ff_q8k = (n_ff_e % 256 == 0);
     const int ff_q8k_s = ff_q8k ? (n_ff_e / 256) : 1;
 
-    for (size_t ai = 0; ai < active_exps.size(); ++ai) {
-        const int e = active_exps[ai];
-        // Async mmap lookahead only when MoEExpertCache is disabled (avoid double-caching in page cache)
-        if (!expert_cache_.enabled() && ai + 1 < active_exps.size()) {
-            const int ne_next = active_exps[ai + 1];
-            if (fused_gu) {
-                const TensorView ng = slice_expert(lw.ffn_gate_up_exps, ne_next, n_exp);
-                gguf_.warmup_data_range(ng.offset, ng.nbytes);
-            } else {
-                const TensorView ng = slice_expert(lw.ffn_gate_exps, ne_next, n_exp);
-                const TensorView nu = slice_expert(lw.ffn_up_exps, ne_next, n_exp);
-                gguf_.warmup_data_range(ng.offset, ng.nbytes);
-                gguf_.warmup_data_range(nu.offset, nu.nbytes);
-            }
-            const TensorView nd = slice_expert(lw.ffn_down_exps, ne_next, n_exp);
-            gguf_.warmup_data_range(nd.offset, nd.nbytes);
-        }
-
+    auto compute_batched_expert = [&](int e, const TensorView& gue, const TensorView& ge,
+                                      const TensorView& ue, const TensorView& de) {
         const auto& grp = buckets[static_cast<size_t>(e)];
         const int M = static_cast<int>(grp.size());
         gx_f32.resize(static_cast<size_t>(M) * E);
@@ -2370,18 +2626,6 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
                 std::memcpy(gx_q8k.data() + static_cast<size_t>(m) * e_q8k_s, Xq8k.data() + static_cast<size_t>(b) * e_q8k_s, static_cast<size_t>(e_q8k_s) * sizeof(BlockQ8_K));
             }
         }
-
-        TensorView gue{}, ge{}, ue{};
-        TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-        if (fused_gu) {
-            gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
-            expert_cache_.resolve(gguf_, layer_idx, e, true, &gue, nullptr, nullptr, &de);
-        } else {
-            ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-            ue = slice_expert(lw.ffn_up_exps, e, n_exp);
-            expert_cache_.resolve(gguf_, layer_idx, e, false, nullptr, &ge, &ue, &de);
-        }
-
         eg.resize(static_cast<size_t>(M) * n_ff_e);
         if (fused_gu) {
             egu.resize(static_cast<size_t>(M) * (2 * n_ff_e));
@@ -2404,7 +2648,6 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
                 else silu_mul(gm, um, n_ff_e);
             }
         }
-
         eq8.resize(static_cast<size_t>(M) * ff_q8_s);
         if (ff_q8k) eq8k.resize(static_cast<size_t>(M) * ff_q8k_s);
         for (int m = 0; m < M; ++m) {
@@ -2412,10 +2655,8 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
             quantize_row_q8_0(gm, eq8.data() + static_cast<size_t>(m) * ff_q8_s, n_ff_e);
             if (ff_q8k) quantize_row_q8_k(gm, eq8k.data() + static_cast<size_t>(m) * ff_q8k_s, n_ff_e);
         }
-
         ed.resize(static_cast<size_t>(M) * E);
         matmul_batch(*pool_, de, eg.data(), eq8.data(), ff_q8k ? eq8k.data() : nullptr, ed.data(), M, E, n_ff_e);
-
         for (int m = 0; m < M; ++m) {
             const int b = grp[static_cast<size_t>(m)].b;
             const float wt = grp[static_cast<size_t>(m)].wt;
@@ -2423,54 +2664,157 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
             const float* src = ed.data() + static_cast<size_t>(m) * E;
             for (int i = 0; i < E; ++i) dst[i] += wt * src[i];
         }
-    }
+    };
 
-    // 4. Batched shared expert (reads shared expert weights ONCE for all B tokens!)
-    if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
-        const int n_ff_sh = (cfg_.n_ff_shexp > 0) ? cfg_.n_ff_shexp
-                          : static_cast<int>(lw.ffn_gate_shexp->ne(1));
-        if (n_ff_sh > 0) {
-            std::vector<float> sg(static_cast<size_t>(B) * n_ff_sh);
-            std::vector<float> su(static_cast<size_t>(B) * n_ff_sh);
-            matmul_batch(*pool_, *lw.ffn_gate_shexp, X_norm, Xq8.data(), pq8k, sg.data(), B, n_ff_sh, E);
-            matmul_batch(*pool_, *lw.ffn_up_shexp,   X_norm, Xq8.data(), pq8k, su.data(), B, n_ff_sh, E);
-            const int sh_q8_s = (n_ff_sh + 31) / 32;
-            const bool sh_q8k = (n_ff_sh % 256 == 0);
-            const int sh_q8k_s = sh_q8k ? (n_ff_sh / 256) : 1;
-            std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>(B) * sh_q8_s);
-            std::vector<BlockQ8_K> sq8k(sh_q8k ? static_cast<size_t>(B) * sh_q8k_s : 0);
-            pool_->parallel_for(B, [&](int b0, int b1) {
-                for (int b = b0; b < b1; ++b) {
-                    float* g_b = sg.data() + static_cast<size_t>(b) * n_ff_sh;
-                    const float* u_b = su.data() + static_cast<size_t>(b) * n_ff_sh;
-                    if (cfg_.use_geglu) geglu_mul(g_b, u_b, n_ff_sh);
-                    else silu_mul(g_b, u_b, n_ff_sh);
-                    quantize_row_q8_0(g_b, sq8.data() + static_cast<size_t>(b) * sh_q8_s, n_ff_sh);
-                    if (sh_q8k) quantize_row_q8_k(g_b, sq8k.data() + static_cast<size_t>(b) * sh_q8k_s, n_ff_sh);
+    auto run_shared_expert_batch = [&]() {
+        if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
+            const int n_ff_sh = (cfg_.n_ff_shexp > 0) ? cfg_.n_ff_shexp
+                              : static_cast<int>(lw.ffn_gate_shexp->ne(1));
+            if (n_ff_sh > 0) {
+                std::vector<float> sg(static_cast<size_t>(B) * n_ff_sh);
+                std::vector<float> su(static_cast<size_t>(B) * n_ff_sh);
+                matmul_batch(*pool_, *lw.ffn_gate_shexp, X_norm, Xq8.data(), pq8k, sg.data(), B, n_ff_sh, E);
+                matmul_batch(*pool_, *lw.ffn_up_shexp,   X_norm, Xq8.data(), pq8k, su.data(), B, n_ff_sh, E);
+                const int sh_q8_s = (n_ff_sh + 31) / 32;
+                const bool sh_q8k = (n_ff_sh % 256 == 0);
+                const int sh_q8k_s = sh_q8k ? (n_ff_sh / 256) : 1;
+                std::vector<BlockQ8_0_F32> sq8(static_cast<size_t>(B) * sh_q8_s);
+                std::vector<BlockQ8_K> sq8k(sh_q8k ? static_cast<size_t>(B) * sh_q8k_s : 0);
+                pool_->parallel_for(B, [&](int b0, int b1) {
+                    for (int b = b0; b < b1; ++b) {
+                        float* g_b = sg.data() + static_cast<size_t>(b) * n_ff_sh;
+                        const float* u_b = su.data() + static_cast<size_t>(b) * n_ff_sh;
+                        if (cfg_.use_geglu) geglu_mul(g_b, u_b, n_ff_sh);
+                        else silu_mul(g_b, u_b, n_ff_sh);
+                        quantize_row_q8_0(g_b, sq8.data() + static_cast<size_t>(b) * sh_q8_s, n_ff_sh);
+                        if (sh_q8k) quantize_row_q8_k(g_b, sq8k.data() + static_cast<size_t>(b) * sh_q8k_s, n_ff_sh);
+                    }
+                });
+                std::vector<float> sd(static_cast<size_t>(B) * E);
+                matmul_batch(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), sh_q8k ? sq8k.data() : nullptr, sd.data(), B, E, n_ff_sh);
+                std::vector<float> sh_gates(static_cast<size_t>(B), 1.0f);
+                if (lw.ffn_gate_inp_shexp) {
+                    matmul_batch(*pool_, *lw.ffn_gate_inp_shexp, X_norm, Xq8.data(), pq8k, sh_gates.data(), B, 1, E);
+                    for (float& g : sh_gates) g = sigmoid_f32(g);
                 }
-            });
-            std::vector<float> sd(static_cast<size_t>(B) * E);
-            matmul_batch(*pool_, *lw.ffn_down_shexp, sg.data(), sq8.data(), sh_q8k ? sq8k.data() : nullptr, sd.data(), B, E, n_ff_sh);
-            std::vector<float> sh_gates(static_cast<size_t>(B), 1.0f);
-            if (lw.ffn_gate_inp_shexp) {
-                matmul_batch(*pool_, *lw.ffn_gate_inp_shexp, X_norm, Xq8.data(), pq8k, sh_gates.data(), B, 1, E);
-                for (float& g : sh_gates) g = sigmoid_f32(g);
-            }
-            for (int b = 0; b < B; ++b) {
-                const float sc = sh_gates[static_cast<size_t>(b)];
-                float* dst = Out + static_cast<size_t>(b) * E;
-                const float* src = sd.data() + static_cast<size_t>(b) * E;
-                for (int i = 0; i < E; ++i) dst[i] += sc * src[i];
+                for (int b = 0; b < B; ++b) {
+                    const float sc = sh_gates[static_cast<size_t>(b)];
+                    float* dst = Out + static_cast<size_t>(b) * E;
+                    const float* src = sd.data() + static_cast<size_t>(b) * E;
+                    for (int i = 0; i < E; ++i) dst[i] += sc * src[i];
+                }
             }
         }
+    };
+
+    if (expert_cache_.enabled() && moe_io_.active()) {
+        struct WaveItem {
+            int e = 0;
+            int slot = -1;
+            int io_job = -1;
+            TensorView gue{}, ge{}, ue{}, de{};
+        };
+        WaveItem wave[MoEIoPool::kMaxJobs];
+        bool shared_done = false;
+        for (size_t w0 = 0; w0 < active_exps.size(); w0 += static_cast<size_t>(MoEIoPool::kMaxJobs)) {
+            const int wn = static_cast<int>(std::min<size_t>(static_cast<size_t>(MoEIoPool::kMaxJobs), active_exps.size() - w0));
+            expert_cache_.next_gen();
+            int n_miss = 0;
+            for (int k = 0; k < wn; ++k) {
+                auto& it = wave[k];
+                it = WaveItem{};
+                it.e = active_exps[w0 + static_cast<size_t>(k)];
+                it.de = slice_expert(lw.ffn_down_exps, it.e, n_exp);
+                size_t b0 = 0, b1 = 0, b2 = 0;
+                if (fused_gu) {
+                    it.gue = slice_expert(lw.ffn_gate_up_exps, it.e, n_exp);
+                    b0 = it.gue.nbytes; b1 = it.de.nbytes; b2 = 0;
+                } else {
+                    it.ge = slice_expert(lw.ffn_gate_exps, it.e, n_exp);
+                    it.ue = slice_expert(lw.ffn_up_exps, it.e, n_exp);
+                    b0 = it.ge.nbytes; b1 = it.ue.nbytes; b2 = it.de.nbytes;
+                }
+                bool hit = false;
+                it.slot = expert_cache_.reserve_slot(layer_idx, it.e, b0, b1, b2, hit);
+                if (!hit && it.slot >= 0) {
+                    const int j = n_miss++;
+                    it.io_job = j;
+                    auto& job = moe_io_.jobs[j];
+                    job.gguf = &gguf_;
+                    job.dst = expert_cache_.slots[it.slot].buf.data();
+                    job.b0 = b0; job.b1 = b1; job.b2 = b2;
+                    if (fused_gu) {
+                        job.off0 = it.gue.offset; job.off1 = it.de.offset; job.off2 = 0;
+                    } else {
+                        job.off0 = it.ge.offset;  job.off1 = it.ue.offset; job.off2 = it.de.offset;
+                    }
+                    job.state.store(0, std::memory_order_relaxed);
+                }
+            }
+            if (n_miss > 0) {
+                moe_io_.launch_wave(n_miss);
+            }
+            if (!shared_done) {
+                run_shared_expert_batch();
+                shared_done = true;
+            }
+            for (int k = 0; k < wn; ++k) {
+                auto& it = wave[k];
+                if (it.io_job >= 0) continue;
+                if (it.slot >= 0) expert_cache_.bind_slot(it.slot, fused_gu, &it.gue, &it.ge, &it.ue, &it.de);
+                compute_batched_expert(it.e, it.gue, it.ge, it.ue, it.de);
+            }
+            for (int k = 0; k < wn; ++k) {
+                auto& it = wave[k];
+                if (it.io_job < 0) continue;
+                const int st = moe_io_.wait_job(it.io_job);
+                if (st > 0) expert_cache_.bind_slot(it.slot, fused_gu, &it.gue, &it.ge, &it.ue, &it.de);
+                else expert_cache_.invalidate_slot(it.slot);
+                compute_batched_expert(it.e, it.gue, it.ge, it.ue, it.de);
+            }
+        }
+        if (!shared_done) run_shared_expert_batch();
+        return;
     }
+
+    for (size_t ai = 0; ai < active_exps.size(); ++ai) {
+        const int e = active_exps[ai];
+        if (!expert_cache_.enabled() && ai + 1 < active_exps.size()) {
+            const int ne_next = active_exps[ai + 1];
+            if (fused_gu) {
+                const TensorView ng = slice_expert(lw.ffn_gate_up_exps, ne_next, n_exp);
+                gguf_.warmup_data_range(ng.offset, ng.nbytes);
+            } else {
+                const TensorView ng = slice_expert(lw.ffn_gate_exps, ne_next, n_exp);
+                const TensorView nu = slice_expert(lw.ffn_up_exps, ne_next, n_exp);
+                gguf_.warmup_data_range(ng.offset, ng.nbytes);
+                gguf_.warmup_data_range(nu.offset, nu.nbytes);
+            }
+            const TensorView nd = slice_expert(lw.ffn_down_exps, ne_next, n_exp);
+            gguf_.warmup_data_range(nd.offset, nd.nbytes);
+        }
+        TensorView gue{}, ge{}, ue{};
+        TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+        if (fused_gu) {
+            gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+        } else {
+            ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+        }
+        compute_batched_expert(e, gue, ge, ue, de);
+    }
+    run_shared_expert_batch();
 }
 
 void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
                                            int start_pos,
                                            int B,
                                            bool compute_last_logits,
-                                           const std::function<void(int done_layers, int total_layers)>& on_layer) {
+                                           const std::function<void(int done_layers, int total_layers)>& on_layer,
+                                           float* out_all_logits,
+                                           float* out_all_hc,
+                                           RecurrentCheckpoint* step_ckpts,
+                                           int n_step_ckpts) {
     ensure_kv_capacity(start_pos + B);
     const int E = cfg_.n_embd;
     const int hc = cfg_.hc_mult;
@@ -2479,6 +2823,14 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
     const int gqa_ratio = cfg_.n_heads / cfg_.n_kv_heads;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
     const int head_blocks = cfg_.head_dim / 32;
+
+    if (step_ckpts && n_step_ckpts > 0) {
+        for (int s = 0; s < n_step_ckpts; ++s) {
+            step_ckpts[s].pos = static_cast<size_t>(start_pos + s + 1);
+            step_ckpts[s].s_bf16.resize(deltanet_states_.size());
+            step_ckpts[s].conv_state.resize(deltanet_states_.size());
+        }
+    }
 
     std::vector<float> X_hc(static_cast<size_t>(B) * hc_dim);
     std::vector<float> Xb(static_cast<size_t>(B) * std::max(E, q_dim));
@@ -2513,6 +2865,10 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
                 int32_t tid = token_ids[b];
                 if (tid < 0 || tid >= cfg_.vocab_size) tid = 0;
                 run_ple_layer(l, tid, X_hc.data() + static_cast<size_t>(b) * hc_dim);
+                if (step_ckpts && b < n_step_ckpts) {
+                    step_ckpts[b].ple_buf = ple_state_.buf;
+                    step_ckpts[b].ple_tok_hist = ple_state_.tok_hist;
+                }
             }
         }
 
@@ -2522,7 +2878,7 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
 
         // 2. Batched Gated DeltaNet OR Batched Full Attention (with gated Q)
         if (lw.is_deltanet) {
-            run_deltanet_layer_batch(l, lw, Xb.data(), Xb2.data(), B);
+            run_deltanet_layer_batch(l, lw, Xb.data(), Xb2.data(), B, step_ckpts, n_step_ckpts);
         } else {
             std::vector<BlockQ8_0_F32> Xq8(static_cast<size_t>(B) * e_q8_s);
             std::vector<BlockQ8_K> Xq8k(e_q8k ? static_cast<size_t>(B) * e_q8k_s : 0);
@@ -2671,17 +3027,47 @@ void TransformerModel::forward_batch_qwen4(const int32_t* token_ids,
         if (on_layer) on_layer(l + 1, cfg_.n_layers);
     }
 
-    if (compute_last_logits) {
+    if (qwen4_mtp_.loaded) {
+        qwen4_last_hc_.assign(X_hc.data() + static_cast<size_t>(B - 1) * hc_dim,
+                              X_hc.data() + static_cast<size_t>(B) * hc_dim);
+    }
+    if (out_all_hc) {
+        std::memcpy(out_all_hc, X_hc.data(), static_cast<size_t>(B) * hc_dim * sizeof(float));
+    }
+
+    if (out_all_logits) {
+        std::vector<float> HeadIn(static_cast<size_t>(B) * E);
+        run_hc_mix_batch(X_hc.data(), hc_head_norm_, hc_head_down_, hc_head_up_,
+                         nullptr, nullptr, HeadIn.data(), nullptr, B);
+        if (!(cl_.has_tensor(output_weight_) && cl_.matmul_batch(output_weight_, HeadIn.data(), out_all_logits, B, cfg_.vocab_size, E))) {
+            const bool out_k = uses_q8k(output_weight_) && (E % 256 == 0);
+            std::vector<BlockQ8_0_F32> Hq8(out_k ? 0 : static_cast<size_t>(B) * e_q8_s);
+            std::vector<BlockQ8_K> Hq8k(out_k ? static_cast<size_t>(B) * e_q8k_s : 0);
+            pool_->parallel_for(B, [&](int b0, int b1) {
+                for (int b = b0; b < b1; ++b) {
+                    const float* hb = HeadIn.data() + static_cast<size_t>(b) * E;
+                    if (out_k) quantize_row_q8_k(hb, Hq8k.data() + static_cast<size_t>(b) * e_q8k_s, E);
+                    else quantize_row_q8_0(hb, Hq8.data() + static_cast<size_t>(b) * e_q8_s, E);
+                }
+            });
+            matmul_batch(*pool_, *output_weight_, HeadIn.data(),
+                         out_k ? nullptr : Hq8.data(),
+                         out_k ? Hq8k.data() : nullptr,
+                         out_all_logits, B, cfg_.vocab_size, E);
+        }
+    } else if (compute_last_logits) {
         const float* last_hc = X_hc.data() + static_cast<size_t>(B - 1) * hc_dim;
         run_hc_mix(last_hc, hc_head_norm_, hc_head_down_, hc_head_up_,
                    nullptr, nullptr, xb_.data(), nullptr);
-        const bool out_k = uses_q8k(output_weight_) && (E % 256 == 0);
-        if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
-        else quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
-        matvec(*pool_, *output_weight_, xb_.data(),
-               out_k ? nullptr : q8_buf_.data(),
-               out_k ? q8k_buf_.data() : nullptr,
-               logits_.data(), cfg_.vocab_size, E);
+        if (!(cl_.has_tensor(output_weight_) && cl_.matvec(output_weight_, xb_.data(), logits_.data(), cfg_.vocab_size, E))) {
+            const bool out_k = uses_q8k(output_weight_) && (E % 256 == 0);
+            if (out_k) quantize_row_q8_k(xb_.data(), q8k_buf_.data(), E);
+            else quantize_row_q8_0(xb_.data(), q8_buf_.data(), E);
+            matvec(*pool_, *output_weight_, xb_.data(),
+                   out_k ? nullptr : q8_buf_.data(),
+                   out_k ? q8k_buf_.data() : nullptr,
+                   logits_.data(), cfg_.vocab_size, E);
+        }
     }
 }
 
@@ -3238,32 +3624,35 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     // Always re-evaluate at least the last prompt token so logits_ are populated
     if (common == prompt.size() && common > 0) --common;
 
+    // Compute prefix boundary right before the last user message so even if a planner pass
+    // (planReq) or retry alters the last user message, Qwen4 can roll back to prefix_ckpt_
+    // instead of wiping to 0 and re-prefilling the entire conversation.
+    size_t prefix_boundary = 0;
+    if (cfg_.is_qwen4 && messages.size() >= 2) {
+        std::vector<ChatMessage> head_msgs(messages.begin(), messages.end() - 1);
+        std::vector<int32_t> head_toks = tokenizer_.format_chat(head_msgs, cfg_.arch, "");
+        size_t m = 0;
+        while (m < head_toks.size() && m < prompt.size() && head_toks[m] == prompt[m]) ++m;
+        if (m >= 16 && m < prompt.size()) prefix_boundary = m;
+    }
+
     // Recurrent DeltaNet / PLE states cannot roll back to an arbitrary midpoint:
-    // if the prefix diverged before prev_cached, restore the BF16 recurrent checkpoint
-    // from the end of the previous prefill when possible instead of wiping to 0.
+    // if the prefix diverged before prev_cached, restore the deepest valid BF16 checkpoint
+    // (recr_ckpt_ or prefix_ckpt_) at or before common instead of wiping to 0.
     if (cfg_.is_qwen4 && common < prev_cached) {
-        if (recr_ckpt_.valid() && common >= recr_ckpt_.pos &&
-            recr_ckpt_.s_bf16.size() == deltanet_states_.size()) {
-            for (size_t l = 0; l < deltanet_states_.size(); ++l) {
-                auto& dst = deltanet_states_[l];
-                const auto& src_s = recr_ckpt_.s_bf16[l];
-                if (dst.s.size() == src_s.size()) {
-                    for (size_t i = 0; i < src_s.size(); ++i) {
-                        const uint32_t bits = static_cast<uint32_t>(src_s[i]) << 16;
-                        std::memcpy(&dst.s[i], &bits, sizeof(float));
-                    }
-                }
-                if (dst.conv_state.size() == recr_ckpt_.conv_state[l].size()) {
-                    dst.conv_state = recr_ckpt_.conv_state[l];
-                }
-            }
-            ple_state_.buf = recr_ckpt_.ple_buf;
-            ple_state_.tok_hist = recr_ckpt_.ple_tok_hist;
-            common = recr_ckpt_.pos;
+        const RecurrentCheckpoint* best = nullptr;
+        if (recr_ckpt_.valid() && recr_ckpt_.pos <= common) best = &recr_ckpt_;
+        if (prefix_ckpt_.valid() && prefix_ckpt_.pos <= common &&
+            (!best || prefix_ckpt_.pos > best->pos)) {
+            best = &prefix_ckpt_;
+        }
+        if (best && restore_recurrent_ckpt(*best)) {
+            common = best->pos;
             std::cerr << "[atmosphere-engine] Restored Qwen4 recurrent checkpoint at pos=" << common << "\n";
         } else {
             common = 0;
             recr_ckpt_.clear();
+            prefix_ckpt_.clear();
         }
     }
     cached_tokens_.resize(common);
@@ -3290,14 +3679,20 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     }
 
     auto tp0 = std::chrono::steady_clock::now();
-    // Single-pass prefill up to kBatchChunk=128 tokens with per-6-layer progress updates (avoids redundant weight reads)
+    // Single-pass prefill up to kBatchChunk tokens with per-6-layer progress updates
     constexpr size_t kChunk = static_cast<size_t>(kBatchChunk);
     size_t idx = common;
     while (idx < prompt.size()) {
         if (should_abort && should_abort()) return 0;
         const size_t rem = prompt.size() - idx;
-        const size_t chunk = std::min(kChunk, rem);
+        size_t chunk = std::min(kChunk, rem);
+        // Land cleanly on prefix_boundary so we can capture prefix_ckpt_ before the volatile last user message
+        if (cfg_.is_qwen4 && prefix_boundary > idx && idx + chunk > prefix_boundary &&
+            (!prefix_ckpt_.valid() || prefix_ckpt_.pos != prefix_boundary)) {
+            chunk = prefix_boundary - idx;
+        }
         const bool is_last = (idx + chunk == prompt.size());
+        const size_t done_after_chunk = std::min(n_prefill, (idx - common) + chunk);
         auto on_layer_cb = [&](int done_l, int tot_l) {
             if (!on_progress || n_prefill == 0) return;
             if ((done_l % 6) != 0 && done_l < tot_l) return;
@@ -3306,7 +3701,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             const int pct = std::min(99, static_cast<int>((done_eff * 100.0) / static_cast<double>(n_prefill)));
             std::string st = (common == 0)
                 ? ("Prefilling prompt: layer " + std::to_string(done_l) + "/" + std::to_string(tot_l) +
-                   " (" + std::to_string(pct) + "% · " + std::to_string(chunk) + "/" + std::to_string(n_prefill) + " tok)…")
+                   " (" + std::to_string(pct) + "% · " + std::to_string(done_after_chunk) + "/" + std::to_string(n_prefill) + " tok)…")
                 : ("KV cache hit (" + std::to_string(common) + " cached) · layer " + std::to_string(done_l) +
                    "/" + std::to_string(tot_l) + " (" + std::to_string(pct) + "%)…");
             on_progress(st, make_phase_json("prefill", "running", st));
@@ -3314,34 +3709,26 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         forward_batch(prompt.data() + idx, static_cast<int>(idx), static_cast<int>(chunk), is_last, on_layer_cb);
         for (size_t k = 0; k < chunk; ++k) cached_tokens_.push_back(prompt[idx + k]);
         idx += chunk;
+        if (cfg_.is_qwen4 && prefix_boundary > 0 && idx == prefix_boundary) {
+            capture_recurrent_ckpt(prefix_ckpt_, idx);
+        }
         if (on_progress && !is_last && n_prefill > 0) {
             const size_t done_prefill = idx - common;
             const int pct = static_cast<int>((done_prefill * 100ULL) / n_prefill);
             const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
             const double cur_tps = elapsed_ms > 1.0 ? (done_prefill * 1000.0 / elapsed_ms) : 0.0;
-            std::string st = "Prefilling prompt: " + std::to_string(done_prefill) + " / " +
-                             std::to_string(n_prefill) + " tokens (" + std::to_string(pct) + "% · " +
-                             fmt_tps(cur_tps) + " tok/s)…";
+            std::string st = (common == 0)
+                ? ("Prefilling prompt: " + std::to_string(done_prefill) + " / " +
+                   std::to_string(n_prefill) + " tokens (" + std::to_string(pct) + "% · " +
+                   fmt_tps(cur_tps) + " tok/s)…")
+                : ("KV cache hit (" + std::to_string(common) + " cached) · prefilled " +
+                   std::to_string(done_prefill) + " / " + std::to_string(n_prefill) + " tokens (" +
+                   std::to_string(pct) + "% · " + fmt_tps(cur_tps) + " tok/s)…");
             on_progress(st, make_phase_json("prefill", "running", st));
         }
     }
     if (cfg_.is_qwen4 && !deltanet_states_.empty()) {
-        recr_ckpt_.pos = cached_tokens_.size();
-        recr_ckpt_.s_bf16.resize(deltanet_states_.size());
-        recr_ckpt_.conv_state.resize(deltanet_states_.size());
-        for (size_t l = 0; l < deltanet_states_.size(); ++l) {
-            const auto& src = deltanet_states_[l];
-            auto& dst_s = recr_ckpt_.s_bf16[l];
-            dst_s.resize(src.s.size());
-            for (size_t i = 0; i < src.s.size(); ++i) {
-                uint32_t bits = 0;
-                std::memcpy(&bits, &src.s[i], sizeof(float));
-                dst_s[i] = static_cast<uint16_t>(bits >> 16);
-            }
-            recr_ckpt_.conv_state[l] = src.conv_state;
-        }
-        recr_ckpt_.ple_buf = ple_state_.buf;
-        recr_ckpt_.ple_tok_hist = ple_state_.tok_hist;
+        capture_recurrent_ckpt(recr_ckpt_, cached_tokens_.size());
     }
     auto tp1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -3514,15 +3901,36 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             break;
         }
 
-        // Adaptive speculation: only pay for a multi-token verification
-        // batch when recent n-gram drafts are actually being accepted.
-        // A wasted batch costs ~2x a single decode step to produce 1 token;
-        // on prose-heavy turns acceptance collapses and always-on drafting
-        // made decode *slower*. The EMA (persisted across turns) shrinks the
-        // draft to 2/1/0 as acceptance falls, with a periodic full probe.
+        // Adaptive speculation:
+        //  - Qwen4Exp with Layer-40 MTP: draft 1-2 tokens via native Layer-40 MTP head and verify
+        //    in one batched trunk pass (amortizes 1.47 GB dense weights + shared experts 2-3x!).
+        //  - Dense/other models: n-gram suffix drafting.
         const int want_draft = spec_draft_len(
             spec_accept_ema_.load(std::memory_order_relaxed), spec_skip_streak_);
         int32_t draft[3] = {-1, -1, -1};
+        const bool can_qwen4_mtp =
+            cfg_.is_qwen4 && qwen4_mtp_.loaded &&
+            !qwen4_last_hc_.empty() &&
+            (pos + 2 <= cfg_.max_ctx) &&
+            (generated + 1 < sampler.max_tokens) &&
+            (avail_ram_mb() == 0 || avail_ram_mb() >= 900);
+        int qwen4_draft_n = 0;
+        if (can_qwen4_mtp && want_draft > 0) {
+            const int max_mtp = std::min(2, std::min(want_draft, std::min(cfg_.max_ctx - pos - 1, sampler.max_tokens - generated - 1)));
+            if (max_mtp >= 1) {
+                std::vector<float> mtp_h1(static_cast<size_t>(cfg_.hc_mult * cfg_.n_embd));
+                draft[0] = predict_qwen4_mtp_token(qwen4_last_hc_.data(), cur_tok, pos, (max_mtp >= 2) ? mtp_h1.data() : nullptr);
+                if (draft[0] >= 0 && draft[0] < cfg_.vocab_size && !tokenizer_.is_eos(draft[0])) {
+                    qwen4_draft_n = 1;
+                    if (max_mtp >= 2) {
+                        draft[1] = predict_qwen4_mtp_token(mtp_h1.data(), draft[0], pos + 1, nullptr);
+                        if (draft[1] >= 0 && draft[1] < cfg_.vocab_size && !tokenizer_.is_eos(draft[1])) {
+                            qwen4_draft_n = 2;
+                        }
+                    }
+                }
+            }
+        }
         const bool ngram_found =
             !cfg_.is_qwen4 &&
             (pos + 2 <= cfg_.max_ctx) &&
@@ -3535,21 +3943,24 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             }
             return true;
         };
-        const bool have_draft =
-            ngram_found && want_draft > 0 &&
-            (pos + want_draft + 1 <= cfg_.max_ctx) &&
-            (generated + want_draft < sampler.max_tokens) &&
-            draft_ok(want_draft);
+        const int draft_len = can_qwen4_mtp ? qwen4_draft_n : want_draft;
+        const bool have_draft = can_qwen4_mtp
+            ? (qwen4_draft_n > 0)
+            : (ngram_found && want_draft > 0 &&
+               (pos + want_draft + 1 <= cfg_.max_ctx) &&
+               (generated + want_draft < sampler.max_tokens) &&
+               draft_ok(want_draft));
 
         if (!have_draft) {
-            if (ngram_found && want_draft == 0 && draft_ok(1)) ++spec_skip_streak_;
+            if ((ngram_found && want_draft == 0 && draft_ok(1)) || (can_qwen4_mtp && want_draft == 0)) {
+                ++spec_skip_streak_;
+            }
             forward_token(cur_tok, pos, true);
             cached_tokens_.push_back(cur_tok);
             ++pos;
             have_logits = true;
             continue;
         }
-        const int draft_len = want_draft;
         const int accepted_before = spec_accepted;
         const int drafted_before = spec_drafted;
 
@@ -3557,7 +3968,16 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             spec_logits_.resize(V * 4);
         }
         int32_t batch_toks[4] = { cur_tok, draft[0], draft[1], draft[2] };
-        forward_batch_logits(batch_toks, pos, draft_len + 1, spec_logits_.data());
+        const int hc_dim = cfg_.hc_mult * cfg_.n_embd;
+        std::vector<float> spec_hc;
+        RecurrentCheckpoint step_ckpts[2];
+        if (can_qwen4_mtp) {
+            spec_hc.resize(static_cast<size_t>(draft_len + 1) * static_cast<size_t>(hc_dim));
+            forward_batch_qwen4(batch_toks, pos, draft_len + 1, false, {},
+                                spec_logits_.data(), spec_hc.data(), step_ckpts, draft_len);
+        } else {
+            forward_batch_logits(batch_toks, pos, draft_len + 1, spec_logits_.data());
+        }
         cached_tokens_.push_back(cur_tok);
         ++pos;
 
@@ -3570,16 +3990,29 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             if (actual == draft[d]) {
                 ++spec_accepted;
                 if (!emit_token(draft[d])) {
+                    if (can_qwen4_mtp) {
+                        restore_recurrent_ckpt(step_ckpts[d]);
+                        qwen4_last_hc_.assign(spec_hc.data() + static_cast<size_t>(d) * hc_dim,
+                                              spec_hc.data() + static_cast<size_t>(d + 1) * hc_dim);
+                    }
                     stop_loop = true;
                     break;
                 }
                 cached_tokens_.push_back(draft[d]);
                 ++pos;
                 if (generated >= sampler.max_tokens || pos >= cfg_.max_ctx) {
+                    if (can_qwen4_mtp && d + 1 < draft_len) {
+                        restore_recurrent_ckpt(step_ckpts[d + 1]);
+                    }
                     stop_loop = true;
                     break;
                 }
             } else {
+                if (can_qwen4_mtp) {
+                    restore_recurrent_ckpt(step_ckpts[d]);
+                    qwen4_last_hc_.assign(spec_hc.data() + static_cast<size_t>(d) * hc_dim,
+                                          spec_hc.data() + static_cast<size_t>(d + 1) * hc_dim);
+                }
                 if (!emit_token(actual)) {
                     stop_loop = true;
                     break;
@@ -3604,6 +4037,10 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         if (mismatched) continue;
 
         std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(draft_len) * V, V * sizeof(float));
+        if (can_qwen4_mtp) {
+            qwen4_last_hc_.assign(spec_hc.data() + static_cast<size_t>(draft_len) * hc_dim,
+                                  spec_hc.data() + static_cast<size_t>(draft_len + 1) * hc_dim);
+        }
         have_logits = true;
     }
 
@@ -3621,7 +4058,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         last_tok_per_sec_.store(static_cast<double>(generated) / secs, std::memory_order_relaxed);
     }
     if (spec_drafted > 0) {
-        std::cerr << "[atmosphere-engine] Speculative N-gram: accepted " << spec_accepted
+        std::cerr << "[atmosphere-engine] Speculative " << (cfg_.is_qwen4 ? "Qwen4-MTP" : "N-gram")
+                  << ": accepted " << spec_accepted
                   << "/" << spec_drafted << " (" << (100 * spec_accepted / spec_drafted) << "%)\n";
     }
     if (expert_cache_.enabled() && (expert_cache_.hits + expert_cache_.misses) > 0) {
@@ -3673,8 +4111,52 @@ bool write_kv_snapshot_file(const std::string& path, const KvSnapshotHeader& hdr
 }
 } // namespace
 
+void TransformerModel::capture_recurrent_ckpt(RecurrentCheckpoint& dst, size_t pos) const {
+    if (deltanet_states_.empty()) {
+        dst.clear();
+        return;
+    }
+    dst.pos = pos;
+    dst.s_bf16.resize(deltanet_states_.size());
+    dst.conv_state.resize(deltanet_states_.size());
+    for (size_t l = 0; l < deltanet_states_.size(); ++l) {
+        const auto& src = deltanet_states_[l];
+        auto& dst_s = dst.s_bf16[l];
+        dst_s.resize(src.s.size());
+        for (size_t i = 0; i < src.s.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &src.s[i], sizeof(float));
+            dst_s[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        dst.conv_state[l] = src.conv_state;
+    }
+    dst.ple_buf = ple_state_.buf;
+    dst.ple_tok_hist = ple_state_.tok_hist;
+}
+
+bool TransformerModel::restore_recurrent_ckpt(const RecurrentCheckpoint& src) {
+    if (!src.valid() || src.s_bf16.size() != deltanet_states_.size()) return false;
+    for (size_t l = 0; l < deltanet_states_.size(); ++l) {
+        auto& dst = deltanet_states_[l];
+        const auto& src_s = src.s_bf16[l];
+        if (dst.s.size() == src_s.size()) {
+            for (size_t i = 0; i < src_s.size(); ++i) {
+                const uint32_t bits = static_cast<uint32_t>(src_s[i]) << 16;
+                std::memcpy(&dst.s[i], &bits, sizeof(float));
+            }
+        }
+        if (dst.conv_state.size() == src.conv_state[l].size()) {
+            dst.conv_state = src.conv_state[l];
+        }
+    }
+    ple_state_.buf = src.ple_buf;
+    ple_state_.tok_hist = src.ple_tok_hist;
+    return true;
+}
+
 bool TransformerModel::save_kv_snapshot(const std::string& path) const {
-    if (cached_tokens_.empty()) return false;
+    // Attention-only v1 KV snapshot does not serialize DeltaNet/PLE recurrent states.
+    if (cfg_.is_qwen4 || cached_tokens_.empty()) return false;
     KvSnapshotHeader hdr{0x564B4741u, 1u, model_sig_, static_cast<uint32_t>(cfg_.n_layers),
                          static_cast<uint32_t>(kv_blocks_per_pos_),
                          static_cast<uint32_t>(cached_tokens_.size()), 0u};
@@ -3682,7 +4164,7 @@ bool TransformerModel::save_kv_snapshot(const std::string& path) const {
 }
 
 void TransformerModel::save_kv_snapshot_async(const std::string& path) {
-    if (cached_tokens_.empty()) return;
+    if (cfg_.is_qwen4 || cached_tokens_.empty()) return;
     KvSnapshotHeader hdr{0x564B4741u, 1u, model_sig_, static_cast<uint32_t>(cfg_.n_layers),
                          static_cast<uint32_t>(kv_blocks_per_pos_),
                          static_cast<uint32_t>(cached_tokens_.size()), 0u};
@@ -3711,6 +4193,7 @@ void TransformerModel::save_kv_snapshot_async(const std::string& path) {
 }
 
 int TransformerModel::load_kv_snapshot(const std::string& path) {
+    if (cfg_.is_qwen4) return 0;
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return 0;
     struct Header {

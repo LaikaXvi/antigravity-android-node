@@ -74,6 +74,14 @@ class LocalGgufManager(
         get() = File(workspaceDir, ".agents/abl_config.json")
     private val prewarmAttempted = AtomicBoolean(false)
 
+    var moeTopKCap: Int
+        get() = context.getSharedPreferences("atmosphere_node_prefs", Context.MODE_PRIVATE)
+            .getInt("moe_top_k_cap", 0).coerceIn(0, 32)
+        set(value) {
+            context.getSharedPreferences("atmosphere_node_prefs", Context.MODE_PRIVATE)
+                .edit().putInt("moe_top_k_cap", value.coerceIn(0, 32)).apply()
+        }
+
     init {
         loadAblConfig()
     }
@@ -734,6 +742,11 @@ class LocalGgufManager(
                     if (tuning.prio > 0) {
                         cmd.add("--prio")
                         cmd.add(tuning.prio.toString())
+                    }
+                    val topKCap = moeTopKCap
+                    if (topKCap > 0) {
+                        cmd.add("--moe-top-k")
+                        cmd.add(topKCap.toString())
                     }
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workspaceDir)
