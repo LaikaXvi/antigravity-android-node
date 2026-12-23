@@ -962,26 +962,24 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                 const long v = std::atol(env_mb);
                 if (v > 0) budget_mb = static_cast<size_t>(v);
             } else if (init_avail > 900) {
-                // Reserve RAM for always-active dense weights + Android headroom (~650 MB)
+                // Reserve RAM for always-active dense weights + lm_head + Android headroom (~800 MB)
                 // so cold MoE experts never evict dense layers or lm_head from page cache.
-                const size_t reserve_mb = dense_mb + 650;
+                const size_t reserve_mb = dense_mb + 800;
                 if (init_avail > reserve_mb + 128) {
-                    budget_mb = std::clamp<size_t>(init_avail - reserve_mb, 128, 1280);
+                    budget_mb = std::clamp<size_t>(init_avail - reserve_mb, 128, 768);
                 } else {
-                    budget_mb = std::clamp<size_t>((init_avail - 650) * 35 / 100, 128, 768);
+                    budget_mb = std::clamp<size_t>((init_avail - 650) * 25 / 100, 128, 512);
                 }
             }
             if (budget_mb > 0 && max_exp_bytes > 0) {
                 expert_cache_.init(budget_mb * 1024ULL * 1024ULL, max_exp_bytes);
                 if (expert_cache_.enabled()) {
-                    const int n_io = gguf_.has_direct_io() ? 8 : 4;
-                    moe_io_.start(n_io);
+                    moe_io_.start(4);
                     std::cerr << "[atmosphere-engine] MoE LFU-LRU expert cache enabled: "
                               << expert_cache_.max_slots << " slots ("
                               << (expert_cache_.budget_bytes >> 20) << " MB, "
                               << (max_exp_bytes >> 10) << " KB/expert, dense=" << dense_mb
-                              << " MB, io_threads=" << n_io
-                              << ", direct_io=" << (gguf_.has_direct_io() ? 1 : 0) << ")\n";
+                              << " MB, io_threads=4, mode=mmap-passthrough)\n";
                 }
             }
         }

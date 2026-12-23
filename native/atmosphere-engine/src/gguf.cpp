@@ -237,9 +237,6 @@ bool GgufFile::open(const std::string& path, std::string& err) {
         err = "Failed to open GGUF file: " + path;
         return false;
     }
-#if defined(O_DIRECT)
-    direct_fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-#endif
     struct stat st{};
     if (::fstat(fd_, &st) != 0 || st.st_size < 32) {
         err = "Invalid GGUF file size";
@@ -353,10 +350,6 @@ void GgufFile::close() {
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
-    }
-    if (direct_fd_ >= 0) {
-        ::close(direct_fd_);
-        direct_fd_ = -1;
     }
     file_size_ = 0;
 }
@@ -492,51 +485,6 @@ bool GgufFile::pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nb
     if (nbytes == 0) return true;
     const size_t file_off = data_offset_ + static_cast<size_t>(data_rel_offset);
     if (file_off > file_size_ || nbytes > file_size_ - file_off) return false;
-
-#if defined(O_DIRECT)
-    if (direct_fd_ >= 0 && nbytes >= 16384) {
-        constexpr size_t kAlign = 4096;
-        const size_t aligned_off = file_off & ~(kAlign - 1);
-        const size_t lead = file_off - aligned_off;
-        const size_t aligned_len = (lead + nbytes + kAlign - 1) & ~(kAlign - 1);
-        thread_local void* tls_buf = nullptr;
-        thread_local size_t tls_cap = 0;
-        if (tls_cap < aligned_len) {
-            if (tls_buf) std::free(tls_buf);
-            tls_buf = nullptr;
-            tls_cap = 0;
-            const size_t alloc_sz = std::max<size_t>(aligned_len, 2 * 1024 * 1024);
-            if (::posix_memalign(&tls_buf, kAlign, alloc_sz) == 0 && tls_buf) {
-                tls_cap = alloc_sz;
-            }
-        }
-        if (tls_buf && tls_cap >= aligned_len) {
-            uint8_t* raw = static_cast<uint8_t*>(tls_buf);
-            size_t done = 0;
-            bool ok = true;
-            while (done < aligned_len) {
-                const ssize_t r = ::pread(direct_fd_, raw + done, aligned_len - done,
-                                          static_cast<off_t>(aligned_off + done));
-                if (r > 0) {
-                    done += static_cast<size_t>(r);
-                    if (aligned_off + done >= file_size_) break;
-                } else if (r == 0) {
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok && done >= lead + nbytes) {
-                std::memcpy(dst, raw + lead, nbytes);
-                return true;
-            }
-        }
-    }
-#endif
-
     uint8_t* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < nbytes) {
@@ -546,7 +494,6 @@ bool GgufFile::pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nb
         } else if (r == 0) {
             return false;
         } else {
-            // Retry on transient EINTR; otherwise fail
             if (errno == EINTR) continue;
             return false;
         }
@@ -554,19 +501,22 @@ bool GgufFile::pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nb
     return true;
 }
 
-void GgufFile::evict_data_range(uint64_t data_rel_offset, size_t length) const {
-    if (direct_fd_ >= 0) return; // O_DIRECT bypassed the kernel page cache completely
-    if (fd_ < 0 || length == 0) return;
+bool GgufFile::copy_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const {
+    if (!dst) return false;
+    if (nbytes == 0) return true;
     const size_t file_off = data_offset_ + static_cast<size_t>(data_rel_offset);
-    if (file_off >= file_size_) return;
-    const size_t clamped = std::min(length, file_size_ - file_off);
-    // Drop cold pread-copied expert pages from the kernel page cache so the
-    // page cache stays dedicated to hot always-active dense weights + lm_head.
-#if defined(POSIX_FADV_DONTNEED)
-    (void)::posix_fadvise(fd_, static_cast<off_t>(file_off), static_cast<off_t>(clamped), POSIX_FADV_DONTNEED);
-#else
-    (void)clamped;
-#endif
+    if (file_off > file_size_ || nbytes > file_size_ - file_off) return false;
+    if (mmap_base_) {
+        std::memcpy(dst, mmap_base_ + file_off, nbytes);
+        return true;
+    }
+    return pread_tensor_slice(data_rel_offset, dst, nbytes);
+}
+
+void GgufFile::evict_data_range(uint64_t /*data_rel_offset*/, size_t /*length*/) const {
+    // Deliberately a no-op: on Android FUSE (/storage/emulated/0), posix_fadvise(DONTNEED)
+    // bounces through the userspace FUSE daemon and causes page-cache invalidation storms
+    // that evict hot dense weights and lm_head (seen: lm_head 27ms -> 2222ms).
 }
 
 } // namespace agy

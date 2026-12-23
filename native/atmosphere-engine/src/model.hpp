@@ -592,9 +592,9 @@ private:
                             Job& j = jobs[idx];
                             bool ok = true;
                             if (j.gguf && j.dst) {
-                                if (j.b0 > 0) { ok = ok && j.gguf->pread_tensor_slice(j.off0, j.dst, j.b0); j.gguf->evict_data_range(j.off0, j.b0); }
-                                if (j.b1 > 0) { ok = ok && j.gguf->pread_tensor_slice(j.off1, j.dst + j.b0, j.b1); j.gguf->evict_data_range(j.off1, j.b1); }
-                                if (j.b2 > 0) { ok = ok && j.gguf->pread_tensor_slice(j.off2, j.dst + j.b0 + j.b1, j.b2); j.gguf->evict_data_range(j.off2, j.b2); }
+                                if (j.b0 > 0) ok = ok && j.gguf->copy_tensor_slice(j.off0, j.dst, j.b0);
+                                if (j.b1 > 0) ok = ok && j.gguf->copy_tensor_slice(j.off1, j.dst + j.b0, j.b1);
+                                if (j.b2 > 0) ok = ok && j.gguf->copy_tensor_slice(j.off2, j.dst + j.b0 + j.b1, j.b2);
                             } else {
                                 ok = false;
                             }
