@@ -327,6 +327,27 @@ private:
     PleConvState ple_state_;
     std::vector<int32_t> cached_tokens_;
 
+    // Compact BF16 checkpoint of Qwen4 DeltaNet + PLE recurrent state captured at the end of
+    // each prefill (~33 MB for 30 layers). If a subsequent turn's history diverges slightly
+    // (e.g. trimmed whitespace or cancelled turn), we roll back to this checkpoint instead of
+    // wiping the entire KV cache to 0 and re-prefilling the whole conversation.
+    struct RecurrentCheckpoint {
+        size_t pos = 0;
+        std::vector<std::vector<uint16_t>> s_bf16;
+        std::vector<std::vector<float>> conv_state;
+        std::vector<float> ple_buf;
+        std::vector<int32_t> ple_tok_hist;
+        void clear() {
+            pos = 0;
+            s_bf16.clear();
+            conv_state.clear();
+            ple_buf.clear();
+            ple_tok_hist.clear();
+        }
+        bool valid() const { return pos > 0 && !s_bf16.empty(); }
+    };
+    RecurrentCheckpoint recr_ckpt_;
+
     // Fixed-budget in-RAM frequency-aware LRU cache for streaming MoE expert slices.
     // Keeps Zipf-hot experts pinned in RAM and drops cold pread pages from kernel page cache
     // so always-active dense weights + lm_head stay resident.

@@ -640,18 +640,26 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
         return encode(ss.str(), add_bos_default_);
     }
 
-    // Qwen2 / Qwen3 / ChatML default
+    // Qwen2 / Qwen3 / Qwen4 / ChatML default
     bool want_think = false;
     if (!msgs.empty()) {
         const auto& last = msgs.back().content;
         if (last.find("/think") != std::string::npos) want_think = true;
     }
+    // Skip Qwen3/Qwen4's long hidden monologue by default so replies stream immediately.
+    // Also include the empty think block on past assistant turns (matching Qwen4's native
+    // chat template) so consecutive turns preserve an identical token prefix for KV cache reuse.
+    const bool qwen_no_think =
+        (arch.find("qwen3") != std::string::npos || arch.find("qwen4") != std::string::npos) && !want_think;
     for (const auto& m : msgs) {
-        ss << "<|im_start|>" << m.role << "\n" << m.content << tool_suffix(m, 0) << "<|im_end|>\n";
+        ss << "<|im_start|>" << m.role << "\n";
+        if (qwen_no_think && m.role == "assistant" && m.content.rfind("<think>", 0) != 0) {
+            ss << "<think>\n\n</think>\n\n";
+        }
+        ss << m.content << tool_suffix(m, 0) << "<|im_end|>\n";
     }
     ss << "<|im_start|>assistant\n";
-    // Skip Qwen3/Qwen4's long hidden monologue by default so replies stream immediately
-    if ((arch.find("qwen3") != std::string::npos || arch.find("qwen4") != std::string::npos) && !want_think) {
+    if (qwen_no_think) {
         ss << "<think>\n\n</think>\n\n";
     }
     if (!assistant_prefill.empty()) ss << assistant_prefill;

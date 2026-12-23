@@ -454,6 +454,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     v_cache_.assign(static_cast<size_t>(cfg_.n_layers), {});
     ensure_kv_capacity(256);
     cached_tokens_.clear();
+    recr_ckpt_.clear();
 
     // Compute lightweight model signature so KV snapshots are only loaded for matching model+dims
     model_sig_ = static_cast<uint64_t>(gguf_.file_size()) ^
@@ -3237,10 +3238,33 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
     // Always re-evaluate at least the last prompt token so logits_ are populated
     if (common == prompt.size() && common > 0) --common;
 
-    // Recurrent DeltaNet / PLE states cannot roll back to an earlier midpoint:
-    // if the prefix diverged before prev_cached, restart from 0 cleanly.
+    // Recurrent DeltaNet / PLE states cannot roll back to an arbitrary midpoint:
+    // if the prefix diverged before prev_cached, restore the BF16 recurrent checkpoint
+    // from the end of the previous prefill when possible instead of wiping to 0.
     if (cfg_.is_qwen4 && common < prev_cached) {
-        common = 0;
+        if (recr_ckpt_.valid() && common >= recr_ckpt_.pos &&
+            recr_ckpt_.s_bf16.size() == deltanet_states_.size()) {
+            for (size_t l = 0; l < deltanet_states_.size(); ++l) {
+                auto& dst = deltanet_states_[l];
+                const auto& src_s = recr_ckpt_.s_bf16[l];
+                if (dst.s.size() == src_s.size()) {
+                    for (size_t i = 0; i < src_s.size(); ++i) {
+                        const uint32_t bits = static_cast<uint32_t>(src_s[i]) << 16;
+                        std::memcpy(&dst.s[i], &bits, sizeof(float));
+                    }
+                }
+                if (dst.conv_state.size() == recr_ckpt_.conv_state[l].size()) {
+                    dst.conv_state = recr_ckpt_.conv_state[l];
+                }
+            }
+            ple_state_.buf = recr_ckpt_.ple_buf;
+            ple_state_.tok_hist = recr_ckpt_.ple_tok_hist;
+            common = recr_ckpt_.pos;
+            std::cerr << "[atmosphere-engine] Restored Qwen4 recurrent checkpoint at pos=" << common << "\n";
+        } else {
+            common = 0;
+            recr_ckpt_.clear();
+        }
     }
     cached_tokens_.resize(common);
     if (common == 0) {
@@ -3300,6 +3324,24 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                              fmt_tps(cur_tps) + " tok/s)…";
             on_progress(st, make_phase_json("prefill", "running", st));
         }
+    }
+    if (cfg_.is_qwen4 && !deltanet_states_.empty()) {
+        recr_ckpt_.pos = cached_tokens_.size();
+        recr_ckpt_.s_bf16.resize(deltanet_states_.size());
+        recr_ckpt_.conv_state.resize(deltanet_states_.size());
+        for (size_t l = 0; l < deltanet_states_.size(); ++l) {
+            const auto& src = deltanet_states_[l];
+            auto& dst_s = recr_ckpt_.s_bf16[l];
+            dst_s.resize(src.s.size());
+            for (size_t i = 0; i < src.s.size(); ++i) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &src.s[i], sizeof(float));
+                dst_s[i] = static_cast<uint16_t>(bits >> 16);
+            }
+            recr_ckpt_.conv_state[l] = src.conv_state;
+        }
+        recr_ckpt_.ple_buf = ple_state_.buf;
+        recr_ckpt_.ple_tok_hist = ple_state_.tok_hist;
     }
     auto tp1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
