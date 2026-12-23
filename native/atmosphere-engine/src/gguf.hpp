@@ -108,6 +108,7 @@ public:
     void warmup_data_range(uint64_t data_rel_offset, size_t length) const;
     void warmup_tensor(const TensorView* tv) const;
     bool pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const;
+    void evict_data_range(uint64_t data_rel_offset, size_t length) const;
 
     static size_t block_size(GgmlType t);
     static size_t type_size(GgmlType t);

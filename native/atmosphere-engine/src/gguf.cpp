@@ -502,4 +502,18 @@ bool GgufFile::pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nb
     return true;
 }
 
+void GgufFile::evict_data_range(uint64_t data_rel_offset, size_t length) const {
+    if (fd_ < 0 || length == 0) return;
+    const size_t file_off = data_offset_ + static_cast<size_t>(data_rel_offset);
+    if (file_off >= file_size_) return;
+    const size_t clamped = std::min(length, file_size_ - file_off);
+    // Drop cold pread-copied expert pages from the kernel page cache so the
+    // page cache stays dedicated to hot always-active dense weights + lm_head.
+#if defined(POSIX_FADV_DONTNEED)
+    (void)::posix_fadvise(fd_, static_cast<off_t>(file_off), static_cast<off_t>(clamped), POSIX_FADV_DONTNEED);
+#else
+    (void)clamped;
+#endif
+}
+
 } // namespace agy

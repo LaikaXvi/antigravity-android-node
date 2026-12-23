@@ -651,9 +651,7 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
     }
     ss << "<|im_start|>assistant\n";
     // Skip Qwen3/Qwen4's long hidden monologue by default so replies stream immediately
-    if (arch.find("qwen4") != std::string::npos && !want_think) {
-        ss << "<think></think>";
-    } else if (arch.find("qwen3") != std::string::npos && !want_think) {
+    if ((arch.find("qwen3") != std::string::npos || arch.find("qwen4") != std::string::npos) && !want_think) {
         ss << "<think>\n\n</think>\n\n";
     }
     if (!assistant_prefill.empty()) ss << assistant_prefill;

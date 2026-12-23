@@ -7,8 +7,10 @@
 #include "tokenizer.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -325,11 +327,14 @@ private:
     PleConvState ple_state_;
     std::vector<int32_t> cached_tokens_;
 
-    // Fixed-budget in-RAM LRU cache for streaming MoE expert slices (Ternii-style pread cache).
-    // Prevents Android's mmap page cache from evicting hot experts/shared weights under low RAM.
+    // Fixed-budget in-RAM frequency-aware LRU cache for streaming MoE expert slices.
+    // Keeps Zipf-hot experts pinned in RAM and drops cold pread pages from kernel page cache
+    // so always-active dense weights + lm_head stay resident.
     struct MoEExpertCache {
         struct Slot {
             uint64_t key = UINT64_MAX;
+            uint32_t pin_gen = 0;
+            uint16_t freq = 0;
             int prev = -1;
             int next = -1;
             std::vector<uint8_t> buf;
@@ -341,6 +346,7 @@ private:
         int head = -1; // most recently used
         int tail = -1; // least recently used
         int used = 0;
+        uint32_t gen = 1;
         size_t max_slots = 0;
         size_t budget_bytes = 0;
         uint64_t hits = 0;
@@ -352,6 +358,7 @@ private:
             map.clear();
             head = tail = -1;
             used = 0;
+            gen = 1;
             max_slots = 0;
             budget_bytes = 0;
             hits = misses = 0;
@@ -360,51 +367,75 @@ private:
             clear();
             if (budget == 0 || expert_bytes == 0) return;
             size_t n = budget / expert_bytes;
-            if (n < 8) return;
+            if (n < 16) return;
             max_slots = n;
             budget_bytes = n * expert_bytes;
             slots.resize(n);
             map.reserve(n * 2);
         }
+        void next_gen() { ++gen; if (gen == 0) gen = 1; }
         void touch_front(int s) {
             if (s == head) return;
-            // unlink
             if (slots[s].prev >= 0) slots[slots[s].prev].next = slots[s].next;
             if (slots[s].next >= 0) slots[slots[s].next].prev = slots[s].prev;
             if (tail == s) tail = slots[s].prev;
-            // link at head
             slots[s].prev = -1;
             slots[s].next = head;
             if (head >= 0) slots[head].prev = s;
             head = s;
             if (tail < 0) tail = s;
         }
+        int pick_evict_slot() {
+            // Scan up to 8 LRU tail candidates and evict the lowest-frequency unpinned slot
+            // while gently aging skipped hot slots (protects Zipf-hot MoE experts from thrashing).
+            int cur = tail;
+            int best = -1;
+            uint16_t best_freq = UINT16_MAX;
+            int checked = 0;
+            while (cur >= 0 && checked < 8) {
+                if (slots[cur].pin_gen != gen) {
+                    if (slots[cur].freq < best_freq) {
+                        best_freq = slots[cur].freq;
+                        best = cur;
+                        if (best_freq == 0) break;
+                    }
+                    ++checked;
+                }
+                cur = slots[cur].prev;
+            }
+            if (best < 0) best = tail;
+            // Age skipped hot candidates toward eviction over time
+            cur = tail;
+            int aged = 0;
+            while (cur >= 0 && aged < checked) {
+                if (cur != best && slots[cur].pin_gen != gen && slots[cur].freq > 0) {
+                    --slots[cur].freq;
+                }
+                if (slots[cur].pin_gen != gen) ++aged;
+                cur = slots[cur].prev;
+            }
+            return best;
+        }
         bool contains(int layer_idx, int expert_id) const {
             if (max_slots == 0) return false;
             const uint64_t k = (static_cast<uint64_t>(layer_idx) << 20) | static_cast<uint64_t>(expert_id);
             return map.find(k) != map.end();
         }
-        // Resolves an expert's TensorViews into in-RAM cached pointers (loading via pread on miss).
-        void resolve(const GgufFile& gguf, int layer_idx, int expert_id,
-                     bool fused_gu,
-                     TensorView* gue, TensorView* ge, TensorView* ue, TensorView* de) {
-            if (max_slots == 0) return;
+        // Lookup or reserve a slot for async parallel pread. Returns slot index (or -1 if disabled).
+        // Sets out_hit=true if already resident in RAM (pointers already valid).
+        int reserve_slot(int layer_idx, int expert_id, size_t b0, size_t b1, size_t b2, bool& out_hit) {
+            out_hit = false;
+            if (max_slots == 0) return -1;
             const uint64_t k = (static_cast<uint64_t>(layer_idx) << 20) | static_cast<uint64_t>(expert_id);
             auto it = map.find(k);
             if (it != map.end()) {
                 const int s = it->second;
+                slots[s].pin_gen = gen;
+                if (slots[s].freq < 15) ++slots[s].freq;
                 touch_front(s);
                 ++hits;
-                const uint8_t* base = slots[s].buf.data();
-                if (fused_gu) {
-                    if (gue) gue->data = base;
-                    if (de)  de->data  = base + slots[s].off1;
-                } else {
-                    if (ge) ge->data = base;
-                    if (ue) ue->data = base + slots[s].off1;
-                    if (de) de->data = base + slots[s].off2;
-                }
-                return;
+                out_hit = true;
+                return s;
             }
             ++misses;
             int s = -1;
@@ -416,46 +447,165 @@ private:
                 head = s;
                 if (tail < 0) tail = s;
             } else {
-                s = tail;
+                s = pick_evict_slot();
                 if (slots[s].key != UINT64_MAX) map.erase(slots[s].key);
                 touch_front(s);
             }
+            const size_t total = b0 + b1 + b2;
+            if (slots[s].buf.size() < total) slots[s].buf.resize(total);
+            slots[s].key = k;
+            slots[s].pin_gen = gen;
+            slots[s].freq = 1;
+            slots[s].off1 = b0;
+            slots[s].off2 = b0 + b1;
+            map[k] = s;
+            return s;
+        }
+        void invalidate_slot(int s) {
+            if (s < 0 || s >= static_cast<int>(slots.size())) return;
+            if (slots[s].key != UINT64_MAX) {
+                map.erase(slots[s].key);
+                slots[s].key = UINT64_MAX;
+                slots[s].freq = 0;
+            }
+        }
+        void bind_slot(int s, bool fused_gu, TensorView* gue, TensorView* ge, TensorView* ue, TensorView* de) const {
+            if (s < 0 || s >= static_cast<int>(slots.size())) return;
+            const uint8_t* base = slots[s].buf.data();
+            if (fused_gu) {
+                if (gue) gue->data = base;
+                if (de)  de->data  = base + slots[s].off1;
+            } else {
+                if (ge) ge->data = base;
+                if (ue) ue->data = base + slots[s].off1;
+                if (de) de->data = base + slots[s].off2;
+            }
+        }
+        // Synchronous single-expert resolve (used by prefill batch path).
+        void resolve(const GgufFile& gguf, int layer_idx, int expert_id,
+                     bool fused_gu,
+                     TensorView* gue, TensorView* ge, TensorView* ue, TensorView* de) {
+            if (max_slots == 0) return;
             const size_t b0 = fused_gu ? (gue ? gue->nbytes : 0) : (ge ? ge->nbytes : 0);
             const size_t b1 = fused_gu ? (de  ? de->nbytes  : 0) : (ue ? ue->nbytes : 0);
             const size_t b2 = fused_gu ? 0                       : (de ? de->nbytes : 0);
-            const size_t total = b0 + b1 + b2;
-            if (slots[s].buf.size() < total) slots[s].buf.resize(total);
+            bool hit = false;
+            const int s = reserve_slot(layer_idx, expert_id, b0, b1, b2, hit);
+            if (s < 0) return;
+            if (hit) {
+                bind_slot(s, fused_gu, gue, ge, ue, de);
+                return;
+            }
             uint8_t* base = slots[s].buf.data();
             bool ok = true;
             if (fused_gu) {
-                if (gue && b0 > 0) ok = ok && gguf.pread_tensor_slice(gue->offset, base, b0);
-                if (de  && b1 > 0) ok = ok && gguf.pread_tensor_slice(de->offset,  base + b0, b1);
-                slots[s].off1 = b0;
-                slots[s].off2 = total;
+                if (gue && b0 > 0) { ok = ok && gguf.pread_tensor_slice(gue->offset, base, b0); gguf.evict_data_range(gue->offset, b0); }
+                if (de  && b1 > 0) { ok = ok && gguf.pread_tensor_slice(de->offset,  base + b0, b1); gguf.evict_data_range(de->offset, b1); }
             } else {
-                if (ge && b0 > 0) ok = ok && gguf.pread_tensor_slice(ge->offset, base, b0);
-                if (ue && b1 > 0) ok = ok && gguf.pread_tensor_slice(ue->offset, base + b0, b1);
-                if (de && b2 > 0) ok = ok && gguf.pread_tensor_slice(de->offset, base + b0 + b1, b2);
-                slots[s].off1 = b0;
-                slots[s].off2 = b0 + b1;
+                if (ge && b0 > 0) { ok = ok && gguf.pread_tensor_slice(ge->offset, base, b0); gguf.evict_data_range(ge->offset, b0); }
+                if (ue && b1 > 0) { ok = ok && gguf.pread_tensor_slice(ue->offset, base + b0, b1); gguf.evict_data_range(ue->offset, b1); }
+                if (de && b2 > 0) { ok = ok && gguf.pread_tensor_slice(de->offset, base + b0 + b1, b2); gguf.evict_data_range(de->offset, b2); }
             }
             if (ok) {
-                slots[s].key = k;
-                map[k] = s;
-                if (fused_gu) {
-                    if (gue) gue->data = base;
-                    if (de)  de->data  = base + slots[s].off1;
-                } else {
-                    if (ge) ge->data = base;
-                    if (ue) ue->data = base + slots[s].off1;
-                    if (de) de->data = base + slots[s].off2;
-                }
+                bind_slot(s, fused_gu, gue, ge, ue, de);
             } else {
-                slots[s].key = UINT64_MAX;
+                invalidate_slot(s);
             }
         }
     };
     MoEExpertCache expert_cache_;
+
+    // Lightweight unpinned I/O thread pool for parallel UFS pread() (Queue Depth 4-8)
+    // overlapping with big-core NEON compute (runs on idle efficiency cores on big.LITTLE SoCs).
+    struct MoEIoPool {
+        static constexpr int kMaxJobs = 16;
+        struct Job {
+            const GgufFile* gguf = nullptr;
+            uint64_t off0 = 0, off1 = 0, off2 = 0;
+            size_t b0 = 0, b1 = 0, b2 = 0;
+            uint8_t* dst = nullptr;
+            std::atomic<int> state{0}; // 0=pending, 1=ok, -1=err
+        };
+        Job jobs[kMaxJobs];
+        std::vector<std::thread> workers;
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        uint64_t wave_id = 0;
+        int total_jobs = 0;
+        std::atomic<int> next_job{0};
+        bool stopping = false;
+
+        ~MoEIoPool() { stop(); }
+        bool active() const { return !workers.empty(); }
+        void start(int n_threads) {
+            if (!workers.empty() || n_threads <= 0) return;
+            stopping = false;
+            workers.reserve(static_cast<size_t>(n_threads));
+            for (int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([this]() {
+                    uint64_t my_wave = 0;
+                    for (;;) {
+                        int n = 0;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_work.wait(lk, [&]() { return stopping || wave_id != my_wave; });
+                            if (stopping) return;
+                            my_wave = wave_id;
+                            n = total_jobs;
+                        }
+                        for (;;) {
+                            const int idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= n) break;
+                            Job& j = jobs[idx];
+                            bool ok = true;
+                            if (j.gguf && j.dst) {
+                                if (j.b0 > 0) { ok = ok && j.gguf->pread_tensor_slice(j.off0, j.dst, j.b0); j.gguf->evict_data_range(j.off0, j.b0); }
+                                if (j.b1 > 0) { ok = ok && j.gguf->pread_tensor_slice(j.off1, j.dst + j.b0, j.b1); j.gguf->evict_data_range(j.off1, j.b1); }
+                                if (j.b2 > 0) { ok = ok && j.gguf->pread_tensor_slice(j.off2, j.dst + j.b0 + j.b1, j.b2); j.gguf->evict_data_range(j.off2, j.b2); }
+                            } else {
+                                ok = false;
+                            }
+                            j.state.store(ok ? 1 : -1, std::memory_order_release);
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                            }
+                            cv_done.notify_all();
+                        }
+                    }
+                });
+            }
+        }
+        void stop() {
+            if (workers.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stopping = true;
+            }
+            cv_work.notify_all();
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
+            }
+            workers.clear();
+        }
+        void launch_wave(int n) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                total_jobs = n;
+                next_job.store(0, std::memory_order_relaxed);
+                ++wave_id;
+            }
+            cv_work.notify_all();
+        }
+        int wait_job(int idx) {
+            int st = jobs[idx].state.load(std::memory_order_acquire);
+            if (st != 0) return st;
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return jobs[idx].state.load(std::memory_order_acquire) != 0; });
+            return jobs[idx].state.load(std::memory_order_acquire);
+        }
+    };
+    MoEIoPool moe_io_;
 
     void prefetch_layer_dense(int layer_idx) const;
     void run_moe_ffn(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out);
