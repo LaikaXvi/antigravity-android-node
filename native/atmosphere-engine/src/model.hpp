@@ -638,6 +638,11 @@ private:
         }
     };
     MoEIoPool moe_io_;
+    std::vector<std::vector<uint32_t>> moe_exp_freq_;
+    uint64_t moe_stat_total_ = 0;
+    uint64_t moe_stat_ran_ = 0;
+    uint64_t moe_stat_hot_ = 0;
+    uint64_t moe_stat_pruned_ = 0;
 
     // Native Qwen4 Layer-40 MTP (Multi-Token Prediction) speculative draft block
     struct Qwen4MtpBlock {

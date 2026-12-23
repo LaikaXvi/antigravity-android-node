@@ -107,6 +107,7 @@ public:
     void warmup_range(size_t offset, size_t length) const;
     void warmup_data_range(uint64_t data_rel_offset, size_t length) const;
     void warmup_tensor(const TensorView* tv) const;
+    bool is_range_resident(uint64_t data_rel_offset, size_t length) const;
     bool pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const;
     bool copy_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const;
     void evict_data_range(uint64_t data_rel_offset, size_t length) const;

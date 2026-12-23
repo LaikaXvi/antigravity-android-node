@@ -480,6 +480,33 @@ void GgufFile::warmup_tensor(const TensorView* tv) const {
     warmup_range(static_cast<size_t>(tv->data - mmap_base_), tv->nbytes);
 }
 
+bool GgufFile::is_range_resident(uint64_t data_rel_offset, size_t length) const {
+    if (!mmap_base_ || length == 0) return false;
+    const size_t file_off = data_offset_ + static_cast<size_t>(data_rel_offset);
+    if (file_off >= file_size_) return false;
+    const size_t end = std::min(file_size_, file_off + length);
+    const uintptr_t page = 4096u;
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(mmap_base_ + file_off) & ~(page - 1u);
+    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(mmap_base_ + end) + (page - 1u)) & ~(page - 1u);
+    if (p1 <= p0) return false;
+    const size_t n_pages = (p1 - p0) / page;
+    // Stack buffer handles up to 2 MB slices (512 pages) with zero heap allocation
+    unsigned char vec_stk[512];
+    std::vector<unsigned char> vec_heap;
+    unsigned char* vec = vec_stk;
+    if (n_pages > sizeof(vec_stk)) {
+        vec_heap.resize(n_pages);
+        vec = vec_heap.data();
+    }
+    if (::mincore(reinterpret_cast<void*>(p0), p1 - p0, vec) != 0) return false;
+    size_t resident = 0;
+    for (size_t i = 0; i < n_pages; ++i) {
+        if (vec[i] & 1u) ++resident;
+    }
+    // Consider resident if >= 75% of pages are already hot in kernel page cache
+    return (resident * 4 >= n_pages * 3);
+}
+
 bool GgufFile::pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const {
     if (fd_ < 0 || !dst) return false;
     if (nbytes == 0) return true;
