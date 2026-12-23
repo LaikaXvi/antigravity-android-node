@@ -109,12 +109,14 @@ public:
     void warmup_tensor(const TensorView* tv) const;
     bool pread_tensor_slice(uint64_t data_rel_offset, void* dst, size_t nbytes) const;
     void evict_data_range(uint64_t data_rel_offset, size_t length) const;
+    bool has_direct_io() const { return direct_fd_ >= 0; }
 
     static size_t block_size(GgmlType t);
     static size_t type_size(GgmlType t);
 
 private:
     int fd_ = -1;
+    int direct_fd_ = -1;
     uint8_t* mmap_base_ = nullptr;
     size_t file_size_ = 0;
     uint32_t version_ = 0;

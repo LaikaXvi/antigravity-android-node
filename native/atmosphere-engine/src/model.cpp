@@ -974,12 +974,14 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             if (budget_mb > 0 && max_exp_bytes > 0) {
                 expert_cache_.init(budget_mb * 1024ULL * 1024ULL, max_exp_bytes);
                 if (expert_cache_.enabled()) {
-                    moe_io_.start(4);
+                    const int n_io = gguf_.has_direct_io() ? 8 : 4;
+                    moe_io_.start(n_io);
                     std::cerr << "[atmosphere-engine] MoE LFU-LRU expert cache enabled: "
                               << expert_cache_.max_slots << " slots ("
                               << (expert_cache_.budget_bytes >> 20) << " MB, "
                               << (max_exp_bytes >> 10) << " KB/expert, dense=" << dense_mb
-                              << " MB, io_threads=4)\n";
+                              << " MB, io_threads=" << n_io
+                              << ", direct_io=" << (gguf_.has_direct_io() ? 1 : 0) << ")\n";
                 }
             }
         }
@@ -3909,7 +3911,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             spec_accept_ema_.load(std::memory_order_relaxed), spec_skip_streak_);
         int32_t draft[3] = {-1, -1, -1};
         const bool can_qwen4_mtp =
-            cfg_.is_qwen4 && qwen4_mtp_.loaded &&
+            cfg_.is_qwen4 && qwen4_mtp_.loaded && !streaming_moe_ &&
             !qwen4_last_hc_.empty() &&
             (pos + 2 <= cfg_.max_ctx) &&
             (generated + 1 < sampler.max_tokens) &&
