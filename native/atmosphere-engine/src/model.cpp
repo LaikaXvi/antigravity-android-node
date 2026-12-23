@@ -736,6 +736,51 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             std::cerr << "[atmosphere-engine] OpenCL unavailable (" << cl_info << "); using zero-copy NEON CPU\n";
         }
     }
+    {
+        auto is_supported_quant = [](GgmlType t) -> bool {
+            switch (t) {
+                case GgmlType::F32:
+                case GgmlType::F16:
+                case GgmlType::BF16:
+                case GgmlType::Q4_0:
+                case GgmlType::Q4_1:
+                case GgmlType::Q5_0:
+                case GgmlType::Q5_1:
+                case GgmlType::Q8_0:
+                case GgmlType::Q2_K:
+                case GgmlType::Q3_K:
+                case GgmlType::Q4_K:
+                case GgmlType::Q5_K:
+                case GgmlType::Q6_K:
+                case GgmlType::IQ4_NL:
+                case GgmlType::IQ4_XS:
+                case GgmlType::TQ1_0:
+                case GgmlType::TQ2_0:
+                case GgmlType::TQ9_128:
+                case GgmlType::TQ27_128:
+                case GgmlType::TQ81_128:
+                case GgmlType::PTQ1_0:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        int unsup_count = 0;
+        for (const auto& kv : gguf_.tensors()) {
+            if (!is_supported_quant(kv.second.type)) {
+                if (unsup_count < 8) {
+                    std::cerr << "[atmosphere-engine] WARNING: unsupported quant type="
+                              << static_cast<uint32_t>(kv.second.type)
+                              << " on tensor '" << kv.first << "' (will evaluate as zeros!)\n";
+                }
+                ++unsup_count;
+            }
+        }
+        if (unsup_count > 0) {
+            std::cerr << "[atmosphere-engine] WARNING: " << unsup_count
+                      << " tensor(s) have unsupported quant types!\n";
+        }
+    }
     const size_t init_avail = avail_ram_mb();
     bool prefer_resident = true;
     {

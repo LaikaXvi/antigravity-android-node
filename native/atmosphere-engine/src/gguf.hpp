@@ -91,6 +91,7 @@ public:
 
     const TensorView* find_tensor(const std::string& name) const;
     const TensorView* require_tensor(const std::string& name, std::string& err) const;
+    const std::unordered_map<std::string, TensorView>& tensors() const { return tensors_; }
 
     size_t file_size() const { return file_size_; }
     size_t data_offset() const { return data_offset_; }
