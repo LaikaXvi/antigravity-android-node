@@ -644,6 +644,8 @@ private:
     };
     MoEIoPool moe_io_;
     bool ram_only_moe_ = false;
+    double ram_spec_ema_ = 0.50;
+    int ram_spec_skip_ = 0;
     RecurrentCheckpoint draft_ckpt_;
     std::vector<std::vector<uint32_t>> moe_exp_freq_;
     uint64_t moe_stat_total_ = 0;
