@@ -550,7 +550,7 @@ private:
     // Lightweight unpinned I/O thread pool for parallel UFS pread() (Queue Depth 4-8)
     // overlapping with big-core NEON compute (runs on idle efficiency cores on big.LITTLE SoCs).
     struct MoEIoPool {
-        static constexpr int kMaxJobs = 16;
+        static constexpr int kMaxJobs = 32;
         struct Job {
             const GgufFile* gguf = nullptr;
             uint64_t off0 = 0, off1 = 0, off2 = 0;
@@ -595,6 +595,11 @@ private:
                                 if (j.b0 > 0) ok = ok && j.gguf->copy_tensor_slice(j.off0, j.dst, j.b0);
                                 if (j.b1 > 0) ok = ok && j.gguf->copy_tensor_slice(j.off1, j.dst + j.b0, j.b1);
                                 if (j.b2 > 0) ok = ok && j.gguf->copy_tensor_slice(j.off2, j.dst + j.b0 + j.b1, j.b2);
+                            } else if (j.gguf && !j.dst) {
+                                // Zero-copy mmap async warmup mode: parallel MADV_WILLNEED across threads (QD=4)
+                                if (j.b0 > 0) j.gguf->warmup_data_range(j.off0, j.b0);
+                                if (j.b1 > 0) j.gguf->warmup_data_range(j.off1, j.b1);
+                                if (j.b2 > 0) j.gguf->warmup_data_range(j.off2, j.b2);
                             } else {
                                 ok = false;
                             }

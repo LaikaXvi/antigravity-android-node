@@ -973,11 +973,10 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                               << " MB, io_threads=4)\n";
                 }
             } else {
-                std::cerr << "[atmosphere-engine] MoE zero-copy mmap + adaptive mincore routing active (dense="
+                moe_io_.start(4);
+                std::cerr << "[atmosphere-engine] MoE zero-copy mmap + cold-budget(max_cold=2) + async QD=4 active (dense="
                           << dense_mb << " MB, expert=" << (max_exp_bytes >> 10) << " KB)\n";
             }
-            moe_exp_freq_.assign(static_cast<size_t>(cfg_.n_layers),
-                                 std::vector<uint32_t>(static_cast<size_t>(cfg_.n_expert), 0u));
         }
     }
     stop_warmup_.store(false, std::memory_order_release);
@@ -1738,35 +1737,6 @@ void TransformerModel::prefetch_layer_dense(int layer_idx) const {
     gguf_.warmup_tensor(lw.ffn_gate_shexp);
     gguf_.warmup_tensor(lw.ffn_up_shexp);
     gguf_.warmup_tensor(lw.ffn_down_shexp);
-    // Cross-layer predictive prefetch: warm the 2 historically hottest experts of layer l+1
-    if (cfg_.n_expert > 0 && static_cast<size_t>(layer_idx) < moe_exp_freq_.size()) {
-        const auto& freq = moe_exp_freq_[static_cast<size_t>(layer_idx)];
-        int best0 = -1, best1 = -1;
-        uint32_t f0 = 0, f1 = 0;
-        for (int e = 0; e < cfg_.n_expert; ++e) {
-            const uint32_t f = freq[static_cast<size_t>(e)];
-            if (f > f0) { f1 = f0; best1 = best0; f0 = f; best0 = e; }
-            else if (f > f1) { f1 = f; best1 = e; }
-        }
-        auto warm_exp = [&](int e) {
-            if (e < 0 || !lw.ffn_down_exps) return;
-            const size_t de_b = lw.ffn_down_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
-            const uint64_t de_off = lw.ffn_down_exps->offset + static_cast<uint64_t>(e) * de_b;
-            if (gguf_.is_range_resident(de_off, de_b)) return;
-            gguf_.warmup_data_range(de_off, de_b);
-            if (lw.ffn_gate_up_exps) {
-                const size_t b = lw.ffn_gate_up_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
-                gguf_.warmup_data_range(lw.ffn_gate_up_exps->offset + static_cast<uint64_t>(e) * b, b);
-            } else if (lw.ffn_gate_exps && lw.ffn_up_exps) {
-                const size_t bg = lw.ffn_gate_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
-                const size_t bu = lw.ffn_up_exps->nbytes / static_cast<size_t>(cfg_.n_expert);
-                gguf_.warmup_data_range(lw.ffn_gate_exps->offset + static_cast<uint64_t>(e) * bg, bg);
-                gguf_.warmup_data_range(lw.ffn_up_exps->offset + static_cast<uint64_t>(e) * bu, bu);
-            }
-        };
-        if (f0 >= 2) warm_exp(best0);
-        if (f1 >= 2) warm_exp(best1);
-    }
 }
 
 void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const float* x_norm, float* out) {
@@ -1813,34 +1783,47 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         return tv;
     };
 
-    // Confidence-Adaptive Dynamic Top-K + mincore() Resident-Aware Routing (for flash-streaming MoE):
-    //  - Always keep top-2 experts for quality core.
-    //  - Keep any rank 2..max_k-1 expert ALREADY hot in RAM (0 ms flash I/O!).
-    //  - Prune cold tail experts once cumulative mass >= 72% or weight < 10% of top-1.
+    // Hard Cold-Flash Budget + mincore() Resident-Aware Routing (for flash-streaming MoE):
+    //  - Keep ANY top-K expert ALREADY hot in RAM (0 ms flash I/O!).
+    //  - Cap cold UFS flash reads at max_cold (default 2, configurable via AGY_MOE_MAX_COLD)
+    //    so flash I/O drops from 573 MB/tok (8 experts) -> <= 143 MB/tok (<= 2 cold experts)
+    //    while Qwen4's always-active shared expert + RAM-hot experts preserve quality!
+    static const int env_max_cold = []() {
+        if (const char* s = std::getenv("AGY_MOE_MAX_COLD")) {
+            int v = std::atoi(s);
+            if (v >= 1 && v <= 16) return v;
+        }
+        return 2;
+    }();
     int top_k = max_k;
     bool is_hot[32] = {};
-    if (streaming_moe_ && !expert_cache_.enabled() && max_k >= 4 && max_k <= 32) {
-        float top_sum = 0.0f;
-        for (int k = 0; k < max_k; ++k) top_sum += router_logits[idx[k]];
-        const float w0 = router_logits[idx[0]];
+    if (streaming_moe_ && !expert_cache_.enabled() && max_k >= 2 && max_k <= 32) {
+        const int max_cold = std::min(max_k, env_max_cold);
         int kept[32];
         bool kept_hot[32];
         int n_kept = 0;
-        float cum_w = 0.0f;
-        const int min_k = 2;
+        int cold_kept = 0;
         for (int k = 0; k < max_k; ++k) {
             const int e = idx[k];
             const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-            const bool hot = gguf_.is_range_resident(de.offset, de.nbytes);
-            const float w = router_logits[e];
-            const bool take = (k < min_k) || hot ||
-                              (cum_w < 0.72f * top_sum && w >= 0.10f * w0);
-            if (take) {
+            bool hot = gguf_.is_range_resident(de.offset, de.nbytes);
+            if (hot) {
+                if (fused_gu) {
+                    const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+                    hot = gguf_.is_range_resident(gue.offset, gue.nbytes);
+                } else {
+                    const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+                    const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+                    hot = gguf_.is_range_resident(ge.offset, ge.nbytes) &&
+                          gguf_.is_range_resident(ue.offset, ue.nbytes);
+                }
+            }
+            if (hot || cold_kept < max_cold) {
                 kept[n_kept] = e;
                 kept_hot[n_kept] = hot;
                 ++n_kept;
-                cum_w += w;
                 if (hot) ++moe_stat_hot_;
+                else ++cold_kept;
             } else {
                 ++moe_stat_pruned_;
             }
@@ -1855,15 +1838,6 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
     } else if (streaming_moe_ && max_k <= 32) {
         moe_stat_total_ += static_cast<uint64_t>(max_k);
         moe_stat_ran_ += static_cast<uint64_t>(max_k);
-    }
-
-    // Update per-layer expert frequency histogram for cross-layer predictive prefetch
-    if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < moe_exp_freq_.size()) {
-        auto& freq = moe_exp_freq_[static_cast<size_t>(layer_idx)];
-        for (int k = 0; k < top_k; ++k) {
-            const int e = idx[k];
-            if (e >= 0 && static_cast<size_t>(e) < freq.size()) ++freq[static_cast<size_t>(e)];
-        }
     }
 
     float w_sum = 0.0f;
@@ -2000,10 +1974,11 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         return;
     }
 
-    // Zero-copy mmap Ready-First path:
-    //  1. Collect cold experts in ascending expert ID order and fire async MADV_WILLNEED up front.
-    //  2. Immediately compute shared expert + all RAM-resident (mincore) experts while UFS fetches cold ones!
-    //  3. Compute the cold experts (now warm in unified kernel page cache, zero memcpy!).
+    // Zero-copy mmap Ready-First + Async Parallel QD=4 path:
+    //  1. Dispatch all cold expert slices (gate_up + down as separate jobs!) to the 4-thread
+    //     MoEIoPool so UFS 3.1 fetches them in parallel at QD=4 WITHOUT blocking the main thread!
+    //  2. Main thread immediately computes shared expert + all RAM-resident (mincore) experts.
+    //  3. Wait on each cold expert's warmup jobs and execute with zero memcpy!
     int cold_exps[32];
     int n_cold = 0;
     int hot_exps[32];
@@ -2013,19 +1988,53 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         else cold_exps[n_cold++] = idx[k];
     }
     std::sort(cold_exps, cold_exps + n_cold);
-    for (int k = 0; k < n_cold; ++k) {
-        const int e = cold_exps[k];
-        if (fused_gu) {
-            const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
-            gguf_.warmup_data_range(gue.offset, gue.nbytes);
-        } else {
-            const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-            const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
-            gguf_.warmup_data_range(ge.offset, ge.nbytes);
-            gguf_.warmup_data_range(ue.offset, ue.nbytes);
+    int cold_j0[32], cold_j1[32];
+    bool used_async_io = false;
+    if (n_cold > 0 && moe_io_.active() && (n_cold * 3 <= MoEIoPool::kMaxJobs)) {
+        int n_io = 0;
+        auto push_warmup_job = [&](uint64_t off, size_t nbytes) {
+            auto& job = moe_io_.jobs[n_io++];
+            job.gguf = &gguf_;
+            job.dst = nullptr;
+            job.off0 = off;
+            job.b0 = nbytes;
+            job.b1 = 0;
+            job.b2 = 0;
+            job.state.store(0, std::memory_order_relaxed);
+        };
+        for (int k = 0; k < n_cold; ++k) {
+            const int e = cold_exps[k];
+            cold_j0[k] = n_io;
+            if (fused_gu) {
+                const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+                push_warmup_job(gue.offset, gue.nbytes);
+            } else {
+                const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+                const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+                push_warmup_job(ge.offset, ge.nbytes);
+                push_warmup_job(ue.offset, ue.nbytes);
+            }
+            const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+            push_warmup_job(de.offset, de.nbytes);
+            cold_j1[k] = n_io;
         }
-        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-        gguf_.warmup_data_range(de.offset, de.nbytes);
+        moe_io_.launch_wave(n_io);
+        used_async_io = true;
+    } else {
+        for (int k = 0; k < n_cold; ++k) {
+            const int e = cold_exps[k];
+            if (fused_gu) {
+                const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+                gguf_.warmup_data_range(gue.offset, gue.nbytes);
+            } else {
+                const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+                const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+                gguf_.warmup_data_range(ge.offset, ge.nbytes);
+                gguf_.warmup_data_range(ue.offset, ue.nbytes);
+            }
+            const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+            gguf_.warmup_data_range(de.offset, de.nbytes);
+        }
     }
     run_shared_expert();
     auto exec_one = [&](int e) {
@@ -2041,7 +2050,12 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         run_expert_compute(gue, ge, ue, de, wt);
     };
     for (int k = 0; k < n_hot; ++k) exec_one(hot_exps[k]);
-    for (int k = 0; k < n_cold; ++k) exec_one(cold_exps[k]);
+    for (int k = 0; k < n_cold; ++k) {
+        if (used_async_io) {
+            for (int j = cold_j0[k]; j < cold_j1[k]; ++j) moe_io_.wait_job(j);
+        }
+        exec_one(cold_exps[k]);
+    }
 }
 
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
