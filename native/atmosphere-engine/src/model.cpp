@@ -187,7 +187,11 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     };
 
     cfg_.n_embd = static_cast<int>(gguf_.get_int(k("embedding_length"), 0));
-    cfg_.n_layers = static_cast<int>(gguf_.get_int(k("block_count"), 0));
+    const int n_layers_all = static_cast<int>(gguf_.get_int(k("block_count"), 0));
+    const int n_layers_nextn = static_cast<int>(gguf_.get_int(k("nextn_predict_layers"), 0));
+    cfg_.n_layers = (n_layers_nextn > 0 && n_layers_nextn < n_layers_all)
+                        ? (n_layers_all - n_layers_nextn)
+                        : n_layers_all;
     cfg_.n_expert = static_cast<int>(gguf_.get_int(k("expert_count"), 0));
     cfg_.n_expert_used = static_cast<int>(gguf_.get_int(k("expert_used_count"), 0));
     cfg_.n_ff_exp = get_int_or_max(k("expert_feed_forward_length"), 0);
@@ -226,7 +230,10 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
         cfg_.ple_heads_per_ngram = static_cast<int>(gguf_.get_int(k("ple.heads_per_ngram"), 0));
         cfg_.ple_conv_kernel = static_cast<int>(gguf_.get_int(k("ple.conv_kernel"), 0));
         cfg_.ple_eos_token_id = static_cast<int>(gguf_.get_int(k("ple.eos_token_id"), 0));
-        cfg_.ple_n_embd = static_cast<int>(gguf_.get_int(k("embedding_length_per_layer"), 0));
+        cfg_.ple_n_embd = static_cast<int>(gguf_.get_int(k("embedding_length_per_layer_input"), 0));
+        if (cfg_.ple_n_embd <= 0) {
+            cfg_.ple_n_embd = static_cast<int>(gguf_.get_int(k("embedding_length_per_layer"), 0));
+        }
         if (cfg_.ple_ngram_size >= 2 && cfg_.ple_heads_per_ngram > 0) {
             cfg_.ple_n_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
         }
@@ -397,6 +404,9 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     // Optional Qwen4 on-disk N-Gram / PLE embedding table (mmap zero-copy row lookup) & MTP head
     ngram_embd_ = gguf_.find_tensor("per_layer_token_embd.weight");
     if (!ngram_embd_) ngram_embd_ = gguf_.find_tensor("ngram_embd.weight");
+    if (cfg_.is_qwen4 && cfg_.ple_n_embd <= 0 && ngram_embd_ && ngram_embd_->ne(0) > 0) {
+        cfg_.ple_n_embd = static_cast<int>(ngram_embd_->ne(0));
+    }
     per_layer_embd_scale_ = 1.0f;
     {
         std::vector<float> svec;
@@ -429,9 +439,10 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
     }
     if (cfg_.is_qwen4) {
         std::cerr << "[atmosphere-engine] Qwen4Exp native mode: layers=" << cfg_.n_layers
+                  << " (nextn=" << n_layers_nextn << " skipped)"
                   << " deltanet=" << n_deltanet_layers << " hc=" << cfg_.hc_mult
                   << " experts=" << cfg_.n_expert << "x" << cfg_.n_expert_used
-                  << " ple_layer=" << cfg_.ple_layer << "\n";
+                  << " ple_layer=" << cfg_.ple_layer << " ple_embd=" << cfg_.ple_n_embd << "\n";
     }
 
     // Allocate Q8_0 KV cache lazily in 256-token chunks (~20 MB initial vs 160 MB upfront -> keeps GGUF hot!)

@@ -1067,6 +1067,25 @@ inline float dot_iq4_xs_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, in
 
 inline float dot_q4_1_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int nb) {
     float sumf = 0.0f;
+#if defined(AGY_USE_NEON)
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = w_row + static_cast<size_t>(i) * 20;
+        uint16_t dh = 0, mh = 0;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&mh, blk + 2, 2);
+        const uint8x16_t raw = vld1q_u8(blk + 4);
+        const int8x16_t w_lo = vreinterpretq_s8_u8(vandq_u8(raw, m4b));
+        const int8x16_t w_hi = vreinterpretq_s8_u8(vshrq_n_u8(raw, 4));
+        const int8x16_t x_lo = vld1q_s8(x_q8[i].qs);
+        const int8x16_t x_hi = vld1q_s8(x_q8[i].qs + 16);
+        int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w_lo, x_lo);
+        acc = vdotq_s32(acc, w_hi, x_hi);
+        const int32_t sumi = vaddvq_s32(acc);
+        const int32_t sumx = static_cast<int32_t>(vaddlvq_s8(x_lo)) + static_cast<int32_t>(vaddlvq_s8(x_hi));
+        sumf += (static_cast<float>(sumi) * fp16_to_fp32(dh) + static_cast<float>(sumx) * fp16_to_fp32(mh)) * x_q8[i].d;
+    }
+#else
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + static_cast<size_t>(i) * 20;
         uint16_t dh = 0, mh = 0;
@@ -1088,6 +1107,7 @@ inline float dot_q4_1_q8_0(const uint8_t* w_row, const BlockQ8_0_F32* x_q8, int 
         }
         sumf += (static_cast<float>(sumi) * dw + static_cast<float>(sumx) * mw) * x_q8[i].d;
     }
+#endif
     return sumf;
 }
 
