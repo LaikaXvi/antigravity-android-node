@@ -1798,7 +1798,7 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
     int top_k = max_k;
     bool is_hot[32] = {};
     if (streaming_moe_ && !expert_cache_.enabled() && max_k >= 2 && max_k <= 32) {
-        const int max_cold = std::min(max_k, env_max_cold);
+        const int max_cold = ram_only_moe_ ? 0 : std::min(max_k, env_max_cold);
         int kept[32];
         bool kept_hot[32];
         int n_kept = 0;
@@ -1822,27 +1822,31 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
                 kept[n_kept] = e;
                 kept_hot[n_kept] = hot;
                 ++n_kept;
-                if (hot) ++moe_stat_hot_;
-                else ++cold_kept;
-            } else {
+                if (!ram_only_moe_) {
+                    if (hot) ++moe_stat_hot_;
+                }
+                if (!hot) ++cold_kept;
+            } else if (!ram_only_moe_) {
                 ++moe_stat_pruned_;
             }
         }
-        moe_stat_total_ += static_cast<uint64_t>(max_k);
-        moe_stat_ran_ += static_cast<uint64_t>(n_kept);
+        if (!ram_only_moe_) {
+            moe_stat_total_ += static_cast<uint64_t>(max_k);
+            moe_stat_ran_ += static_cast<uint64_t>(n_kept);
+        }
         top_k = n_kept;
         for (int k = 0; k < top_k; ++k) {
             idx[k] = kept[k];
             is_hot[k] = kept_hot[k];
         }
-    } else if (streaming_moe_ && max_k <= 32) {
+    } else if (streaming_moe_ && !ram_only_moe_ && max_k <= 32) {
         moe_stat_total_ += static_cast<uint64_t>(max_k);
         moe_stat_ran_ += static_cast<uint64_t>(max_k);
     }
 
     float w_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) w_sum += router_logits[idx[k]];
-    const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k))) * cfg_.expert_weights_scale;
+    const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(std::max(1, top_k)))) * cfg_.expert_weights_scale;
 
     // Reusable scratchpads (zero heap alloc/free per layer!)
     thread_local std::vector<float> eg, eu, egu, ed;
@@ -2654,24 +2658,6 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
     std::vector<float> RouterAll(static_cast<size_t>(B) * n_exp, 0.0f);
     matmul_batch(*pool_, *lw.ffn_gate_inp, X_norm, Xq8.data(), pq8k, RouterAll.data(), B, n_exp, E);
 
-    struct ExpertAssign { int b; float wt; };
-    std::vector<std::vector<ExpertAssign>> buckets(static_cast<size_t>(n_exp));
-    std::vector<int> idx(static_cast<size_t>(n_exp));
-    for (int b = 0; b < B; ++b) {
-        float* rl = RouterAll.data() + static_cast<size_t>(b) * n_exp;
-        softmax_inplace(rl, n_exp);
-        for (int i = 0; i < n_exp; ++i) idx[i] = i;
-        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
-                          [&](int a, int c) { return rl[a] > rl[c]; });
-        float w_sum = 0.0f;
-        for (int k = 0; k < top_k; ++k) w_sum += rl[idx[k]];
-        const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k))) * cfg_.expert_weights_scale;
-        for (int k = 0; k < top_k; ++k) {
-            const int e = idx[k];
-            buckets[static_cast<size_t>(e)].push_back({b, rl[e] * inv_w});
-        }
-    }
-
     auto slice_expert = [](const TensorView* base, int e, int n_experts) -> TensorView {
         TensorView tv = *base;
         const size_t exp_bytes = base->nbytes / static_cast<size_t>(std::max(1, n_experts));
@@ -2682,6 +2668,94 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
         tv.dims[2] = 1;
         return tv;
     };
+
+    struct ExpertAssign { int b; float wt; };
+    std::vector<std::vector<ExpertAssign>> buckets(static_cast<size_t>(n_exp));
+    std::vector<int> idx(static_cast<size_t>(n_exp));
+    std::vector<int8_t> exp_hot(static_cast<size_t>(n_exp), -1); // -1=unknown, 0=cold, 1=hot
+    std::vector<uint8_t> exp_picked_cold(static_cast<size_t>(n_exp), 0);
+    const bool apply_cold_budget = streaming_moe_ && !expert_cache_.enabled() && B <= 8 && top_k >= 2 && top_k <= 32;
+    static const int env_max_cold_b = []() {
+        if (const char* s = std::getenv("AGY_MOE_MAX_COLD")) {
+            int v = std::atoi(s);
+            if (v >= 1 && v <= 16) return v;
+        }
+        return 2;
+    }();
+    const int max_cold_tok = std::min(top_k, env_max_cold_b);
+    const int max_batch_cold = std::min(6, max_cold_tok + std::max(0, B - 1));
+    int total_batch_cold = 0;
+
+    auto check_hot = [&](int e) -> bool {
+        int8_t& st = exp_hot[static_cast<size_t>(e)];
+        if (st >= 0) return st != 0;
+        const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+        bool hot = gguf_.is_range_resident(de.offset, de.nbytes);
+        if (hot) {
+            if (fused_gu) {
+                const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+                hot = gguf_.is_range_resident(gue.offset, gue.nbytes);
+            } else {
+                const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+                const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+                hot = gguf_.is_range_resident(ge.offset, ge.nbytes) &&
+                      gguf_.is_range_resident(ue.offset, ue.nbytes);
+            }
+        }
+        st = hot ? 1 : 0;
+        return hot;
+    };
+
+    for (int b = 0; b < B; ++b) {
+        float* rl = RouterAll.data() + static_cast<size_t>(b) * n_exp;
+        softmax_inplace(rl, n_exp);
+        for (int i = 0; i < n_exp; ++i) idx[i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
+                          [&](int a, int c) { return rl[a] > rl[c]; });
+        if (apply_cold_budget) {
+            int kept[32];
+            int n_kept = 0;
+            int tok_new_cold = 0;
+            for (int k = 0; k < top_k; ++k) {
+                const int e = idx[k];
+                const bool hot = check_hot(e);
+                const bool shared_cold = !hot && (exp_picked_cold[static_cast<size_t>(e)] != 0);
+                // Always keep RAM-hot experts, batch-shared cold experts (0 extra flash I/O!),
+                // and up to max_cold_tok new cold experts within the batch-wide cold cap (guaranteeing >=1 per token).
+                const bool allow_new_cold = (n_kept == 0) ||
+                                            (tok_new_cold < max_cold_tok && total_batch_cold < max_batch_cold);
+                if (hot || shared_cold || allow_new_cold) {
+                    kept[n_kept++] = e;
+                    if (hot) {
+                        ++moe_stat_hot_;
+                    } else if (!shared_cold) {
+                        exp_picked_cold[static_cast<size_t>(e)] = 1;
+                        ++tok_new_cold;
+                        ++total_batch_cold;
+                    }
+                } else {
+                    ++moe_stat_pruned_;
+                }
+            }
+            moe_stat_total_ += static_cast<uint64_t>(top_k);
+            moe_stat_ran_ += static_cast<uint64_t>(n_kept);
+            float w_sum = 0.0f;
+            for (int k = 0; k < n_kept; ++k) w_sum += rl[kept[k]];
+            const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(std::max(1, n_kept)))) * cfg_.expert_weights_scale;
+            for (int k = 0; k < n_kept; ++k) {
+                const int e = kept[k];
+                buckets[static_cast<size_t>(e)].push_back({b, rl[e] * inv_w});
+            }
+        } else {
+            float w_sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) w_sum += rl[idx[k]];
+            const float inv_w = ((w_sum > 1e-8f) ? (1.0f / w_sum) : (1.0f / static_cast<float>(top_k))) * cfg_.expert_weights_scale;
+            for (int k = 0; k < top_k; ++k) {
+                const int e = idx[k];
+                buckets[static_cast<size_t>(e)].push_back({b, rl[e] * inv_w});
+            }
+        }
+    }
 
     std::vector<int> active_exps;
     active_exps.reserve(static_cast<size_t>(n_exp));
@@ -2867,6 +2941,76 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
         return;
     }
 
+    auto exec_batch_exp = [&](int e) {
+        TensorView gue{}, ge{}, ue{};
+        TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+        if (fused_gu) {
+            gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+        } else {
+            ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+            ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+        }
+        compute_batched_expert(e, gue, ge, ue, de);
+    };
+
+    if (moe_io_.active() && !expert_cache_.enabled()) {
+        std::vector<int> hot_exps, cold_exps;
+        hot_exps.reserve(active_exps.size());
+        cold_exps.reserve(active_exps.size());
+        for (int e : active_exps) {
+            if (exp_hot[static_cast<size_t>(e)] == 1) hot_exps.push_back(e);
+            else cold_exps.push_back(e);
+        }
+        const size_t max_exp_per_wave = static_cast<size_t>(MoEIoPool::kMaxJobs / 3);
+        bool shared_and_hot_done = false;
+        for (size_t w0 = 0; w0 < cold_exps.size(); w0 += max_exp_per_wave) {
+            const size_t wn = std::min(max_exp_per_wave, cold_exps.size() - w0);
+            int j0[MoEIoPool::kMaxJobs], j1[MoEIoPool::kMaxJobs];
+            int n_io = 0;
+            auto push_job = [&](uint64_t off, size_t nbytes) {
+                auto& job = moe_io_.jobs[n_io++];
+                job.gguf = &gguf_;
+                job.dst = nullptr;
+                job.off0 = off;
+                job.b0 = nbytes;
+                job.b1 = 0;
+                job.b2 = 0;
+                job.state.store(0, std::memory_order_relaxed);
+            };
+            for (size_t k = 0; k < wn; ++k) {
+                const int e = cold_exps[w0 + k];
+                j0[k] = n_io;
+                if (fused_gu) {
+                    const TensorView gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
+                    push_job(gue.offset, gue.nbytes);
+                } else {
+                    const TensorView ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
+                    const TensorView ue = slice_expert(lw.ffn_up_exps, e, n_exp);
+                    push_job(ge.offset, ge.nbytes);
+                    push_job(ue.offset, ue.nbytes);
+                }
+                const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
+                push_job(de.offset, de.nbytes);
+                j1[k] = n_io;
+            }
+            moe_io_.launch_wave(n_io);
+            if (!shared_and_hot_done) {
+                run_shared_expert_batch();
+                for (int e : hot_exps) exec_batch_exp(e);
+                shared_and_hot_done = true;
+            }
+            for (size_t k = 0; k < wn; ++k) {
+                for (int j = j0[k]; j < j1[k]; ++j) moe_io_.wait_job(j);
+                exec_batch_exp(cold_exps[w0 + k]);
+            }
+        }
+        if (!shared_and_hot_done) {
+            run_shared_expert_batch();
+            for (int e : hot_exps) exec_batch_exp(e);
+        }
+        return;
+    }
+
     for (size_t ai = 0; ai < active_exps.size(); ++ai) {
         const int e = active_exps[ai];
         if (!expert_cache_.enabled() && ai + 1 < active_exps.size()) {
@@ -2883,15 +3027,7 @@ void TransformerModel::run_moe_ffn_batch(int layer_idx, const LayerWeights& lw, 
             const TensorView nd = slice_expert(lw.ffn_down_exps, ne_next, n_exp);
             gguf_.warmup_data_range(nd.offset, nd.nbytes);
         }
-        TensorView gue{}, ge{}, ue{};
-        TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
-        if (fused_gu) {
-            gue = slice_expert(lw.ffn_gate_up_exps, e, n_exp);
-        } else {
-            ge = slice_expert(lw.ffn_gate_exps, e, n_exp);
-            ue = slice_expert(lw.ffn_up_exps, e, n_exp);
-        }
-        compute_batched_expert(e, gue, ge, ue, de);
+        exec_batch_exp(e);
     }
     run_shared_expert_batch();
 }
@@ -3999,12 +4135,19 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         const int want_draft = spec_draft_len(
             spec_accept_ema_.load(std::memory_order_relaxed), spec_skip_streak_);
         int32_t draft[3] = {-1, -1, -1};
+        static const bool disable_ram_spec = (std::getenv("AGY_NO_RAM_SPEC") != nullptr &&
+                                              std::atoi(std::getenv("AGY_NO_RAM_SPEC")) != 0);
         const bool can_qwen4_mtp =
             cfg_.is_qwen4 && qwen4_mtp_.loaded && !streaming_moe_ &&
             !qwen4_last_hc_.empty() &&
             (pos + 2 <= cfg_.max_ctx) &&
             (generated + 1 < sampler.max_tokens) &&
             (avail_ram_mb() == 0 || avail_ram_mb() >= 900);
+        const bool can_qwen4_ram_spec =
+            cfg_.is_qwen4 && streaming_moe_ && !expert_cache_.enabled() && !disable_ram_spec &&
+            (pos + 2 <= cfg_.max_ctx) &&
+            (generated + 1 < sampler.max_tokens);
+        const bool can_qwen4_spec = can_qwen4_mtp || can_qwen4_ram_spec;
         int qwen4_draft_n = 0;
         if (can_qwen4_mtp && want_draft > 0) {
             const int max_mtp = std::min(2, std::min(want_draft, std::min(cfg_.max_ctx - pos - 1, sampler.max_tokens - generated - 1)));
@@ -4021,6 +4164,34 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                     }
                 }
             }
+        } else if (can_qwen4_ram_spec && want_draft > 0) {
+            // RAM-Only Self-Speculative Drafting (0 cold UFS flash reads!):
+            // Draft up to 3 tokens using only RAM-resident dense weights + shared expert +
+            // mincore()-hot experts, then rewind DeltaNet/PLE state and verify in one
+            // flash-amortized batch pass!
+            const int max_ram = std::min(3, std::min(want_draft, std::min(cfg_.max_ctx - pos - 1, sampler.max_tokens - generated - 1)));
+            if (max_ram >= 1) {
+                capture_recurrent_ckpt(draft_ckpt_, static_cast<size_t>(pos));
+                ram_only_moe_ = true;
+                int32_t d_in = cur_tok;
+                for (int d = 0; d < max_ram; ++d) {
+                    forward_token(d_in, pos + d, true);
+                    int32_t best_id = 0;
+                    float best_v = logits_[0];
+                    for (size_t v = 1; v < V; ++v) {
+                        if (logits_[v] > best_v) {
+                            best_v = logits_[v];
+                            best_id = static_cast<int32_t>(v);
+                        }
+                    }
+                    if (best_id < 0 || best_id >= cfg_.vocab_size || tokenizer_.is_eos(best_id)) break;
+                    draft[d] = best_id;
+                    qwen4_draft_n = d + 1;
+                    d_in = best_id;
+                }
+                ram_only_moe_ = false;
+                restore_recurrent_ckpt(draft_ckpt_);
+            }
         }
         const bool ngram_found =
             !cfg_.is_qwen4 &&
@@ -4034,8 +4205,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             }
             return true;
         };
-        const int draft_len = can_qwen4_mtp ? qwen4_draft_n : want_draft;
-        const bool have_draft = can_qwen4_mtp
+        const int draft_len = can_qwen4_spec ? qwen4_draft_n : want_draft;
+        const bool have_draft = can_qwen4_spec
             ? (qwen4_draft_n > 0)
             : (ngram_found && want_draft > 0 &&
                (pos + want_draft + 1 <= cfg_.max_ctx) &&
@@ -4043,7 +4214,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                draft_ok(want_draft));
 
         if (!have_draft) {
-            if ((ngram_found && want_draft == 0 && draft_ok(1)) || (can_qwen4_mtp && want_draft == 0)) {
+            if ((ngram_found && want_draft == 0 && draft_ok(1)) || (can_qwen4_spec && want_draft == 0)) {
                 ++spec_skip_streak_;
             }
             forward_token(cur_tok, pos, true);
@@ -4061,8 +4232,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         int32_t batch_toks[4] = { cur_tok, draft[0], draft[1], draft[2] };
         const int hc_dim = cfg_.hc_mult * cfg_.n_embd;
         std::vector<float> spec_hc;
-        RecurrentCheckpoint step_ckpts[2];
-        if (can_qwen4_mtp) {
+        RecurrentCheckpoint step_ckpts[3];
+        if (can_qwen4_spec) {
             spec_hc.resize(static_cast<size_t>(draft_len + 1) * static_cast<size_t>(hc_dim));
             forward_batch_qwen4(batch_toks, pos, draft_len + 1, false, {},
                                 spec_logits_.data(), spec_hc.data(), step_ckpts, draft_len);
@@ -4081,7 +4252,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
             if (actual == draft[d]) {
                 ++spec_accepted;
                 if (!emit_token(draft[d])) {
-                    if (can_qwen4_mtp) {
+                    if (can_qwen4_spec) {
                         restore_recurrent_ckpt(step_ckpts[d]);
                         qwen4_last_hc_.assign(spec_hc.data() + static_cast<size_t>(d) * hc_dim,
                                               spec_hc.data() + static_cast<size_t>(d + 1) * hc_dim);
@@ -4092,14 +4263,14 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
                 cached_tokens_.push_back(draft[d]);
                 ++pos;
                 if (generated >= sampler.max_tokens || pos >= cfg_.max_ctx) {
-                    if (can_qwen4_mtp && d + 1 < draft_len) {
+                    if (can_qwen4_spec && d + 1 < draft_len) {
                         restore_recurrent_ckpt(step_ckpts[d + 1]);
                     }
                     stop_loop = true;
                     break;
                 }
             } else {
-                if (can_qwen4_mtp) {
+                if (can_qwen4_spec) {
                     restore_recurrent_ckpt(step_ckpts[d]);
                     qwen4_last_hc_.assign(spec_hc.data() + static_cast<size_t>(d) * hc_dim,
                                           spec_hc.data() + static_cast<size_t>(d + 1) * hc_dim);
@@ -4128,7 +4299,7 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         if (mismatched) continue;
 
         std::memcpy(logits_.data(), spec_logits_.data() + static_cast<size_t>(draft_len) * V, V * sizeof(float));
-        if (can_qwen4_mtp) {
+        if (can_qwen4_spec) {
             qwen4_last_hc_.assign(spec_hc.data() + static_cast<size_t>(draft_len) * hc_dim,
                                   spec_hc.data() + static_cast<size_t>(draft_len + 1) * hc_dim);
         }
@@ -4149,7 +4320,8 @@ int TransformerModel::generate(const std::vector<ChatMessage>& messages,
         last_tok_per_sec_.store(static_cast<double>(generated) / secs, std::memory_order_relaxed);
     }
     if (spec_drafted > 0) {
-        std::cerr << "[atmosphere-engine] Speculative " << (cfg_.is_qwen4 ? "Qwen4-MTP" : "N-gram")
+        std::cerr << "[atmosphere-engine] Speculative "
+                  << (cfg_.is_qwen4 ? (streaming_moe_ ? "Qwen4-RAM-Spec" : "Qwen4-MTP") : "N-gram")
                   << ": accepted " << spec_accepted
                   << "/" << spec_drafted << " (" << (100 * spec_accepted / spec_drafted) << "%)\n";
     }
