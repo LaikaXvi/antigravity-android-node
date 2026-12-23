@@ -649,18 +649,20 @@ std::vector<int32_t> Tokenizer::format_chat(const std::vector<ChatMessage>& msgs
     // Skip Qwen3/Qwen4's long hidden monologue by default so replies stream immediately.
     // Also include the empty think block on past assistant turns (matching Qwen4's native
     // chat template) so consecutive turns preserve an identical token prefix for KV cache reuse.
-    const bool qwen_no_think =
-        (arch.find("qwen3") != std::string::npos || arch.find("qwen4") != std::string::npos) && !want_think;
+    const bool is_qwen4 = arch.find("qwen4") != std::string::npos;
+    const bool is_qwen3 = arch.find("qwen3") != std::string::npos;
+    const char* empty_think = is_qwen4 ? "<think></think>" : "<think>\n\n</think>\n\n";
+    const bool qwen_no_think = (is_qwen3 || is_qwen4) && !want_think;
     for (const auto& m : msgs) {
         ss << "<|im_start|>" << m.role << "\n";
         if (qwen_no_think && m.role == "assistant" && m.content.rfind("<think>", 0) != 0) {
-            ss << "<think>\n\n</think>\n\n";
+            ss << empty_think;
         }
         ss << m.content << tool_suffix(m, 0) << "<|im_end|>\n";
     }
     ss << "<|im_start|>assistant\n";
     if (qwen_no_think) {
-        ss << "<think>\n\n</think>\n\n";
+        ss << empty_think;
     }
     if (!assistant_prefill.empty()) ss << assistant_prefill;
     return encode(ss.str(), add_bos_default_);

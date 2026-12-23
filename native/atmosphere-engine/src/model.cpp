@@ -961,15 +961,6 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
             if (const char* env_mb = std::getenv("AGY_EXPERT_CACHE_MB")) {
                 const long v = std::atol(env_mb);
                 if (v > 0) budget_mb = static_cast<size_t>(v);
-            } else if (init_avail > 900) {
-                // Reserve RAM for always-active dense weights + lm_head + Android headroom (~800 MB)
-                // so cold MoE experts never evict dense layers or lm_head from page cache.
-                const size_t reserve_mb = dense_mb + 800;
-                if (init_avail > reserve_mb + 128) {
-                    budget_mb = std::clamp<size_t>(init_avail - reserve_mb, 128, 768);
-                } else {
-                    budget_mb = std::clamp<size_t>((init_avail - 650) * 25 / 100, 128, 512);
-                }
             }
             if (budget_mb > 0 && max_exp_bytes > 0) {
                 expert_cache_.init(budget_mb * 1024ULL * 1024ULL, max_exp_bytes);
@@ -979,8 +970,11 @@ bool TransformerModel::load(const std::string& gguf_path, int max_ctx, int n_thr
                               << expert_cache_.max_slots << " slots ("
                               << (expert_cache_.budget_bytes >> 20) << " MB, "
                               << (max_exp_bytes >> 10) << " KB/expert, dense=" << dense_mb
-                              << " MB, io_threads=4, mode=mmap-passthrough)\n";
+                              << " MB, io_threads=4)\n";
                 }
+            } else {
+                std::cerr << "[atmosphere-engine] MoE zero-copy mmap + async MADV_WILLNEED active (dense="
+                          << dense_mb << " MB, expert=" << (max_exp_bytes >> 10) << " KB)\n";
             }
         }
     }
@@ -1937,7 +1931,9 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         return;
     }
 
-    // Fallback when MoEExpertCache is disabled (resident models): mmap MADV_WILLNEED + direct compute
+    // Zero-copy mmap path: issue async MADV_WILLNEED for all top_k routed experts up front
+    // (monotonic ascending order), overlap shared-expert NEON compute while kernel UFS readahead
+    // fetches them into the unified page cache, then run routed experts with zero memcpy!
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
         if (fused_gu) {
@@ -1952,6 +1948,7 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         const TensorView de = slice_expert(lw.ffn_down_exps, e, n_exp);
         gguf_.warmup_data_range(de.offset, de.nbytes);
     }
+    run_shared_expert();
     for (int k = 0; k < top_k; ++k) {
         const int e = idx[k];
         const float wt = router_logits[e] * inv_w;
@@ -1965,7 +1962,6 @@ void TransformerModel::run_moe_ffn(int layer_idx, const LayerWeights& lw, const 
         }
         run_expert_compute(gue, ge, ue, de, wt);
     }
-    run_shared_expert();
 }
 
 void TransformerModel::forward_token(int32_t token_id, int pos, bool compute_logits) {
