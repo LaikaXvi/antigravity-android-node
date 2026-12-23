@@ -205,17 +205,25 @@ class LocalGgufAgent(
                 emitPlan()
             }
         }
+        var agentOwnedChecklist = false
         fun planFinalize() {
             if (planSteps.isEmpty()) return
-            // Drop steps that never actually ran so the checklist only shows real work
-            planSteps.removeAll { !isSummaryStep(it[0]) && it[2] == "0" }
-            if (planSteps.none { !isSummaryStep(it[0]) }) {
-                planSteps.clear()
-                emitPlan()
-                return
+            if (!agentOwnedChecklist) {
+                // Drop heuristic steps that never actually ran so the checklist only shows real work
+                planSteps.removeAll { !isSummaryStep(it[0]) && it[2] == "0" }
+                if (planSteps.none { !isSummaryStep(it[0]) }) {
+                    planSteps.clear()
+                    emitPlan()
+                    return
+                }
             }
+            val cancelled = isCancelled()
             for (s in planSteps) {
-                if (isSummaryStep(s[0]) || s[1] == "in_progress" || s[1] == "pending") s[1] = "done"
+                if (cancelled) {
+                    if (s[1] == "in_progress") s[1] = "skipped"
+                } else {
+                    if (isSummaryStep(s[0]) || s[1] == "in_progress" || s[1] == "pending") s[1] = "done"
+                }
             }
             emitPlan()
         }
@@ -1435,7 +1443,7 @@ class LocalGgufAgent(
                 continue
             }
 
-            val repeatableTools = setOf("get_time", "logic_chain", "update_plan", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup", "install_tool", "check_dependencies", "ask_user", "learn_from_answer") +
+            val repeatableTools = setOf("get_time", "logic_chain", "update_plan", "update_steps", "update_focus", "send_followup", "send_message_to_user", "set_next_wakeup", "install_tool", "check_dependencies", "ask_user", "learn_from_answer") +
                 MinecraftWorldBridge.MC_TOOL_NAMES
             val freshCalls = callsToRun.filter { (_, n, a) ->
                 !(consecutiveMetaOnlySteps >= 2 && ThoughtChainFramework.isMetaPlanningTool(n)) &&
@@ -1493,6 +1501,7 @@ class LocalGgufAgent(
                         conversationId = cid
                     )
                     if (uiSteps.length() > 0) {
+                        agentOwnedChecklist = true
                         planSteps.clear()
                         for (i in 0 until uiSteps.length()) {
                             val o = uiSteps.optJSONObject(i) ?: continue
@@ -1540,19 +1549,26 @@ class LocalGgufAgent(
                         continue
                     }
                 }
-                if (fnName == "update_plan") {
-                    val parsed = normalizePlanSteps(argsObj)
-                    if (parsed.length() > 0) {
+                if (fnName == "update_plan" || fnName == "update_steps") {
+                    val tmp = ExecutionChecklist()
+                    if (planSteps.isNotEmpty()) {
+                        val existing = JSONArray()
+                        for (s in planSteps) existing.put(JSONObject().put("title", s[0]).put("status", s[1]))
+                        tmp.replaceFromAgent(existing)
+                    }
+                    val note = tmp.applyToolUpdate(argsObj)
+                    val updated = tmp.snapshot()
+                    if (updated.length() > 0) {
+                        agentOwnedChecklist = true
                         planSteps.clear()
-                        for (i in 0 until parsed.length()) {
-                            val o = parsed.optJSONObject(i) ?: continue
+                        for (i in 0 until updated.length()) {
+                            val o = updated.optJSONObject(i) ?: continue
                             val st = o.optString("status", "pending")
                             planSteps.add(arrayOf(o.optString("title"), st, if (st == "done" || st == "failed" || st == "skipped") "1" else "0"))
                         }
-                        if (planSteps.none { isSummaryStep(it[0]) }) planSteps.add(arrayOf("Summarize result", "pending", "0"))
                         emitPlan()
                     }
-                    appendToolResult(callId, fnName, JSONObject(), true, "Steps updated (${planSteps.size}). Execute the next step now.", "")
+                    appendToolResult(callId, fnName, JSONObject(), true, note, "")
                     continue
                 }
 

@@ -163,6 +163,7 @@ class NativeChatController(
         var completedAt: Long = 0L,
         var durationMs: Long = 0L,
         var isError: Boolean = false,
+        var userCancelled: Boolean = false,
         var workExpanded: Boolean? = null,
         var senderId: String = "",
         var senderName: String = "",
@@ -9435,6 +9436,7 @@ class NativeChatController(
                     startedAt = m.optLong("startedAt", m.optLong("createdAt", System.currentTimeMillis())),
                     completedAt = m.optLong("completedAt", 0L),
                     durationMs = m.optLong("durationMs", 0L),
+                    userCancelled = m.optBoolean("userCancelled", false),
                     senderId = m.optString("senderId", ""),
                     senderName = m.optString("senderName", ""),
                     senderColor = m.optString("senderColor", ""),
@@ -9796,6 +9798,7 @@ class NativeChatController(
                 .put("role", m.role)
                 .put("content", m.content)
             if (m.createdAt > 0L) obj.put("createdAt", m.createdAt)
+            if (m.userCancelled) obj.put("userCancelled", true)
             if (m.senderId.isNotBlank()) obj.put("senderId", m.senderId)
             if (m.senderName.isNotBlank()) obj.put("senderName", m.senderName)
             if (m.senderColor.isNotBlank()) obj.put("senderColor", m.senderColor)
@@ -10066,6 +10069,7 @@ class NativeChatController(
                     finalReply = result.optString("reply")
                     mindCid = finalCid
                     mindReply = finalReply
+                    val wasCancelled = cancelFlag.get()
                     localRt.server.convStore.finishTurn(
                         turnKey = turnKey,
                         finalConversationId = finalCid,
@@ -10076,10 +10080,11 @@ class NativeChatController(
                         sender = mySender,
                         isGroup = true,
                         phases = result.optJSONArray("phases"),
-                        steps = result.optJSONArray("steps")
+                        steps = result.optJSONArray("steps"),
+                        userCancelled = wasCancelled
                     )
                 } finally {
-                    localRt.server.mindLoop.onUserTurnFinished(mindCid, displayUser, mindReply)
+                    localRt.server.mindLoop.onUserTurnFinished(mindCid, displayUser, mindReply, userCancelled = cancelFlag.get())
                 }
                 if (!finalCid.isNullOrBlank()) {
                     val saved = localRt.server.convStore.getConversation(finalCid)
@@ -10088,8 +10093,9 @@ class NativeChatController(
                 mainHandler.post {
                     if (!finalCid.isNullOrBlank()) activeConversationId = finalCid
                     val targetMsg = messages.getOrNull(streamingMsgIndex) ?: assistantMsg
-                    val shown = if (cancelFlag.get() && targetMsg.content.isBlank()) "(Stopped)" else finalReply.ifBlank { targetMsg.content }
-                    finishAssistantMessage(targetMsg, shown, isErr = false)
+                    val wasCancelled = cancelFlag.get()
+                    val shown = if (wasCancelled && targetMsg.content.isBlank() && finalReply.isBlank()) "(Paused by user)" else finalReply.ifBlank { targetMsg.content }
+                    finishAssistantMessage(targetMsg, shown, isErr = false, userCancelled = wasCancelled)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
@@ -10254,13 +10260,19 @@ class NativeChatController(
         }, 65L)
     }
 
-    private fun finishAssistantMessage(msg: ChatMsg, finalContent: String, isErr: Boolean) {
+    private fun finishAssistantMessage(
+        msg: ChatMsg,
+        finalContent: String,
+        isErr: Boolean,
+        userCancelled: Boolean = false
+    ) {
         val now = System.currentTimeMillis()
         msg.status = ""
         msg.completedAt = now
         msg.durationMs = maxOf(0L, now - msg.startedAt)
         msg.content = finalContent
         msg.isError = isErr
+        msg.userCancelled = userCancelled
         for (p in msg.phases) {
             if (p.status == "running") {
                 p.status = "done"
@@ -10285,7 +10297,7 @@ class NativeChatController(
             chatAdapter.notifyDataSetChanged()
         }
         refreshTopNodePill()
-        if (!isErr && finalContent.isNotBlank()) {
+        if (!isErr && !userCancelled && finalContent.isNotBlank()) {
             runCatching {
                 val voice = VoiceEngine.shared(activity)
                 if (voice.autoSpeak) voice.speak(finalContent)

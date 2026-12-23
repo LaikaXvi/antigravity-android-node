@@ -458,10 +458,24 @@ class AutonomousMindLoop(
         }
     }
 
-    fun onUserTurnFinished(conversationId: String?, userText: String, reply: String) {
+    fun onUserTurnFinished(
+        conversationId: String?,
+        userText: String,
+        reply: String,
+        userCancelled: Boolean = false
+    ) {
         val left = userTurnsInFlight.decrementAndGet().coerceAtLeast(0)
         if (left == 0) userTurnsInFlight.set(0)
         val now = System.currentTimeMillis()
+        if (userCancelled) {
+            memoryStore.updateMindState { st ->
+                st.copy(
+                    lastUserActivityMs = now,
+                    lastConversationId = conversationId?.takeIf { it.isNotBlank() } ?: st.lastConversationId
+                )
+            }
+            return
+        }
         val cleanReply = ConversationalHarness.stripToolsUsedLines(reply).replace(Regex("\\s+"), " ").trim()
         val topic = userText.replace(Regex("\\s+"), " ").trim().take(70)
         val curState = memoryStore.applyPassiveRecharge(now)

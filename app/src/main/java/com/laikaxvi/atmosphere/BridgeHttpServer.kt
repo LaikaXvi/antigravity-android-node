@@ -2044,6 +2044,7 @@ class BridgeHttpServer(
         mindLoop.onUserTurnStarted(model, reqCid)
         var finishedCid: String? = reqCid
         var finishedReply = ""
+        var turnWasCancelled = false
         try {
         if (wantsSse) {
             headersSent.set(true)
@@ -2132,6 +2133,8 @@ class BridgeHttpServer(
 
             finishedCid = result.optString("conversationId").ifBlank { reqCid }
             finishedReply = result.optString("reply")
+            val wasCancelled = disconnected.get()
+            turnWasCancelled = wasCancelled
             convStore.finishTurn(
                 turnKey = turnKey,
                 finalConversationId = finishedCid,
@@ -2142,10 +2145,11 @@ class BridgeHttpServer(
                 sender = sender,
                 isGroup = isGroup,
                 phases = result.optJSONArray("phases"),
-                steps = result.optJSONArray("steps")
+                steps = result.optJSONArray("steps"),
+                userCancelled = wasCancelled
             )
 
-            if (!disconnected.get()) {
+            if (!wasCancelled) {
                 val doneObj = JSONObject()
                     .put("reply", finishedReply)
                     .put("conversationId", result.optString("conversationId"))
@@ -2224,7 +2228,7 @@ class BridgeHttpServer(
             writeJson(out, 200, result)
         }
         } finally {
-            mindLoop.onUserTurnFinished(finishedCid, lastUser, finishedReply)
+            mindLoop.onUserTurnFinished(finishedCid, lastUser, finishedReply, userCancelled = turnWasCancelled)
         }
     }
 

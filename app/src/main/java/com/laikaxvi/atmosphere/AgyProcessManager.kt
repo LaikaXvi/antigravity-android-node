@@ -1178,7 +1178,9 @@ class AgyProcessManager(val appContext: Context) {
             val m = priorMessages.optJSONObject(i) ?: continue
             val role = m.optString("role")
             val content = m.optString("content").trim()
-            if ((role == "user" || role == "assistant") && content.isNotEmpty() && content != "…" && !m.optBoolean("isError", false)) {
+            if (role == "assistant" && ConversationalHarness.isUserCancelledMessage(m) && !m.optBoolean("isError", false)) {
+                valid.add(role to ConversationalHarness.formatUserCancelledAssistantText(content, maxChars = 2500))
+            } else if ((role == "user" || role == "assistant") && content.isNotEmpty() && content != "…" && !m.optBoolean("isError", false)) {
                 valid.add(role to content)
             }
         }
@@ -1189,7 +1191,7 @@ class AgyProcessManager(val appContext: Context) {
         for (i in recent.size - 1 downTo 0) {
             val (role, rawText) = recent[i]
             val label = if (role == "user") "User" else "Assistant"
-            val text = if (rawText.length > 2500) rawText.take(2500) + "… [truncated]" else rawText
+            val text = if (rawText.contains("[USER_CANCELLED:")) rawText else if (rawText.length > 2500) rawText.take(2500) + "… [truncated]" else rawText
             val entry = "$label: $text"
             if (total + entry.length > maxChars && chunks.isNotEmpty()) break
             chunks.add(entry)

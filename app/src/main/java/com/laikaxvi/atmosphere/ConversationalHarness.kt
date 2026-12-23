@@ -1096,6 +1096,37 @@ object ConversationalHarness {
      * Also drops orphaned prior user prompts whose assistant reply failed/was empty, and avoids
      * leaving dangling trailing prior user messages that would fuse into the new turn.
      */
+    const val USER_CANCELLED_INLINE_NOTE =
+        "[USER_CANCELLED: The user manually paused/cancelled this reply mid-generation (e.g. to fix a typo, reword, or redirect). You did NOT fail, crash, or hit a roadblock — do not apologize or panic; just respond naturally to the user's next message.]"
+
+    const val USER_CANCELLED_EMPTY_NOTE =
+        "[USER_CANCELLED: The user manually cancelled this turn before a reply was generated (e.g. to fix a typo, reword, or change direction). Nothing went wrong and you did NOT fail — just respond naturally to the user's next message.]"
+
+    fun isUserCancelledMessage(pm: JSONObject?): Boolean {
+        if (pm == null) return false
+        if (pm.optBoolean("userCancelled", false)) return true
+        val raw = pm.optString("content").trim()
+        return raw == "(Stopped)" || raw == "(Stopped by user)" || raw == "(Paused by user)"
+    }
+
+    fun formatUserCancelledAssistantText(cleanedContent: String, maxChars: Int = Int.MAX_VALUE): String {
+        val trimmed = cleanedContent.trim()
+        if (trimmed.isBlank() ||
+            trimmed == "…" ||
+            trimmed == "(Stopped)" ||
+            trimmed == "(Stopped by user)" ||
+            trimmed == "(Paused by user)"
+        ) {
+            return USER_CANCELLED_EMPTY_NOTE
+        }
+        val suffix = "\n\n$USER_CANCELLED_INLINE_NOTE"
+        if (maxChars == Int.MAX_VALUE || trimmed.length + suffix.length <= maxChars) {
+            return trimmed + suffix
+        }
+        val bodyBudget = (maxChars - suffix.length - 1).coerceAtLeast(0)
+        return if (bodyBudget > 0) trimmed.take(bodyBudget).trimEnd() + "…" + suffix else USER_CANCELLED_INLINE_NOTE
+    }
+
     fun buildRecentHistoryWindow(
         priorMessages: JSONArray?,
         maxMessages: Int = 10,
@@ -1150,17 +1181,30 @@ object ConversationalHarness {
                 }
                 val next = if (i + 1 < priorMessages.length()) priorMessages.optJSONObject(i + 1) else null
                 if (next != null && next.optString("role") == "assistant") {
+                    val nextCancelled = isUserCancelledMessage(next)
                     val nextRaw = next.optString("content").trim()
                     val nextCleaned = stripToolsUsedLines(assistantCleaner(nextRaw))
                     val nextTools = if (includeToolsMemory) formatPriorToolsMemory(next.optJSONArray("tools")) else ""
-                    if (isBadAssistantContent(nextRaw) || (nextCleaned.isBlank() && nextTools.isBlank())) {
+                    if (!nextCancelled && (isBadAssistantContent(nextRaw) || (nextCleaned.isBlank() && nextTools.isBlank()))) {
                         i += 2
                         continue
                     }
                 }
                 valid.add("user" to (tsTag + rawContent))
             } else if (role == "assistant") {
-                if (!isBadAssistantContent(rawContent)) {
+                val cancelled = isUserCancelledMessage(pm)
+                if (cancelled) {
+                    val cleaned = if (isBadAssistantContent(rawContent)) "" else stripToolsUsedLines(assistantCleaner(rawContent))
+                    val toolMem = if (includeToolsMemory) formatPriorToolsMemory(pm.optJSONArray("tools")) else ""
+                    val body = when {
+                        toolMem.isNotBlank() && cleaned.isNotBlank() -> "$toolMem\n$cleaned"
+                        cleaned.isNotBlank() -> cleaned
+                        toolMem.isNotBlank() -> toolMem
+                        else -> ""
+                    }
+                    val noted = formatUserCancelledAssistantText(body, maxChars = (maxPerMessageChars - tsTag.length).coerceAtLeast(320))
+                    valid.add("assistant" to (tsTag + noted))
+                } else if (!isBadAssistantContent(rawContent)) {
                     val cleaned = stripToolsUsedLines(assistantCleaner(rawContent))
                     val toolMem = if (includeToolsMemory) formatPriorToolsMemory(pm.optJSONArray("tools")) else ""
                     val combined = when {
@@ -1188,7 +1232,10 @@ object ConversationalHarness {
         if (stableWindowAlign > 1) {
             // Prefix-stable selection: start index quantized to align
             // multiples, advanced only when the char budget requires it.
-            val clippedAll = valid.map { (role, content) -> role to content.take(maxPerMessageChars) }
+            val clippedAll = valid.map { (role, content) ->
+                if (role == "assistant" && content.contains("[USER_CANCELLED:")) role to content
+                else role to content.take(maxPerMessageChars)
+            }
             val prefixSums = LongArray(clippedAll.size + 1)
             for (i in clippedAll.indices) prefixSums[i + 1] = prefixSums[i] + clippedAll[i].second.length
             var start = if (clippedAll.size > maxMessages) {
@@ -1209,7 +1256,7 @@ object ConversationalHarness {
             var totalChars = 0
             for (idx in recentSlice.size - 1 downTo 0) {
                 val (role, content) = recentSlice[idx]
-                val clipped = content.take(maxPerMessageChars)
+                val clipped = if (role == "assistant" && content.contains("[USER_CANCELLED:")) content else content.take(maxPerMessageChars)
                 if (totalChars + clipped.length > maxTotalChars) {
                     if (selectedReversed.isEmpty() && maxTotalChars > 0) {
                         selectedReversed.add(role to clipped.take(maxTotalChars))

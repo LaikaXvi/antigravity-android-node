@@ -1275,4 +1275,39 @@ print("hi")
         // Stable window: same start across a turn boundary (align=8).
         assertEquals(firstContent(10, 8), firstContent(11, 8))
     }
+
+    @Test
+    fun userCancelledTurnPreservesNotationWithoutTruncation() {
+        val arr = JSONArray()
+            // 1) Cancelled before any reply streamed
+            .put(JSONObject().put("role", "user").put("content", "wait typo mesage"))
+            .put(JSONObject().put("role", "assistant").put("content", "(Paused by user)").put("userCancelled", true))
+            // 2) Cancelled mid-sentence with a long partial reply
+            .put(JSONObject().put("role", "user").put("content", "actually explain X"))
+            .put(
+                JSONObject()
+                    .put("role", "assistant")
+                    .put("content", "Sure, here is a long partial answer: " + "a".repeat(1500))
+                    .put("userCancelled", true)
+            )
+            // 3) Real error should still be dropped as bad content (not treated as user cancel)
+            .put(JSONObject().put("role", "user").put("content", "real error turn"))
+            .put(JSONObject().put("role", "assistant").put("content", "Local GGUF error: boom"))
+
+        val window = ConversationalHarness.buildRecentHistoryWindow(
+            priorMessages = arr,
+            maxMessages = 10,
+            maxPerMessageChars = 600,
+            maxTotalChars = 5000,
+            stableWindowAlign = 8
+        )
+        assertEquals(4, window.size)
+        val emptyCancelReply = window[1].optString("content")
+        assertTrue(emptyCancelReply.contains("[USER_CANCELLED:"))
+        assertTrue(emptyCancelReply.contains("before a reply was generated"))
+
+        val partialCancelReply = window[3].optString("content")
+        assertTrue(partialCancelReply.contains("Sure, here is a long partial answer:"))
+        assertTrue(partialCancelReply.endsWith(ConversationalHarness.USER_CANCELLED_INLINE_NOTE))
+    }
 }

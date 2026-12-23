@@ -61,8 +61,10 @@ class AblAgent(
         }
 
         try {
-            val planSteps = mutableListOf<Array<String>>()
-            var planFinalized = false
+            val checklist = ExecutionChecklist { arr ->
+                activePlanSteps = arr
+                onEvent(JSONObject().put("steps", arr))
+            }
             val phasesLog = JSONArray()
             var activePhaseId: String? = null
             var activePhaseLabel = ""
@@ -100,50 +102,20 @@ class AblAgent(
                 onEvent(JSONObject().put("phase", obj))
             }
 
-            fun emitPlan() {
-                val arr = JSONArray()
-                for (s in planSteps) {
-                    arr.put(JSONObject().put("title", s[0]).put("status", s[1]))
-                }
-                activePlanSteps = arr
-                onEvent(JSONObject().put("steps", arr))
-            }
-
             fun planToolStart(fnName: String, argsObj: JSONObject) {
-                val title = toolkit.stepTitleFromTool(fnName, argsObj)
-                if (planSteps.isEmpty()) {
-                    planSteps.add(arrayOf(title, "in_progress", "1"))
-                    planSteps.add(arrayOf("Summarize result", "pending", "0"))
-                } else {
-                    for (s in planSteps) if (s[1] == "in_progress") s[1] = "done"
-                    val sumIdx = planSteps.indexOfFirst { it[0].startsWith("Summarize", ignoreCase = true) }
-                    if (sumIdx >= 0) planSteps.add(sumIdx, arrayOf(title, "in_progress", "1"))
-                    else planSteps.add(arrayOf(title, "in_progress", "1"))
-                }
-                emitPlan()
+                checklist.onToolStart(toolkit.stepTitleFromTool(fnName, argsObj))
             }
 
             fun planToolDone(ok: Boolean) {
-                val cur = planSteps.lastOrNull { it[1] == "in_progress" } ?: return
-                cur[1] = if (ok) "done" else "failed"
-                emitPlan()
+                checklist.onToolDone(ok)
             }
 
             fun planSummaryStart() {
-                if (planSteps.isEmpty()) return
-                for (s in planSteps) if (s[1] == "in_progress") s[1] = "done"
-                val sum = planSteps.firstOrNull { it[0].startsWith("Summarize", ignoreCase = true) }
-                if (sum != null && sum[1] != "done") sum[1] = "in_progress"
-                emitPlan()
+                checklist.onSummaryStart()
             }
 
             fun planFinalize() {
-                if (planFinalized || planSteps.isEmpty()) return
-                planFinalized = true
-                for (s in planSteps) {
-                    if (s[1] == "in_progress" || s[1] == "pending") s[1] = "done"
-                }
-                emitPlan()
+                checklist.finalize(cancelled = isCancelled())
             }
 
             // Build history from prior turns (backward scan so newest paired turns stay intact)
@@ -594,7 +566,12 @@ class AblAgent(
                     break
                 }
 
-                val contentText = turnRes.content
+                val (contentText, inlineBracketSteps) = ExecutionChecklist.extractInlineBracketedSteps(turnRes.content)
+                if (inlineBracketSteps.isNotEmpty()) {
+                    checklist.appendDynamicSteps(inlineBracketSteps)
+                    activePlanSteps = checklist.snapshot()
+                    onEvent(JSONObject().put("steps", activePlanSteps))
+                }
                 val nativeCalls = turnRes.toolCalls
                 val callsToRun = mutableListOf<Triple<String, String, JSONObject>>()
 
@@ -772,32 +749,14 @@ class AblAgent(
                             conversationId = cid
                         )
                         if (uiSteps.length() > 0) {
-                            planSteps.clear()
-                            for (i in 0 until uiSteps.length()) {
-                                val item = uiSteps.optJSONObject(i) ?: continue
-                                val title = item.optString("title", "").trim()
-                                val st = item.optString("status", "pending")
-                                if (title.isNotBlank()) planSteps.add(arrayOf(title, st, if (st == "done" || st == "skipped") "1" else "0"))
-                            }
-                            emitPlan()
+                            checklist.replaceFromAgent(uiSteps)
                         }
                         appendToolResult(callId, fnName, argsObj, okChain, summaryChain, step, 0L, computeStepPacingNote())
                         continue
                     }
-                    if (fnName == "update_plan") {
-                        val arr = argsObj.optJSONArray("steps")
-                        if (arr != null && arr.length() > 0) {
-                            planSteps.clear()
-                            for (i in 0 until minOf(arr.length(), 12)) {
-                                val item = arr.optJSONObject(i) ?: continue
-                                val title = item.optString("title", item.optString("label", "")).trim()
-                                val rawSt = item.optString("status", "pending").trim().lowercase()
-                                val st = if (rawSt in setOf("pending", "in_progress", "done", "skipped", "failed")) rawSt else "pending"
-                                if (title.isNotBlank()) planSteps.add(arrayOf(title, st, if (st == "done" || st == "failed" || st == "skipped") "1" else "0"))
-                            }
-                            emitPlan()
-                        }
-                        appendToolResult(callId, fnName, argsObj, true, "Steps updated (${planSteps.size}).", step, 0L, computeStepPacingNote())
+                    if (fnName == "update_plan" || fnName == "update_steps") {
+                        val msg = checklist.applyToolUpdate(argsObj)
+                        appendToolResult(callId, fnName, argsObj, true, msg, step, 0L, computeStepPacingNote())
                         continue
                     }
 

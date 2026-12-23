@@ -650,7 +650,9 @@ class AgentMemoryStore(private val workspaceDir: File) {
             val pm = priorMessages.optJSONObject(i) ?: continue
             val role = pm.optString("role")
             val content = pm.optString("content").trim()
-            if ((role == "user" || role == "assistant") &&
+            if (role == "assistant" && ConversationalHarness.isUserCancelledMessage(pm)) {
+                valid.add(role to "(paused/cancelled by user — no error)")
+            } else if ((role == "user" || role == "assistant") &&
                 content.isNotBlank() &&
                 content != "…" &&
                 !content.startsWith("null[From ") &&
@@ -729,7 +731,12 @@ class AgentMemoryStore(private val workspaceDir: File) {
         for (i in start until priorMessages.length()) {
             val pm = priorMessages.optJSONObject(i) ?: continue
             val role = pm.optString("role")
-            val content = pm.optString("content").trim()
+            val rawContent = pm.optString("content").trim()
+            val content = if (role == "assistant" && ConversationalHarness.isUserCancelledMessage(pm)) {
+                ConversationalHarness.formatUserCancelledAssistantText(rawContent)
+            } else {
+                rawContent
+            }
             if (content.isBlank()) continue
             out.put(JSONObject().put("role", role).put("content", content))
             md.append("**").append(role.replaceFirstChar { it.uppercase() }).append(":** ").append(content).append("\n\n")

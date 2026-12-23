@@ -583,7 +583,8 @@ class NodeConversationStore(baseDir: File) {
         sender: SenderInfo? = null,
         isGroup: Boolean = true,
         phases: JSONArray? = null,
-        steps: JSONArray? = null
+        steps: JSONArray? = null,
+        userCancelled: Boolean = false
     ) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
@@ -611,13 +612,16 @@ class NodeConversationStore(baseDir: File) {
                     attachSenderFields(this, resolvedSender)
                 })
             }
-            if (reply.isNotBlank()) {
+            if (reply.isNotBlank() || userCancelled) {
                 msgs.put(JSONObject().apply {
                     put("role", "assistant")
-                    put("content", reply)
+                    put("content", reply.ifBlank { "(Paused by user)" })
                     put("createdAt", startedAt)
                     put("completedAt", now)
                     put("durationMs", maxOf(0L, now - startedAt))
+                    if (userCancelled) {
+                        put("userCancelled", true)
+                    }
                     if (tools != null && tools.length() > 0) {
                         put("tools", tools)
                     }
