@@ -1,0 +1,21 @@
+{
+  "name": "atmosphere-windows-shell",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Atmosphere for Windows x64 (16:9) — Electron Desktop Shell",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "start": "npm run build && electron .",
+    "dev": "npm run build && electron . --dev",
+    "pack": "npm run build && electron-builder --dir --win --x64 --publish never",
+    "dist": "npm run build && electron-builder --win nsis --x64 --publish never"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^34.0.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2"
+  }
+}

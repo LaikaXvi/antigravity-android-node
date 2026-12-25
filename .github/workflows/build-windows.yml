@@ -1,0 +1,74 @@
+name: Build Windows x64 Installer
+
+on:
+  push:
+    branches: [windows-port, main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build native engine (atmosphere-engine.exe)
+        run: |
+          if (Test-Path "windows/engine/CMakeLists.txt") {
+            cmake -S windows/engine -B windows/engine/build -DCMAKE_BUILD_TYPE=Release
+            cmake --build windows/engine/build --config Release --parallel
+            $exe = Get-ChildItem -Path windows/engine/build -Filter "atmosphere-engine.exe" -Recurse | Select-Object -First 1
+            if ($exe -and $exe.FullName -ne (Join-Path (Resolve-Path windows/engine/build) "atmosphere-engine.exe")) {
+              Copy-Item $exe.FullName -Destination "windows/engine/build/atmosphere-engine.exe" -Force
+            }
+            if (Test-Path "windows/engine/build/CTestTestfile.cmake") {
+              ctest --test-dir windows/engine/build -C Release --output-on-failure
+            }
+          } else {
+            Write-Host "::warning::windows/engine/CMakeLists.txt not found yet; creating placeholder directory for packaging"
+            New-Item -ItemType Directory -Force -Path "windows/engine/build" | Out-Null
+            Set-Content -Path "windows/engine/build/atmosphere-engine.exe" -Value "" -NoNewline
+          }
+
+      - name: Build and test backend
+        working-directory: windows/backend
+        run: |
+          if (Test-Path "package-lock.json") { npm ci } else { npm install }
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Build and package Electron shell (NSIS x64)
+        working-directory: windows/shell
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          if (Test-Path "package-lock.json") { npm ci } else { npm install }
+          npm run typecheck
+          npm run build
+          npx electron-builder --win nsis --x64 --publish never
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Atmosphere-Windows-x64-NSIS
+          path: windows/shell/release/*.exe
+          if-no-files-found: error
+          retention-days: 30

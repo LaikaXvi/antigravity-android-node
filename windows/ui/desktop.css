@@ -1,0 +1,171 @@
+/* Atmosphere for Windows — landscape 16:9 desktop layout over the Android palette/components. */
+:root {
+  --dock-w: 296px;
+  --content-max: 920px;
+  --sheet-max: 860px;
+}
+
+@media (max-width: 1080px) {
+  :root {
+    --dock-w: 248px;
+    --content-max: 720px;
+  }
+}
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  padding-left: var(--dock-w);
+  box-sizing: border-box;
+}
+
+/* Conversations drawer becomes a permanently docked left sidebar */
+#convDrawer {
+  transform: none !important;
+  visibility: visible !important;
+  width: var(--dock-w);
+  max-width: none;
+  z-index: 40;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+  border-right: 1px solid var(--glass-border);
+}
+
+#drawerBackdrop {
+  display: none !important;
+}
+
+.drawer-head {
+  flex: 0 0 52px;
+  -webkit-app-region: drag;
+}
+.drawer-head button {
+  -webkit-app-region: no-drag;
+}
+
+/* Topbar acts as subtle title drag area on desktop */
+.topbar {
+  flex: 0 0 52px;
+  padding: 0 18px 0 20px;
+  -webkit-app-region: drag;
+}
+.topbar button,
+.topbar .top-actions,
+.topbar input,
+.topbar select {
+  -webkit-app-region: no-drag;
+}
+#openDrawerBtn {
+  pointer-events: none;
+  max-width: 65%;
+}
+
+/* Centered reading column for chat + composer */
+#chat {
+  padding: 20px max(24px, calc((100% - var(--content-max)) / 2)) 14px;
+}
+.composer-wrap {
+  padding: 8px max(24px, calc((100% - var(--content-max)) / 2)) 16px;
+}
+.composer-card {
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
+}
+
+/* Settings & Control sheet becomes a clean full-pane desktop overlay with centered content */
+#setupSheet {
+  left: var(--dock-w);
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(140%);
+}
+#setupSheet .sheet-header {
+  flex: 0 0 52px;
+  padding: 0 max(20px, calc((100% - var(--sheet-max)) / 2));
+  -webkit-app-region: drag;
+}
+#setupSheet .sheet-header button {
+  -webkit-app-region: no-drag;
+}
+#setupSheet .tab-body {
+  padding-left: max(20px, calc((100% - var(--sheet-max)) / 2));
+  padding-right: max(20px, calc((100% - var(--sheet-max)) / 2));
+}
+
+/* Auth gate centered cleanly over the full 16:9 viewport */
+#authGateOverlay {
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+.auth-gate-card {
+  max-width: 420px;
+  width: calc(100% - 48px);
+}
+
+/* Desktop interaction polish */
+button,
+.settings-row,
+.conv-item,
+select,
+summary {
+  cursor: pointer;
+}
+.icon-btn:hover,
+.node-pill:hover,
+.conv-item:hover,
+.settings-row:hover {
+  filter: brightness(1.06);
+}
+
+/* Android-only controls hidden on Windows */
+#batteryOptBtn,
+#nativeUiRow {
+  display: none !important;
+}
+
+/* Refined desktop scrollbars */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Subtle toast feedback for desktop bridge mock/actions */
+#desktopToast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%) translateY(12px);
+  z-index: 9999;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+#desktopToast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

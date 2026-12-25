@@ -1,0 +1,35 @@
+appId: com.laikaxvi.atmosphere
+productName: Atmosphere
+copyright: Copyright © 2026 LaikaXvi
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: ../ui
+    to: ui
+    filter:
+      - "**/*"
+  - from: ../backend/dist
+    to: backend
+    filter:
+      - "**/*"
+  - from: ../engine/build/atmosphere-engine.exe
+    to: engine/atmosphere-engine.exe
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Atmosphere
+  deleteAppDataOnUninstall: false

@@ -1,0 +1,10 @@
+{
+  "name": "atmosphere-backend",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/index.js",
+  "scripts": { "build": "tsc -p .", "typecheck": "tsc -p . --noEmit", "test": "vitest run" },
+  "dependencies": {},
+  "optionalDependencies": { "node-pty": "^1.0.0" },
+  "devDependencies": { "typescript": "^5.5.0", "vitest": "^2.0.0", "@types/node": "^22.0.0" }
+}
