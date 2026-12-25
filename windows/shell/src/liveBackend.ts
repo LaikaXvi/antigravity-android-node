@@ -53,9 +53,12 @@ interface BackendModule {
       statusJson: () => Record<string, unknown>;
     };
     tunnel: {
-      saveConfig: (token: string, hostname: string) => void;
-      startNamedTunnel?: () => void;
-      startQuickTunnel?: (port: number) => void;
+      start: (opts: {
+        port: number;
+        namedToken?: string;
+        customHostname?: string;
+        onStateChanged?: (publicUrl: string | null, status: string) => void;
+      }) => void;
       stop: () => void;
       publicUrl?: string | null;
       status?: string;
@@ -68,12 +71,13 @@ interface BackendModule {
   };
   NodeLog: {
     add: (msg: string) => void;
-    addListener: (fn: (line: string) => void) => () => void;
+    subscribe: (fn: (line: string) => void) => void;
+    unsubscribe: (fn: (line: string) => void) => void;
   };
   PairingHelper: {
     buildPairCode?: (endpoint: string, token: string, name?: string) => string;
     buildPairUrl?: (endpoint: string, token: string, name?: string) => string;
-    parsePairInput?: (raw: string) => { endpointUrl?: string; endpoint?: string; token?: string; apiKey?: string } | null;
+    parsePairingDetails?: (raw: string) => { url?: string; token?: string } | null;
   };
 }
 
@@ -98,10 +102,16 @@ function getLanIp(): string {
 }
 
 function resolveBackendEntry(): string {
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, "backend", "index.js");
-  }
-  return path.join(__dirname, "..", "..", "backend", "dist", "index.js");
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath, "backend", "src", "index.js"),
+        path.join(process.resourcesPath, "backend", "index.js"),
+      ]
+    : [
+        path.join(__dirname, "..", "..", "backend", "dist", "src", "index.js"),
+        path.join(__dirname, "..", "..", "backend", "dist", "index.js"),
+      ];
+  return candidates.find((p) => fs.existsSync(p)) ?? candidates[0];
 }
 
 function resolveEngineBinary(): string {
@@ -176,9 +186,11 @@ export class LiveBackend {
       (this.inst.localGguf as unknown as { explicitEngineBin?: string }).explicitEngineBin = engineBin;
     }
 
-    this.unsubLog = this.mod.NodeLog.addListener((line) => {
+    const logListener = (line: string) => {
       this.emitConsole(escapeHtml(line), "line-out");
-    });
+    };
+    this.mod.NodeLog.subscribe(logListener);
+    this.unsubLog = () => this.mod.NodeLog.unsubscribe(logListener);
   }
 
   private loadSettings(): PersistedSettings {
@@ -249,8 +261,12 @@ export class LiveBackend {
       );
       if (this.settings.cfToken && this.settings.cfHostname) {
         try {
-          this.inst.tunnel.saveConfig(this.settings.cfToken, this.settings.cfHostname);
-          this.inst.tunnel.startNamedTunnel?.();
+          this.inst.tunnel.start({
+            port: boundPort,
+            namedToken: this.settings.cfToken,
+            customHostname: this.settings.cfHostname,
+            onStateChanged: () => this.emitState(),
+          });
         } catch (err) {
           this.emitConsole(`Tunnel start error: ${escapeHtml(String(err))}`, "line-err");
         }
@@ -336,9 +352,13 @@ export class LiveBackend {
     this.settings.cfHostname = String(hostname ?? "").trim();
     this.saveSettings();
     try {
-      this.inst.tunnel.saveConfig(this.settings.cfToken, this.settings.cfHostname);
       if (this.settings.cfToken && this.settings.cfHostname) {
-        this.inst.tunnel.startNamedTunnel?.();
+        this.inst.tunnel.start({
+          port: this.inst.port,
+          namedToken: this.settings.cfToken,
+          customHostname: this.settings.cfHostname,
+          onStateChanged: () => this.emitState(),
+        });
         this.emitConsole(`Cloudflare tunnel configured for ${escapeHtml(this.settings.cfHostname)}.`, "line-ok");
       } else {
         this.inst.tunnel.stop();
@@ -361,10 +381,10 @@ export class LiveBackend {
     if (!trimmed) return;
     let endpoint = "";
     let token = "";
-    const parsed = this.mod.PairingHelper?.parsePairInput?.(trimmed);
+    const parsed = this.mod.PairingHelper?.parsePairingDetails?.(trimmed);
     if (parsed) {
-      endpoint = String(parsed.endpointUrl ?? parsed.endpoint ?? "").trim();
-      token = String(parsed.token ?? parsed.apiKey ?? "").trim();
+      endpoint = String(parsed.url ?? "").trim();
+      token = String(parsed.token ?? "").trim();
     } else if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
       endpoint = trimmed;
     }

@@ -408,22 +408,52 @@ app.on("second-instance", () => {
   }
 });
 
+function reportFatalError(title: string, err: unknown): void {
+  const detail = err instanceof Error ? err.stack || err.message : String(err);
+  try {
+    const dir =
+      process.platform === "win32" && process.env.APPDATA
+        ? path.join(process.env.APPDATA, "Atmosphere")
+        : path.join(os.homedir(), ".atmosphere");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, "startup.log"), `[${new Date().toISOString()}] ${title}: ${detail}\n`, "utf8");
+  } catch {
+    // Ignore log write failure.
+  }
+  try {
+    dialog.showErrorBox(title, detail);
+  } catch {
+    console.error(title, detail);
+  }
+}
+
+process.on("uncaughtException", (err) => reportFatalError("Atmosphere Error", err));
+process.on("unhandledRejection", (err) => reportFatalError("Atmosphere Async Error", err));
+
 app.whenReady().then(() => {
-  backend = new LiveBackend({
-    onState: (state) => sendToRenderer(IPC_CHANNELS.eventState, state),
-    onConsole: (line) => sendToRenderer(IPC_CHANNELS.eventConsole, line),
-    onShortPair: (res) => sendToRenderer(IPC_CHANNELS.eventShortPair, res),
-    onAttachmentReady: (id) => sendToRenderer(IPC_CHANNELS.eventAttachmentReady, id),
-    onRunningChanged: (running) => {
-      updatePowerSaveBlocker(running);
-      refreshTrayMenu();
-    },
-  });
+  try {
+    backend = new LiveBackend({
+      onState: (state) => sendToRenderer(IPC_CHANNELS.eventState, state),
+      onConsole: (line) => sendToRenderer(IPC_CHANNELS.eventConsole, line),
+      onShortPair: (res) => sendToRenderer(IPC_CHANNELS.eventShortPair, res),
+      onAttachmentReady: (id) => sendToRenderer(IPC_CHANNELS.eventAttachmentReady, id),
+      onRunningChanged: (running) => {
+        updatePowerSaveBlocker(running);
+        refreshTrayMenu();
+      },
+    });
+  } catch (err) {
+    reportFatalError("Atmosphere Backend Failed to Start", err);
+  }
 
   registerIpcHandlers();
   createWindow();
-  createTray();
-  backend.start();
+  try {
+    createTray();
+  } catch (err) {
+    reportFatalError("Atmosphere Tray Warning", err);
+  }
+  backend?.start();
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
