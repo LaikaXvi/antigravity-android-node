@@ -14,7 +14,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { IPC_CHANNELS, PairScope } from "./ipc";
-import { MockBackend } from "./mockBackend";
+import { LiveBackend } from "./liveBackend";
 
 // Ensure single instance
 const gotLock = app.requestSingleInstanceLock();
@@ -25,7 +25,7 @@ if (!gotLock) {
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let backend: MockBackend | null = null;
+let backend: LiveBackend | null = null;
 let powerBlockerId: number | null = null;
 let isQuitting = false;
 
@@ -409,7 +409,7 @@ app.on("second-instance", () => {
 });
 
 app.whenReady().then(() => {
-  backend = new MockBackend({
+  backend = new LiveBackend({
     onState: (state) => sendToRenderer(IPC_CHANNELS.eventState, state),
     onConsole: (line) => sendToRenderer(IPC_CHANNELS.eventConsole, line),
     onShortPair: (res) => sendToRenderer(IPC_CHANNELS.eventShortPair, res),

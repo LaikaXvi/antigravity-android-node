@@ -370,6 +370,8 @@ export class LocalGgufManager {
           "--port", String(this.port),
           "--ctx-size", String(effCtx),
           "--threads", String(effThreads),
+          "--gpu-layers", this.gpuOffloadEnabled ? "999" : "0",
+          ...(tuning.effectiveProfile === "turbo" ? ["--prio", "4"] : []),
           "--kv-dir", kvDir,
           ...(this.moeTopKCap > 0 ? ["--moe-top-k", String(this.moeTopKCap)] : []),
         ]
@@ -379,6 +381,7 @@ export class LocalGgufManager {
           "--port", String(this.port),
           "--ctx-size", String(effCtx),
           "--threads", String(effThreads),
+          "--n-gpu-layers", this.gpuOffloadEnabled ? "99" : "0",
           "--batch-size", String(tuning.batchSize),
           "--ubatch-size", String(tuning.ubatchSize),
           "--jinja",

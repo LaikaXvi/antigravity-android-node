@@ -2011,19 +2011,31 @@
           </div>
           <label class="check-row">
             <input type="checkbox" id="ggufGpuCheck" checked />
-            <span>Adreno OpenCL GPU Offload (turn off for KleidiAI CPU if output glitches)</span>
+            <span>OpenCL GPU Offload (turn off for AVX2 CPU if output glitches)</span>
           </label>
-          <div id="ggufStatusLine" style="font-size:12px;color:var(--muted)">Place .gguf files in Download/, Models/, or workspace/models/ and tap Scan.</div>
+          <div id="ggufStatusLine" style="font-size:12px;color:var(--muted)">Place .gguf files in Downloads/, Models/, or workspace/models/ and click Scan.</div>
           <div id="ggufModelList" style="display:flex;flex-direction:column;gap:6px"></div>
-          <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px">
+          <details style="margin-top:4px;border-top:1px solid var(--border);padding-top:8px" open>
             <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between">
               <span>Abliteration.ai API (Node-Only)</span>
               <span id="ablApiBadge" style="font-size:11px;font-weight:500;color:var(--muted)">Off</span>
             </summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
               <p style="font-size:11.5px;color:var(--muted);line-height:1.4">
-                Just like <code>agy</code> CLI, your Abliteration.ai API key is configured and stored exclusively on the Android node device (<strong>Settings → Host this world</strong>), never on remote slide-outs.
+                Stored locally on this Windows node (<code>%APPDATA%\Atmosphere\abl_config.json</code>), never sent to remote slide-outs.
               </p>
+              <div class="field">
+                <label for="ablApiKeyInput">API Key</label>
+                <input type="password" id="ablApiKeyInput" placeholder="sk-..." autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="ablBaseUrlInput">Base URL</label>
+                <input type="text" id="ablBaseUrlInput" value="https://api.abliteration.ai/v1" placeholder="https://api.abliteration.ai/v1" />
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-primary" id="ablConnectBtn">Connect API Key</button>
+                <button type="button" class="btn" id="ablDisconnectBtn">Disconnect</button>
+              </div>
               <div id="ablStatusMsg" style="font-size:11.5px;color:var(--muted)"></div>
             </div>
           </details>
@@ -4929,6 +4941,8 @@
         lastNativeState = state;
         localPort = state.port || 8766;
         localToken = state.token || "";
+        window.__atmNodeBaseUrl = `http://127.0.0.1:${localPort}`;
+        window.__atmNodeToken = localToken;
         targetMode = state.targetMode || "local";
         remoteEndpoint = state.remoteEndpoint || "";
         remoteToken = state.remoteToken || "";
@@ -5576,8 +5590,68 @@
           if (ablMsg) {
             const cnt = Array.isArray(d.ablModels) ? d.ablModels.length : 0;
             ablMsg.textContent = d.ablConfigured
-              ? `Active on node (${cnt} model(s) available in model picker).`
-              : "Not configured on node. Open Settings → Host this world on the Android device to connect.";
+              ? `Connected (${d.ablKeyHint || "key saved"}, ${cnt} model(s) available in model picker).`
+              : "Enter your Abliteration.ai API key above and click Connect API Key.";
+          }
+          const ablBaseInp = document.getElementById("ablBaseUrlInput");
+          if (ablBaseInp && typeof d.ablBaseUrl === "string" && d.ablBaseUrl && document.activeElement !== ablBaseInp) {
+            ablBaseInp.value = d.ablBaseUrl;
+          }
+          const ablConnectBtn = document.getElementById("ablConnectBtn");
+          const ablDisconnectBtn = document.getElementById("ablDisconnectBtn");
+          if (ablConnectBtn && !ablConnectBtn.dataset.wired) {
+            ablConnectBtn.dataset.wired = "1";
+            ablConnectBtn.addEventListener("click", async () => {
+              const keyEl = document.getElementById("ablApiKeyInput");
+              const baseEl = document.getElementById("ablBaseUrlInput");
+              const msgEl = document.getElementById("ablStatusMsg");
+              const apiKey = keyEl ? keyEl.value.trim() : "";
+              const baseUrl = baseEl ? baseEl.value.trim() : "https://api.abliteration.ai/v1";
+              if (msgEl) msgEl.textContent = "Validating API key…";
+              try {
+                const base = (window.__atmNodeBaseUrl || "http://127.0.0.1:8766").replace(/\/+$/, "");
+                const tok = window.__atmNodeToken || localStorage.getItem("atm_token") || "";
+                const res = await fetch(`${base}/abl/config`, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+                  },
+                  body: JSON.stringify({ apiKey, baseUrl, disconnect: false }),
+                });
+                const out = await res.json().catch(() => ({}));
+                if (msgEl) msgEl.textContent = out.message || (res.ok ? "Connected." : `Error (${res.status})`);
+                if (res.ok && keyEl) keyEl.value = "";
+                if (typeof refreshLocalGgufStatus === "function") refreshLocalGgufStatus();
+                if (typeof fetchModels === "function") fetchModels();
+              } catch (e) {
+                if (msgEl) msgEl.textContent = "Could not reach local node server (is the node started?): " + e.message;
+              }
+            });
+          }
+          if (ablDisconnectBtn && !ablDisconnectBtn.dataset.wired) {
+            ablDisconnectBtn.dataset.wired = "1";
+            ablDisconnectBtn.addEventListener("click", async () => {
+              const msgEl = document.getElementById("ablStatusMsg");
+              try {
+                const base = (window.__atmNodeBaseUrl || "http://127.0.0.1:8766").replace(/\/+$/, "");
+                const tok = window.__atmNodeToken || localStorage.getItem("atm_token") || "";
+                const res = await fetch(`${base}/abl/config`, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+                  },
+                  body: JSON.stringify({ disconnect: true }),
+                });
+                const out = await res.json().catch(() => ({}));
+                if (msgEl) msgEl.textContent = out.message || "Disconnected.";
+                if (typeof refreshLocalGgufStatus === "function") refreshLocalGgufStatus();
+                if (typeof fetchModels === "function") fetchModels();
+              } catch (e) {
+                if (msgEl) msgEl.textContent = "Error: " + e.message;
+              }
+            });
           }
           const rpcBtn = document.getElementById("toggleRpcWorkerBtn");
           const rpcLine = document.getElementById("rpcWorkerLine");
