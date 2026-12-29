@@ -34,7 +34,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 DEFAULT_MAX_STEPS = 24
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "atmosphere"
@@ -635,6 +635,29 @@ EXTRA_SHELL_CMDS = {
 }
 
 
+AMBIGUOUS_CMDS = {
+    "id", "i'd", "who", "free", "stat", "touch", "cat", "clear", "sleep", "sort",
+    "cut", "tr", "diff", "env", "find", "test", "time", "date", "type", "head",
+    "tail", "file", "link", "open", "look", "watch", "man", "kill", "ping",
+    "mount", "top", "ps", "df", "du", "ss", "ip", "ln", "seq", "alias",
+}
+
+
+def _is_contraction_or_prose(tokens: list[str], raw: str) -> bool:
+    if len(tokens) < 3:
+        return False
+    lower = [t.lower().strip(",.;:!?()\"") for t in tokens]
+    if any(re.fullmatch(r"[a-z]+'[a-z]+", t) for t in lower):
+        return True
+    stop = {"the", "a", "an", "to", "for", "of", "in", "on", "with", "that", "this",
+            "so", "because", "since", "rather", "prefer", "would", "could", "should",
+            "want", "like", "just", "also", "my", "your", "our", "me", "you", "it",
+            "into", "from", "up", "down", "out", "some", "any", "all", "not", "or", "and"}
+    if len(lower) >= 4 and sum(1 for t in lower if t in stop) >= 2:
+        return True
+    return False
+
+
 def looks_like_shell(text: str) -> bool:
     s = text.strip()
     if not s:
@@ -654,17 +677,35 @@ def looks_like_shell(text: str) -> bool:
             first_tok not in PROSE_WORDS and shutil.which(first_tok)
         ):
             return True
-    if any(op in s for op in (" && ", " || ", " | ", "; ", " > ", " >> ", " < ", " 2>&1", " 2>/dev/", "$(")):
+    has_shell_op = any(op in s for op in (" && ", " || ", " | ", "; ", " > ", " >> ", " < ", " 2>&1", " 2>/dev/", "$("))
+    if has_shell_op:
         return True
     if "`" in s and s.count("`") >= 2 and not s.endswith("?"):
         first_tok = s.split()[0].lower().rstrip(":,")
         if first_tok not in PROSE_WORDS:
             return True
-    first = s.split()[0]
+    tokens = s.split()
+    first = tokens[0]
     if "=" in first and first.split("=")[0].isidentifier():
         return True
+    # If the sentence has unmatched quotes (e.g. "can't", "I'd"), never crash bash on it
+    if len(tokens) >= 4:
+        try:
+            shlex.split(s)
+        except ValueError:
+            return False
     if first in KNOWN_CMDS or first in EXTRA_SHELL_CMDS:
-        # Guard against prose starting with `find` / `test` / etc.
+        if first.lower() in AMBIGUOUS_CMDS:
+            if len(tokens) == 1:
+                return True
+            has_cli_hint = any(
+                t.startswith("-") or "/" in t or t.startswith("$") or "." in t
+                for t in tokens[1:]
+            )
+            if not has_cli_hint and (s.endswith("?") or _is_contraction_or_prose(tokens, s)):
+                return False
+            if len(tokens) >= 4 and not has_cli_hint:
+                return False
         if first in PROSE_WORDS and s.endswith("?"):
             return False
         return True
@@ -672,7 +713,9 @@ def looks_like_shell(text: str) -> bool:
     if s.endswith("?"):
         return False
     # Check if the first word is a real executable on $PATH (and not an English prose word)
-    if first.lower() not in PROSE_WORDS and "/" not in first and shutil.which(first):
+    if first.lower() not in PROSE_WORDS and first.lower() not in AMBIGUOUS_CMDS and "/" not in first and shutil.which(first):
+        if _is_contraction_or_prose(tokens, s):
+            return False
         return True
     return False
 
