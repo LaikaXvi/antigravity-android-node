@@ -1,0 +1,13 @@
+[Unit]
+Description=Atmosphere Native Inference Engine (x86_64)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/atmosphere/engine.env
+ExecStart=/usr/bin/atmosphere-engine --host 127.0.0.1 --port 8767 --ctx-size 4096 --gpu-layers 999 --kv-dir %h/.local/share/atmosphere/kv --model %h/.local/share/atmosphere/models/default.gguf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

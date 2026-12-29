@@ -1,0 +1,17 @@
+post_install() {
+  echo ":: Atmosphere Node (Linux x86_64) installed."
+  echo "   Binaries: /usr/bin/atmosphere-engine, /usr/bin/atmosphere-py3, /usr/bin/atmosphere-pty"
+  echo "   JNI lib : /usr/lib/atmosphere/libptyhelper.so"
+  echo "   To run atmosphere-engine as a user service:"
+  echo "     mkdir -p ~/.local/share/atmosphere/models"
+  echo "     systemctl --user enable --now atmosphere-engine.service"
+  echo "   Install 'ocl-icd' + your GPU ICD (mesa/nvidia-utils/intel-compute-runtime) for OpenCL GPU offload."
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  echo ":: Atmosphere Node removed. User models/data under ~/.local/share/atmosphere were preserved."
+}

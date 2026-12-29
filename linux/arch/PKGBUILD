@@ -1,0 +1,51 @@
+# Maintainer: LaikaXvi
+pkgname=atmosphere-node
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Atmosphere native Linux x64 inference engine (Qwen4-RAM-Spec, TQ kernels, OpenCL/AVX2), PTY helper, and Python launcher"
+arch=('x86_64')
+url="https://github.com/LaikaXvi/antigravity-android-node"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+optdepends=(
+  'ocl-icd: OpenCL GPU offloading via libOpenCL.so'
+  'python: Runtime for atmosphere-py3 launcher'
+  'jre21-openjdk-headless: JVM support for libptyhelper.so JNI library'
+)
+install=atmosphere-node.install
+
+build() {
+  local repo_root="${startdir}/../.."
+  cmake -S "${repo_root}/windows/engine" -B "${srcdir}/build-engine" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DAGY_PORTABLE=ON \
+    -DAGY_BUILD_TESTS=ON
+  cmake --build "${srcdir}/build-engine" -j"$(nproc)"
+  ctest --test-dir "${srcdir}/build-engine" --output-on-failure
+
+  gcc -O2 -Wall -Wextra -fPIE -pie \
+    -Wl,-z,origin -Wl,-rpath,'$ORIGIN' -Wl,--enable-new-dtags \
+    "${repo_root}/linux/src/py_launcher_linux.c" -ldl -o "${srcdir}/atmosphere-py3"
+
+  gcc -O2 -Wall -Wextra -fPIE -pie \
+    "${repo_root}/linux/src/pty_exec.c" -o "${srcdir}/atmosphere-pty"
+
+  if [[ -d /usr/lib/jvm/java-21-openjdk/include ]]; then
+    gcc -O2 -Wall -Wextra -D_GNU_SOURCE -fPIC -shared \
+      -I/usr/lib/jvm/java-21-openjdk/include \
+      -I/usr/lib/jvm/java-21-openjdk/include/linux \
+      "${repo_root}/app/src/main/cpp/pty_helper.c" -o "${srcdir}/libptyhelper.so"
+  fi
+}
+
+package() {
+  install -Dm755 "${srcdir}/build-engine/atmosphere-engine" "${pkgdir}/usr/bin/atmosphere-engine"
+  install -Dm755 "${srcdir}/atmosphere-py3" "${pkgdir}/usr/bin/atmosphere-py3"
+  install -Dm755 "${srcdir}/atmosphere-pty" "${pkgdir}/usr/bin/atmosphere-pty"
+  if [[ -f "${srcdir}/libptyhelper.so" ]]; then
+    install -Dm755 "${srcdir}/libptyhelper.so" "${pkgdir}/usr/lib/atmosphere/libptyhelper.so"
+  fi
+  install -Dm644 "${startdir}/atmosphere-engine.service" "${pkgdir}/usr/lib/systemd/user/atmosphere-engine.service"
+  install -Dm644 "${startdir}/atmosphere-env.sh" "${pkgdir}/etc/profile.d/atmosphere.sh"
+  install -Dm644 "${startdir}/README.md" "${pkgdir}/usr/share/doc/atmosphere-node/README.md"
+}
