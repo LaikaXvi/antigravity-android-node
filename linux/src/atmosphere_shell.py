@@ -39,7 +39,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 DEFAULT_MAX_STEPS = 24
 DEFAULT_BRIDGE_URL = "https://http.spicandspamton.stream/chat"
 DEFAULT_BRIDGE_HOST = "0.0.0.0"
@@ -78,7 +78,7 @@ MAN_DIR = AGENTS_DIR / "man"
 BIN_DIR = AGENTS_DIR / "bin"
 SUMMARIES_DIR = AGENTS_DIR / "conv_summaries"
 HISTORY_FILE = WORKSPACE_DIR / "shell_history"
-TOKEN_FILE = WORKSPACE_DIR / "node_token.txt"
+TOKEN_FILE = (Path(os.environ.get("ATMOSPHERE_HOME", Path.home() / ".local/share/atmosphere"))).resolve() / "node_token.txt"
 
 DEFAULT_URL = os.environ.get("ATMOSPHERE_API_URL", "http://127.0.0.1:8767/v1").rstrip("/")
 DEFAULT_KEY = os.environ.get("ATMOSPHERE_API_KEY", os.environ.get("AGY_API_KEY", ""))
@@ -1388,7 +1388,7 @@ _REMOTE_LOCK = threading.Lock()
 
 
 def load_or_create_node_token() -> str:
-    WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     if TOKEN_FILE.is_file():
         tok = TOKEN_FILE.read_text("utf-8").strip()
         if tok:
@@ -1542,8 +1542,26 @@ def make_bridge_handler(cfg: dict, token: str):
             self.wfile.write(raw)
 
         def _authorized(self) -> bool:
-            auth = self.headers.get("Authorization", "")
-            return secrets.compare_digest(auth, f"Bearer {token}")
+            expected = token.strip()
+            if not expected:
+                return True
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                cand = auth[7:].strip()
+                if secrets.compare_digest(cand, expected):
+                    return True
+            elif auth and secrets.compare_digest(auth, expected):
+                return True
+            xkey = (self.headers.get("X-API-Key") or self.headers.get("X-Api-Key") or "").strip()
+            if xkey and secrets.compare_digest(xkey, expected):
+                return True
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            qtok = (qs.get("token") or [""])[0].strip()
+            if qtok and secrets.compare_digest(qtok, expected):
+                return True
+            reason = "missing" if not (auth or xkey or qtok) else "mismatch"
+            print(f"\n{YELLOW}[bridge 401]{RESET} {self.command} {self.path.split('?', 1)[0]} auth={reason} (from {self.client_address[0]})", file=sys.stderr)
+            return False
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", 0) or 0)
