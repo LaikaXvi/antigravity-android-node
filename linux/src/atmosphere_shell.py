@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """
-atmosphere — Full Agentic Computing Shell for Linux (x86_64)  [v0.5.0]
+atmosphere — Agentic Operations Terminal for Linux (x86_64)  [v0.6.0]
 
-100% schema-compatible with Atmosphere Android & Windows `.agents/` folders!
-Copy or `/export-agents` / `/import-agents` your `.agents/` directory between
-Android, Windows, and Arch Linux to keep the exact same:
-  - system_prompt.txt, memory.md, diary.md, intentions.md, mind_state.json
-  - learned_memory.json, conv_summaries/, checklist.json, logic_chain.json
-  - skills/<name>/SKILL.md, rules/<name>.md, proposals/<name>.md
-  - tools/<name>/tool.json, man/<name>.md, bin/, env
-
-Features:
-  - Doubles as a live bash shell AND a multi-step tool-calling AI assistant
-  - Live Antigravity / Claude Code-style reasoning checklists (`✓ ◐ ○ ✗`)
-  - Compact collapsed tool output accordions (no raw stdout spam; `/expand [n]`)
-  - Full extensible agentic toolkit (23 tools) + guaranteed English prose summaries
+Claude Code / Codex / Nemotron-style terminal UI with:
+  - Fixed readline prompt escaping (\\001/\\002) so long prompts wrap cleanly without overwriting
+  - Auto-migration for legacy shell.json `max_steps: 8` -> `24` (configurable via `/steps <n>`)
+  - Generous memory/intentions/rules context budgets (no silent dropping)
+  - Timestamped User & Agent turns with live thinking/working timer & tool telemetry
+  - Pinned rounded-box Checklist Card (`● Plan`) with a condensed `> Activity` box underneath
+  - Concise prose-first response style (no 8-paragraph walls of text for 2-step ideas)
+  - 100% portable Android/Windows `.agents/` schema parity + 27 built-in tools
 
 Usage:
   atmosphere                  Interactive agentic shell (also aliased as `atm`)
@@ -27,27 +22,33 @@ import os
 import re
 import readline  # noqa: F401 - enables history & arrow keys
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+VERSION = "0.6.0"
+DEFAULT_MAX_STEPS = 24
+
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "atmosphere"
 CONFIG_FILE = CONFIG_DIR / "shell.json"
+
 
 def resolve_workspace_dir() -> Path:
     env_ws = os.environ.get("ATMOSPHERE_WORKSPACE") or os.environ.get("ATMOSPHERE_HOME")
     if env_ws:
         return Path(os.path.expanduser(env_ws)).resolve()
-    cwd_agents = Path.cwd() / ".agents"
-    if cwd_agents.is_dir():
+    if (Path.cwd() / ".agents").is_dir():
         return Path.cwd().resolve()
     return (Path.home() / ".local/share/atmosphere").resolve()
+
 
 WORKSPACE_DIR = resolve_workspace_dir()
 AGENTS_DIR = WORKSPACE_DIR / ".agents"
@@ -81,14 +82,56 @@ CYAN = "\033[36m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
 BLUE = "\033[34m"
+MAGENTA = "\033[35m"
 RED = "\033[31m"
 
+
+def _rl(seq: str) -> str:
+    """Wrap ANSI escape sequence in readline non-printing markers (\\001...\\002)
+    so prompt length is calculated accurately and multi-line input wraps cleanly."""
+    return f"\001{seq}\002"
+
+
+def _term_width(default: int = 88) -> int:
+    try:
+        cols = shutil.get_terminal_size((default, 24)).columns
+        return max(48, min(cols, 140))
+    except Exception:
+        return default
+
+
+def _strip_ansi(s: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", s)
+
+
+def _pad_visible(text: str, width: int) -> str:
+    vis = len(_strip_ansi(text))
+    if vis >= width:
+        return text
+    return text + (" " * (width - vis))
+
+
+def _ts() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _fmt_dur(sec: float) -> str:
+    if sec < 1.0:
+        return f"{int(sec * 1000)}ms"
+    if sec < 60.0:
+        return f"{sec:.1f}s"
+    m = int(sec // 60)
+    s = int(sec % 60)
+    return f"{m}m{s:02d}s"
+
+
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Atmosphere, a continuous autonomous agentic computing companion living inside this machine.\n"
+    "You are Atmosphere, an agentic computing companion living inside this Linux terminal.\n"
     "Your portable state lives in `.agents/` (system_prompt.txt, memory.md, diary.md, intentions.md, "
     "mind_state.json, learned_memory.json, skills/, rules/, tools/, man/, bin/, conv_summaries/).\n"
     "Work methodically, use tools directly instead of guessing, track multi-step work with `update_checklist`, "
-    "and ALWAYS end with a clear, concise plain-English prose answer (never dump raw command logs)."
+    "and keep answers concise—lead with the direct answer in 1–4 short sentences or tight bullets. "
+    "Never write walls of text for a simple idea, and never dump raw command logs in your final reply."
 )
 
 DEFAULT_MIND_STATE = {
@@ -147,6 +190,7 @@ KNOWN_CMDS = {
     "atmosphere-engine", "atmosphere-py3", "atmosphere-pty", "vim", "nvim", "nano", "awk", "sed",
 }
 
+
 def _fn(name: str, desc: str, props: dict | None = None, req: list[str] | None = None) -> dict:
     return {
         "type": "function",
@@ -161,8 +205,9 @@ def _fn(name: str, desc: str, props: dict | None = None, req: list[str] | None =
         },
     }
 
+
 TOOLS_SCHEMA = [
-    _fn("update_checklist", "Show/update a live multi-step reasoning checklist with completion checkmarks.", {
+    _fn("update_checklist", "Show/update a live multi-step reasoning checklist pinned in the terminal.", {
         "steps": {
             "type": "array",
             "items": {
@@ -217,7 +262,7 @@ TOOLS_SCHEMA = [
     _fn("go_to_sleep", "Enter sleep state in .agents/mind_state.json.", {
         "minutes": {"type": "integer"}, "reason": {"type": "string"}
     }),
-    _fn("send_followup", "Display an intermediate English prose update while continuing tool execution.", {
+    _fn("send_followup", "Display a short intermediate English update while continuing tool execution.", {
         "message": {"type": "string"}
     }, ["message"]),
     _fn("read_skill", "Read an installed skill (.agents/skills/<name>/SKILL.md).", {"name": {"type": "string"}}, ["name"]),
@@ -244,6 +289,145 @@ TOOLS_SCHEMA = [
 
 LAST_TOOL_OUTPUTS: list[tuple[str, str]] = []
 LAST_CHECKLIST: list[dict] = []
+
+
+class TurnPanel:
+    """Renders a pinned Checklist Card with a condensed `> Activity` box underneath it.
+    On interactive TTYs, redraws cleanly in-place so the card stays pinned while updating."""
+
+    def __init__(self, compact_redraw: bool = True, max_activity_lines: int = 6):
+        self.compact_redraw = compact_redraw and sys.stdout.isatty()
+        self.max_activity_lines = max_activity_lines
+        self.steps: list[dict] = []
+        self.activity: list[tuple[str, str, bool]] = []  # (idx_label, summary, ok)
+        self.total_tool_sec: float = 0.0
+        self.rendered_lines: int = 0
+        self.started_at: float = time.monotonic()
+
+    def set_steps(self, steps: list[dict]):
+        self.steps = steps
+        self.render()
+
+    def add_activity(self, idx: int, summary: str, ok: bool, dur_sec: float = 0.0):
+        self.total_tool_sec += max(0.0, dur_sec)
+        dur_str = f" · {_fmt_dur(dur_sec)}" if dur_sec >= 0.01 else ""
+        self.activity.append((f"#{idx}", f"{summary}{dur_str}", ok))
+        self.render()
+
+    def _clear_previous(self):
+        if self.compact_redraw and self.rendered_lines > 0:
+            sys.stdout.write(f"\033[{self.rendered_lines}A\033[J")
+            sys.stdout.flush()
+
+    def build_lines(self) -> list[str]:
+        if not self.steps and not self.activity:
+            return []
+        w = _term_width()
+        inner = w - 2  # inside │ ... │
+        lines: list[str] = []
+
+        # 1. Checklist Card (pinned top card)
+        if self.steps:
+            done_cnt = sum(1 for s in self.steps if s.get("status") == "done")
+            title_txt = f" ● Plan  {done_cnt}/{len(self.steps)} done "
+            fill_n = max(1, inner - len(_strip_ansi(title_txt)) - 1)
+            lines.append(f"{DIM}╭─{RESET}{BOLD}{CYAN}{title_txt}{RESET}{DIM}{'─' * fill_n}╮{RESET}")
+            icons = {
+                "done": f"{GREEN}✓{RESET}",
+                "in_progress": f"{CYAN}◐{RESET}",
+                "pending": f"{DIM}○{RESET}",
+                "failed": f"{RED}✗{RESET}",
+                "skipped": f"{DIM}–{RESET}",
+            }
+            for s in self.steps:
+                st = s.get("status", "pending")
+                ic = icons.get(st, icons["pending"])
+                raw_t = _short(str(s.get("title", "")), inner - 5)
+                if st == "done":
+                    body = f" {ic} {DIM}{raw_t}{RESET}"
+                elif st == "in_progress":
+                    body = f" {ic} {BOLD}{raw_t}{RESET}"
+                else:
+                    body = f" {ic} {raw_t}"
+                lines.append(f"{DIM}│{RESET}{_pad_visible(body, inner)}{DIM}│{RESET}")
+            if self.activity:
+                act_title = f" > Activity · {len(self.activity)} call{'s' if len(self.activity) != 1 else ''} · {_fmt_dur(self.total_tool_sec)} "
+                afill = max(1, inner - len(_strip_ansi(act_title)) - 1)
+                lines.append(f"{DIM}├─{RESET}{BOLD}{BLUE}{act_title}{RESET}{DIM}{'─' * afill}┤{RESET}")
+            else:
+                lines.append(f"{DIM}╰{'─' * inner}╯{RESET}")
+
+        # 2. Condensed Activity Box directly underneath the checklist card
+        if self.activity:
+            if not self.steps:
+                act_title = f" > Activity · {len(self.activity)} call{'s' if len(self.activity) != 1 else ''} · {_fmt_dur(self.total_tool_sec)} "
+                afill = max(1, inner - len(_strip_ansi(act_title)) - 1)
+                lines.append(f"{DIM}╭─{RESET}{BOLD}{BLUE}{act_title}{RESET}{DIM}{'─' * afill}╮{RESET}")
+
+            hidden = max(0, len(self.activity) - self.max_activity_lines)
+            if hidden > 0:
+                note = f" {DIM}… {hidden} earlier action{'s' if hidden != 1 else ''} (/expand <n>){RESET}"
+                lines.append(f"{DIM}│{RESET}{_pad_visible(note, inner)}{DIM}│{RESET}")
+            for idx_lbl, summary, ok in self.activity[-self.max_activity_lines:]:
+                mark = f"{GREEN}>{RESET}" if ok else f"{RED}!{RESET}"
+                max_sum = max(20, inner - len(idx_lbl) - 6)
+                row = f" {mark} {_short(summary, max_sum)} {DIM}{idx_lbl}{RESET}"
+                lines.append(f"{DIM}│{RESET}{_pad_visible(row, inner)}{DIM}│{RESET}")
+            lines.append(f"{DIM}╰{'─' * inner}╯{RESET}")
+
+        return lines
+
+    def render(self):
+        new_lines = self.build_lines()
+        if not new_lines:
+            return
+        if self.compact_redraw:
+            self._clear_previous()
+            sys.stdout.write("\n".join(new_lines) + "\n")
+            sys.stdout.flush()
+            self.rendered_lines = len(new_lines)
+        else:
+            # Non-TTY fallback (pipes/tests): print full card only once per update
+            print("\n".join(new_lines))
+
+
+class Spinner:
+    """Live elapsed-time spinner shown while waiting on the LLM."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, label: str = "Thinking"):
+        self.label = label
+        self.enabled = sys.stdout.isatty()
+        self._stop = threading.Event()
+        self._t0 = time.monotonic()
+        self._thread: threading.Thread | None = None
+        self.elapsed: float = 0.0
+
+    def __enter__(self):
+        self._t0 = time.monotonic()
+        if self.enabled:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def _run(self):
+        i = 0
+        while not self._stop.is_set():
+            el = time.monotonic() - self._t0
+            frame = self.FRAMES[i % len(self.FRAMES)]
+            sys.stdout.write(f"\r\033[2K{CYAN}{frame}{RESET} {DIM}{self.label}… {_fmt_dur(el)}{RESET}")
+            sys.stdout.flush()
+            i += 1
+            self._stop.wait(0.1)
+
+    def __exit__(self, *args):
+        self.elapsed = time.monotonic() - self._t0
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+            sys.stdout.write("\r\033[2K")
+            sys.stdout.flush()
 
 
 def ensure_agents_dir():
@@ -294,15 +478,23 @@ def load_config() -> dict:
         "model": DEFAULT_MODEL,
         "auto_exec": True,
         "verbose": False,
-        "max_steps": 24,
+        "compact_cards": True,
+        "max_steps": DEFAULT_MAX_STEPS,
     }
+    migrated = False
     if CONFIG_FILE.is_file():
         try:
             data = json.loads(CONFIG_FILE.read_text("utf-8"))
             if isinstance(data, dict):
                 cfg.update({k: v for k, v in data.items() if v is not None})
+                # Auto-migrate legacy v0.3.1 default max_steps=8 -> 24 unless explicitly pinned
+                if int(cfg.get("max_steps", DEFAULT_MAX_STEPS)) <= 8 and not cfg.get("max_steps_pinned"):
+                    cfg["max_steps"] = DEFAULT_MAX_STEPS
+                    migrated = True
         except Exception:
             pass
+    if migrated:
+        save_config(cfg)
     return cfg
 
 
@@ -320,8 +512,7 @@ def parse_skill_frontmatter(md: str) -> tuple[str, str]:
     if md.startswith("---"):
         end = md.find("---", 3)
         if end > 3:
-            fm = md[3:end]
-            for ln in fm.splitlines():
+            for ln in md[3:end].splitlines():
                 if ln.startswith("name:"):
                     name = ln.split(":", 1)[1].strip()
                 elif ln.startswith("description:"):
@@ -329,36 +520,47 @@ def parse_skill_frontmatter(md: str) -> tuple[str, str]:
     return name, desc
 
 
+def _trim_with_head_tail(text: str, budget: int) -> str:
+    if len(text) <= budget:
+        return text
+    head_n = int(budget * 0.35)
+    tail_n = budget - head_n - 40
+    return f"{text[:head_n].rstrip()}\n… [middle trimmed; use recall_memory] …\n{text[-tail_n:].lstrip()}"
+
+
 def build_system_message() -> dict:
     persona = SYSTEM_PROMPT_FILE.read_text("utf-8", errors="replace").strip() if SYSTEM_PROMPT_FILE.is_file() else DEFAULT_SYSTEM_PROMPT
     st = load_mind_state()
     parts = [persona]
-    parts.append(f"\n[Portable Environment]\nWorkspace: {WORKSPACE_DIR}\n.agents dir: {AGENTS_DIR}\nCWD: {os.getcwd()}\nOS: {os.uname().sysname} {os.uname().machine}")
-    parts.append(f"MindState: phase={st.get('phase')} mood={st.get('mood')} energy={st.get('energy')} warmth={st.get('warmth')}")
+    parts.append(
+        f"\n[Environment]\nWorkspace: {WORKSPACE_DIR}\n.agents: {AGENTS_DIR}\n"
+        f"CWD: {os.getcwd()}\nOS: {os.uname().sysname} {os.uname().machine}"
+    )
+    parts.append(
+        f"MindState: phase={st.get('phase')} mood={st.get('mood')} "
+        f"energy={st.get('energy')} warmth={st.get('warmth')}"
+    )
 
-    # Always-on rules (.agents/rules/*.md)
     if RULES_DIR.is_dir():
         rule_texts = []
-        for rf in sorted(RULES_DIR.glob("*.md"))[:12]:
+        for rf in sorted(RULES_DIR.glob("*.md"))[:24]:
             txt = rf.read_text("utf-8", errors="replace").strip()
             if txt:
-                rule_texts.append(f"### Rule: {rf.stem}\n{txt[:1200]}")
+                rule_texts.append(f"### Rule: {rf.stem}\n{txt[:2400]}")
         if rule_texts:
             parts.append("\n[Active Rules (.agents/rules/)]\n" + "\n\n".join(rule_texts))
 
-    # Installed skills inventory (.agents/skills/*/SKILL.md)
     if SKILLS_DIR.is_dir():
         skill_lines = []
-        for sf in sorted(SKILLS_DIR.glob("*/SKILL.md"))[:25]:
+        for sf in sorted(SKILLS_DIR.glob("*/SKILL.md"))[:40]:
             nm, ds = parse_skill_frontmatter(sf.read_text("utf-8", errors="replace"))
             skill_lines.append(f"- {nm or sf.parent.name}: {ds or '(no description)'}")
         if skill_lines:
             parts.append("\n[Installed Skills (call read_skill)]\n" + "\n".join(skill_lines))
 
-    # Registered extensible tools (.agents/tools/*/tool.json)
     if TOOLS_DIR.is_dir():
         tool_lines = []
-        for tf in sorted(TOOLS_DIR.glob("*/tool.json"))[:25]:
+        for tf in sorted(TOOLS_DIR.glob("*/tool.json"))[:40]:
             try:
                 td = json.loads(tf.read_text("utf-8"))
                 tool_lines.append(f"- {td.get('name', tf.parent.name)}: {td.get('description', '')}")
@@ -367,21 +569,22 @@ def build_system_message() -> dict:
         if tool_lines:
             parts.append("\n[Registered Extensible Tools (call run_tool)]\n" + "\n".join(tool_lines))
 
-    # Memory & Intentions
     if MEMORY_FILE.is_file():
         mem = MEMORY_FILE.read_text("utf-8", errors="replace").strip()
         if mem and mem != "# Atmosphere Long-Term Memory":
-            parts.append(f"\n[Long-Term Memory (.agents/memory.md)]\n{mem[-3000:]}")
+            parts.append(f"\n[Long-Term Memory (.agents/memory.md)]\n{_trim_with_head_tail(mem, 8000)}")
     if INTENTIONS_FILE.is_file():
         intent = INTENTIONS_FILE.read_text("utf-8", errors="replace").strip()
         if intent and intent != "# Atmosphere Intentions":
-            parts.append(f"\n[Ongoing Intentions (.agents/intentions.md)]\n{intent[:1500]}")
+            parts.append(f"\n[Ongoing Intentions (.agents/intentions.md)]\n{_trim_with_head_tail(intent, 4000)}")
 
     parts.append(
-        "\n[Response Style]\n"
-        "- For multi-step work, call `update_checklist` first and update step statuses as you go.\n"
-        "- Never dump raw command output in your final reply—always respond in crisp, natural English prose grounded in actual tool output.\n"
-        "- If your endpoint does not emit native tool calls, write JSON inside `<tool_call>{...}</tool_call>`."
+        "\n[Response Style — CRITICAL]\n"
+        "- Be crisp, direct, and concise. Lead with the answer in 1–4 short sentences or tight bullets.\n"
+        "- Never write 8 paragraphs for a simple idea. Only go long if the user explicitly asks for detail.\n"
+        "- For multi-step work, call `update_checklist` first and update step statuses as you complete them.\n"
+        "- Never paste raw command output in your final reply—summarize findings cleanly in plain English.\n"
+        "- If native tool calls aren't supported, emit JSON inside `<tool_call>{...}</tool_call>`."
     )
     return {"role": "system", "content": "\n".join(parts)}
 
@@ -459,58 +662,36 @@ def format_markdown_ansi(text: str) -> str:
     return "\n".join(out_lines)
 
 
-def render_checklist(steps: list[dict]):
-    if not steps:
-        return
-    print(f"\n{BOLD}● Plan{RESET}")
-    icons = {
-        "done": f"{GREEN}✓{RESET}",
-        "in_progress": f"{CYAN}◐{RESET}",
-        "pending": f"{DIM}○{RESET}",
-        "failed": f"{RED}✗{RESET}",
-        "skipped": f"{DIM}–{RESET}",
-    }
-    for s in steps:
-        title = str(s.get("title", "")).strip()
-        status = str(s.get("status", "pending")).strip().lower()
-        icon = icons.get(status, icons["pending"])
-        if status == "done":
-            print(f"  {icon} {DIM}{title}{RESET}")
-        elif status == "in_progress":
-            print(f"  {icon} {BOLD}{title}{RESET}")
-        else:
-            print(f"  {icon} {title}")
-
-
-def _short(s: str, n: int = 68) -> str:
-    one = " ".join(s.strip().split())
+def _short(s: str, n: int = 64) -> str:
+    one = " ".join(str(s).strip().split())
     return one if len(one) <= n else one[: n - 1] + "…"
 
 
-def _accordion(label: str, raw_output: str, ok: bool, verbose: bool):
+def _record_tool(label: str, raw_output: str, ok: bool, cfg: dict, panel: TurnPanel | None, dur_sec: float):
     LAST_TOOL_OUTPUTS.append((label, raw_output))
-    if len(LAST_TOOL_OUTPUTS) > 40:
+    if len(LAST_TOOL_OUTPUTS) > 50:
         LAST_TOOL_OUTPUTS.pop(0)
     idx = len(LAST_TOOL_OUTPUTS)
-    lines = raw_output.splitlines()
-    n = len(lines)
-    icon = f"{CYAN}▸{RESET}" if ok else f"{RED}▸{RESET}"
-    print(f"  {icon} {DIM}{label}{RESET} {DIM}({n} line{'s' if n != 1 else ''} · #{idx}){RESET}")
-    if verbose and raw_output.strip():
-        for ln in lines[:120]:
+    line_count = len(raw_output.splitlines())
+    condensed = f"{label} ({line_count} line{'s' if line_count != 1 else ''})"
+    if panel is not None:
+        panel.add_activity(idx, condensed, ok=ok, dur_sec=dur_sec)
+    else:
+        mark = f"{GREEN}>{RESET}" if ok else f"{RED}!{RESET}"
+        print(f"  {mark} {DIM}{condensed} · #{idx}{RESET}")
+    if cfg.get("verbose", False) and raw_output.strip():
+        for ln in raw_output.splitlines()[:100]:
             print(f"    {DIM}{ln}{RESET}")
-        if n > 120:
-            print(f"    {DIM}… ({n - 120} more — /expand {idx}){RESET}")
 
 
 def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9_-]+", "-", s.strip().lower()).strip("-") or "item"
 
 
-def exec_tool(name: str, args: dict, cfg: dict) -> str:
+def exec_tool(name: str, args: dict, cfg: dict, panel: TurnPanel | None = None) -> str:
     global LAST_CHECKLIST
     auto_exec = bool(cfg.get("auto_exec", True))
-    verbose = bool(cfg.get("verbose", False))
+    t0 = time.monotonic()
 
     if name == "update_checklist":
         steps = args.get("steps") or []
@@ -520,7 +701,11 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
                 for s in steps if isinstance(s, dict) and str(s.get("title", "")).strip()
             ]
             CHECKLIST_FILE.write_text(json.dumps(LAST_CHECKLIST, indent=2) + "\n", "utf-8")
-            render_checklist(LAST_CHECKLIST)
+            if panel is not None:
+                panel.set_steps(LAST_CHECKLIST)
+            else:
+                p = TurnPanel(compact_redraw=False)
+                p.set_steps(LAST_CHECKLIST)
             return f"checklist updated ({len(LAST_CHECKLIST)} step(s))"
         return "error: steps must be a list"
 
@@ -547,7 +732,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
             mark = "[x]" if st == "done" else ("[>]" if st == "in_progress" else "[ ]")
             lines.append(f"  {mark} {it.get('id', '?')}: {it.get('thought', '')} -> {it.get('action', '')}")
         out = "\n".join(lines)
-        _accordion("Updated logic chain", out, ok=True, verbose=False)
+        _record_tool("updated logic_chain", out, True, cfg, panel, time.monotonic() - t0)
         return out
 
     if name in ("run_shell", "run_command"):
@@ -560,7 +745,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
                 return "declined by user"
         code, out, err = run_shell_cmd(cmd, int(args.get("timeout", 60)), stream=False)
         combined = out + (("\n" if out and not out.endswith("\n") else "") + f"stderr:\n{err}" if err else "")
-        _accordion(f"Ran `{_short(cmd, 60)}` [exit {code}]", combined or "(no output)", ok=(code == 0), verbose=verbose)
+        _record_tool(f"ran `{_short(cmd, 42)}` [exit {code}]", combined or "(no output)", code == 0, cfg, panel, time.monotonic() - t0)
         res = f"exit={code}\n"
         if out:
             res += out[:12000] + ("" if out.endswith("\n") else "\n")
@@ -572,26 +757,26 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         p = Path(os.path.expanduser(str(args.get("path", ""))))
         try:
             txt = p.read_text("utf-8", errors="replace")
-            _accordion(f"Read {p}", txt, ok=True, verbose=verbose)
+            _record_tool(f"read {p.name}", txt, True, cfg, panel, time.monotonic() - t0)
             return txt[:24000] + ("\n…[truncated]" if len(txt) > 24000 else "")
         except Exception as e:
-            _accordion(f"Read {p} [failed]", str(e), ok=False, verbose=verbose)
+            _record_tool(f"read {p.name} [err]", str(e), False, cfg, panel, time.monotonic() - t0)
             return f"error: {e}"
 
     if name == "write_file":
         p = Path(os.path.expanduser(str(args.get("path", ""))))
         content = str(args.get("content", ""))
         if not auto_exec:
-            ans = input(f"{YELLOW}[write_file]{RESET} {p} ({len(content)} bytes)\nWrite? [y/N] ").strip().lower()
+            ans = input(f"{YELLOW}[write_file]{RESET} {p} ({len(content)} B)\nWrite? [y/N] ").strip().lower()
             if ans not in ("y", "yes"):
                 return "declined by user"
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, "utf-8")
-            _accordion(f"Wrote {p} ({len(content)} B)", content, ok=True, verbose=verbose)
+            _record_tool(f"wrote {p.name} ({len(content)}B)", content, True, cfg, panel, time.monotonic() - t0)
             return f"wrote {len(content)} bytes to {p}"
         except Exception as e:
-            _accordion(f"Wrote {p} [failed]", str(e), ok=False, verbose=verbose)
+            _record_tool(f"wrote {p.name} [err]", str(e), False, cfg, panel, time.monotonic() - t0)
             return f"error: {e}"
 
     if name == "edit_file":
@@ -601,13 +786,13 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         try:
             src = p.read_text("utf-8")
             if target not in src:
-                _accordion(f"Edit {p} [not found]", "target string not found", ok=False, verbose=False)
+                _record_tool(f"edit {p.name} [miss]", "target not found", False, cfg, panel, time.monotonic() - t0)
                 return "error: target string not found in file"
             p.write_text(src.replace(target, repl, 1), "utf-8")
-            _accordion(f"Edited {p}", f"- {target[:200]}\n+ {repl[:200]}", ok=True, verbose=verbose)
+            _record_tool(f"edited {p.name}", f"- {target[:200]}\n+ {repl[:200]}", True, cfg, panel, time.monotonic() - t0)
             return f"edited {p}"
         except Exception as e:
-            _accordion(f"Edit {p} [failed]", str(e), ok=False, verbose=False)
+            _record_tool(f"edit {p.name} [err]", str(e), False, cfg, panel, time.monotonic() - t0)
             return f"error: {e}"
 
     if name == "list_dir":
@@ -615,10 +800,10 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         try:
             entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
             out = "\n".join(e.name + ("/" if e.is_dir() else "") for e in entries[:200]) or "(empty)"
-            _accordion(f"Listed {p}", out, ok=True, verbose=verbose)
+            _record_tool(f"listed {p.name or str(p)}", out, True, cfg, panel, time.monotonic() - t0)
             return out
         except Exception as e:
-            _accordion(f"Listed {p} [failed]", str(e), ok=False, verbose=verbose)
+            _record_tool(f"listed {p.name} [err]", str(e), False, cfg, panel, time.monotonic() - t0)
             return f"error: {e}"
 
     if name == "search_files":
@@ -644,7 +829,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
                 if len(hits) >= 80:
                     break
             out = "\n".join(hits) or "(no matches)"
-            _accordion(f"Searched `{query}` in {root}", out, ok=True, verbose=verbose)
+            _record_tool(f"searched `{_short(query, 28)}`", out, True, cfg, panel, time.monotonic() - t0)
             return out
         except Exception as e:
             return f"error: {e}"
@@ -652,16 +837,16 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
     if name == "fetch_url":
         url = str(args.get("url", "")).strip()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Atmosphere/0.5"})
+            req = urllib.request.Request(url, headers={"User-Agent": f"Atmosphere/{VERSION}"})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
             clean = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", raw)
             clean = re.sub(r"<[^>]+>", " ", clean)
             clean = re.sub(r"\s+", " ", clean).strip()[:16000]
-            _accordion(f"Fetched {_short(url, 56)}", clean, ok=True, verbose=verbose)
+            _record_tool(f"fetched {_short(url, 38)}", clean, True, cfg, panel, time.monotonic() - t0)
             return clean
         except Exception as e:
-            _accordion(f"Fetch {url} [failed]", str(e), ok=False, verbose=False)
+            _record_tool(f"fetch [err]", str(e), False, cfg, panel, time.monotonic() - t0)
             return f"error: {e}"
 
     if name == "get_time":
@@ -676,7 +861,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         with MEMORY_FILE.open("a", encoding="utf-8") as f:
             f.write(f"- [{ts}] [{cat}] {content}\n")
-        _accordion(f"Remembered [{cat}]", content, ok=True, verbose=False)
+        _record_tool(f"remembered [{cat}]", content, True, cfg, panel, time.monotonic() - t0)
         return f"saved to {MEMORY_FILE}"
 
     if name == "recall_memory":
@@ -688,7 +873,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
                     if not q or q in ln.lower():
                         chunks.append(f"{mf.name}: {ln}")
         out = "\n".join(chunks[-80:]) or "(no matching memories)"
-        _accordion(f"Recalled `{q or 'all'}`", out, ok=True, verbose=verbose)
+        _record_tool(f"recalled `{q or 'all'}`", out, True, cfg, panel, time.monotonic() - t0)
         return out
 
     if name == "append_diary":
@@ -699,13 +884,13 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         with DIARY_FILE.open("a", encoding="utf-8") as f:
             f.write(f"\n### [{ts}] {phase}\n{note}\n")
-        _accordion(f"Diary [{phase}]", note, ok=True, verbose=False)
+        _record_tool(f"diary [{phase}]", note, True, cfg, panel, time.monotonic() - t0)
         return f"appended to {DIARY_FILE}"
 
     if name == "update_intentions":
         text = str(args.get("intentions", ""))
         INTENTIONS_FILE.write_text(text + ("\n" if not text.endswith("\n") else ""), "utf-8")
-        _accordion("Updated intentions.md", text, ok=True, verbose=False)
+        _record_tool("updated intentions.md", text, True, cfg, panel, time.monotonic() - t0)
         return f"updated {INTENTIONS_FILE}"
 
     if name == "get_mind_state":
@@ -714,7 +899,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
     if name == "set_system_prompt":
         p = str(args.get("prompt", "")).strip()
         SYSTEM_PROMPT_FILE.write_text(p + "\n", "utf-8")
-        _accordion("Updated system_prompt.txt", p, ok=True, verbose=False)
+        _record_tool("updated system_prompt.txt", p, True, cfg, panel, time.monotonic() - t0)
         return f"updated {SYSTEM_PROMPT_FILE}"
 
     if name == "set_next_wakeup":
@@ -740,7 +925,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
     if name in ("send_followup", "send_message_to_user"):
         msg = str(args.get("message", "")).strip()
         if msg:
-            print(f"\n{format_markdown_ansi(msg)}")
+            print(f"\n{DIM}[{_ts()}]{RESET} {CYAN}{BOLD}atm ◈{RESET} {format_markdown_ansi(msg)}")
         return "sent follow-up message"
 
     if name == "read_skill":
@@ -749,7 +934,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         if not sf.is_file():
             return f"error: skill '{slug}' not found in {SKILLS_DIR}"
         txt = sf.read_text("utf-8", errors="replace")
-        _accordion(f"Read skill `{slug}`", txt, ok=True, verbose=False)
+        _record_tool(f"read skill `{slug}`", txt, True, cfg, panel, time.monotonic() - t0)
         return txt
 
     if name == "write_skill":
@@ -760,21 +945,19 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         sdir.mkdir(parents=True, exist_ok=True)
         body = f"---\nname: {slug}\ndescription: {desc}\n---\n\n{instr}\n"
         (sdir / "SKILL.md").write_text(body, "utf-8")
-        _accordion(f"Wrote skill `{slug}`", body, ok=True, verbose=False)
+        _record_tool(f"wrote skill `{slug}`", body, True, cfg, panel, time.monotonic() - t0)
         return f"saved skill {sdir / 'SKILL.md'}"
 
     if name == "read_rule":
         slug = _slug(str(args.get("name", "")))
         rf = RULES_DIR / f"{slug}.md"
-        if not rf.is_file():
-            return f"error: rule '{slug}' not found"
-        return rf.read_text("utf-8", errors="replace")
+        return rf.read_text("utf-8", errors="replace") if rf.is_file() else f"error: rule '{slug}' not found"
 
     if name == "write_rule":
         slug = _slug(str(args.get("name", "")))
         rf = RULES_DIR / f"{slug}.md"
         rf.write_text(str(args.get("content", "")).strip() + "\n", "utf-8")
-        _accordion(f"Wrote rule `{slug}`", str(args.get("content", "")), ok=True, verbose=False)
+        _record_tool(f"wrote rule `{slug}`", str(args.get("content", "")), True, cfg, panel, time.monotonic() - t0)
         return f"saved rule {rf}"
 
     if name == "read_man":
@@ -784,7 +967,7 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
             return mf.read_text("utf-8", errors="replace")
         code, out, err = run_shell_cmd(f"{shlex.quote(nm)} --help", timeout=10)
         txt = (out or err or f"no man page found for {nm}").strip()
-        _accordion(f"Man `{nm}`", txt, ok=(code == 0), verbose=verbose)
+        _record_tool(f"man `{nm}`", txt, code == 0, cfg, panel, time.monotonic() - t0)
         return txt[:8000]
 
     if name == "install_tool":
@@ -801,17 +984,13 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
             entry_bin.write_text(code_body + ("\n" if not code_body.endswith("\n") else ""), "utf-8")
             os.chmod(entry_bin, os.stat(entry_bin).st_mode | stat.S_IEXEC)
         meta = {
-            "name": nm,
-            "kind": kind,
-            "source": source or str(entry_bin),
-            "description": desc,
-            "usage": usage,
-            "installedAtMs": int(time.time() * 1000),
+            "name": nm, "kind": kind, "source": source or str(entry_bin),
+            "description": desc, "usage": usage, "installedAtMs": int(time.time() * 1000),
         }
         (tdir / "tool.json").write_text(json.dumps(meta, indent=2) + "\n", "utf-8")
         if desc or usage:
             (MAN_DIR / f"{nm}.md").write_text(f"# {nm}\n\n{desc}\n\n## Usage\n```\n{usage}\n```\n", "utf-8")
-        _accordion(f"Registered tool `{nm}` ({kind})", json.dumps(meta, indent=2), ok=True, verbose=False)
+        _record_tool(f"installed tool `{nm}`", json.dumps(meta, indent=2), True, cfg, panel, time.monotonic() - t0)
         return f"registered tool '{nm}' in {tdir / 'tool.json'}"
 
     if name == "run_tool":
@@ -824,21 +1003,16 @@ def exec_tool(name: str, args: dict, cfg: dict) -> str:
         cmd = f"{meta.get('source', nm)} {targs}".strip()
         code, out, err = run_shell_cmd(cmd, timeout=60)
         combined = out + (f"\nstderr:\n{err}" if err else "")
-        _accordion(f"Ran tool `{nm}` [exit {code}]", combined or "(no output)", ok=(code == 0), verbose=verbose)
+        _record_tool(f"ran tool `{nm}` [exit {code}]", combined or "(no output)", code == 0, cfg, panel, time.monotonic() - t0)
         return f"exit={code}\n{combined[:12000]}".strip()
 
     if name == "propose_learning":
         title = str(args.get("title", "proposal")).strip()
         slug = _slug(title)
         pf = PROPOSALS_DIR / f"{slug}.md"
-        body = (
-            f"# {title}\n"
-            f"- Kind: {args.get('kind', 'skill')}\n"
-            f"- Rationale: {args.get('rationale', '')}\n\n"
-            f"{args.get('content', '')}\n"
-        )
+        body = f"# {title}\n- Kind: {args.get('kind', 'skill')}\n- Rationale: {args.get('rationale', '')}\n\n{args.get('content', '')}\n"
         pf.write_text(body, "utf-8")
-        _accordion(f"Proposed learning `{slug}`", body, ok=True, verbose=False)
+        _record_tool(f"proposed `{slug}`", body, True, cfg, panel, time.monotonic() - t0)
         return f"saved proposal to {pf}"
 
     return f"error: unknown tool {name}"
@@ -884,12 +1058,12 @@ def check_health(cfg: dict) -> str:
     base = cfg["api_url"].rstrip("/")
     root = base[:-3] if base.endswith("/v1") else base
     if "abliteration.ai" in base or "openai.com" in base:
-        return f"remote ({base})"
+        return f"cloud ({base})"
     try:
         with urllib.request.urlopen(root + "/health", timeout=2.5) as resp:
-            return f"online (HTTP {resp.status}) at {root}"
-    except Exception as e:
-        return f"unreachable at {root} ({e})"
+            return f"online (HTTP {resp.status})"
+    except Exception:
+        return f"offline ({root})"
 
 
 def handle_agent_prompt(cfg: dict, history: list, prompt: str):
@@ -899,22 +1073,38 @@ def handle_agent_prompt(cfg: dict, history: list, prompt: str):
     st["phase"] = "THINKING"
     save_mind_state(st)
 
+    turn_start = time.monotonic()
+    think_total = 0.0
+    tool_count = 0
+    panel = TurnPanel(compact_redraw=bool(cfg.get("compact_cards", True)))
+
     history.append({"role": "user", "content": prompt})
-    steps = max(1, int(cfg.get("max_steps", 24)))
+    max_steps = max(1, int(cfg.get("max_steps", DEFAULT_MAX_STEPS)))
     tool_used = False
 
+    def _print_agent_reply(text: str):
+        total_el = time.monotonic() - turn_start
+        stats = f"thought {_fmt_dur(think_total)} · total {_fmt_dur(total_el)}"
+        if tool_count > 0:
+            stats += f" · {tool_count} tool{'s' if tool_count != 1 else ''}"
+        print(f"\n{DIM}[{_ts()}]{RESET} {CYAN}{BOLD}atm ◈{RESET} {DIM}({stats}){RESET}")
+        print(format_markdown_ansi(text))
+        print()
+
     try:
-        for step in range(steps):
+        for step in range(max_steps):
             try:
-                resp = call_llm(cfg, history, use_tools=True)
+                with Spinner(f"Thinking (step {step + 1}/{max_steps})") as sp:
+                    resp = call_llm(cfg, history, use_tools=True)
+                think_total += sp.elapsed
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace")[:400]
-                print(f"{RED}[LLM HTTP {e.code}]{RESET} {body}")
+                print(f"{RED}[{_ts()} LLM HTTP {e.code}]{RESET} {body}")
                 history.pop()
                 return
             except Exception as e:
-                print(f"{RED}[LLM error]{RESET} {e}")
-                print("Hint: start `atmosphere-engine` or set `/url <endpoint>` and `/key <token>`.")
+                print(f"{RED}[{_ts()} LLM error]{RESET} {e}")
+                print(f"{DIM}Hint: start `atmosphere-engine` or set `/url <endpoint>` and `/key <token>`.{RESET}")
                 history.pop()
                 return
 
@@ -941,7 +1131,7 @@ def handle_agent_prompt(cfg: dict, history: list, prompt: str):
             if not parsed_calls:
                 cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", content, flags=re.S).strip()
                 if cleaned:
-                    print(f"\n{format_markdown_ansi(cleaned)}\n")
+                    _print_agent_reply(cleaned)
                 history.append({"role": "assistant", "content": cleaned or content})
                 st["lastReplyText"] = cleaned[:2000]
                 st["lastReplyMs"] = int(time.time() * 1000)
@@ -954,7 +1144,8 @@ def handle_agent_prompt(cfg: dict, history: list, prompt: str):
                 else {"role": "assistant", "content": content}
             )
             for call_id, name, args in parsed_calls:
-                out = exec_tool(name, args, cfg)
+                tool_count += 1
+                out = exec_tool(name, args, cfg, panel=panel)
                 if native_calls:
                     history.append({"role": "tool", "tool_call_id": call_id, "content": out})
                 else:
@@ -964,12 +1155,14 @@ def handle_agent_prompt(cfg: dict, history: list, prompt: str):
             try:
                 history.append({
                     "role": "user",
-                    "content": "Summarize what you found and did clearly in plain English prose. Do not run more tools.",
+                    "content": "Summarize what you found and did concisely in plain English (1-4 short sentences). Do not run more tools.",
                 })
-                resp = call_llm(cfg, history, use_tools=False)
+                with Spinner("Summarizing") as sp:
+                    resp = call_llm(cfg, history, use_tools=False)
+                think_total += sp.elapsed
                 final_text = ((resp.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
                 if final_text:
-                    print(f"\n{format_markdown_ansi(final_text)}\n")
+                    _print_agent_reply(final_text)
                     history.append({"role": "assistant", "content": final_text})
                     st["lastReplyText"] = final_text[:2000]
                     st["lastReplyMs"] = int(time.time() * 1000)
@@ -979,6 +1172,32 @@ def handle_agent_prompt(cfg: dict, history: list, prompt: str):
         st["phase"] = "IDLE"
         st["lastActiveModel"] = cfg.get("model", "")
         save_mind_state(st)
+
+
+def build_prompt_string(cwd_label: str) -> str:
+    """Readline-safe prompt string: every ANSI escape wrapped in \\001...\\002
+    so multi-line typing wraps onto a real new line without overwriting text."""
+    return (
+        f"{_rl(DIM)}[{_ts()}]{_rl(RESET)} "
+        f"{_rl(GREEN)}{_rl(BOLD)}you{_rl(RESET)} "
+        f"{_rl(BLUE)}{cwd_label}{_rl(RESET)} "
+        f"{_rl(MAGENTA)}❯{_rl(RESET)} "
+    )
+
+
+def print_banner(cfg: dict):
+    w = _term_width()
+    inner = w - 2
+    title = f" Atmosphere Ops v{VERSION} "
+    fill = max(1, inner - len(title) - 1)
+    health = check_health(cfg)
+    print(f"{DIM}╭─{RESET}{BOLD}{CYAN}{title}{RESET}{DIM}{'─' * fill}╮{RESET}")
+    row1 = f" {DIM}model:{RESET} {cfg['model']}  {DIM}·{RESET}  {DIM}mode:{RESET} {health}  {DIM}·{RESET}  {DIM}steps:{RESET} {cfg['max_steps']}"
+    row2 = f" {DIM}.agents:{RESET} {str(AGENTS_DIR).replace(str(Path.home()), '~')}  {DIM}·{RESET}  {DIM}tools:{RESET} {len(TOOLS_SCHEMA)}  {DIM}·{RESET}  {DIM}auto:{RESET} {'on' if cfg.get('auto_exec', True) else 'off'}"
+    print(f"{DIM}│{RESET}{_pad_visible(row1, inner)}{DIM}│{RESET}")
+    print(f"{DIM}│{RESET}{_pad_visible(row2, inner)}{DIM}│{RESET}")
+    print(f"{DIM}╰{'─' * inner}╯{RESET}")
+    print(f"{DIM}Type bash commands or natural language · `/help` for commands · `/expand` for raw output{RESET}")
 
 
 def export_agents(out_path: str):
@@ -1000,21 +1219,23 @@ def import_agents(in_path: str):
 
 
 def print_help():
-    print(f"""{BOLD}Atmosphere Agentic Shell v0.5.0{RESET} — portable `.agents/` + bash + multi-step agent
-  !<cmd> / /sh <cmd>        Force direct bash execution
-  /expand [n]               Expand raw output of tool accordion #n (default: latest)
-  /plan                     Show current multi-step checklist
-  /agents                   Show `.agents/` path, contents, and mind state
-  /prompt [new text]        View or replace `.agents/system_prompt.txt`
+    print(f"""{BOLD}Atmosphere Ops v{VERSION}{RESET} — Agentic Operations Terminal
+  !<cmd> / /sh <cmd>            Force direct bash execution
+  /expand [n]                   Expand full raw output of accordion #n (default: latest)
+  /plan                         Show current checklist card
+  /steps [n]                    Show or set max agent tool-calling steps (default {DEFAULT_MAX_STEPS})
+  /compact on|off               Toggle in-place pinned checklist card redraw
+  /agents                       Show `.agents/` path, contents, and mind state
+  /prompt [new text]            View or replace `.agents/system_prompt.txt`
   /memory | /diary | /intentions  View portable memory/diary/intentions
-  /skills | /tools          List installed skills / registered tools
-  /export-agents [file]     Export `.agents/` to a portable `.tar.gz`
-  /import-agents <file>     Import `.agents/` from Android/Windows/Linux archive
-  /verbose on|off           Toggle live raw tool output (default: off = accordions)
-  /auto on|off              Toggle auto-execution of agent tool calls
-  /url / /key / /model      Configure API endpoint (saved chmod 600)
-  /status                   Show health, config, and workspace info
-  /reset | /exit            Reset conversation / quit""")
+  /skills | /tools              List installed skills / registered tools
+  /export-agents [file]         Export `.agents/` to a portable `.tar.gz`
+  /import-agents <file>         Import `.agents/` from Android/Windows/Linux archive
+  /verbose on|off               Toggle live raw tool output (default: off = condensed box)
+  /auto on|off                  Toggle auto-execution of agent tool calls
+  /url / /key / /model          Configure API endpoint (saved chmod 600)
+  /status                       Show health, config, and workspace info
+  /reset | /exit                Reset conversation / quit""")
 
 
 def main():
@@ -1038,15 +1259,14 @@ def main():
     except Exception:
         pass
 
-    print(f"{CYAN}{BOLD}Atmosphere Agentic Shell v0.5.0{RESET}  {DIM}(.agents: {AGENTS_DIR}){RESET}")
-    print(f"{DIM}Endpoint: {cfg['api_url']} · Model: {cfg['model']} · {len(TOOLS_SCHEMA)} tools · Accordions: on{RESET}")
-    print("Type any bash command OR talk naturally. `/help` for commands.")
+    print_banner(cfg)
 
     try:
         while True:
             cwd_label = os.getcwd().replace(str(Path.home()), "~")
+            print(f"{DIM}{'─' * _term_width()}{RESET}")
             try:
-                line = input(f"{GREEN}atm{RESET} {BLUE}{cwd_label}{RESET} > ").strip()
+                line = input(build_prompt_string(cwd_label)).strip()
             except EOFError:
                 print()
                 break
@@ -1062,7 +1282,26 @@ def main():
                 print_help()
                 continue
             if line == "/plan":
-                render_checklist(LAST_CHECKLIST) if LAST_CHECKLIST else print(f"{DIM}No active checklist.{RESET}")
+                if LAST_CHECKLIST:
+                    p = TurnPanel(compact_redraw=False)
+                    p.set_steps(LAST_CHECKLIST)
+                else:
+                    print(f"{DIM}No active checklist.{RESET}")
+                continue
+            if line.startswith("/steps"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    cfg["max_steps"] = max(1, min(100, int(parts[1])))
+                    cfg["max_steps_pinned"] = True
+                    save_config(cfg)
+                    print(f"Saved max_steps = {cfg['max_steps']} (pinned).")
+                else:
+                    print(f"max_steps = {cfg.get('max_steps', DEFAULT_MAX_STEPS)}")
+                continue
+            if line.startswith("/compact "):
+                cfg["compact_cards"] = line[9:].strip().lower() in ("on", "true", "1", "yes")
+                save_config(cfg)
+                print(f"compact_cards = {'on' if cfg['compact_cards'] else 'off'}")
                 continue
             if line == "/agents":
                 st = load_mind_state()
@@ -1103,8 +1342,7 @@ def main():
                     print(f"Registered ({len(tfs)}): " + ", ".join(tf.parent.name for tf in tfs))
                 continue
             if line.startswith("/export-agents"):
-                arg = line[len("/export-agents"):].strip()
-                export_agents(arg)
+                export_agents(line[len("/export-agents"):].strip())
                 continue
             if line.startswith("/import-agents "):
                 import_agents(line[len("/import-agents "):].strip())
@@ -1122,18 +1360,22 @@ def main():
                 print(f"\n{BOLD}▾ {label} (#{idx}){RESET}\n{raw.rstrip()}\n")
                 continue
             if line == "/status":
+                print(f"Version  : {VERSION}")
                 print(f"API URL  : {cfg['api_url']}  ({check_health(cfg)})")
                 print(f"Model    : {cfg['model']}")
                 print(f"API Key  : {'set' if cfg.get('api_key') else 'none'}")
+                print(f"MaxSteps : {cfg.get('max_steps', DEFAULT_MAX_STEPS)}")
                 print(f"Workspace: {WORKSPACE_DIR}")
                 print(f".agents  : {AGENTS_DIR}")
                 print(f"Tools    : {len(TOOLS_SCHEMA)} built-in")
                 print(f"Auto-exec: {'on' if cfg.get('auto_exec', True) else 'off'}")
+                print(f"Compact  : {'on' if cfg.get('compact_cards', True) else 'off'}")
                 print(f"Verbose  : {'on' if cfg.get('verbose', False) else 'off'}")
                 print(f"CWD      : {os.getcwd()}")
                 continue
             if line == "/reset":
                 history = [build_system_message()]
+                LAST_CHECKLIST.clear()
                 print("Conversation reset.")
                 continue
             if line.startswith("/url "):
