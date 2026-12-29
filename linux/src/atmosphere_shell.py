@@ -34,7 +34,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 DEFAULT_MAX_STEPS = 24
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "atmosphere"
@@ -614,18 +614,67 @@ def build_system_message() -> dict:
     return {"role": "system", "content": "\n".join(parts)}
 
 
+PROSE_WORDS = {
+    "a", "an", "the", "i", "im", "i'm", "my", "me", "we", "you", "your", "this", "that",
+    "these", "those", "it", "its", "what", "what's", "whats", "who", "when", "where",
+    "wheres", "where's", "why", "how", "can", "could", "would", "should", "will", "do",
+    "does", "did", "is", "are", "was", "were", "please", "hey", "hi", "hello", "yo",
+    "thanks", "thank", "tell", "show", "explain", "help", "fix", "make", "build", "write",
+    "create", "read", "run", "check", "list", "get", "set", "go", "yes", "no", "ok", "okay",
+    "test", "time", "date", "type", "head", "tail", "file", "link", "open", "look", "watch",
+    "man", "print", "install", "update", "remove", "delete", "start", "stop", "restart",
+    "status", "compare", "summarize", "inspect", "debug", "refactor", "port", "add",
+    "change", "rename", "move", "copy", "clean", "find", "search",
+}
+
+EXTRA_SHELL_CMDS = {
+    "sha256sum", "sha512sum", "md5sum", "b2sum", "export", "source", "unset", "alias",
+    "unalias", "xargs", "tee", "cut", "sort", "uniq", "wc", "diff", "patch", "jq",
+    "sqlite3", "rsync", "scp", "ssh", "sftp", "flatpak", "snap", "bash", "sh", "zsh",
+    "fish", "tr", "basename", "dirname", "realpath", "readlink", "seq", "sleep",
+}
+
+
 def looks_like_shell(text: str) -> bool:
     s = text.strip()
     if not s:
         return False
-    if s.startswith("!") or s.startswith("./") or s.startswith("/") or s.startswith("~/"):
+    # Explicit slash commands always go to the CLI handler
+    if s.startswith("/") and " " not in s.split("\n", 1)[0] and len(s) > 1 and s[1:].replace("-", "").isalnum():
+        return False
+    if s.startswith("!") or s.startswith("./") or s.startswith("../") or s.startswith("~/"):
         return True
-    if any(op in s for op in (" | ", " && ", " || ", " > ", " >> ", " 2>&1")):
+    if s.startswith("/") and (Path(s.split()[0]).exists() or "/" in s.split()[0][1:]):
         return True
+    # Multi-line pasted blocks or explicit shell chaining/redirection/substitution
+    if "\n" in s:
+        first_line = s.splitlines()[0].strip()
+        first_tok = first_line.split()[0] if first_line.split() else ""
+        if first_tok in KNOWN_CMDS or first_tok in EXTRA_SHELL_CMDS or (
+            first_tok not in PROSE_WORDS and shutil.which(first_tok)
+        ):
+            return True
+    if any(op in s for op in (" && ", " || ", " | ", "; ", " > ", " >> ", " < ", " 2>&1", " 2>/dev/", "$(")):
+        return True
+    if "`" in s and s.count("`") >= 2 and not s.endswith("?"):
+        first_tok = s.split()[0].lower().rstrip(":,")
+        if first_tok not in PROSE_WORDS:
+            return True
     first = s.split()[0]
     if "=" in first and first.split("=")[0].isidentifier():
         return True
-    return first in KNOWN_CMDS
+    if first in KNOWN_CMDS or first in EXTRA_SHELL_CMDS:
+        # Guard against prose starting with `find` / `test` / etc.
+        if first in PROSE_WORDS and s.endswith("?"):
+            return False
+        return True
+    # If the user asks a plain English question ending in '?', route to the agent
+    if s.endswith("?"):
+        return False
+    # Check if the first word is a real executable on $PATH (and not an English prose word)
+    if first.lower() not in PROSE_WORDS and "/" not in first and shutil.which(first):
+        return True
+    return False
 
 
 def run_shell_cmd(cmd: str, timeout: int = 60, stream: bool = False):
@@ -1319,7 +1368,11 @@ def main():
             cwd_label = os.getcwd().replace(str(Path.home()), "~")
             print(f"{DIM}{'─' * _term_width()}{RESET}")
             try:
-                line = input(build_prompt_string(cwd_label)).strip()
+                line = input(build_prompt_string(cwd_label))
+                while line.rstrip().endswith("\\"):
+                    cont = input(f"{_rl(DIM)}… {_rl(RESET)}")
+                    line = line.rstrip()[:-1] + " " + cont.lstrip()
+                line = line.strip()
             except EOFError:
                 print()
                 break
