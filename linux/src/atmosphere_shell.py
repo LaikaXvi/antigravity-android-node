@@ -34,7 +34,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 DEFAULT_MAX_STEPS = 24
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "atmosphere"
@@ -104,11 +104,36 @@ def _strip_ansi(s: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", s)
 
 
+def _truncate_ansi(text: str, max_vis: int) -> str:
+    """Truncate text preserving ANSI escape sequences so visible width <= max_vis."""
+    if max_vis <= 0:
+        return ""
+    if len(_strip_ansi(text)) <= max_vis:
+        return text
+    out: list[str] = []
+    vis = 0
+    limit = max(1, max_vis - 1)
+    i = 0
+    while i < len(text) and vis < limit:
+        if text[i] == "\x1b":
+            m = re.match(r"\x1b\[[0-9;]*m", text[i:])
+            if m:
+                out.append(m.group(0))
+                i += len(m.group(0))
+                continue
+        out.append(text[i])
+        vis += 1
+        i += 1
+    out.append("…" + RESET)
+    return "".join(out)
+
+
 def _pad_visible(text: str, width: int) -> str:
     vis = len(_strip_ansi(text))
-    if vis >= width:
-        return text
-    return text + (" " * (width - vis))
+    if vis > width:
+        text = _truncate_ansi(text, width)
+        vis = len(_strip_ansi(text))
+    return text + (" " * max(0, width - vis))
 
 
 def _ts() -> str:
@@ -1188,14 +1213,42 @@ def build_prompt_string(cwd_label: str) -> str:
 def print_banner(cfg: dict):
     w = _term_width()
     inner = w - 2
-    title = f" Atmosphere Ops v{VERSION} "
-    fill = max(1, inner - len(title) - 1)
+    title = _truncate_ansi(f" Atmosphere Ops v{VERSION} ", max(8, inner - 2))
+    fill = max(0, inner - len(_strip_ansi(title)) - 1)
     health = check_health(cfg)
+    agents_lbl = str(AGENTS_DIR).replace(str(Path.home()), "~")
+    items = [
+        f"{DIM}model:{RESET} {cfg['model']}",
+        f"{DIM}mode:{RESET} {health}",
+        f"{DIM}steps:{RESET} {cfg['max_steps']}",
+        f"{DIM}.agents:{RESET} {agents_lbl}",
+        f"{DIM}tools:{RESET} {len(TOOLS_SCHEMA)}",
+        f"{DIM}auto:{RESET} {'on' if cfg.get('auto_exec', True) else 'off'}",
+    ]
+    sep = f"  {DIM}·{RESET}  "
+    sep_len = 5
+    max_content = max(16, inner - 2)
+    rows: list[str] = []
+    cur = ""
+    cur_len = 0
+    for it in items:
+        it_vis = len(_strip_ansi(it))
+        if not cur:
+            cur = it if it_vis <= max_content else _truncate_ansi(it, max_content)
+            cur_len = len(_strip_ansi(cur))
+        elif cur_len + sep_len + it_vis <= max_content:
+            cur += sep + it
+            cur_len += sep_len + it_vis
+        else:
+            rows.append(f" {cur}")
+            cur = it if it_vis <= max_content else _truncate_ansi(it, max_content)
+            cur_len = len(_strip_ansi(cur))
+    if cur:
+        rows.append(f" {cur}")
+
     print(f"{DIM}╭─{RESET}{BOLD}{CYAN}{title}{RESET}{DIM}{'─' * fill}╮{RESET}")
-    row1 = f" {DIM}model:{RESET} {cfg['model']}  {DIM}·{RESET}  {DIM}mode:{RESET} {health}  {DIM}·{RESET}  {DIM}steps:{RESET} {cfg['max_steps']}"
-    row2 = f" {DIM}.agents:{RESET} {str(AGENTS_DIR).replace(str(Path.home()), '~')}  {DIM}·{RESET}  {DIM}tools:{RESET} {len(TOOLS_SCHEMA)}  {DIM}·{RESET}  {DIM}auto:{RESET} {'on' if cfg.get('auto_exec', True) else 'off'}"
-    print(f"{DIM}│{RESET}{_pad_visible(row1, inner)}{DIM}│{RESET}")
-    print(f"{DIM}│{RESET}{_pad_visible(row2, inner)}{DIM}│{RESET}")
+    for r in rows:
+        print(f"{DIM}│{RESET}{_pad_visible(r, inner)}{DIM}│{RESET}")
     print(f"{DIM}╰{'─' * inner}╯{RESET}")
     print(f"{DIM}Type bash commands or natural language · `/help` for commands · `/expand` for raw output{RESET}")
 
