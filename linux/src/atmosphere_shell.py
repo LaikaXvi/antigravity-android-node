@@ -17,12 +17,15 @@ Usage:
   atmosphere -c "command"     Run a direct shell command
 """
 
+import base64
 import json
 import os
 import re
 import readline  # noqa: F401 - enables history & arrow keys
+import secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -30,12 +33,18 @@ import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 DEFAULT_MAX_STEPS = 24
+DEFAULT_BRIDGE_URL = "https://http.spicandspamton.stream/chat"
+DEFAULT_BRIDGE_HOST = "0.0.0.0"
+DEFAULT_BRIDGE_PORT = 8766
+PAIR_CLEAN_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "atmosphere"
 CONFIG_FILE = CONFIG_DIR / "shell.json"
@@ -69,6 +78,7 @@ MAN_DIR = AGENTS_DIR / "man"
 BIN_DIR = AGENTS_DIR / "bin"
 SUMMARIES_DIR = AGENTS_DIR / "conv_summaries"
 HISTORY_FILE = WORKSPACE_DIR / "shell_history"
+TOKEN_FILE = WORKSPACE_DIR / "node_token.txt"
 
 DEFAULT_URL = os.environ.get("ATMOSPHERE_API_URL", "http://127.0.0.1:8767/v1").rstrip("/")
 DEFAULT_KEY = os.environ.get("ATMOSPHERE_API_KEY", os.environ.get("AGY_API_KEY", ""))
@@ -505,6 +515,10 @@ def load_config() -> dict:
         "verbose": False,
         "compact_cards": True,
         "max_steps": DEFAULT_MAX_STEPS,
+        "bridge_url": DEFAULT_BRIDGE_URL,
+        "bridge_host": DEFAULT_BRIDGE_HOST,
+        "bridge_port": DEFAULT_BRIDGE_PORT,
+        "node_name": f"{socket.gethostname()} (Linux)",
     }
     migrated = False
     if CONFIG_FILE.is_file():
@@ -1363,9 +1377,348 @@ def import_agents(in_path: str):
     print(f"{GREEN}Imported{RESET} {src} -> {AGENTS_DIR}")
 
 
+# ---------------------------------------------------------------------------
+# Remote Pairing (100% compatible with Android PairingHelper.kt) & Bridge Server
+# ---------------------------------------------------------------------------
+
+_BRIDGE_SERVER: ThreadingHTTPServer | None = None
+_BRIDGE_THREAD: threading.Thread | None = None
+_REMOTE_CONVS: dict[str, list[dict]] = {}
+_REMOTE_LOCK = threading.Lock()
+
+
+def load_or_create_node_token() -> str:
+    WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+    if TOKEN_FILE.is_file():
+        tok = TOKEN_FILE.read_text("utf-8").strip()
+        if tok:
+            return tok
+    tok = "atm_" + secrets.token_hex(24)
+    TOKEN_FILE.write_text(tok + "\n", "utf-8")
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except Exception:
+        pass
+    return tok
+
+
+def encode_pair_payload(endpoint_url: str, token: str, name: str = "Linux Node") -> str:
+    payload = json.dumps({"url": endpoint_url, "token": token, "name": name}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).rstrip(b"=").decode("ascii")
+
+
+def build_pair_code(endpoint_url: str, token: str, name: str = "Linux Node") -> str:
+    return f"atmpair://{encode_pair_payload(endpoint_url, token, name)}"
+
+
+def build_pair_url(endpoint_url: str, token: str, name: str = "Linux Node") -> str:
+    base = endpoint_url.rstrip("/")
+    if base.endswith("/chat"):
+        base = base[:-5]
+    return f"{base}/pair#{encode_pair_payload(endpoint_url, token, name)}"
+
+
+def _generate_code6() -> str:
+    return "".join(secrets.choice(PAIR_CLEAN_ALPHABET) for _ in range(6))
+
+
+def create_short_pair_link(endpoint_url: str, token: str, name: str = "Linux Node") -> dict:
+    """Matches Android PairingHelper.createShortPairLink byte-for-byte:
+    1. Primary: spoo.me (preserves full /pair#<b64> fragment + mirrors to ntfy.sh/atmpair-<slug>)
+    2. Fallback: ntfy.sh/atmpair-<code6> rendezvous with self-contained atmpair:// payload.
+    """
+    pair_url = build_pair_url(endpoint_url, token, name)
+    pair_code = build_pair_code(endpoint_url, token, name)
+    preferred = _generate_code6()
+
+    # 1. Primary: spoo.me
+    for alias in (preferred, ""):
+        try:
+            form = {"url": pair_url}
+            if alias:
+                form["alias"] = alias
+            req = urllib.request.Request(
+                "https://spoo.me/",
+                data=urllib.parse.urlencode(form).encode("utf-8"),
+                headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": f"Atmosphere/{VERSION}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            short_url = str(body.get("short_url", "")).strip()
+            slug = short_url.rsplit("/", 1)[-1].strip()
+            if "spoo.me/" in short_url and 1 <= len(slug) <= 6:
+                try:
+                    nreq = urllib.request.Request(
+                        f"https://ntfy.sh/atmpair-{slug.lower()}",
+                        data=pair_code.encode("utf-8"),
+                        headers={"X-Cache": "yes", "Content-Type": "text/plain; charset=utf-8"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(nreq, timeout=5).close()
+                except Exception:
+                    pass
+                return {"ok": True, "code": slug, "shortUrl": f"spoo.me/{slug}", "provider": "spoo.me", "pairCode": pair_code, "pairUrl": pair_url}
+        except Exception:
+            pass
+
+    # 2. Fallback: ntfy.sh rendezvous
+    try:
+        nreq = urllib.request.Request(
+            f"https://ntfy.sh/atmpair-{preferred}",
+            data=pair_code.encode("utf-8"),
+            headers={"X-Cache": "yes", "Content-Type": "text/plain; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(nreq, timeout=8) as resp:
+            if 200 <= resp.status < 300:
+                return {"ok": True, "code": preferred, "shortUrl": f"Type code {preferred}", "provider": "ntfy.sh", "pairCode": pair_code, "pairUrl": pair_url}
+    except Exception:
+        pass
+
+    return {"ok": False, "code": preferred, "shortUrl": "Offline — paste atmpair:// code", "provider": "local-only", "pairCode": pair_code, "pairUrl": pair_url}
+
+
+def run_remote_agent_turn(cfg: dict, conv_id: str, prompt: str) -> str:
+    with _REMOTE_LOCK:
+        hist = _REMOTE_CONVS.setdefault(conv_id, [build_system_message()])
+    hist.append({"role": "user", "content": prompt})
+    max_steps = max(1, int(cfg.get("max_steps", DEFAULT_MAX_STEPS)))
+    tool_used = False
+    for step in range(max_steps):
+        resp = call_llm(cfg, hist, use_tools=True)
+        msg = (resp.get("choices") or [{}])[0].get("message") or {}
+        content = msg.get("content") or ""
+        native_calls = msg.get("tool_calls") or []
+        parsed_calls = []
+        for tc in native_calls:
+            fn = tc.get("function") or {}
+            nm = fn.get("name", "")
+            ra = fn.get("arguments", "{}")
+            try:
+                args = json.loads(ra) if isinstance(ra, str) else (ra or {})
+            except Exception:
+                args = {}
+            if nm:
+                parsed_calls.append((tc.get("id", f"r_{step}"), nm, args))
+        if not parsed_calls and "<tool_call>" in content:
+            for idx, (nm, args) in enumerate(parse_xml_tool_calls(content)):
+                parsed_calls.append((f"rxml_{step}_{idx}", nm, args))
+        if not parsed_calls:
+            cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", content, flags=re.S).strip()
+            hist.append({"role": "assistant", "content": cleaned or content})
+            return cleaned or content
+        tool_used = True
+        hist.append({"role": "assistant", "content": content, "tool_calls": native_calls} if native_calls else {"role": "assistant", "content": content})
+        for call_id, nm, args in parsed_calls:
+            out = exec_tool(nm, args, cfg, panel=None)
+            if native_calls:
+                hist.append({"role": "tool", "tool_call_id": call_id, "content": out})
+            else:
+                hist.append({"role": "user", "content": f"[Tool result: {nm}]\n{out}"})
+    if tool_used:
+        hist.append({"role": "user", "content": "Summarize what you found and did concisely in plain English. Do not run more tools."})
+        resp = call_llm(cfg, hist, use_tools=False)
+        final_text = ((resp.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+        hist.append({"role": "assistant", "content": final_text})
+        return final_text
+    return ""
+
+
+def make_bridge_handler(cfg: dict, token: str):
+    class BridgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            return secrets.compare_digest(auth, f"Bearer {token}")
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length <= 0:
+                return {}
+            try:
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                return {}
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.end_headers()
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/health":
+                self._send_json(200, {
+                    "ok": True, "status": "ok", "version": VERSION,
+                    "node": cfg.get("node_name", socket.gethostname()),
+                    "platform": "linux-x86_64", "model": cfg.get("model", ""),
+                    "bridge": True,
+                })
+                return
+            if path == "/pair":
+                html = (
+                    f"<!doctype html><html><body style='font-family:monospace;background:#0f1115;color:#e6e8ee;padding:24px'>"
+                    f"<h2>Atmosphere Linux Node ({cfg.get('node_name')})</h2>"
+                    f"<p>Endpoint: <code>{cfg.get('bridge_url', DEFAULT_BRIDGE_URL)}</code></p>"
+                    f"<p>Paste this link or the 6-char code into the Atmosphere Android app to pair.</p>"
+                    f"</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            if not self._authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            if path == "/models":
+                m = cfg.get("model", "local")
+                self._send_json(200, {"ok": True, "models": [{"id": m, "label": m}]})
+                return
+            if path in ("/shizuku/status", "/adb/status"):
+                self._send_json(200, {"ok": True, "ready": True, "platform": "linux-x86_64", "shell": "/bin/bash"})
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self):
+            path = urllib.parse.urlparse(self.path).path
+            if not self._authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            body = self._read_json()
+            if path == "/reset":
+                cid = str(body.get("conversationId") or "default")
+                with _REMOTE_LOCK:
+                    _REMOTE_CONVS.pop(cid, None)
+                self._send_json(200, {"ok": True, "conversationId": cid})
+                return
+            if path == "/reload":
+                with _REMOTE_LOCK:
+                    _REMOTE_CONVS.clear()
+                self._send_json(200, {"ok": True, "message": "Reloaded .agents/ context."})
+                return
+            if path in ("/shizuku/exec", "/adb/shell"):
+                cmd = str(body.get("command") or body.get("cmd") or "").strip()
+                code, out, err = run_shell_cmd(cmd, timeout=int(body.get("timeout", 60)))
+                self._send_json(200, {"ok": code == 0, "exitCode": code, "stdout": out, "stderr": err})
+                return
+            if path == "/chat":
+                cid = str(body.get("conversationId") or "android_remote")
+                prompt = str(body.get("message") or body.get("prompt") or "").strip()
+                if not prompt and isinstance(body.get("messages"), list):
+                    for m in reversed(body["messages"]):
+                        if isinstance(m, dict) and m.get("role") == "user":
+                            prompt = str(m.get("content", "")).strip()
+                            break
+                if not prompt:
+                    self._send_json(400, {"ok": False, "error": "Empty message"})
+                    return
+                want_sse = bool(body.get("stream")) or "text/event-stream" in self.headers.get("Accept", "")
+                try:
+                    reply = run_remote_agent_turn(cfg, cid, prompt)
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                    return
+                if want_sse:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    for ev in (
+                        {"type": "delta", "delta": reply},
+                        {"type": "done", "ok": True, "reply": reply, "conversationId": cid},
+                    ):
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                else:
+                    self._send_json(200, {"ok": True, "reply": reply, "conversationId": cid})
+                return
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+    return BridgeHandler
+
+
+def start_bridge_server(cfg: dict, port_override: int | None = None) -> tuple[bool, str]:
+    global _BRIDGE_SERVER, _BRIDGE_THREAD
+    if _BRIDGE_SERVER is not None:
+        return True, f"already running on {cfg.get('bridge_host', DEFAULT_BRIDGE_HOST)}:{_BRIDGE_SERVER.server_port}"
+    host = str(cfg.get("bridge_host", DEFAULT_BRIDGE_HOST))
+    port = int(port_override or cfg.get("bridge_port", DEFAULT_BRIDGE_PORT))
+    token = load_or_create_node_token()
+    try:
+        srv = ThreadingHTTPServer((host, port), make_bridge_handler(cfg, token))
+    except Exception as e:
+        return False, f"could not bind {host}:{port}: {e}"
+    _BRIDGE_SERVER = srv
+    _BRIDGE_THREAD = threading.Thread(target=srv.serve_forever, daemon=True)
+    _BRIDGE_THREAD.start()
+    return True, f"listening on http://{host}:{port}"
+
+
+def stop_bridge_server():
+    global _BRIDGE_SERVER, _BRIDGE_THREAD
+    if _BRIDGE_SERVER is not None:
+        try:
+            _BRIDGE_SERVER.shutdown()
+            _BRIDGE_SERVER.server_close()
+        except Exception:
+            pass
+        _BRIDGE_SERVER = None
+        _BRIDGE_THREAD = None
+
+
+def print_pair_card(cfg: dict, endpoint_override: str = ""):
+    if endpoint_override:
+        cfg["bridge_url"] = endpoint_override.strip()
+        save_config(cfg)
+    endpoint = str(cfg.get("bridge_url") or DEFAULT_BRIDGE_URL).strip()
+    token = load_or_create_node_token()
+    ok, status_msg = start_bridge_server(cfg)
+    name = str(cfg.get("node_name") or f"{socket.gethostname()} (Linux)")
+    res = create_short_pair_link(endpoint, token, name)
+
+    w = _term_width()
+    inner = w - 2
+    title = _truncate_ansi(" ● Remote Pairing (Android / Slide-Out) ", max(12, inner - 2))
+    fill = max(0, inner - len(_strip_ansi(title)) - 1)
+    print(f"\n{DIM}╭─{RESET}{BOLD}{CYAN}{title}{RESET}{DIM}{'─' * fill}╮{RESET}")
+    rows = [
+        f" {BOLD}6-char code:{RESET} {GREEN}{BOLD}{res['code']}{RESET}  {DIM}({res['shortUrl']} · {res['provider']}){RESET}",
+        f" {DIM}tunnel url:{RESET}  {endpoint}",
+        f" {DIM}bridge:{RESET}      {status_msg if ok else f'{RED}{status_msg}{RESET}'}",
+        f" {DIM}token file:{RESET}  {str(TOKEN_FILE).replace(str(Path.home()), '~')}  {DIM}(use /pair-token){RESET}",
+    ]
+    for r in rows:
+        print(f"{DIM}│{RESET}{_pad_visible(r, inner)}{DIM}│{RESET}")
+    print(f"{DIM}╰{'─' * inner}╯{RESET}")
+    print(f"{DIM}Direct offline code:{RESET}\n{res['pairCode']}\n")
+    print(f"{DIM}Browser / pair link:{RESET}\n{res['pairUrl']}\n")
+
+
 def print_help():
     print(f"""{BOLD}Atmosphere Ops v{VERSION}{RESET} — Agentic Operations Terminal
   !<cmd> / /sh <cmd>            Force direct bash execution
+  /pair [tunnel_url]            Start bridge & generate 6-char pairing code for Android app
+  /serve on|off [port]          Start/stop HTTP/SSE bridge server (default 0.0.0.0:8766)
+  /pair-token                   Show persistent Bearer token for manual pairing
   /expand [n]                   Expand full raw output of accordion #n (default: latest)
   /plan                         Show current checklist card
   /steps [n]                    Show or set max agent tool-calling steps (default {DEFAULT_MAX_STEPS})
@@ -1391,6 +1744,24 @@ def main():
     if len(sys.argv) >= 2:
         if sys.argv[1] in ("-h", "--help"):
             print_help()
+            return
+        if sys.argv[1] == "--pair":
+            override = sys.argv[2] if len(sys.argv) >= 3 else ""
+            print_pair_card(cfg, override)
+            return
+        if sys.argv[1] == "--serve":
+            port_ov = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else None
+            ok, msg = start_bridge_server(cfg, port_ov)
+            if not ok:
+                print(f"{RED}[bridge]{RESET} {msg}", file=sys.stderr)
+                sys.exit(1)
+            print(f"{GREEN}[bridge]{RESET} {msg} (tunnel: {cfg.get('bridge_url', DEFAULT_BRIDGE_URL)})")
+            print(f"{DIM}Ctrl-C to stop.{RESET}")
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                stop_bridge_server()
             return
         if sys.argv[1] == "-c" and len(sys.argv) >= 3:
             code, _, _ = run_shell_cmd(" ".join(sys.argv[2:]), stream=True)
@@ -1429,6 +1800,27 @@ def main():
                 break
             if line == "/help":
                 print_help()
+                continue
+            if line == "/pair" or line.startswith("/pair "):
+                override = line[5:].strip()
+                print_pair_card(cfg, override)
+                continue
+            if line == "/pair-token":
+                print(load_or_create_node_token())
+                continue
+            if line.startswith("/serve"):
+                parts = line.split()
+                action = parts[1].lower() if len(parts) >= 2 else "status"
+                if action in ("on", "start"):
+                    port_ov = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+                    ok, msg = start_bridge_server(cfg, port_ov)
+                    print(f"{GREEN if ok else RED}[bridge]{RESET} {msg}")
+                elif action in ("off", "stop"):
+                    stop_bridge_server()
+                    print(f"{DIM}[bridge] stopped.{RESET}")
+                else:
+                    st_lbl = f"running on port {_BRIDGE_SERVER.server_port}" if _BRIDGE_SERVER else "stopped"
+                    print(f"Bridge: {st_lbl} · tunnel: {cfg.get('bridge_url', DEFAULT_BRIDGE_URL)}")
                 continue
             if line == "/plan":
                 if LAST_CHECKLIST:

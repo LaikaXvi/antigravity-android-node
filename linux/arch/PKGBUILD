@@ -1,6 +1,6 @@
 # Maintainer: LaikaXvi
 pkgname=atmosphere-node
-pkgver=0.6.3
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="Atmosphere agentic computing shell (atmosphere/atm), native x64 inference engine, PTY helper, and Python launcher"
 arch=('x86_64')
