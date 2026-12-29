@@ -1,15 +1,15 @@
 # Maintainer: LaikaXvi
 pkgname=atmosphere-node
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
-pkgdesc="Atmosphere native Linux x64 inference engine (Qwen4-RAM-Spec, TQ kernels, OpenCL/AVX2), PTY helper, and Python launcher"
+pkgdesc="Atmosphere agentic computing shell (atmosphere/atm), native x64 inference engine, PTY helper, and Python launcher"
 arch=('x86_64')
 url="https://github.com/LaikaXvi/antigravity-android-node"
 license=('MIT')
 depends=('glibc' 'gcc-libs')
 optdepends=(
   'ocl-icd: OpenCL GPU offloading via libOpenCL.so'
-  'python: Runtime for atmosphere-py3 launcher'
+  'python: Required for atmosphere / atm agentic shell and atmosphere-py3'
   'jre21-openjdk-headless: JVM support for libptyhelper.so JNI library'
 )
 install=atmosphere-node.install
@@ -39,9 +39,12 @@ build() {
 }
 
 package() {
+  local repo_root="${startdir}/../.."
   install -Dm755 "${srcdir}/build-engine/atmosphere-engine" "${pkgdir}/usr/bin/atmosphere-engine"
   install -Dm755 "${srcdir}/atmosphere-py3" "${pkgdir}/usr/bin/atmosphere-py3"
   install -Dm755 "${srcdir}/atmosphere-pty" "${pkgdir}/usr/bin/atmosphere-pty"
+  install -Dm755 "${repo_root}/linux/src/atmosphere_shell.py" "${pkgdir}/usr/bin/atmosphere"
+  ln -sf atmosphere "${pkgdir}/usr/bin/atm"
   if [[ -f "${srcdir}/libptyhelper.so" ]]; then
     install -Dm755 "${srcdir}/libptyhelper.so" "${pkgdir}/usr/lib/atmosphere/libptyhelper.so"
   fi
