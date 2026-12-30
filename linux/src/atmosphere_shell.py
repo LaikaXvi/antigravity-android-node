@@ -39,12 +39,13 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 DEFAULT_MAX_STEPS = 24
 DEFAULT_BRIDGE_URL = "https://http.spicandspamton.stream/chat"
 DEFAULT_BRIDGE_HOST = "0.0.0.0"
 DEFAULT_BRIDGE_PORT = 8766
 PAIR_CLEAN_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+FIREBASE_WEB_API_KEY = "AIzaSyAH88jLmfYbD57DxpRr2y24NmsdHz8mZsI"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "atmosphere"
 CONFIG_FILE = CONFIG_DIR / "shell.json"
@@ -78,7 +79,9 @@ MAN_DIR = AGENTS_DIR / "man"
 BIN_DIR = AGENTS_DIR / "bin"
 SUMMARIES_DIR = AGENTS_DIR / "conv_summaries"
 HISTORY_FILE = WORKSPACE_DIR / "shell_history"
-TOKEN_FILE = (Path(os.environ.get("ATMOSPHERE_HOME", Path.home() / ".local/share/atmosphere"))).resolve() / "node_token.txt"
+_CANON_ATM_DIR = (Path(os.environ.get("ATMOSPHERE_HOME", Path.home() / ".local/share/atmosphere"))).resolve()
+TOKEN_FILE = _CANON_ATM_DIR / "node_token.txt"
+ACCOUNTS_FILE = _CANON_ATM_DIR / "accounts.json"
 
 DEFAULT_URL = os.environ.get("ATMOSPHERE_API_URL", "http://127.0.0.1:8767/v1").rstrip("/")
 DEFAULT_KEY = os.environ.get("ATMOSPHERE_API_KEY", os.environ.get("AGY_API_KEY", ""))
@@ -1525,6 +1528,105 @@ def run_remote_agent_turn(cfg: dict, conv_id: str, prompt: str) -> str:
     return ""
 
 
+def _load_accounts_db() -> dict:
+    if ACCOUNTS_FILE.is_file():
+        try:
+            d = json.loads(ACCOUNTS_FILE.read_text("utf-8"))
+            if isinstance(d, dict):
+                d.setdefault("accounts", {})
+                d.setdefault("sessions", {})
+                return d
+        except Exception:
+            pass
+    return {"accounts": {}, "sessions": {}}
+
+
+def _save_accounts_db(db: dict):
+    ACCOUNTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ACCOUNTS_FILE.write_text(json.dumps(db, indent=2) + "\n", "utf-8")
+    try:
+        os.chmod(ACCOUNTS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _firebase_lookup(id_token: str) -> dict | None:
+    if not id_token or id_token.count(".") < 2:
+        return None
+    try:
+        req = urllib.request.Request(
+            f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={FIREBASE_WEB_API_KEY}",
+            data=json.dumps({"idToken": id_token}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        users = data.get("users") or []
+        return users[0] if users else None
+    except Exception:
+        return None
+
+
+def _public_account(acc: dict) -> dict:
+    return {
+        "id": acc.get("id", ""),
+        "username": acc.get("username", ""),
+        "displayName": acc.get("displayName", acc.get("username", "")),
+        "tag": acc.get("tag", acc.get("username", "")),
+        "email": acc.get("email", ""),
+        "role": acc.get("role", "member"),
+        "color": acc.get("color", "#60a5fa"),
+        "avatar": acc.get("avatar", ""),
+        "firebaseUid": acc.get("firebaseUid", ""),
+        "settings": acc.get("settings", {}),
+    }
+
+
+def _auth_firebase_sync(body: dict, header_tok: str) -> tuple[int, dict]:
+    id_tok = (header_tok or str(body.get("idToken") or "")).strip()
+    if not id_tok:
+        return 401, {"ok": False, "error": "Missing Firebase ID token"}
+    fb_user = _firebase_lookup(id_tok)
+    if not fb_user:
+        return 401, {"ok": False, "error": "Invalid or expired Firebase token"}
+    uid = str(fb_user.get("localId") or "").strip()
+    email = str(fb_user.get("email") or "").strip().lower()
+    db = _load_accounts_db()
+    acc = None
+    for a in db["accounts"].values():
+        if (uid and a.get("firebaseUid") == uid) or (email and a.get("email", "").lower() == email):
+            acc = a
+            break
+    if acc is None:
+        raw_name = str(body.get("username") or fb_user.get("displayName") or (email.split("@")[0] if email else "user")).strip()
+        slug = re.sub(r"[^a-zA-Z0-9_.-]+", "", raw_name)[:24] or "user"
+        acc_id = f"acc_{uid[:12]}" if uid else f"acc_{secrets.token_hex(6)}"
+        role = "owner" if len(db["accounts"]) == 0 else "member"
+        acc = {
+            "id": acc_id,
+            "username": slug.lower(),
+            "displayName": raw_name,
+            "tag": slug,
+            "email": email,
+            "role": role,
+            "color": str(body.get("color") or "#60a5fa"),
+            "avatar": str(body.get("avatar") or fb_user.get("photoUrl") or ""),
+            "firebaseUid": uid,
+            "settings": body.get("settings") if isinstance(body.get("settings"), dict) else {},
+        }
+        db["accounts"][acc_id] = acc
+    else:
+        if isinstance(body.get("settings"), dict):
+            acc.setdefault("settings", {}).update(body["settings"])
+        if "avatar" in body and body.get("avatar") is not None:
+            acc["avatar"] = str(body["avatar"])
+    sess = f"sess_{secrets.token_hex(20)}"
+    db["sessions"][sess] = acc["id"]
+    _save_accounts_db(db)
+    return 200, {"ok": True, "sessionToken": sess, "account": _public_account(acc)}
+
+
 def make_bridge_handler(cfg: dict, token: str):
     class BridgeHandler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -1536,7 +1638,7 @@ def make_bridge_handler(cfg: dict, token: str):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Atmosphere-Session")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.end_headers()
             self.wfile.write(raw)
@@ -1572,15 +1674,27 @@ def make_bridge_handler(cfg: dict, token: str):
             except Exception:
                 return {}
 
+        def _session_account(self) -> dict | None:
+            stok = (self.headers.get("X-Atmosphere-Session") or "").strip()
+            if not stok:
+                return None
+            db = _load_accounts_db()
+            aid = db["sessions"].get(stok)
+            if aid and aid in db["accounts"]:
+                return _public_account(db["accounts"][aid])
+            return None
+
         def do_OPTIONS(self):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Atmosphere-Session")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.end_headers()
 
         def do_GET(self):
-            path = urllib.parse.urlparse(self.path).path
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path
+            qs = urllib.parse.parse_qs(parsed_url.query)
             if path == "/health":
                 self._send_json(200, {
                     "ok": True, "status": "ok", "version": VERSION,
@@ -1606,9 +1720,43 @@ def make_bridge_handler(cfg: dict, token: str):
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
                 return
+            if path == "/node-info":
+                self._send_json(200, {
+                    "ok": True,
+                    "name": cfg.get("node_name", socket.gethostname()),
+                    "platform": "linux-x86_64",
+                    "version": VERSION,
+                    "publicEndpointUrl": cfg.get("bridge_url", DEFAULT_BRIDGE_URL),
+                })
+                return
+            if path == "/device":
+                self._send_json(200, {
+                    "ok": True,
+                    "platform": "linux-x86_64",
+                    "hostname": socket.gethostname(),
+                    "cwd": os.getcwd(),
+                })
+                return
             if path == "/models":
                 m = cfg.get("model", "local")
                 self._send_json(200, {"ok": True, "models": [{"id": m, "label": m}]})
+                return
+            if path == "/auth/me":
+                acc = self._session_account()
+                if acc is None:
+                    self._send_json(401, {"ok": False, "error": "Not signed in"})
+                else:
+                    self._send_json(200, {"ok": True, "account": acc})
+                return
+            if path == "/auth/check-username":
+                cand = (qs.get("username") or [""])[0].strip().lower()
+                db = _load_accounts_db()
+                taken = any(a.get("username", "").lower() == cand for a in db["accounts"].values())
+                self._send_json(200, {"ok": True, "available": bool(cand) and not taken})
+                return
+            if path == "/auth/accounts":
+                db = _load_accounts_db()
+                self._send_json(200, {"ok": True, "accounts": [_public_account(a) for a in db["accounts"].values()]})
                 return
             if path in ("/shizuku/status", "/adb/status"):
                 self._send_json(200, {"ok": True, "ready": True, "platform": "linux-x86_64", "shell": "/bin/bash"})
@@ -1621,6 +1769,65 @@ def make_bridge_handler(cfg: dict, token: str):
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
                 return
             body = self._read_json()
+            if path == "/auth/firebase-sync":
+                code, resp = _auth_firebase_sync(body, (self.headers.get("X-Atmosphere-Session") or "").strip())
+                self._send_json(code, resp)
+                return
+            if path == "/auth/logout":
+                stok = (self.headers.get("X-Atmosphere-Session") or "").strip()
+                if stok:
+                    db = _load_accounts_db()
+                    db["sessions"].pop(stok, None)
+                    _save_accounts_db(db)
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/auth/settings":
+                stok = (self.headers.get("X-Atmosphere-Session") or "").strip()
+                db = _load_accounts_db()
+                aid = db["sessions"].get(stok)
+                if not aid or aid not in db["accounts"]:
+                    self._send_json(401, {"ok": False, "error": "Not signed in"})
+                    return
+                acc = db["accounts"][aid]
+                if isinstance(body.get("settings"), dict):
+                    acc.setdefault("settings", {}).update(body["settings"])
+                if "avatar" in body and body.get("avatar") is not None:
+                    acc["avatar"] = str(body["avatar"])
+                _save_accounts_db(db)
+                self._send_json(200, {"ok": True, "account": _public_account(acc)})
+                return
+            if path in ("/auth/register", "/auth/login"):
+                # Local email/username account support
+                import hashlib
+                ident = str(body.get("email") or body.get("username") or body.get("identifier") or "").strip().lower()
+                pw = str(body.get("password") or "")
+                pw_hash = hashlib.sha256(f"atm:{pw}".encode("utf-8")).hexdigest()
+                db = _load_accounts_db()
+                if path == "/auth/register":
+                    if not ident:
+                        self._send_json(400, {"ok": False, "error": "Username or email required"})
+                        return
+                    acc_id = f"acc_{secrets.token_hex(6)}"
+                    uname = ident.split("@")[0]
+                    acc = {
+                        "id": acc_id, "username": uname, "displayName": str(body.get("username") or uname),
+                        "tag": uname, "email": ident if "@" in ident else "", "passwordHash": pw_hash,
+                        "role": "owner" if len(db["accounts"]) == 0 else "member",
+                        "color": str(body.get("color") or "#60a5fa"), "avatar": str(body.get("avatar") or ""),
+                        "settings": body.get("settings") if isinstance(body.get("settings"), dict) else {},
+                    }
+                    db["accounts"][acc_id] = acc
+                else:
+                    acc = next((a for a in db["accounts"].values()
+                                if a.get("email", "").lower() == ident or a.get("username", "").lower() == ident), None)
+                    if not acc or acc.get("passwordHash") != pw_hash:
+                        self._send_json(401, {"ok": False, "error": "Invalid username or password"})
+                        return
+                sess = f"sess_{secrets.token_hex(20)}"
+                db["sessions"][sess] = acc["id"]
+                _save_accounts_db(db)
+                self._send_json(200, {"ok": True, "sessionToken": sess, "account": _public_account(acc)})
+                return
             if path == "/reset":
                 cid = str(body.get("conversationId") or "default")
                 with _REMOTE_LOCK:
@@ -1816,6 +2023,14 @@ def main():
 
             if line in ("/exit", "/quit", "exit", "quit"):
                 break
+            _BARE_BUILTINS = {
+                "help", "pair", "pair-token", "serve", "plan", "steps", "agents",
+                "prompt", "memory", "diary", "intentions", "skills", "tools",
+                "expand", "status", "reset", "export-agents", "import-agents",
+            }
+            _first_word = line.split()[0].lower()
+            if _first_word in _BARE_BUILTINS and (len(line.split()) == 1 or _first_word in ("pair", "serve", "steps", "expand", "export-agents", "import-agents")):
+                line = "/" + line
             if line == "/help":
                 print_help()
                 continue
